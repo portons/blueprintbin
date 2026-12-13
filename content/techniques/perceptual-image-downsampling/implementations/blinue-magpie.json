@@ -1,0 +1,100 @@
+{
+  "id": "perceptual-image-downsampling--blinue-magpie",
+  "technique": "perceptual-image-downsampling",
+  "variant": "Five-pass SSIM downscaling",
+  "repo": "Blinue/Magpie",
+  "sha": "3f421b58f11ade67221ec9bdb5e303cafa0b525b",
+  "tech": "HLSL",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Resample RGB, estimate how much local contrast the resampling removed, and use a neighborhood of gain estimates to correct the resized image.",
+  "needs": "An RGB image, a chosen output size, point and bilinear sampling or equivalent array operations, and four intermediate images. For an offline reference, use positive dimensions and start with output axes no larger than the corresponding input axes; these are proposed reference constraints, not established host requirements.",
+  "mechanism": "Pass 1 makes a sharp cubic baseline P. Passes 2 and 3 independently resample the componentwise square of the original RGB, vertically and then horizontally, yielding Q, an estimate of the local second moment before resampling. Pass 4 uses the same normalized 3×3 neighborhood to average P, P², and Q. Subtracting the square of the neighborhood mean from the two second moments gives two variance estimates; clamping each RGB component before reducing to luma prevents negative estimates from entering the gain calculation. The resulting scalar gain boosts detail when the source estimate exceeds the baseline estimate, and attenuates it when the baseline estimate is larger. Pass 5 averages nearby affine corrections rather than applying just the center gain: each neighbor contributes its own mean and a gain times the current pixel's deviation from that mean. This is a local contrast correction, not a computation of a global SSIM score.",
+  "contract": "Let Wi×Hi and Wo×Ho be input and output grids. RGB values are in the supplied numeric color space; neither the source range nor a transfer function is established. Squared moments and the noise constant use squared sample units; gain is dimensionless. Pixel indices are zero-based, with normalized centers (k+0.5)/N and texel steps 1/N. The observed intermediates are POSTKERNEL (P), Wo×Ho RGBA8 UNORM; L2, Wi×Ho RGBA16F; L2_2 (Q), Wo×Ho RGBA16F; and MR, Wo×Ho RGBA16F with mean in RGB and gain in alpha. P, L2, L2_2, and the final output write alpha 1; source alpha is unused. The final storage format is not given. Passes write their own targets; a proposed owner is the effect instance, retaining each target until its last reader finishes. Four corner loads in pass 1 explicitly limit the relevant lower and upper coordinates. The sampler declarations give filters, not address modes. Use clamp-to-edge for the offline reference and label it as a choice, not an observed host rule.",
+  "steps": [
+    "1. Build P at output pixel centers. In each input axis let s=N·u, c=floor(s−0.5)+0.5, and f=s−c. Use centers c−1, c, c+1, c+2 with weights from the cubic defined below, with C=0.75 and distances 1+f, f, 1−f, 2−f. Multiply the axis weights for a direct 16-tap reference. The observed shader combines the two middle weights on each axis into a bilinear sample placed toward the second middle center by its fraction of the combined weight; this gives four explicit loads and five bilinear samples. Store P through UNORM8.",
+    "2. Build L2 at input width and output height. For normalized output center coordinate u along the vertical axis, visit input indices from ceil((u−2/M)N−0.5) through floor((u+2/M)N−0.5), inclusive, with N=Hi and M=Ho. Point-read original RGB at each center, square each channel before weighting, sum, and divide by total signed weight.",
+    "3. Build Q at output dimensions. Repeat the bounded procedure horizontally with N=Wi and M=Wo, point-reading L2 without squaring it again. For both moment passes use distance d=|((k+0.5)/N−u)M|, in output texels, and C=0.5. The cubic for either C is 1+(C−3)d²+(2−C)d³ for d<1, and C(4−8d+5d²−d³) otherwise. The moment evaluator is zero at d=2 but does not return zero for all d>2; the index bounds nominally limit distances to two.",
+    "4. Build MR. Let A denote averaging over offsets −1, 0, 1 in each axis with separable weights [1,2,1]/4. Compute m=A(P), Sl=luma(max(A(P²)−m²,0)), and Sh=luma(max(A(Q)−m²,0)). Use luma coefficients (0.2126, 0.7152, 0.0722). Store m and the gain defined below.",
+    "5. For each output pixel x, read P(x) and filter MR over the same neighborhood. If r is the stored gain, emit RGB A(m)(x)+A(r)(x)·P(x)−A(r·m)(x), with alpha 1. A constant neighborhood mean is preserved because the two gain-weighted terms cancel when P equals that mean."
+  ],
+  "integration": "Execute in numbered order and make each write visible before its readers run. Set n=10/255². If Sl>Sh, select r=clamp(Sh/Sl,0,1); otherwise select r=oversharp·sqrt((Sh+n)/(Sl+n)). The source uses a lerp with a Boolean selector; a real branch is proposed so the unselected division is not evaluated at Sl=0. Equality takes the square-root branch. Observed Oversharp metadata: default 1, range 1–3, step 0.1. The two final passes declare 16×16 blocks with 64 threads, each processing a 2×2 quad using gathered neighborhoods. An unrelated engine can use one invocation per pixel and explicit neighbor reads. Check every destination on odd sizes; the source checks only the quad origin. The source shows no fallback for zero moment weight. Proposed fallback for a zero or nonfinite weight sum: use the nearest source sample, squared in pass 2 only, and record the event. Pass the final opaque image to the consumer without adding an unobserved final RGB clamp.",
+  "cost": "With all four intermediates live and no padding, storage is 8·Wi·Ho+20·Wo·Ho bytes, excluding input and final output. Each moment pass visits at most floor(4N/M)+1 taps per invocation in exact arithmetic. A direct array implementation uses 16 source reads per baseline pixel, 18 neighbor reads per MR pixel, and 10 reads per final pixel before cache reuse. Profile each pass separately at 1:1, 2:1, and a strongly anisotropic reduction; record actual tap counts, elapsed times, and allocation sizes. These are estimates, not measurements.",
+  "risks": "Edge mismatches suggest different sampler address modes or pixel-center conventions; compare intermediate border texels before tuning gain. A halo or range mismatch may originate in signed cubic lobes and conversion to UNORM8; compare P before and after storage. Flat-field nonfinites suggest an unselected 0/0 in gain evaluation or an invalid weight sum; log Sl, Sh, and both moment denominators. Odd-size write faults suggest quad-tail stores; verify each destination index.",
+  "fixture": "With clamp-to-edge, downsample a 4×4 image of RGB (1,1,1) to 2×2 at oversharp 1.5. Each axis of either moment pass has eight taps at distances 0.25, 0.75, 1.25, 1.75, each appearing twice; the signed weights sum to 2. P and Q are exactly (1,1,1) in the mathematical reference. The neighborhood gives m=(1,1,1), Sl=Sh=0, and r=1.5. Final RGB is 1+1.5−1.5=1 on every channel, so all four output pixels are exactly (1,1,1,1).",
+  "test": "Run the worked fixture and require exact RGBA output. For a nonconstant regression, test pass 4 with P=0 in the left column and P=1 in the center and right columns of a 3×3 grayscale neighborhood, and Q=0.625 everywhere. At the center, require m=0.75, Sl=0.1875, Sh=0.0625, and stored gain equal to binary16 rounding of 1/3 (or within 0.00025). Test the C=0.5 evaluator separately: d=2 gives 0 and d=2.5 gives −0.1875. For boundary behavior, resize a constant white 6×4 input to 3×1 with clamp-to-edge: require exactly three opaque white writes and no out-of-bounds writes. These checks are specified, not reported as executed.",
+  "evidence": [
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 9,
+      "end": 53,
+      "symbol": "oversharp"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 119,
+      "end": 154,
+      "symbol": "MN"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 156,
+      "end": 190,
+      "symbol": "Pass3"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 192,
+      "end": 245,
+      "symbol": "Pass4"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 247,
+      "end": 285,
+      "symbol": "sigma_nsq"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 287,
+      "end": 342,
+      "symbol": "Pass5"
+    },
+    {
+      "path": "src/Effects/SSimDownscaler.hlsl",
+      "start": 344,
+      "end": 380,
+      "symbol": "OUTPUT"
+    }
+  ],
+  "files": [
+    "src/Effects/SSimDownscaler.hlsl#L9-L53",
+    "src/Effects/SSimDownscaler.hlsl#L119-L154",
+    "src/Effects/SSimDownscaler.hlsl#L156-L190",
+    "src/Effects/SSimDownscaler.hlsl#L192-L245",
+    "src/Effects/SSimDownscaler.hlsl#L247-L285",
+    "src/Effects/SSimDownscaler.hlsl#L287-L342",
+    "src/Effects/SSimDownscaler.hlsl#L344-L380"
+  ],
+  "blobs": {
+    "src/Effects/SSimDownscaler.hlsl": "55ff3fb70899ad1dbace37641e1ea03665e171d6"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "Pass 1 receives positions at normalized output pixel centers.",
+        "verdict": "unsupported",
+        "note": "Pass1 converts its incoming position to input texel space, but the supplied lines do not show how the caller generates that position."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T21:32:51.603Z"
+  }
+}
