@@ -29,6 +29,15 @@ const assets = {
   '/ui.js': ['public/ui.js', 'text/javascript'],
   '/docs.js': ['public/docs.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
+  '/icon.svg': ['public/icon.svg', 'image/svg+xml'],
+  '/favicon.ico': ['public/favicon.ico', 'image/x-icon'],
+  '/apple-touch-icon.png': ['public/apple-touch-icon.png', 'image/png'],
+  '/icon-192.png': ['public/icon-192.png', 'image/png'],
+  '/icon-512.png': ['public/icon-512.png', 'image/png'],
+  '/manifest.webmanifest': [
+    'public/manifest.webmanifest',
+    'application/manifest+json',
+  ],
   '/inter.woff2': [
     'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
     'font/woff2',

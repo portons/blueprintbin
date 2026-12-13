@@ -127,6 +127,42 @@ test('The gallery serves each guide its own picture, and none for a guide that w
       s.id,
     )
 })
+test('The page is served every icon it links to, and the manifest every icon it lists', async () => {
+  const page = await (await fetch(origin + '/')).text()
+  const links = [
+    ...page.matchAll(
+      /<link\s+rel="(icon|apple-touch-icon|manifest)"\s+href="([^"]+)"/g,
+    ),
+  ].map((m) => m[2])
+  assert.deepEqual(links, [
+    '/favicon.ico',
+    '/icon.svg',
+    '/apple-touch-icon.png',
+    '/manifest.webmanifest',
+  ])
+  const manifest = await (await fetch(origin + '/manifest.webmanifest')).json()
+  const starts = { png: '89504e47', ico: '00000100', svg: '3c737667' }
+  for (const href of [...links, ...manifest.icons.map((i) => i.src)]) {
+    if (href.endsWith('.webmanifest')) continue
+    const r = await fetch(origin + href)
+    assert.equal(r.status, 200, href)
+    assert.equal(
+      Buffer.from(await r.arrayBuffer())
+        .subarray(0, 4)
+        .toString('hex'),
+      starts[href.split('.').pop()],
+      href,
+    )
+  }
+  // The share picture is the size the page's tags say it is.
+  const social = fs.readFileSync(
+    new URL('../public/social.png', import.meta.url),
+  )
+  assert.deepEqual(
+    [social.readUInt32BE(16), social.readUInt32BE(20)],
+    [1200, 630],
+  )
+})
 test('Cited lines are served for permissive sources only', async (t) => {
   const river = seed.specs.find((s) => s.variant === 'Shallow river flow')
   const clouds = seed.specs.find(

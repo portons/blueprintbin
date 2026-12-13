@@ -85,6 +85,14 @@ fs.writeFileSync(
   }),
 )
 const { server } = await import('../server.mjs')
+const { readContent } = await import('../lib/catalog.mjs')
+// The catalog grows with every accepted guide, so what the page must show
+// is counted from the catalog, never written down here.
+const seed = readContent()
+const published = new Set(seed.techniques.map((t) => t.id))
+const guided = (g) => g.techniques.filter((t) => published.has(t.id))
+const water = seed.goals.find((g) => g.id === 'add-water')
+const licenses = new Map(seed.specs.map((s) => [s.id, s.license]))
 const app = server()
 await new Promise((r) => app.listen(0, '127.0.0.1', r))
 const origin = 'http://127.0.0.1:' + app.address().port
@@ -121,27 +129,45 @@ try {
   )
   await shot('desktop')
   // The front page is goals. A goal opens its techniques.
-  assert.equal(await p.locator('.goal').count(), 21)
-  assert.equal(await p.locator('.goal.bare').count(), 6)
+  assert.equal(await p.locator('.goal').count(), seed.goals.length)
+  assert.equal(
+    await p.locator('.goal.bare').count(),
+    seed.goals.filter((g) => !guided(g).length).length,
+  )
   await click('.goal[href="#goal/add-water"]')
   await check('h1.goal-title')
-  assert.equal(await p.locator('.card').count(), 2)
-  assert.equal(await p.locator('.gap').count(), 2)
+  assert.equal(await p.locator('.card').count(), guided(water).length)
+  assert.equal(
+    await p.locator('.gap').count(),
+    water.techniques.length - guided(water).length,
+  )
   await shot('goal')
   // All techniques, with working filters. Proposals are not listed.
   await click('nav a[href="#browse"]')
   await check('#filters button')
-  assert.equal(await p.locator('.card').count(), 26)
+  assert.equal(await p.locator('.card').count(), seed.techniques.length)
   await click('[data-a=filter][data-id=Water]')
-  assert.equal(await p.locator('.card').count(), 2)
+  assert.equal(
+    await p.locator('.card').count(),
+    seed.techniques.filter((t) => t.category === 'Water').length,
+  )
   await click('[data-a=filter][data-id=All]')
   await p.selectOption('#license', 'MIT')
-  assert.equal(await p.locator('.card').count(), 19)
+  assert.equal(
+    await p.locator('.card').count(),
+    seed.techniques.filter((t) =>
+      t.implementations.some((id) => licenses.get(id) === 'MIT'),
+    ).length,
+  )
   await p.selectOption('#license', '')
   // A technique with several implementations ranks them.
   await p.goto(origin + '/#volumetric-clouds')
   await check('.ranked')
-  assert.equal(await p.locator('.rank').count(), 3)
+  assert.equal(
+    await p.locator('.rank').count(),
+    seed.techniques.find((t) => t.id === 'volumetric-clouds').implementations
+      .length,
+  )
   await click('.rank >> nth=1')
   await check('.rank.on')
   assert.match(p.url(), /#volumetric-clouds--samg-coder-solstice/)

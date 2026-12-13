@@ -5,6 +5,7 @@
 //   guides/<id>.json    one guide's full text, fetched when it is opened
 //   thumbs/<id>.webp    pictures at card size
 //   icons.js            only the icons the interface draws
+//   social.png          the picture shown when a link to the site is shared
 //   docs.json           the Docs pages, fetched when Docs is opened
 //   docs/<page>.md      the same pages as Markdown, and llms.txt, for agents
 //   catalog.json        the whole catalog, for the pipeline
@@ -31,6 +32,16 @@ const copy = (from, to) =>
 copy('public/ui.js', 'ui.js')
 copy('public/docs.js', 'docs.js')
 copy('public/style.css', 'style.css')
+for (const f of [
+  'icon.svg',
+  'favicon.ico',
+  'apple-touch-icon.png',
+  'icon-192.png',
+  'icon-512.png',
+  'manifest.webmanifest',
+  'social.png',
+])
+  copy('public/' + f, f)
 copy('lib/format.mjs', 'format.mjs')
 copy(
   'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
@@ -41,15 +52,37 @@ copy(
   'display.woff2',
 )
 fs.writeFileSync(path.join(out, 'icons.js'), interfaceIcons())
+const config = siteConfig(true, process.env.BLUEPRINTBIN_API ?? '/api')
+const page = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8')
+// What a chat app or a social network shows for a link to the site. They
+// take the picture only from a full address, so a build that does not know
+// its own address leaves the card out.
+const card = (site) =>
+  [
+    ['og:type', 'website'],
+    ['og:site_name', 'Blueprint Bin'],
+    ['og:title', page.match(/<title>(.*?)<\/title>/)[1]],
+    ['og:description', page.match(/name="description"\s+content="([^"]+)"/)[1]],
+    ['og:url', site + '/'],
+    ['og:image', site + '/social.png'],
+    ['og:image:width', '1200'],
+    ['og:image:height', '630'],
+    [
+      'og:image:alt',
+      'Blueprint Bin: blueprints for game tech, with four of its guide pictures.',
+    ],
+  ]
+    .map(([k, v]) => `<meta property="${k}" content="${v}" />\n    `)
+    .join('') +
+  '<meta name="twitter:card" content="summary_large_image" />\n    '
 // The page asks for its data while the script is still being read.
 fs.writeFileSync(
   path.join(out, 'index.html'),
-  fs
-    .readFileSync(path.join(root, 'public/index.html'), 'utf8')
-    .replace(
-      '<link rel="stylesheet"',
+  page.replace(
+    '<link rel="stylesheet"',
+    (config.site ? card(config.site) : '') +
       '<link rel="preload" href="/index.json" as="fetch" crossorigin />\n    <link rel="modulepreload" href="/format.mjs" />\n    <link rel="stylesheet"',
-    ),
+  ),
 )
 const catalog = catalogFile()
 library()
@@ -101,7 +134,6 @@ for (const s of catalog.specs)
     path.join(out, 'guides', s.id + '.json'),
     JSON.stringify({ ...s, thumb: s.thumb ? 'webp' : null }),
   )
-const config = siteConfig(true, process.env.BLUEPRINTBIN_API ?? '/api')
 fs.writeFileSync(
   path.join(out, 'config.js'),
   'window.BLUEPRINTBIN = ' + JSON.stringify(config),

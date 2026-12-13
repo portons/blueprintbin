@@ -111,6 +111,7 @@ On the published site nobody has to sign in to read, copy or save. Signing in wi
 ```sh
 npm run build     # the static site, in dist/
 npm run deploy    # build, then wrangler deploy
+npm run brand     # redraw the icons and the share picture in public/
 ```
 
 ## Checks

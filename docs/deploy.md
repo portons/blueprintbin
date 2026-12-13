@@ -54,13 +54,17 @@ node scripts/labels.mjs owner/name
 
 ## Each release
 
+Every update to `main` deploys itself. The `deploy` job in `.github/workflows/ci.yml` runs once the tests pass, so the site and the pipeline's view of the catalog match the repository. It needs two Actions secrets in the repository: `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` from Cloudflare's "Edit Cloudflare Workers" token template. Pull requests never reach that job.
+
+By hand it is one command, which builds `dist/` and deploys:
+
 ```sh
 npm run deploy
 ```
 
-That builds `dist/` and deploys. Deploy after every merge to `main`, so the site and the pipeline's view of the catalog match the repository. Cloudflare's Git integration can do this on push with the build command `npm run build`.
-
 The build takes two addresses from `package.json`: `repository`, for the links to issue forms, and `homepage`, the published site's own address. A fork sets `BLUEPRINTBIN_REPO=owner/name` and `BLUEPRINTBIN_SITE=https://its.site` for the build instead.
+
+The site's address also goes into the tags that give a shared link its picture, `public/social.png`. That picture and the icons beside it are drawn by `npm run brand` from the site's own page, so run it again after the mark, the name or the tagline changes.
 
 The site's Docs tab is written in [docs/site/](site). The build also publishes those pages as Markdown at `/docs/<page>.md` and an index at `/llms.txt`, for agents that read a site before they connect to it.
 
