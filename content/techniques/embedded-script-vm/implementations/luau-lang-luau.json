@@ -1,0 +1,238 @@
+{
+  "id": "embedded-script-vm--luau-lang-luau",
+  "technique": "embedded-script-vm",
+  "variant": "Patched slots and paced GC",
+  "repo": "luau-lang/luau",
+  "sha": "d87dca357ec377579c12e68651356f7d08fbedfb",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build a register VM that validates and repairs per-instruction table-slot hints and schedules incremental collection against heap growth.",
+  "needs": "A tagged-value register stack, interned string identities, a slot-addressable hash table, allocator byte accounting, and a monotonic clock in seconds; compiler support for label addresses is optional.",
+  "mechanism": "The trigger bounds are ordered tests, not an unconditional floor: if raw trigger R is strictly below post-sweep bytes B, return B; otherwise, if R exceeds goal G, return G; otherwise return R. Thus when B > G and R >= B, the result is the lower goal G. The sub-1-ms path returns G without either test or a controller update.\n\nThe interpreter indexes a 256-entry label table by opcode on GNU-compatible or Clang builds; other builds use a switch. Single-step dispatch goes through the debug path before entering the handler. For constant-string table access, the handler consumes the header and AUX, masks the C-byte hint with the current table's 8-bit node mask, and probes one node. It accepts a hit only for the same string identity and a non-nil value; a write also requires a writable table and invokes a GC barrier. An ordinary read miss without a metatable follows the hash chain, returns nil on absence, and patches C if a node was found. A writable miss without a new-index handler finds or creates the slot, patches C, stores, and applies the barrier. Generic table fallbacks seed a thread-local slot hint and patch from it on return; the supplied handlers show that interface, not the internals of generic lookup. Rechecking the key and value means relocation can turn a hit into a miss but cannot make a wrong key a valid hit.\n\nThe non-moving collector advances from pause to mark, remark, atomic, then sweep. Mark drains the gray queue; remark drains a snapshot of the rescan queue. A table barrier can regray a black table for rescan, but shades the white referent directly during remark. Atomic finishes pending tracing, handles weak entries and open upvalues, flips the white epoch, and initializes sweep cursors. Sweep frees old-white objects and recolors survivors. Mark charges estimated bytes traversed; sweep processes whole pages and charges 16 work units per reported block step. Atomic is indivisible.",
+  "contract": "A prototype owns writable 32-bit code words and constants. The header packs opcode, A, B and C from low to high byte; A and B are zero-based frame register indices, AUX indexes a prototype string constant, and the PC counts words. A is the read destination or write source; B supplies the receiver. C is a zero-based slot hint, not a pointer, and persists with the prototype. The table owns its current node storage: for N power-of-two nodes the mask is the low eight bits of N−1; upstream empty tables use a nil dummy node and mask zero. Slots above 255 cannot be represented exactly. VM-wide GC state owns roots, queues, epoch, sweep position, byte thresholds and per-cycle samples. The outputs are register values or table mutations, reclaimed memory, and the next allocation threshold; GC and script execution do not run concurrently.",
+  "steps": [
+    "1. Define a small instruction set for loading constants, moving values, reading and writing string fields, and halting. Decode two words for field access; validate opcodes, register bounds, and AUX before execution. Build switch dispatch first, then add label dispatch using the same handler semantics.",
+    "2. Implement power-of-two node storage and lookup that returns both presence and current slot. Proposed: use linear probing with tombstones, starting at eight nodes, rather than reproducing upstream's chained storage. Seed C with the low hash byte, probe it first, and replace only C after a successful fallback. Route read-only writes and unsupported receiver types to errors in the minimal VM.",
+    "3. Give heap objects two white epochs and gray/black states. Enumerate live registers, constants and host handles as roots. Traverse table keys and values; link writes to the table barrier. Proposed: rescan roots in atomic and sweep a snapshot of object IDs in bounded batches instead of allocator pages. Omit weak references, open upvalues and userdata until their semantics are implemented.",
+    "4. Wire allocation safe points to the pacer. Root new objects before checking the threshold, save the next PC before calls that can fail or move the stack, and reacquire stack references afterward. Record phase, work, heap bytes and thresholds on every GC step."
+  ],
+  "integration": "Observed: when enabled and at or above threshold T, capture debt D = bytes−T before doing work. With configured step bytes S and multiplier M in percent, budget floor(S×M/100); for an allocation assist use the greater of that and floor(D×M/100). Execute one phase step. Convert actual work W to allocation allowance A = floor(W×100/M). If still collecting, set T to current bytes+A and subtract D only if that sum is at least D. A disabled step returns zero.\n\nOn cycle completion compute G = floor(B/100)×goalPercent before replacing the previous goal and end samples. Let tA, tS and tE be current atomic-entry, current cycle-start and previous cycle-end timestamps. For tA−tE >= 0.001 s, estimate growth as trunc((tA−tS)×growthBytes/(tA−tE)). The heap-shrink fix floors growthBytes at zero; the other branch subtracts the byte counters directly. The PI controller uses whole-KiB atomic-entry error against the stored previous goal, replaces the oldest ring sample, and adjusts the rolling sum by new minus old. Gains are 0.405 proportional and 0.243 integral; truncate 1024 times their weighted sum to bytes. Subtract predicted growth and this offset from G, then apply the ordered tests above and publish T. Only then store G, B and the new end time. The supplied files do not show the configured startup defaults or ring length. Proposed: start paused at 200% goal, 200% multiplier, 4,096-byte steps, eight zeroed error samples, and threshold max(initial bytes, first goal). Use G for missing history, the shrink-fixed growth rule, and checked wide arithmetic with an explicit signed error difference.",
+  "cost": "A slot hit uses one node probe and a value copy or store, plus the store barrier check. An inline hint adds no bytes to an existing ABC header. Under an assumed 8-byte label pointer, 256 entries cost 2,048 bytes. At the proposed settings a zero-debt step budgets 8,192 work units, equivalent to 512 sweep block steps before whole-page overshoot in the observed accounting. Profile hit rate, fallback probes, heap size at atomic entry, and p50/p99 step time separately for mark, atomic and sweep under steady and bursty allocation.",
+  "risks": "Wrong values after a resize suggest a missing identity or nil guard; compare results against uncached lookup. Crashes after callbacks suggest stale register pointers; force stack relocation during fallback. Premature frees suggest missing roots or key/value barriers; trace the edge from a black table to its new referent. Frame spikes can come from atomic work or indivisible scans rather than the nominal budget; log phase and actual work. A trigger below post-sweep bytes is possible when the bounds invert; log both comparisons before treating it as a pacing bug.",
+  "fixture": "At word 0, read key x into register 0 from the table in register 1. C=13, N=8, and node 5 holds y. The mask is 7, so the first probe is 5. Let x hash to 5 and occupy node 6 after collision. Fallback returns x=42 and patches C to 6; register 0 is 42, AUX is unchanged, and the next PC is word 2. The next execution hits node 6 directly. For pacing, use previous end at 0 s and 13,312 bytes, cycle start at 0.010 s, atomic entry at 0.020 s and 17,408 bytes, and previous goal 16,384 bytes with a zeroed error ring. At post-sweep B=10,000 and goal 200%, G=20,000. Predicted growth is 2,048 bytes; error and rolling sum are each 1 KiB, giving a truncated offset of 663 bytes. The exact next threshold is 17,289 bytes.",
+  "test": "Run identical bytecode under switch and label dispatch with caching enabled and disabled; require equal values and errors. Verify the fixture, then relocate x, set it to nil, and attempt a write on a read-only table; require uncached-equivalent reads and no forbidden write. With B=10,000 and G=9,000, inject raw triggers 9,999, 10,000 and 10,001; require 10,000, 9,000 and 9,000 respectively. At 0.5 ms require G and no ring update. During mark, attach a white object to a black table and drop its other root; require survival through sweep. Remove that edge and complete another cycle; require reclamation. Allocate another rooted object during sweep and require it to survive that sweep.",
+  "evidence": [
+    {
+      "path": "Common/include/Luau/Bytecode.h",
+      "start": 133,
+      "end": 157,
+      "symbol": "LOP_GETTABLEKS"
+    },
+    {
+      "path": "Common/include/Luau/Bytecode.h",
+      "start": 511,
+      "end": 524,
+      "symbol": "LUAU_INSN_C"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 53,
+      "end": 86,
+      "symbol": "VM_PATCH_C"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 128,
+      "end": 152,
+      "symbol": "VM_USE_CGOTO"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 245,
+      "end": 257,
+      "symbol": "kDispatchTable"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 294,
+      "end": 335,
+      "symbol": "SingleStep"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 512,
+      "end": 558,
+      "symbol": "LOP_GETTABLEKS"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 689,
+      "end": 734,
+      "symbol": "LOP_SETTABLEKS"
+    },
+    {
+      "path": "VM/src/lvmexecute.cpp",
+      "start": 883,
+      "end": 924,
+      "symbol": "luaC_checkGC"
+    },
+    {
+      "path": "VM/src/ltable.cpp",
+      "start": 561,
+      "end": 588,
+      "symbol": "nodemask8"
+    },
+    {
+      "path": "VM/src/ltable.cpp",
+      "start": 670,
+      "end": 713,
+      "symbol": "reinsertkey"
+    },
+    {
+      "path": "VM/src/ltable.cpp",
+      "start": 1004,
+      "end": 1016,
+      "symbol": "luaH_getstr"
+    },
+    {
+      "path": "VM/src/ltable.cpp",
+      "start": 1134,
+      "end": 1146,
+      "symbol": "luaH_setstr"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 26,
+      "end": 63,
+      "symbol": "gcstate"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 124,
+      "end": 124,
+      "symbol": "GC_SWEEPPAGESTEPCOST"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 556,
+      "end": 577,
+      "symbol": "propagatemark"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1069,
+      "end": 1120,
+      "symbol": "currentwhite"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1135,
+      "end": 1173,
+      "symbol": "make"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1175,
+      "end": 1204,
+      "symbol": "sweeppageset"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1206,
+      "end": 1255,
+      "symbol": "gcstep"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1257,
+      "end": 1304,
+      "symbol": "GCSpause"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1312,
+      "end": 1342,
+      "symbol": "getheaptriggererroroffset"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1344,
+      "end": 1374,
+      "symbol": "getheaptrigger"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1376,
+      "end": 1411,
+      "symbol": "luaC_step"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1417,
+      "end": 1448,
+      "symbol": "GCthreshold"
+    },
+    {
+      "path": "VM/src/lgc.cpp",
+      "start": 1544,
+      "end": 1562,
+      "symbol": "luaC_barriertable"
+    }
+  ],
+  "files": [
+    "Common/include/Luau/Bytecode.h#L133-L157",
+    "Common/include/Luau/Bytecode.h#L511-L524",
+    "VM/src/lvmexecute.cpp#L53-L86",
+    "VM/src/lvmexecute.cpp#L128-L152",
+    "VM/src/lvmexecute.cpp#L245-L257",
+    "VM/src/lvmexecute.cpp#L294-L335",
+    "VM/src/lvmexecute.cpp#L512-L558",
+    "VM/src/lvmexecute.cpp#L689-L734",
+    "VM/src/lvmexecute.cpp#L883-L924",
+    "VM/src/ltable.cpp#L561-L588",
+    "VM/src/ltable.cpp#L670-L713",
+    "VM/src/ltable.cpp#L1004-L1016",
+    "VM/src/ltable.cpp#L1134-L1146",
+    "VM/src/lgc.cpp#L26-L63",
+    "VM/src/lgc.cpp#L124-L124",
+    "VM/src/lgc.cpp#L556-L577",
+    "VM/src/lgc.cpp#L1069-L1120",
+    "VM/src/lgc.cpp#L1135-L1173",
+    "VM/src/lgc.cpp#L1175-L1204",
+    "VM/src/lgc.cpp#L1206-L1255",
+    "VM/src/lgc.cpp#L1257-L1304",
+    "VM/src/lgc.cpp#L1312-L1342",
+    "VM/src/lgc.cpp#L1344-L1374",
+    "VM/src/lgc.cpp#L1376-L1411",
+    "VM/src/lgc.cpp#L1417-L1448",
+    "VM/src/lgc.cpp#L1544-L1562"
+  ],
+  "excerpted": [
+    "VM/src/lvmexecute.cpp"
+  ],
+  "blobs": {
+    "Common/include/Luau/Bytecode.h": "d74328b44d754c11248c15e32da7fd6478cdcccf",
+    "VM/src/lvmexecute.cpp": "fe2e99e14bfd711a08b3d37b0e5cc309c084ca46",
+    "VM/src/ltable.cpp": "10d8430bd895a05962419acf18f6489dd03be673",
+    "VM/src/lgc.cpp": "6ef767f73fed1d80f811d1c1200c95a84fb05eaf"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The pacer uses a monotonic clock measured in seconds.",
+        "verdict": "unsupported",
+        "note": "The millisecond cutoff establishes the seconds scale, but the supplied lines do not establish that lua_clock is monotonic."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:00:41.316Z"
+  }
+}

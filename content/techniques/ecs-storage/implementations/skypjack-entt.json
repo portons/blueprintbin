@@ -1,0 +1,201 @@
+{
+  "id": "ecs-storage--skypjack-entt",
+  "technique": "ecs-storage",
+  "variant": "Paged sparse sets with groups",
+  "repo": "skypjack/entt",
+  "sha": "1dcd7aab6548786f7672ff578639188bd2f0d837",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Map versioned entities to component rows through lazy sparse pages, then maintain a shared prefix so group iteration can read owned components by row.",
+  "needs": "An entity allocator with generations, growable arrays, separately allocated fixed-size pages, component construction and destruction, a row-swap operation, and a single-writer structural update phase.",
+  "mechanism": "Observed: the entity number selects a sparse page and an entry within it. The entry stores a packed row and generation; membership checks the sparse entry without reading the packed array. Component pages use the packed row, not the entity number. Dense deletion fills the gap from the tail and repairs the moved entity's mapping. In-place deletion destroys only the removed component, clears its mapping, and puts a tombstone carrying the previous free-list head in the vacated row. Ordinary insertion can reuse that row; forced-back insertion appends. Compaction can move survivors, so deletion stability is not a promise of stability across compaction.\nObserved: an owning group starts with length L = 0 and scans the lead pool in increasing physical row order. A candidate outside the current prefix qualifies if present in every owned and observed pool and absent from all exclusions. When an excluded component is about to be removed, qualification instead requires exactly one exclusion still present. On admission the destination is the old L, but L is incremented before the swap helper runs. That helper swaps only owned pools. On eviction, L is decremented before the helper swaps the departing entity to the new boundary. Normal iteration walks rows L−1 through 0, reading owned payloads by row and observed payloads by entity lookup. A non-owning group instead maintains its own sparse set of matching IDs.\nObserved: owning-group sort orders the lead's physical prefix [0,L) through reverse iterators. The lead first sorts IDs, then uses old sparse positions to repair the payload permutation and sparse mappings. It then walks from L−1 down to 0 and swaps the lead's entity into the corresponding row of every other owned AND observed pool, not exclusions. An observed row outside the prefix can therefore move. Later membership changes only maintain owned alignment. The supplied files show callback registration and document notification timing, but do not include the signal mixin implementation or concrete default trait page sizes and bit widths.",
+  "contract": "Entity number, generation, packed row, and iteration offset are distinct integer quantities; there are no spatial coordinates. Sparse and payload pages are measured in entries, and L is measured in rows. The registry owns pools and group handlers; group handles borrow them. For every live mapping, the entity at the mapped row must agree in both number and generation. In-place packed length includes holes. The owned prefix has no holes and agrees across owned pools; observed alignment is not a standing invariant. Iteration returns an entity and borrowed references to its available payloads; membership-only tags need no payload. A missing or stale handle must fail membership before indexing. For the port, borrow row references only until the next structural update unless a pool explicitly promises stability.",
+  "steps": [
+    "1. Create a handle allocator and a per-pool sparse directory. For number n and sparse page size P, use page floor(n/P) and slot n mod P. Allocate only the touched page, initialize its entries to vacant, and require an exact generation match for lookup.",
+    "2. Store packed IDs and page payloads by physical row r: payload page floor(r/Q), slot r mod Q. Couple every row swap with both reverse-map updates. Implement tail-fill deletion and a separate linked-hole policy; never read payload from a hole.",
+    "3. Build group descriptors with ordered owned, observed, and excluded lists. Bootstrap by scanning the first owned pool from row zero upward and applying admission. Register membership updates on component addition and removal.",
+    "4. Expose descending group iteration and a membership query that checks lead membership and lead row < L. Fetch observed components by ID even immediately after sorting.",
+    "5. For the port's sort, collect prefix IDs, sort them in desired iteration order using an ID or component-key comparator, then place them into descending lead rows using indexed whole-row swaps. Replay that placement in every other owned and observed pool. This scratch-list method is a proposed equivalent, not the source's permutation repair."
+  ],
+  "integration": "Use these proposed starting values: 32-bit number, 32-bit generation, P = Q = 256, L = 0, and an explicit vacant-entry sentinel. Retire an ID before generation wrap; reject duplicate inserts and out-of-range handles. Construct and publish the new component before notifying groups. Before removing a required component, evict while its old row is still readable; before removing an exclusion, evaluate the exactly-one rule while the exclusion is still present. Adding an exclusion evicts after publication. Do not let readers see intermediate swaps. Reacquire rows after structural callbacks rather than caching them across a callback. For the minimal port, permit only one owning group and require movable dense pools for physical group sort, including observed pools; otherwise use a filtered scan or sort a temporary list of matching IDs without reordering pools. This is a conservative port restriction: upstream explicitly rejects in-place owned pools, not all in-place observed pools. Feed the resulting tuples directly to systems and queue structural edits until iteration completes. Tune P and Q independently against allocation and scan profiles.",
+  "cost": "With 8-byte sparse entries, IDs and directory pointers, a pool uses about 8D + 8AP + 8K + B(QS + 8) bytes, excluding allocator overhead: D sparse-directory capacity, A allocated sparse pages, K packed-ID capacity, B allocated payload pages, S bytes per payload slot including padding. Admission checks at most O+G+E memberships for O owned, G observed and E excluded pools, then makes O swap calls. Sort with the proposed comparison sort uses O(L log L) comparisons, 8L scratch bytes for IDs before sort overhead, and at most L placement swaps per participating pool. Profile page counts, swap counts, allocation time and iteration time separately on clustered and scattered IDs, then compare grouped iteration with filtered scans at several mutation rates.",
+  "risks": "Stale handles resolving to new objects indicate generation or vacancy checks are missing; log sparse entries and verify each live row's round trip. Correct IDs with wrong component values indicate payload movement diverged from ID movement; test owner-tagged payloads after every swap. Missing members after removing exclusions indicate incorrect notification timing or count. Changes in observed pool order after group sort are expected; unexpected address-to-entity changes in a stable pool warrant tracing explicit swaps or compaction.",
+  "fixture": "Use P = Q = 4 and A=(5,1), B=(9,1), C=(2,1), X=(12,1). Initially owned pools are [A,C,B] and [A,B,C], the observed pool is [X,B,A], and the exclusion contains B only. Setup yields L=1. In the first owned pool B maps through sparse page 2, slot 1 to row 2. Before removing B's exclusion, the exclusion count is 1: set L=2 before entering the swap helper, targeting old row 1. Both owned pools become [A,B,C]; observed remains [X,B,A]. Sort ascending by entity number in iteration order. The owned pools become [B,A,C]. In the observed pool row 1 first receives A, giving [X,A,B], then row 0 receives B, giving [B,A,X]. Iteration yields A then B; every returned payload still belongs to its entity.",
+  "test": "Replay the fixture and assert the exact arrays, iteration order, and payload ownership. Instrument the first admission swap to require L=2 and destination 1; assert the observed pool changes on sort but not on admission. With two exclusions on B, removing the first must not admit it; removing the last must. Test slots P−1 and P, a missing page, an empty group, and a recycled ID with its previous generation: only current mapped handles succeed. In an in-place pool, erase a middle row, verify a survivor's address is unchanged, and require the next ordinary insertion to reuse the hole. For a deterministic regression, apply 1,000 seeded add/remove operations and compare group membership against a full required-minus-excluded scan after each operation; require exact membership, aligned owned prefixes, and valid live sparse round trips.",
+  "evidence": [
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 146,
+      "end": 192,
+      "symbol": "sparse_ptr"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 205,
+      "end": 213,
+      "symbol": "swap_at"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 243,
+      "end": 265,
+      "symbol": "in_place_pop"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 315,
+      "end": 349,
+      "symbol": "try_emplace"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 690,
+      "end": 723,
+      "symbol": "contains"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 889,
+      "end": 933,
+      "symbol": "compact"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 965,
+      "end": 986,
+      "symbol": "sort_n"
+    },
+    {
+      "path": "src/entt/entity/sparse_set.hpp",
+      "start": 37,
+      "end": 78,
+      "symbol": "offset"
+    },
+    {
+      "path": "src/entt/entity/storage.hpp",
+      "start": 216,
+      "end": 255,
+      "symbol": "element_at"
+    },
+    {
+      "path": "src/entt/entity/storage.hpp",
+      "start": 270,
+      "end": 327,
+      "symbol": "swap_or_move"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 28,
+      "end": 67,
+      "symbol": "index_to_element"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 95,
+      "end": 143,
+      "symbol": "push_on_destroy"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 155,
+      "end": 172,
+      "symbol": "len"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 174,
+      "end": 215,
+      "symbol": "elem"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 686,
+      "end": 700,
+      "symbol": "pools_for"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 743,
+      "end": 802,
+      "symbol": "begin"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 874,
+      "end": 880,
+      "symbol": "contains"
+    },
+    {
+      "path": "src/entt/entity/group.hpp",
+      "start": 1016,
+      "end": 1044,
+      "symbol": "sort"
+    },
+    {
+      "path": "src/entt/entity/registry.hpp",
+      "start": 944,
+      "end": 966,
+      "symbol": "on_construct"
+    },
+    {
+      "path": "src/entt/entity/registry.hpp",
+      "start": 992,
+      "end": 1014,
+      "symbol": "on_destroy"
+    },
+    {
+      "path": "src/entt/entity/registry.hpp",
+      "start": 1045,
+      "end": 1066,
+      "symbol": "handler"
+    },
+    {
+      "path": "src/entt/entity/registry.hpp",
+      "start": 1172,
+      "end": 1177,
+      "symbol": "pools"
+    }
+  ],
+  "files": [
+    "src/entt/entity/sparse_set.hpp#L146-L192",
+    "src/entt/entity/sparse_set.hpp#L205-L213",
+    "src/entt/entity/sparse_set.hpp#L243-L265",
+    "src/entt/entity/sparse_set.hpp#L315-L349",
+    "src/entt/entity/sparse_set.hpp#L690-L723",
+    "src/entt/entity/sparse_set.hpp#L889-L933",
+    "src/entt/entity/sparse_set.hpp#L965-L986",
+    "src/entt/entity/sparse_set.hpp#L37-L78",
+    "src/entt/entity/storage.hpp#L216-L255",
+    "src/entt/entity/storage.hpp#L270-L327",
+    "src/entt/entity/group.hpp#L28-L67",
+    "src/entt/entity/group.hpp#L95-L143",
+    "src/entt/entity/group.hpp#L155-L172",
+    "src/entt/entity/group.hpp#L174-L215",
+    "src/entt/entity/group.hpp#L686-L700",
+    "src/entt/entity/group.hpp#L743-L802",
+    "src/entt/entity/group.hpp#L874-L880",
+    "src/entt/entity/group.hpp#L1016-L1044",
+    "src/entt/entity/registry.hpp#L944-L966",
+    "src/entt/entity/registry.hpp#L992-L1014",
+    "src/entt/entity/registry.hpp#L1045-L1066",
+    "src/entt/entity/registry.hpp#L1172-L1177"
+  ],
+  "blobs": {
+    "src/entt/entity/sparse_set.hpp": "eafbe64f192afa08c873d458efa09a6d5562b5ae",
+    "src/entt/entity/storage.hpp": "e615e8f32d12f25cf6959414d98c03c0ee864b36",
+    "src/entt/entity/group.hpp": "3c2df6e02514bf70db3d78ec0db3aa5ead9703a4",
+    "src/entt/entity/registry.hpp": "fab6e7765c3eaff879beb5259b09e76985f61b9a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:00:22.189Z"
+  }
+}

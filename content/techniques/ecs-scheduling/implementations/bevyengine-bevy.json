@@ -1,0 +1,220 @@
+{
+  "id": "ecs-scheduling--bevyengine-bevy",
+  "technique": "ecs-scheduling",
+  "variant": "Access-aware dependency scheduling",
+  "repo": "bevyengine/bevy",
+  "sha": "68a10d402d5b0c3a16ca110e34e5dcd54a14f484",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Compile ordering and deferred-command visibility into a dependency graph, then use declared access to decide which ready systems can run together.",
+  "needs": "A world with stable component and resource IDs, system callbacks with declared world access, read-only run predicates, private command queues, a directed graph, and a worker pool or inline executor.",
+  "mechanism": "Observed: Systems and predicates cache access returned by initialization against the world; sets initialize only newly appended predicates. A dirty schedule initializes the graph, rebuilds the executable, clears the dirty flag on success, emits ScheduleBuilt, and initializes the executor if needed. Access and order answer different questions: two unordered writers cannot safely overlap, but their access alone does not specify which writes first. The ambiguity checker examines dependency-disconnected pairs, honors pair and whole-system exemptions, and filters named conflicts by ignored IDs; unrestricted conflicts are reported without an ID list. These exemptions are diagnostic. SystemAccess distinguishes None, Shared, and Exclusive. Its compatibility method accepts None against anything, but the ambiguity checker separately flags exclusive pairs. The schedule tests also retain weak edges incident to an exclusive system. Shared compatibility checks the aggregate masks first, then checks individual filtered accesses if the masks collide. A component filter is an OR of clauses; two clauses exclude each other if either requires a component the other forbids. Every cross-clause pair must exclude overlap to dismiss a collision. Optional access does not imply presence. Resource access helpers add an IS_RESOURCE requirement.\nObserved deferred build pass: Walk the flattened DAG topologically with per-node state (distance, pending), initially (0, false). Distance is a count of synchronization boundaries, not time. An unconditional explicit ApplyDeferred, with no predicates of its own or on ancestor sets, clears pending and is recorded by distance for reuse. Otherwise outgoing demand is pending OR has_deferred. On an ignored edge into a nonexclusive target, carry demand into the target's pending bit instead of charging that edge. Update target distance to max(previous distance, source distance + weight), where weight is 1 if the edge still demands synchronization or the target is an unconditional explicit sync, and 0 otherwise. On a second sweep, replace each edge crossing distances with two edges through a sync keyed by target distance, preferring a recorded explicit sync; do not split edges into any ApplyDeferred target. Thus an ignored edge can still cross distances because of another predecessor. The no-sync flag propagates onto member edges and across an empty set only if both incident legs ignore deferred effects.\nThe supplied schedule tests, not the omitted compiler or executor bodies, establish that weak ordering preserves conflicting reachable endpoints even through a nonconflicting middle, includes system and set predicate access, preserves strict edges, and resolves weak edges after deferred insertion. They also show one shared barrier for two producers and two consumers, and that ignored edges can postpone visibility rather than eliminate it. The snippets do not establish the complete graph-lowering algorithm, worker admission policy, or exact runtime queue-drain order.",
+  "contract": "Proposed port: Use schedule-local system and group IDs and world-local access IDs with separate component and singleton-resource namespaces. Access records hold read/write bitsets, optional entity filter clauses, an exclusive flag, and a separate deferred-producer flag. IDs, edge counts, and distances are unitless; there is no spatial coordinate space. The schedule owns persistent callbacks and a plan tied to one world registry; each invocation owns completion counters, predicate results, and command queues. The world owns component and resource storage. Ordinary jobs cannot change entity structure directly. Output is a reusable executable DAG plus ambiguity diagnostics; execution produces immediate value writes and commits queued changes at barriers and at invocation end.",
+  "steps": [
+    "1. Register callbacks and predicates, assign stable IDs, and resolve accesses before graph compilation. Include predicate access in each guarded job's access summary; conservatively attach a shared group predicate's access to every member.",
+    "2. Lower before/after to finish edges, and chains to edges between adjacent entries. For the proposed grouped form, connect exits to entries using only the internal strict graph to identify boundaries; with no internal strict edges every member is both an entry and an exit. Bypass empty groups by connecting predecessors to successors. Merge duplicate pairs with strict and ignore-deferred flags each combined by OR. Reject invalid IDs, self-edges and cycles.",
+    "3. Run the two deferred sweeps described above before pruning weak edges. Mark replacement edges strict. Validate shared or reused barriers by topological sorting; if reuse makes a cycle, rebuild with a fresh barrier per split edge. For a minimal port, support only unconditional explicit barriers and reject conditional ones at configuration time.",
+    "4. Compute reachability on the rewritten graph before dropping weak edges. Keep strict edges and add finish edges for reachable pairs that conflict, including exclusive endpoints and an earlier deferred producer. A later producer alone does not make its incoming pair conflict. Skip additions already implied by strict paths. Compute final reachability for diagnostics and report unordered access conflicts without turning them into ordering edges.",
+    "5. Execute ready jobs in compatible batches. Keep synchronization and exclusive nodes in singleton batches. Join the batch before publishing completions, releasing successors, or applying commands."
+  ],
+  "integration": "Proposed defaults: automatic sync on, one inline worker initially, stable ascending system-ID tie breaks; tune only the worker cap after measuring. Initialize remaining predecessor counts to indegree and admit jobs at zero. With reads including writes, a raw collision is (Wₐ ∩ Rᵦ) ∪ (Wᵦ ∩ Rₐ). Admit a job only if compatible with every selected job; for filtered components apply the clause test, but never use entity filters to dismiss a singleton resource collision. Reserve the full declared access while evaluating predicates and running bodies. Evaluate each group predicate once per invocation before any member body, caching its result; a skipped job still completes its dependencies. After join, decrement each successor once per completed edge. At a barrier, drain all completed, unapplied queues in stable system-ID order and FIFO within each queue; drain again at the end. Anyone needing mid-run command visibility must declare a dependency that passes through a barrier. Unknown access runs exclusively; an invalid plan fails before execution rather than falling back to an arbitrary order.",
+  "cost": "For N rewritten nodes and E edges, a reachability search from each node costs O(N(N+E)) and a packed reachability matrix takes 8N⌈N/64⌉ bytes: 8 KiB at N=256 per matrix, excluding storage overhead. A coarse pair check scans at most two intersections of ⌈K/64⌉ words for K access IDs. Overlapping masks can require every descriptor pair and every clause pair. Profile build time, coarse rejections, fine checks, batch occupancy, and barrier wait and drain time separately on read-heavy, write-heavy, and deferred-heavy workloads.",
+  "risks": "A stale or missing resource suggests a finish edge without a visibility barrier; inspect the rewritten DAG and pending bits. Races suggest missing declarations or unsound filter disjointness; audit actual accesses, including predicates. A correct but slow schedule may have excessive strict edges or shared barriers that join unrelated branches; inspect frontier widths and barrier fan-in before increasing worker count.",
+  "fixture": "Start with singleton resource ID 7 absent and resource ID 9 equal to 4. Job A queues setting 7 to 12; B reads 9; C records optional resource 7. Declare strict A→B with ignore-deferred, then weak B→C. A starts at distance 0; B receives distance 0 and pending=true; C receives distance 1. B and C have disjoint immediate masks, but the rewrite preserves A→B→sync→C: four nodes and three edges. B reads 4, the barrier applies one command, C records 12, and the terminal drain applies zero commands.",
+  "test": "Run the fixture on fresh worlds with worker caps 1 and 4; require the exact graph counts and values. Three readers of one resource must produce two edges under a strict chain and zero under a weak chain. Weak-chain two writers of one resource around a reader of a different resource: require exactly one edge between the writers and the declared write order. Add an unordered reader/writer pair and suppress its ambiguity: require no diagnostic but no overlapping execution. For filtered writers, require compatibility for With(8) versus Without(8), but incompatibility after adding an unrestricted OR branch. Empty plans must execute no callbacks; cycles must fail before any callback. Re-run an unchanged plan and require fresh counters, predicate results, and queues without rebuilding.",
+  "evidence": [
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 637,
+      "end": 674,
+      "symbol": "ScheduleBuilt"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/node.rs",
+      "start": 568,
+      "end": 588,
+      "symbol": "initialize"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/node.rs",
+      "start": 917,
+      "end": 973,
+      "symbol": "uninitialized_conditions"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/node.rs",
+      "start": 590,
+      "end": 639,
+      "symbol": "get_conflicting_systems"
+    },
+    {
+      "path": "crates/bevy_ecs/src/system/access.rs",
+      "start": 123,
+      "end": 134,
+      "symbol": "is_compatible"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 426,
+      "end": 477,
+      "symbol": "get_conflicts"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 565,
+      "end": 592,
+      "symbol": "FilteredAccess"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 768,
+      "end": 796,
+      "symbol": "is_ruled_out_by"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 913,
+      "end": 932,
+      "symbol": "is_ruled_out_by"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 983,
+      "end": 1034,
+      "symbol": "combined_access"
+    },
+    {
+      "path": "crates/bevy_ecs/src/query/access.rs",
+      "start": 1062,
+      "end": 1096,
+      "symbol": "IS_RESOURCE"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs",
+      "start": 36,
+      "end": 80,
+      "symbol": "get_sync_point"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs",
+      "start": 82,
+      "end": 114,
+      "symbol": "is_valid_explicit_sync_point"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs",
+      "start": 180,
+      "end": 217,
+      "symbol": "target_distance"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs",
+      "start": 220,
+      "end": 260,
+      "symbol": "collapse_set"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 2449,
+      "end": 2504,
+      "symbol": "only_chain_outside"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3183,
+      "end": 3238,
+      "symbol": "total_dependencies"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3240,
+      "end": 3254,
+      "symbol": "chain_weak_keeps_finish_dependency_for_exclusive"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3415,
+      "end": 3461,
+      "symbol": "chain_weak_materializes_transitive_conflict_edge"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3463,
+      "end": 3500,
+      "symbol": "weak_ordering_keeps_edge_shared_with_strict_ordering"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3502,
+      "end": 3556,
+      "symbol": "run_if"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3558,
+      "end": 3617,
+      "symbol": "weak_edge_after_ignore_deferred_edge_gets_bubbled_sync_point"
+    },
+    {
+      "path": "crates/bevy_ecs/src/schedule/schedule.rs",
+      "start": 3644,
+      "end": 3689,
+      "symbol": "ignore_deferred_still_syncs_before_exclusive_system_in_weak_chain"
+    }
+  ],
+  "files": [
+    "crates/bevy_ecs/src/schedule/schedule.rs#L637-L674",
+    "crates/bevy_ecs/src/schedule/node.rs#L568-L588",
+    "crates/bevy_ecs/src/schedule/node.rs#L917-L973",
+    "crates/bevy_ecs/src/schedule/node.rs#L590-L639",
+    "crates/bevy_ecs/src/system/access.rs#L123-L134",
+    "crates/bevy_ecs/src/query/access.rs#L426-L477",
+    "crates/bevy_ecs/src/query/access.rs#L565-L592",
+    "crates/bevy_ecs/src/query/access.rs#L768-L796",
+    "crates/bevy_ecs/src/query/access.rs#L913-L932",
+    "crates/bevy_ecs/src/query/access.rs#L983-L1034",
+    "crates/bevy_ecs/src/query/access.rs#L1062-L1096",
+    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs#L36-L80",
+    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs#L82-L114",
+    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs#L180-L217",
+    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs#L220-L260",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L2449-L2504",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3183-L3238",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3240-L3254",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3415-L3461",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3463-L3500",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3502-L3556",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3558-L3617",
+    "crates/bevy_ecs/src/schedule/schedule.rs#L3644-L3689"
+  ],
+  "excerpted": [
+    "crates/bevy_ecs/src/schedule/schedule.rs",
+    "crates/bevy_ecs/src/query/access.rs"
+  ],
+  "blobs": {
+    "crates/bevy_ecs/src/schedule/schedule.rs": "4b6d7a6e0a4fb8fbd77ae7ec0662a4ae1a78b54c",
+    "crates/bevy_ecs/src/schedule/node.rs": "c955124ac2c3e85db6bf60379a29dd932bad9961",
+    "crates/bevy_ecs/src/system/access.rs": "a80f14fd489a1dedfe4946f2cbafdc6bdd25a7eb",
+    "crates/bevy_ecs/src/query/access.rs": "9cf29c62b1179d3c7cfa7f860123345c2199f5f1",
+    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs": "6d2662ba40d04b8b5f565f3b18cca3f9489735ed"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "For the exact numeric fixture, A and B have distance 0, B has pending true, C has distance 1, B reads 4, the barrier applies one command, C records 12, and the terminal drain applies zero commands.",
+        "verdict": "unsupported",
+        "note": "The analogous test checks graph size and resource presence, but the supplied lines do not run the numeric fixture or observe its intermediate state and drain counts."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:58:50.159Z"
+  }
+}
