@@ -1,0 +1,286 @@
+{
+  "id": "browser-realtime-transport--johanhelsing-matchbox",
+  "technique": "browser-realtime-transport",
+  "variant": "Cross-platform WebRTC data channels",
+  "repo": "johanhelsing/matchbox",
+  "sha": "02ca84838c138ca1b15815780a1a6ded1f5df508",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Use a room WebSocket to establish one WebRTC connection per peer pair, then route binary game packets by peer ID and channel index without involving the signaling server.",
+  "needs": "A browser RTCPeerConnection API, a native WebRTC library supporting negotiated data channels, a WebSocket client and local relay, and a continuously driven async loop. For an offline build, use locally available libraries and a reachable local test network; public STUN is not required for the fixture.",
+  "mechanism": "The relay forwards offer, answer, and ICE messages rather than game packets. Existing room members receive NewPeer for the newcomer and become offerers; the newcomer answers. The signaller contract requires one IdAssigned event first, but the assignment handler is not shown. The shared loop routes signals through per-peer mailboxes: NewPeer starts an offer and an incoming signal from an untracked sender starts an accept. Retaining the mailbox entry prevents late signals from starting another handshake. Both endpoints create the same explicitly negotiated channel IDs, so neither waits for remote channel creation. Only after every channel opens does the loop install the send handles and publish Connected. Browser sends go directly to the RTC channel; native sends enqueue to a per-peer, per-channel worker. Either backend forwards inbound bytes to the application's matching channel queue. Channel closure or RTC Failed/Closed can end a peer connection. The supplied socket tests cover builder behavior and some signaling failures, not live browser-to-native interoperability. No WebTransport path is shown.",
+  "contract": "Inputs are a room URL, ICE URL list with optional username and credential, and an identical nonempty ordered list of channel configurations on both endpoints. Channel index is zero-based and becomes a 16-bit RTC channel ID; reject IDs outside the target RTC stack's supported range rather than relying on narrowing. The ordering flag applies within a channel; an optional 16-bit maximum counts retransmissions, not milliseconds. Application records contain a destination peer ID and opaque bytes on send, or a source peer ID and opaque bytes on receive; coordinate spaces do not apply. The server owns room membership, the transport owns peer connections and send handles, and the application drains packet and state queues. Handles are available before peers connect, and enqueue success does not acknowledge delivery. The supplied files establish JSON text framing and logical event fields, but not the exact protocol serialization; use an independently specified envelope unless the missing schema is available.",
+  "steps": [
+    "1. Build a local relay. For a standalone protocol, define JSON objects with a kind discriminator: assign(id), join(id), leave(id), keepalive, and signal with a destination on requests or a server-supplied source on events, plus a subtype and payload. Use SDP strings for offer and answer and JSON-encoded candidate strings for ICE. Serialize room membership changes, assign the ID first, register the newcomer before notifying existing members, and forward only within the sender's room. Registration before notification is a proposed race guard; the observed topology notifies before insertion.",
+    "2. Allocate application queues per configured channel and a signal mailbox per remote peer. Create matching channels on both sides before negotiation, using the index as negotiated ID. Wire one readiness marker per channel and route binary receive events to the queue for that index.",
+    "3. Run the offer or accept procedure, then service incoming ICE and channel events together. After all distinct open markers arrive, publish Connected and retain a peer worker for continued ICE reception, sends, and termination. A failure before readiness produces Disconnected instead.",
+    "4. Route outgoing records by peer ID and channel index. Drop unknown destinations and log send failures. On departure or transport failure, expose Disconnected; for the new implementation, make teardown idempotent, remove stale send handles, release callbacks, and explicitly close the RTC connection.",
+    "5. Expose relay status as optional diagnostics. If implemented, emit changes to the local/remote candidate-type tuple, not to every underlying address change; report relayed if either type is Relay."
+  ],
+  "integration": "Observed: Browser sets local offer or answer, waits for ICE gathering Complete, and sends the resulting local SDP. It buffers incoming candidates until the remote description is installed, then drains them and consumes further candidates. Its completion-phase local candidate handler can signal JSON null, which the receiver passes as end-of-candidates; after readiness, the browser still receives trickle but ignores new local candidate events. Native sets local offer before sending it but sends the answer before setting it locally. Native queues local candidates until the handshake enters completion with descriptions set, then flushes and sends subsequent candidates directly; it ignores incoming candidates before expected SDP and treats null as a no-op. For a new adapter, buffering early remote ICE on both platforms is a proposed hardening. Observed defaults: three total opening attempts, 3 s between finite retries, no explicit delay in the unlimited branch, and a 10 s signaling keepalive (absent disables it). Defaults use stun.l.google.com and stun1.l.google.com on UDP port 19302 via STUN URLs; the browser omits ICE server entries for an empty URL list. Reliable is ordered with no retransmission cap; unreliable is unordered with zero retransmissions. When signaling ends, established peer workers continue, with no automatic rejoin; if none are left, the socket ends, preserving a signaling error other than plain exhaustion. Drain peer-state changes before refreshing candidate metadata or processing gameplay. Candidate-type polling delays 1 s between reads; missing stats mean unknown, not direct. Proposed local settings: empty ICE URL list, one opening attempt, keepalive disabled, and a 10 s test handshake deadline.",
+  "cost": "For N peers and C matching channels, a full mesh has N(N−1)/2 connections and (N−1)C channel endpoints per client. At N=8 and C=2 that is 28 connections and 14 endpoints per client. With a proposed 64 queued packets per endpoint averaging 256 bytes, payload alone uses 229,376 bytes for one such queue layer per client, excluding headers, receive queues and RTC buffering. Observed application packet queues are unbounded. Profile queue bytes, oldest item age, per-loop work as C grows, and time from offer to last open. Include browser receive and native send copies in allocation profiling.",
+  "risks": "If signaling succeeds but Connected never appears, compare both channel tables and inspect remote-description, ICE, and per-ID open events. Disconnected notifications can repeat: observed PeerLeft reports state without removing the send vector, and worker completion can report again; application updates suppress repeated identical states. Unexpected growth under load warrants checking enqueue and drain rates and RTC buffered bytes. A room that cannot accept new peers while gameplay continues may have lost only signaling; distinguish that from an RTC failure before rebuilding.",
+  "fixture": "Start browser A, then native B, in one local room with channels [ordered/unlimited, unordered/0]. The room has 2×1/2=1 pair, with 2 local channel endpoints per side and IDs 0 and 1. A receives the join notice for B. In a scripted backend, open ID 1 first: readiness is 1/2 and no Connected is emitted. Open ID 0: readiness is 2/2 and A emits Connected(B). Send bytes 00 7F FF from A to B on ID 0. Inject one successful RTC delivery: B's channel 0 drains exactly one record (A, three original bytes), and channel 1 drains none.",
+  "test": "Run the fixture in both offerer directions on local RTC backends and verify byte equality and channel separation within the test deadline. With a fake clock and immediate signaling dial failures, assert attempts at 0, 3, and 6 s and no fourth attempt. Reject zero configured channels; inject malformed JSON then a valid event and confirm the loop still handles the valid event. Send to an unknown peer and verify zero RTC sends. For regression, inject a signaling error before any peer opens and require termination with that cause. Repeat with one established peer: reliable traffic must still arrive after the relay stops; close the last peer, then require its Disconnected update and socket termination. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "matchbox_socket/src/webrtc_socket/mod.rs",
+      "start": 95,
+      "end": 148,
+      "symbol": "signaling_loop"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/mod.rs",
+      "start": 199,
+      "end": 236,
+      "symbol": "KeepAlive"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/mod.rs",
+      "start": 238,
+      "end": 297,
+      "symbol": "handshake_signals"
+    },
+    {
+      "path": "matchbox_signaling/src/topologies/full_mesh.rs",
+      "start": 61,
+      "end": 110,
+      "symbol": "PeerRequest"
+    },
+    {
+      "path": "matchbox_signaling/src/topologies/full_mesh.rs",
+      "start": 138,
+      "end": 190,
+      "symbol": "add_peer"
+    },
+    {
+      "path": "matchbox_signaling/src/topologies/full_mesh.rs",
+      "start": 192,
+      "end": 249,
+      "symbol": "remove_peer"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 31,
+      "end": 90,
+      "symbol": "ChannelConfig"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 127,
+      "end": 172,
+      "symbol": "WebRtcSocketBuilder"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 198,
+      "end": 243,
+      "symbol": "build"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 308,
+      "end": 325,
+      "symbol": "is_relayed"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 417,
+      "end": 445,
+      "symbol": "try_send"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 592,
+      "end": 643,
+      "symbol": "try_update_peers"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 819,
+      "end": 838,
+      "symbol": "create_data_channels_ready_fut"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 895,
+      "end": 949,
+      "symbol": "signaling_error"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 1001,
+      "end": 1051,
+      "symbol": "signaling_failure_without_peers_ends_the_socket"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/socket.rs",
+      "start": 1053,
+      "end": 1088,
+      "symbol": "no_channels"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 52,
+      "end": 111,
+      "symbol": "WasmSignaller"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 145,
+      "end": 204,
+      "symbol": "received_candidates"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 343,
+      "end": 391,
+      "symbol": "report_candidate_pairs"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 477,
+      "end": 526,
+      "symbol": "channels_ready"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 529,
+      "end": 588,
+      "symbol": "try_add_rtc_ice_candidate"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 590,
+      "end": 610,
+      "symbol": "create_rtc_peer_connection"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 629,
+      "end": 676,
+      "symbol": "notify_on_connection_failure"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/wasm.rs",
+      "start": 770,
+      "end": 796,
+      "symbol": "data_channel_config"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 59,
+      "end": 113,
+      "symbol": "attempts"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 171,
+      "end": 225,
+      "symbol": "complete_handshake"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 264,
+      "end": 308,
+      "symbol": "create_answer"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 325,
+      "end": 377,
+      "symbol": "peer_loop"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 380,
+      "end": 429,
+      "symbol": "report_candidate_pairs"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 440,
+      "end": 495,
+      "symbol": "ConnectionGuard"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 506,
+      "end": 544,
+      "symbol": "send_pending_candidates"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 561,
+      "end": 620,
+      "symbol": "event"
+    },
+    {
+      "path": "matchbox_socket/src/webrtc_socket/native.rs",
+      "start": 694,
+      "end": 751,
+      "symbol": "forward_data_channel_events"
+    }
+  ],
+  "files": [
+    "matchbox_socket/src/webrtc_socket/mod.rs#L95-L148",
+    "matchbox_socket/src/webrtc_socket/mod.rs#L199-L236",
+    "matchbox_socket/src/webrtc_socket/mod.rs#L238-L297",
+    "matchbox_signaling/src/topologies/full_mesh.rs#L61-L110",
+    "matchbox_signaling/src/topologies/full_mesh.rs#L138-L190",
+    "matchbox_signaling/src/topologies/full_mesh.rs#L192-L249",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L31-L90",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L127-L172",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L198-L243",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L308-L325",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L417-L445",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L592-L643",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L819-L838",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L895-L949",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L1001-L1051",
+    "matchbox_socket/src/webrtc_socket/socket.rs#L1053-L1088",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L52-L111",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L145-L204",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L343-L391",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L477-L526",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L529-L588",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L590-L610",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L629-L676",
+    "matchbox_socket/src/webrtc_socket/wasm.rs#L770-L796",
+    "matchbox_socket/src/webrtc_socket/native.rs#L59-L113",
+    "matchbox_socket/src/webrtc_socket/native.rs#L171-L225",
+    "matchbox_socket/src/webrtc_socket/native.rs#L264-L308",
+    "matchbox_socket/src/webrtc_socket/native.rs#L325-L377",
+    "matchbox_socket/src/webrtc_socket/native.rs#L380-L429",
+    "matchbox_socket/src/webrtc_socket/native.rs#L440-L495",
+    "matchbox_socket/src/webrtc_socket/native.rs#L506-L544",
+    "matchbox_socket/src/webrtc_socket/native.rs#L561-L620",
+    "matchbox_socket/src/webrtc_socket/native.rs#L694-L751"
+  ],
+  "blobs": {
+    "matchbox_socket/src/webrtc_socket/mod.rs": "e1c46bc058c99b6452b79f027c5deef91ce0a463",
+    "matchbox_signaling/src/topologies/full_mesh.rs": "f332e7d4b8b47823e5ed14e8f024367d2579c6d0",
+    "matchbox_socket/src/webrtc_socket/socket.rs": "d852f6e3d377ce7138e6a560f1624c8e4f1fd505",
+    "matchbox_socket/src/webrtc_socket/wasm.rs": "6aa11663d1a668ecfd71e8b9bee21b3547fccb31",
+    "matchbox_socket/src/webrtc_socket/native.rs": "5501b0dfbf3cb51d229caccf82b3c40e5e4592ea"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The default STUN URLs use UDP.",
+        "verdict": "unsupported",
+        "note": "The URL literals do not explicitly select a transport, and the supplied lines do not show how either RTC stack resolves that default."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:34:17.312Z"
+  }
+}

@@ -1,0 +1,165 @@
+{
+  "id": "rollback-netcode--foxssake-netfox",
+  "technique": "rollback-netcode",
+  "variant": "Tick replay with liveness",
+  "repo": "foxssake/netfox",
+  "sha": "339830e360bb7bda1c5ff4641471f2b91bc690b0",
+  "tech": "GDScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Restore inputs, state, and object liveness for each tick in a bounded replay window, then restore a possibly older tick for display.",
+  "needs": "A fixed-step clock, stable subject identities and traversal order, registered input and state fields, separate input and state authority flags, and callbacks for simulation, activation, deactivation, and final disposal.",
+  "mechanism": "The coordinator takes the minimum of the current network tick, rewind notifications, and the earliest nonempty input and state arrivals; it does not compare predicted and actual payloads here. It normally replays at least the previous tick, but never crosses the history limit or a stall floor. History separates per-object restore data from per-tick synchronization snapshots. Restoration delegates to a latest-value lookup, while eligibility reads the exact tick's input snapshot. With no such snapshot, nothing runs, even inputless nodes. Otherwise a node must be alive and either inputless, marked mutated at or before this tick, configured for prediction, or covered by the snapshot's dependency check. Callbacks run in scene-tree order; freshness means the node has not previously executed that tick. State is recorded at the successor tick and is authoritative only for locally owned, non-predicted subjects. Prediction classification checks exact-tick dependency coverage for input-dependent nodes; inputless nodes are classified as predicted only if not locally owned. Liveness is restored separately: callbacks fire when the desired alive flag differs from the applied flag, including when rewinding across a despawn. The supplied files show the calls into snapshot, per-object history, clock, and synchronization helpers, not their internal lookup, capacity, wire, or timing implementations.",
+  "differs": "GGPO's supplied mechanism starts recovery from the earliest latched input mismatch and resets prediction cursors before replaying. This implementation selects a bounded replay range from arrival ticks and rewind requests, and restores separate property and liveness histories on each step. Eligibility and freshness are per object, and display can lag behind simulation. Choose this approach when objects enter and leave play within the correction window or peers own different state fields or inputs. The trade-off is more bookkeeping and potentially replay without a demonstrated input mismatch.",
+  "contract": "Ticks are integer indices; state at t is the pre-step state for input t. The simulation callback receives the clock's per-tick duration, tick index, and freshness; the clock's duration unit is not established by these files. Property paths resolve relative to the synchronizer root; field values keep their game-defined units and coordinate spaces. Input and state properties are registered separately and authority is checked per subject. History owns recorded values; liveness tracks retained subjects through the inclusive interval [spawn, despawn], with no upper bound until despawn and unregistered subjects treated as alive. The outputs are successor state snapshots for synchronization and live properties plus activation flags at the display tick.",
+  "steps": [
+    "1. Register state and input fields separately. Bind one simulation callback per subject, link every configured input subject to the associated simulated and state subjects, and seed state at spawn.",
+    "2. Implement separate subject histories and exact-tick snapshot indexes. Preserve known properties when merging duplicate input, and do not replace authoritative object data with speculative data. Track the earliest nonempty arrival tick of each stream.",
+    "3. Store spawn tick, optional despawn tick, and applied alive flag per tracked subject. Initialize the applied flag to alive; invoke activation or deactivation only when it changes. For explicit synchronizer respawn, clear the old despawn marker and reseed state.",
+    "4. Replay the selected half-open interval. Restore data and liveness before filtering and stepping callbacks. Record successor state, then restore display state and liveness before trimming freshness and destroying expired subjects."
+  ],
+  "integration": "Observed: defaults are rollback and diff states enabled, history H=64 ticks, display offset D=0, input delay I=0, redundancy 3 (minimum 1), and prediction disabled. Begin with stall floor F=0; a jump raises F to the maximum of its old value and the jump tick. At network tick T, run the before-loop hook with rollback inactive. Let R be the minimum candidate collected above and B=max(0,T−H,F). Clear arrival markers and replay [max(B,min(R,T−1)),T) with rollback active. For each t: emit prepare, restore input then state then liveness, emit after-prepare, emit process, run simulation, emit after-process, emit record for t+1, record and synchronize state at t+1, then flush recording exclusions. The intended transition is S(t+1)=step(S(t),U(t),duration) for participating subjects. After-loop fires before display restoration and while rollback is still active. Restore state then liveness at max(0,T−D), not clamped to B; trim freshness entries below B, destroy subjects with despawn<B, clear mutations, and exit rollback. After each network tick, capture and synchronize input labeled t+I. When disabled, the replay routine returns immediately and display tick is T. Proposed port choices: use seconds for duration, treat the dependency check as all required authoritative subjects present, use the newest subject record at or before the request, and leave missing fields unchanged while counting misses. Keep D within retained history and reset tick-indexed stores on session restart.",
+  "cost": "For W replayed ticks, N registered callbacks, E dependency edges, and L liveness subjects, budget O(W(N+E+L)+L) for traversal and checks if snapshot membership is constant time, excluding property I/O, gameplay, and freshness. A proposed packed store retaining H+1 ticks of 32 state bytes plus 8 input bytes for each of 100 subjects costs 260,000 payload bytes at H=64, before indexes and sync caches. Observed freshness arrays append on every execution, including repeats, so their storage and membership scan depend on executions retained, not just distinct ticks. A per-subject tick set preserves freshness semantics in a port. Profile replay length, callback counts, restore misses, phase time, and retained bytes under delayed input and repeated rewinds.",
+  "risks": "If everything freezes, check for an absent exact-tick input snapshot before diagnosing liveness. If a despawning object misses its final step, check for an exclusive upper endpoint; if it disappears permanently during rewind, check that destruction uses despawn<B rather than despawn≤B. If display looks stale after a stall, log both the display tick and history floor. If effects repeat, log callback freshness and keep irreversible effects out of replayable state transitions.",
+  "fixture": "Set T=8, H=8, F=3, D=3, and earliest nonempty arrival=3. One locally owned actor spawns at 4 and despawns at 5; seed x=10 at ticks 3 and 4. Exact input snapshots exist at ticks 3–7 and cover its dependency; at 4 and 5 the inputs are +2 and +3. The sole simulation operation adds input to x. B=3, so ticks 3–7 replay; only 4 and 5 execute the actor. The resulting states are x(5)=12 and x(6)=15. Starting with applied liveness=true, the transition trace is deactivate@3, activate@4, deactivate@6, activate@display5. The final visible actor is alive at x=12 and is not destroyed.",
+  "test": "Run the fixture and assert the exact callback and transition trace and visible value. Rewind again through 4 and 5 without trimming them: both simulation callbacks must report non-fresh. Remove the exact input snapshot at 5 while retaining tick 4 input: no callback may run at 5, even for an added inputless node. With despawn=5, invoke expiry at thresholds 5 and 6: expect zero then one destroy callback. Set F=T and submit a snapshot for T−1: expect merge rejection and zero replay ticks. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 11,
+      "end": 43,
+      "symbol": "history_start"
+    },
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 67,
+      "end": 106,
+      "symbol": "display_tick"
+    },
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 153,
+      "end": 200,
+      "symbol": "notify_resimulation_start"
+    },
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 277,
+      "end": 294,
+      "symbol": "is_mutated"
+    },
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 355,
+      "end": 366,
+      "symbol": "_handle_tick_jump"
+    },
+    {
+      "path": "addons/netfox/rollback/network-rollback.gd",
+      "start": 377,
+      "end": 424,
+      "symbol": "_rollback"
+    },
+    {
+      "path": "addons/netfox/rollback/rollback-synchronizer.gd",
+      "start": 10,
+      "end": 30,
+      "symbol": "enable_prediction"
+    },
+    {
+      "path": "addons/netfox/rollback/rollback-synchronizer.gd",
+      "start": 296,
+      "end": 336,
+      "symbol": "spawn"
+    },
+    {
+      "path": "addons/netfox/servers/network-history-server.gd",
+      "start": 15,
+      "end": 32,
+      "symbol": "_rb_input_history"
+    },
+    {
+      "path": "addons/netfox/servers/network-history-server.gd",
+      "start": 214,
+      "end": 243,
+      "symbol": "_restore_latest"
+    },
+    {
+      "path": "addons/netfox/servers/network-history-server.gd",
+      "start": 252,
+      "end": 311,
+      "symbol": "_can_merge_tick"
+    },
+    {
+      "path": "addons/netfox/servers/rollback-simulation-server.gd",
+      "start": 178,
+      "end": 219,
+      "symbol": "_is_tick_fresh_for"
+    },
+    {
+      "path": "addons/netfox/servers/rollback-liveness-server.gd",
+      "start": 36,
+      "end": 77,
+      "symbol": "is_alive"
+    },
+    {
+      "path": "addons/netfox/servers/rollback-liveness-server.gd",
+      "start": 79,
+      "end": 132,
+      "symbol": "destroy_old_subjects"
+    }
+  ],
+  "files": [
+    "addons/netfox/rollback/network-rollback.gd#L11-L43",
+    "addons/netfox/rollback/network-rollback.gd#L67-L106",
+    "addons/netfox/rollback/network-rollback.gd#L153-L200",
+    "addons/netfox/rollback/network-rollback.gd#L277-L294",
+    "addons/netfox/rollback/network-rollback.gd#L355-L366",
+    "addons/netfox/rollback/network-rollback.gd#L377-L424",
+    "addons/netfox/rollback/rollback-synchronizer.gd#L10-L30",
+    "addons/netfox/rollback/rollback-synchronizer.gd#L296-L336",
+    "addons/netfox/servers/network-history-server.gd#L15-L32",
+    "addons/netfox/servers/network-history-server.gd#L214-L243",
+    "addons/netfox/servers/network-history-server.gd#L252-L311",
+    "addons/netfox/servers/rollback-simulation-server.gd#L178-L219",
+    "addons/netfox/servers/rollback-liveness-server.gd#L36-L77",
+    "addons/netfox/servers/rollback-liveness-server.gd#L79-L132"
+  ],
+  "blobs": {
+    "addons/netfox/rollback/network-rollback.gd": "1cadb9977a3a0e901151333fee9a0e7ab8f75978",
+    "addons/netfox/rollback/rollback-synchronizer.gd": "3005200e2c5d9aee02a6247135725f60805f3276",
+    "addons/netfox/servers/network-history-server.gd": "6c08927477e64ba43901179e66fabb0aecbf5870",
+    "addons/netfox/servers/rollback-simulation-server.gd": "90dbbb325bc9afbddae00a6faaf03566e7fb12db",
+    "addons/netfox/servers/rollback-liveness-server.gd": "a7ea3fbbfa9e533d9d25317c2ed202354e9835ce"
+  },
+  "verify": {
+    "score": 0.903,
+    "supported": 28,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "GGPO starts recovery from the earliest latched input mismatch and resets prediction cursors before replay.",
+        "verdict": "unsupported",
+        "note": "No GGPO implementation is included in the supplied lines."
+      },
+      {
+        "section": "contract",
+        "claim": "Field values retain their game-defined units and coordinate spaces.",
+        "verdict": "unsupported",
+        "note": "The supplied call sites delegate property handling and do not show whether the underlying helpers transform values."
+      },
+      {
+        "section": "fixture",
+        "claim": "The fixture records x(5)=12 and x(6)=15 and restores the visible actor with x=12 at display tick 5.",
+        "verdict": "unsupported",
+        "note": "The arithmetic follows the fixture's assumed step, but the per-object recording and restoration implementations needed to verify those exact stored and displayed values are not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:11:29.004Z"
+  }
+}

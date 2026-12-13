@@ -1,0 +1,195 @@
+{
+  "id": "matchmaking-relay--embarkstudios-quilkin",
+  "technique": "matchmaking-relay",
+  "variant": "Token Routed UDP Relay",
+  "repo": "EmbarkStudios/quilkin",
+  "sha": "c21e795e0cfa3076cf604ad6ec5b5d31dd1e42c0",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Route each client datagram by a fixed-width byte token and return server replies through pooled UDP sockets without requiring a token in the reply.",
+  "needs": "A UDP listener, unconnected upstream UDP sockets, a datagram event loop, a monotonic clock, byte-keyed maps, and a trusted configuration feed supplying tokens, endpoint addresses, and optional locality labels. Numeric addresses suffice for an offline build.",
+  "mechanism": "Observed: with packet length L and configured unsigned 32-bit byte count N, capture succeeds when L ≥ N. Prefix copies bytes [0,N); suffix copies [L−N,L). The strategy returns owned byte metadata and a signed removal request: −N for prefix, +N for suffix, or zero when removal is disabled, which is the default. The capture driver is not supplied, so short-packet handling by that driver and application of the removal request are not directly shown. The read router expects byte metadata under metadataKey, defaulting to CAPTURED_BYTES; missing metadata and an unmatched token produce distinct errors, while a non-byte value is treated as unreachable. Both router names use the same lookup: gxhash64 with seed 0xdeadbeef, followed by one aggregate-map lookup with no raw-token equality check. The map stores one destination and optional locality per hash. Endpoint sets build hash indexes from endpoint metadata; replacement computes removals and current mappings and applies them to the aggregate index. The downstream pipeline resolves the selected address and hands immutable payload, client/server addresses, and locality to the session manager. A session reuses its socket for the same client/server pair. On a miss, the pool reserves a port not already used for that server, or opens a new socket. Sharing works across distinct server addresses because the reply key is the exact server IP:port plus the relay's local upstream port. Reply processing canonicalizes the peer IP, discards unmapped replies, applies write filters, and queues output to the client. The router's write test checks no change; it does not exercise socket I/O.",
+  "differs": "Nakama's cataloged path decides which players belong together by searching and grouping ranked tickets across matchmaking intervals. Quilkin makes no group decision: each datagram selects one already registered server by its token, and pooled socket state makes that forwarding decision reversible for replies. The relevant knobs here are token width and placement, session capacity, and expiry, not ticket bounds, group multiples, or reverse predicate checks. Pick the relay when a game server has already been assigned and clients need a shared UDP entry point; use matchmaking upstream when the assignment itself still needs to be made.",
+  "contract": "Offsets are zero-based within the UDP payload, not within IP or UDP headers. Packet metadata owns captured bytes for the read pipeline; the queued payload remains valid until its send completes. The control plane owns route data; the pool owns sockets, forward sessions keyed by (client IP:port, server IP:port), and reverse bindings keyed by (server IP:port, local upstream port). Tokens are opaque and globally unique in the route configuration; locality is attribution, not part of either session key. At L=N, capture can consume the full payload; at N=0 it produces an empty token and no removal. Output is zero or one datagram per input in either direction. The observed pool supplies a 60-second timeout and 60-second expiry poll to a TTL map; its exact refresh and expiry semantics are not supplied. Session destruction removes reservations and reverse mappings, not the pooled socket in the shown release path.",
+  "steps": [
+    "1. Load numeric endpoint addresses, token bytes, and optional locality into an initially empty route table. For the portable build, reject duplicate tokens and publish a complete replacement table only after validation.",
+    "2. Receive one datagram with its client address. Check length before slicing, copy the selected token into packet-local metadata, and adjust the payload window only if removal is enabled. Lookup the token before performing any upstream I/O.",
+    "3. Find the forward session or reserve the first pooled socket whose reverse key for the selected server is vacant. If none qualifies, bind a fresh upstream socket to an OS-assigned port. Install forward and reverse mappings before sending.",
+    "4. Receive on each upstream socket, recover its local port and the sender address, and look up the reverse key. If it exists, pass the payload through an identity write stage and send it to that client from the client-facing listener.",
+    "5. Sweep expired sessions and delete their forward and reverse entries together, leaving sockets available for reservation. Serialize table updates, reservation, and cleanup in one event loop so a binding cannot be double-assigned."
+  ],
+  "integration": "Observed order: reject empty ingress unless enabled, reject missing upstream endpoints, apply the non-debug source-IP guard, then run read filters and dispatch only a selected destination. The guard canonicalizes mapped IPv4 and rejects loopback, multicast and unspecified sources plus IPv4 broadcast. The receive buffer constant is 2048 bytes, not a guaranteed payload limit; backend overhead can reduce it. New upstream queues are constructed with argument 15; its effective capacity is not established here. A configured session cap rejects new pairs, not existing pairs. Proposed starting settings: suffix, N=3 bytes, removal on, empty ingress off, 1024 sessions, 60-second timeout and 60-second sweep. Use exact byte equality instead of upstream's hash-only index, canonicalize both session-key directions, and set last activity on accepted client sends. At each sweep remove sessions with now−last activity ≥60 seconds. Drop short, missing-token, unknown-token, and unmapped-reply packets without fallback; count bind, send, and capacity failures separately. Tune the cap and sweep cadence against measured socket usage and idle retention.",
+  "cost": "With hash tables and an offset-based payload window, a warm send copies N token bytes, hashes N bytes, and performs one route and one session lookup before I/O. A reply uses one reverse lookup. A cold session may inspect all P pooled ports. With serialized allocation, no socket reclamation, and no additional port restrictions, P follows the historical peak number of simultaneous clients for any one server, not the sum across servers. Route and binding storage scale as O(E+S+P) entries for E endpoints and S sessions, excluding token bytes and buffers. A proposed 2048-byte receive buffer per 256 upstream sockets uses 512 KiB before OS and queue memory. Profile filter-only, warm forwarding, and cold bursts separately; compare one hot server with evenly spread servers and record latency percentiles, allocations, port count, and drops.",
+  "risks": "A capture miss suggests a wrong side, width, or metadata key; compare packet length and capture counters before debugging the route feed. A route that survives a control-plane delete warrants checking the aggregate index: the shown locality removal does not clear it, and the shown existing-row Corrosion update inserts the new token without removing the old one. The proposed snapshot rebuild avoids these discrepancies. Reply loss can indicate a changed server source port or expired binding; inspect both addresses and the relay port. A delayed reply can hit a reassigned reverse key, so consider a reuse hold-down if the application cannot tolerate that. A routing token is not client authentication; restrict who can reach the relay and who can publish endpoints.",
+  "fixture": "Use suffix N=3 with removal enabled. Install ASCII tokens `123` → 127.0.0.1:9001 and `456` → 127.0.0.1:9002. In a fake transport assign ports from 40000 upward. Client A at 192.0.2.10:5000 sends `hello123`: L=8, L−N=5, captured bytes are `123`, and exactly `hello` goes to port 9001 from relay port 40000. Client B at 192.0.2.11:5001 sends `ok456`: the relay sends exactly `ok` to port 9002 from the same relay port. Client C at 192.0.2.12:5002 sends `x123` and gets relay port 40001. A reply `yes` from port 9001 to relay port 40001 yields exactly one client datagram, `yes` addressed to C; the same reply to relay port 40000 goes only to A.",
+  "test": "Run the fixture with fake sockets and a fake clock, asserting exact payloads, ports, and one recipient per mapped reply. Repeat A's packet and assert no new socket. With prefix mode test `123hello`; with removal off assert all eight bytes are sent. For N=3, test two bytes (no send), exactly `123` (one zero-length upstream payload in the proposed build), and unknown `999` (no send). At capacity one, repeat the existing pair successfully and reject a new pair. With sweeps at 60-second boundaries and last activity at time zero, assert the binding exists just before 60 seconds and is absent after the 60-second sweep; inject an old reply before reuse and expect no output. Replace a token's destination, then delete it: the next ingress packet must use the new server and subsequent ingress must produce no send. These are acceptance checks, not reported executions.",
+  "evidence": [
+    {
+      "path": "src/filters/capture/affix.rs",
+      "start": 20,
+      "end": 72,
+      "symbol": "CaptureStrategy"
+    },
+    {
+      "path": "src/filters/token_router.rs",
+      "start": 177,
+      "end": 215,
+      "symbol": "default_metadata_key"
+    },
+    {
+      "path": "src/filters/token_router.rs",
+      "start": 288,
+      "end": 323,
+      "symbol": "assert_write_no_change"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 35,
+      "end": 89,
+      "symbol": "TokenHash"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 366,
+      "end": 399,
+      "symbol": "build_token_map"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 446,
+      "end": 455,
+      "symbol": "token_map_diff"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 493,
+      "end": 516,
+      "symbol": "token_map_diff"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 609,
+      "end": 649,
+      "symbol": "ChangeType"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 816,
+      "end": 845,
+      "symbol": "apply_token_diff"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 882,
+      "end": 901,
+      "symbol": "apply_token_diff"
+    },
+    {
+      "path": "src/net/cluster.rs",
+      "start": 1032,
+      "end": 1076,
+      "symbol": "destination_for_token"
+    },
+    {
+      "path": "src/net/packet.rs",
+      "start": 35,
+      "end": 40,
+      "symbol": "RECV_BUFFER_LEN"
+    },
+    {
+      "path": "src/net/packet.rs",
+      "start": 89,
+      "end": 105,
+      "symbol": "disallowed_source_ip"
+    },
+    {
+      "path": "src/net/packet.rs",
+      "start": 224,
+      "end": 279,
+      "symbol": "process_inner"
+    },
+    {
+      "path": "src/net/sessions.rs",
+      "start": 131,
+      "end": 187,
+      "symbol": "SESSION_TIMEOUT_SECONDS"
+    },
+    {
+      "path": "src/net/sessions.rs",
+      "start": 281,
+      "end": 339,
+      "symbol": "SessionLimit"
+    },
+    {
+      "path": "src/net/sessions.rs",
+      "start": 364,
+      "end": 417,
+      "symbol": "destination_to_sources"
+    },
+    {
+      "path": "src/net/sessions.rs",
+      "start": 536,
+      "end": 577,
+      "symbol": "release_socket"
+    },
+    {
+      "path": "src/net/sessions.rs",
+      "start": 691,
+      "end": 712,
+      "symbol": "SessionKey"
+    }
+  ],
+  "files": [
+    "src/filters/capture/affix.rs#L20-L72",
+    "src/filters/token_router.rs#L177-L215",
+    "src/filters/token_router.rs#L288-L323",
+    "src/net/cluster.rs#L35-L89",
+    "src/net/cluster.rs#L366-L399",
+    "src/net/cluster.rs#L446-L455",
+    "src/net/cluster.rs#L493-L516",
+    "src/net/cluster.rs#L609-L649",
+    "src/net/cluster.rs#L816-L845",
+    "src/net/cluster.rs#L882-L901",
+    "src/net/cluster.rs#L1032-L1076",
+    "src/net/packet.rs#L35-L40",
+    "src/net/packet.rs#L89-L105",
+    "src/net/packet.rs#L224-L279",
+    "src/net/sessions.rs#L131-L187",
+    "src/net/sessions.rs#L281-L339",
+    "src/net/sessions.rs#L364-L417",
+    "src/net/sessions.rs#L536-L577",
+    "src/net/sessions.rs#L691-L712"
+  ],
+  "blobs": {
+    "src/filters/capture/affix.rs": "c26e685e9867522530c3d9511b6dde2570e9a37f",
+    "src/filters/token_router.rs": "424b9d2248b208510b34843c201f4688acc6eab0",
+    "src/net/cluster.rs": "76816436841021fd114fae214806201fe111b778",
+    "src/net/packet.rs": "49fd7c10658104d433d30af60923ae2accad7db6",
+    "src/net/sessions.rs": "49e0debc85ad796fed268b410b1867398a783a7e"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Nakama searches and groups ranked tickets across matchmaking intervals.",
+        "verdict": "unsupported",
+        "note": "The supplied lines contain no Nakama matchmaking implementation."
+      },
+      {
+        "section": "steps",
+        "claim": "Fresh upstream sockets are unconnected UDP sockets bound to OS-assigned ports.",
+        "verdict": "unsupported",
+        "note": "The caller retrieves the local port from the returned socket, but the socket helper's bind and connect behavior is not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:29:08.829Z"
+  }
+}

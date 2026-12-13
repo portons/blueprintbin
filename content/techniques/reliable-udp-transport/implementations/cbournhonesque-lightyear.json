@@ -1,0 +1,216 @@
+{
+  "id": "reliable-udp-transport--cbournhonesque-lightyear",
+  "technique": "reliable-udp-transport",
+  "variant": "Budgeted priority channel multiplexing",
+  "repo": "cBournhonesque/lightyear",
+  "sha": "95ab999b288f4285a7ae53c7da85e67081534891",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rank pending messages across channels, pack them into MTU-bounded datagrams, and charge the final datagram size before committing send state.",
+  "needs": "A UDP send queue, a monotonic clock and RTT estimate, a shared channel registry, bounded byte readers and writers, and matching MTU and fragment-size settings at both peers.",
+  "mechanism": "Observed: Each reliable collection pass adds base priority × multiplier to every pending message, even while it is cooling down; committing a send updates its timestamp without resetting the score. The multiplier starts at 1 and, when a send timer is supplied, becomes timer period divided by real frame delta in nanoseconds. Unsent items qualify immediately; sent items qualify only when the configured RTT-derived delay is nonzero and elapsed time strictly exceeds it. Each eligible unacknowledged fragment inherits its message's score. PriorityManager owns the reusable candidate vector and lends references to it; channels retain their pending messages. With priority enabled, sort by descending message score × channel weight. Otherwise set all scores to zero. Within a score group put fragments first, then singles by ascending serialized size; break ties by send order, channel ID, then packing key. Send order is separate from the wrapping message ID.\nThe builder stages one fragment per fragment datagram. Only a final-index fragment can carry trailing singles, drawn from its own priority group with a second cursor so they are not sent twice. Ordinary data packs consecutive singles, starting a new channel batch when the channel changes or the count reaches 255. A failed append restores the previous count, byte length and metadata. Ordinary data may use compression to fit an otherwise oversized append; fragment tails must fit uncompressed. Quota is checked on final serialized bytes, and the limiter's refusal signals the caller to stop the pass rather than search for a cheaper packet.\nThe receiver allocates count × fragment size after checked arithmetic and a default 16 MiB per-message limit. Nonfinal lengths must equal the fragment size; the final length may be shorter or zero. On the first accepted arrival of the final-index fragment, it immediately resizes to (count−1) × fragment size + final length, even if other pieces are missing. Each distinct piece copies to its index × fragment size. Completion returns the tick of the first arrival and the assembled bytes, after decompression if indicated.",
+  "differs": "Both this implementation and the catalog's Yojimbo entry describe packet ACKs that retire reliable sends and track fragment delivery separately. Lightyear's distinguishing choices here are a global sort of eligible message candidates, an elapsed-time byte quota applied to finished datagrams, and same-priority singles filling final-fragment tails. Choose this design when traffic should compete across channels under a sustained rate and burst cap, and when the cost of sorting and possible head-of-line quota stalls is acceptable.",
+  "contract": "Wire space is datagram-relative bytes; fragment offsets are message-relative bytes. The observed 13-byte header contains a type byte, wrapping 16-bit packet ID, 16-bit ACK head, 32-bit ACK mask and 32-bit tick. Mask bit k describes ACK head−1−k modulo 65536. Ticks are opaque simulation labels, not elapsed time. Channels own pending payloads; candidate snapshots last one pass; the link owns handed-off bytes. Reassembly owns partial buffers keyed by message ID within its channel until completion or cleanup. Outputs are datagrams, newly acknowledged packet IDs with RTT samples, and completed message bytes with a tick. The supplied code shows the channel ACK handler and packet metadata separately, not their transport dispatch, unreliable queue retirement, numeric default MTU/fragment size, retry-delay formula or delivery policy.",
+  "steps": [
+    "1. Define a private, non-wire-compatible codec. Use the header layout above with big-endian integers and types 0=data, 1=fragment, 2=ACK-only. Encode a single batch as u8 channel, u8 count and records of optional u16 reliable ID, u16 length and body; the registry determines whether the ID is present.",
+    "2. For the proposed fragment codec, write u8 channel followed by u16 message ID, index, count and length, plus a zero compression marker byte only at index zero, then the body. Set fragment size F=MTU−23, split payloads larger than F into ceil(length/F) pieces, and reject counts or padded lengths outside the negotiated bounds.",
+    "3. Keep reliable singles and fragments pending by ID, assigning a separate increasing order at enqueue. Refresh scores and collect eligible snapshots into reusable storage, then sort and stage using the rules above. Make ordinary data and final-fragment tails decodable as batches through the end of the datagram.",
+    "4. Record the channel and message/fragment keys carried by each staged packet. Check its final length against MTU and quota, enqueue it, then commit sequence, send timestamps and the packet-to-keys map. On refusal discard staging, not pending messages.",
+    "5. Parse and validate inbound packets, update the 32-packet receipt history and resolve peer ACKs through the sent-packet map. Retire an acknowledged reliable single immediately; mark a fragment once and retire its message only once all fragments are marked. Reassemble by channel and ID and pass complete messages to the engine's delivery layer."
+  ],
+  "integration": "Observed quota defaults to disabled with a configured 56,000 B/s rate; enabling via the constructor sets burst equal to rate unless overridden independently of MTU. Its clock does not advance on repeated or backward time. Header preview is nonmutating; commit advances the ID. ACK-only commits do not enter loss tracking or elicit an ACK by themselves. Proposed baseline: disable compression, set UDP payload MTU to 1200 bytes, use 56,000 B/s with a 2,400-byte burst, and start with a full bucket and unit priorities. Per update, process inbound ACKs first, then refill balance=min(burst,balance+rate×elapsed_seconds), collect, and stage. Use max(100 ms, 1.5×RTT) for retry delay and multiplier 1 if delta is zero. Debit only when queue handoff is guaranteed; send a quota-charged header-only ACK if one is pending and no data went out. Reject an item that cannot fit alone rather than retrying it forever. For the minimal unreliable policy, drop unsent entries at pass end; this is a design choice, not an upstream observation.",
+  "cost": "With P pending singles or fragment records scanned and C eligible candidates, budget O(P+C log C) scheduling work and O(C) scratch records; staging copies serialized bytes and may retry the first nonfitting single in the next packet. Each received header examines at most 33 ACK IDs. A partial message needs up to count × F payload bytes plus receipt flags. Profile sparse versus bursty traffic with fixed loss and reorder traces; record candidate count, stage time, allocations, queue age, wire bytes and peak partial-buffer bytes.",
+  "risks": "If a flush repeatedly emits nothing, compare the first staged length against burst capacity and current credit. If retries appear before the boundary, inspect send-commit timestamps and the strict elapsed comparison. If rollover retires the wrong message, keep live IDs from being reused while old ACK mappings remain. Bound aggregate partial-message memory as well as per-message size; if reliable partial state must be discarded after pieces were acknowledged, reset the channel rather than waiting for pieces the sender has retired.",
+  "fixture": "With the proposed codec, MTU 64 gives F=41. Queue a 100-byte reliable message and a 5-byte unreliable single at equal effective priority. Fragment bodies are 41, 41 and 18 bytes. Datagrams cost 13+10+41=64, 13+9+41=63 and 13+9+18+2+2+5=49 bytes, so a full 176-byte burst sends all three and leaves zero credit. Receive fragment indices 2, 0, 1 at ticks 12, 10, 11. The buffer starts at 123 bytes and immediately resizes to 100 on index 2, whose offset is 82. No fragmented message is delivered until index 1 arrives; then its original 100 bytes are delivered with tick 12. The trailing single appears exactly once.",
+  "test": "Run the fixture and verify all three lengths, the early resize and byte-for-byte output. With 175 initial credits and no refill, require only the first two packets and no commit for the third. At a 100 ms retry delay, check ineligibility at exactly 100 ms and eligibility at 101 ms; duplicate an ACK and require no second retirement. Check that equal-ranked fragments with IDs 65535 then 0 follow send order, that a 256th consecutive single opens another batch, and that zero count, index equal to count and padded allocation above the cap are rejected. These are acceptance checks, not execution results.",
+  "evidence": [
+    {
+      "path": "crates/transport/transport/src/channel/send_reliable.rs",
+      "start": 55,
+      "end": 85,
+      "symbol": "priority_multiplier"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/send_reliable.rs",
+      "start": 87,
+      "end": 134,
+      "symbol": "buffer_send"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/send_reliable.rs",
+      "start": 136,
+      "end": 192,
+      "symbol": "collect_candidates"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/send_reliable.rs",
+      "start": 194,
+      "end": 224,
+      "symbol": "commit_send"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/send_reliable.rs",
+      "start": 226,
+      "end": 256,
+      "symbol": "receive_ack"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/priority_manager.rs",
+      "start": 19,
+      "end": 57,
+      "symbol": "PriorityConfig"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/priority_manager.rs",
+      "start": 60,
+      "end": 108,
+      "symbol": "PriorityManager"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/priority_manager.rs",
+      "start": 173,
+      "end": 216,
+      "symbol": "consume_packet_quota"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/packet_builder.rs",
+      "start": 43,
+      "end": 77,
+      "symbol": "SingleBatchState"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/packet_builder.rs",
+      "start": 250,
+      "end": 298,
+      "symbol": "build_next_packet"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/packet_builder.rs",
+      "start": 299,
+      "end": 352,
+      "symbol": "single_index"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/packet_builder.rs",
+      "start": 393,
+      "end": 442,
+      "symbol": "try_append_single_candidate"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/packet_builder.rs",
+      "start": 443,
+      "end": 470,
+      "symbol": "fits"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/header.rs",
+      "start": 23,
+      "end": 77,
+      "symbol": "PacketHeader"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/header.rs",
+      "start": 205,
+      "end": 239,
+      "symbol": "process_recv_packet_header"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/header.rs",
+      "start": 256,
+      "end": 305,
+      "symbol": "preview_send_packet_header"
+    },
+    {
+      "path": "crates/transport/transport/src/packet/header.rs",
+      "start": 339,
+      "end": 394,
+      "symbol": "recv_packet"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/fragments/receive.rs",
+      "start": 20,
+      "end": 62,
+      "symbol": "DEFAULT_MAX_FRAGMENTED_MESSAGE_SIZE"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/fragments/receive.rs",
+      "start": 75,
+      "end": 134,
+      "symbol": "num_fragments"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/fragments/receive.rs",
+      "start": 158,
+      "end": 185,
+      "symbol": "tick"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/fragments/receive.rs",
+      "start": 188,
+      "end": 239,
+      "symbol": "receive_fragment"
+    },
+    {
+      "path": "crates/transport/transport/src/channel/fragments/receive.rs",
+      "start": 242,
+      "end": 282,
+      "symbol": "decompress_fragment_payload"
+    }
+  ],
+  "files": [
+    "crates/transport/transport/src/channel/send_reliable.rs#L55-L85",
+    "crates/transport/transport/src/channel/send_reliable.rs#L87-L134",
+    "crates/transport/transport/src/channel/send_reliable.rs#L136-L192",
+    "crates/transport/transport/src/channel/send_reliable.rs#L194-L224",
+    "crates/transport/transport/src/channel/send_reliable.rs#L226-L256",
+    "crates/transport/transport/src/packet/priority_manager.rs#L19-L57",
+    "crates/transport/transport/src/packet/priority_manager.rs#L60-L108",
+    "crates/transport/transport/src/packet/priority_manager.rs#L173-L216",
+    "crates/transport/transport/src/packet/packet_builder.rs#L43-L77",
+    "crates/transport/transport/src/packet/packet_builder.rs#L250-L298",
+    "crates/transport/transport/src/packet/packet_builder.rs#L299-L352",
+    "crates/transport/transport/src/packet/packet_builder.rs#L393-L442",
+    "crates/transport/transport/src/packet/packet_builder.rs#L443-L470",
+    "crates/transport/transport/src/packet/header.rs#L23-L77",
+    "crates/transport/transport/src/packet/header.rs#L205-L239",
+    "crates/transport/transport/src/packet/header.rs#L256-L305",
+    "crates/transport/transport/src/packet/header.rs#L339-L394",
+    "crates/transport/transport/src/channel/fragments/receive.rs#L20-L62",
+    "crates/transport/transport/src/channel/fragments/receive.rs#L75-L134",
+    "crates/transport/transport/src/channel/fragments/receive.rs#L158-L185",
+    "crates/transport/transport/src/channel/fragments/receive.rs#L188-L239",
+    "crates/transport/transport/src/channel/fragments/receive.rs#L242-L282"
+  ],
+  "blobs": {
+    "crates/transport/transport/src/channel/send_reliable.rs": "60f0ddeb7cf07541c6871ea1853a636c78b00313",
+    "crates/transport/transport/src/packet/priority_manager.rs": "e8fe18175d52390c18f8aecd58d23f7d58752c48",
+    "crates/transport/transport/src/packet/packet_builder.rs": "f4eb6407c2182a59725f22ea5a6f76c0687a9c6b",
+    "crates/transport/transport/src/packet/header.rs": "82ab9eca0984c6ac436dbfeddbe9abd641aeca69",
+    "crates/transport/transport/src/channel/fragments/receive.rs": "1811d8100cdedde2893e88166dc11aaedc703eae"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The transport resolves packet ACKs through a packet-to-message-key map and dispatches them to the channel ACK handler.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show packet ACK processing, staged message metadata, and the channel ACK handler, but not the transport code connecting them."
+      },
+      {
+        "section": "differs",
+        "claim": "The catalog's Yojimbo entry describes packet ACKs retiring reliable sends and tracking fragment delivery separately.",
+        "verdict": "unsupported",
+        "note": "No Yojimbo source or catalog entry is included in the numbered lines."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:18:45.949Z"
+  }
+}

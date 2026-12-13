@@ -1,0 +1,243 @@
+{
+  "id": "reliable-udp-transport--mas-bandwidth-yojimbo",
+  "technique": "reliable-udp-transport",
+  "variant": "Mixed channels with fragmentation",
+  "repo": "mas-bandwidth/yojimbo",
+  "sha": "5cbbe9497a99e3795dd676e1f64f15a080b1967e",
+  "tech": "C++ / C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Pack ordered reliable messages and best-effort messages into one UDP payload, using packet acknowledgments to retire reliable messages and individual block fragments.",
+  "needs": "Two endpoints with identical channel settings and message schemas, a monotonic clock in seconds, bounded queues, a checked serializer, and a datagram adapter that supplies packet sequences and ACKs.",
+  "mechanism": "Observed: Round the payload capacity down to a multiple of eight bytes for the upstream writer. Subtract a conservative packet header, then visit channels in ascending index order. Offer each channel the remaining bits minus its entry header; charge that header only for an accepted nonempty entry. Ordinary lists also honor a positive per-channel byte budget and stop scanning when fewer than 32 bits remain after list overhead. Reliable lists scan at most the smaller queue capacity from the oldest unacked ID, skip missing, cooling-down, or nonfitting messages, and stop at a block or the message count cap. They budget a type and measured body per message, 16 bits for the first ID, and measured relative IDs thereafter. Unreliable lists have no wire message IDs. They drop popped messages that do not fit and drain leftovers when polled; a channel skipped by the connection is not drained. Unreliable blocks travel inline, and ACKs do nothing for that channel.\nA reliable block at the oldest unacked ID takes over its channel. With B block bytes and F fragment bytes, send one fragment from each selected channel entry, using N = ceil(B/F), offset i×F, and length min(F,B−i×F). Fragment zero carries the message type and body; its estimate is 72 + 8×length + type bits + body bits. Other fragments omit type and body. The block branch uses the shared remainder, not the ordinary channel cap. Start with fragment zero; then select the lowest unacked index whose retry timer has expired. The packet history maps a sequence to a reliable ID list or a block ID and fragment index. ACKs retire matching messages or mark fragment bits once; the block retires only when every bit is set. Receive-side reassembly accepts the receive ring's insertion frontier, not the application's delivery cursor. Completed blocks join the ordered queue; polling yields only the next delivery ID.",
+  "contract": "Packet sequences and reliable IDs are separate modulo-65536 spaces; reliable IDs are per channel and fragment offsets are relative to the block start. Upstream rings use sequence modulo capacity with exact tags; reliable capacities divide 65536. Time is in seconds, sizes in bytes, packing estimates in bits. Enqueue transfers ownership; reliable send queues retain messages through ACK, temporary packet entries own references or fragment copies, and receive queues transfer ownership on polling. Reset releases pending state and returns reliable cursors to zero. Reject empty input and invalid framing; upstream checks message decode failures before applying normal entries, but later channel-state errors can occur after earlier entries were applied. The supplied files do not define the complete upstream wire codec, sequence comparator, config validator, or outer ACK and packet-fragmentation implementation.",
+  "steps": [
+    "1. Implement exact-tag rings, bounded best-effort FIFOs, and separate send-next, oldest-unacked, receive-frontier, and delivery-next cursors. For the new engine, compare serials by forward distance modulo 65536: 1–32767 is newer; reject half-range ambiguity. Keep live windows below half range.",
+    "2. Define this proposed byte-aligned codec, not upstream wire format: one-byte entry count, then one-byte channel and one-byte variant (list or fragment) per entry. A list starts with a 16-bit count. Each message has a 16-bit ID on reliable lists only, one-byte type, 16-bit body length, then body bytes. For an unreliable block type, follow the body with a 32-bit block length and inline bytes. A fragment carries four 16-bit fields in order: message ID, fragment count, fragment index, byte count. Fragment zero then carries type, body length and body; all fragments end with the declared fragment bytes. Use network byte order, identical type tables, checked lengths, and exact input consumption.",
+    "3. Implement packing and ACK history. Use proposed reserves of 8 packet, 16 entry, and 16 list bits; charge full 16-bit reliable IDs and include all lengths in measured bodies. Check empty-packet fit at enqueue, including the 32-bit list scan threshold. Stage reliable timestamps and history until encoding and local send succeed; upstream updates these during selection. Age history on every outgoing sequence in the new engine, even when a channel is skipped.",
+    "4. Parse before applying. Buffer reliable ordinary IDs within the delivery window, dropping old or duplicate IDs and reporting overflow. For a block at the insertion frontier, require a consistent ID and fragment count, valid index and length, full nonfinal fragments, and i×F+length ≤ maxBlockSize before copying. Count unique fragments; retain fragment-zero metadata and derive total length from the final fragment. On completion insert the block and advance the insertion frontier. Best-effort messages use arrival FIFO order, label messages with their packet sequence, and drop arrivals when full."
+  ],
+  "integration": "Observed defaults: two channels, both reliable by default, 8192-byte payload, 1024 slots each for send, receive and packet history, 256 messages per packet, budget −1, blocks enabled, 262144-byte block limit, 1024-byte fragments, and resend delays of 0.1 s for messages and 0.25 s for fragments. Last-send timestamps begin at −1; ordinary retry uses elapsed ≥ delay, fragments use elapsed > delay. Proposed starting profile: reliable index 0, unreliable index 1, 1200-byte connection payload if the path can carry it plus adapter headers, and ordinary caps of 768 and 320 bytes. Use the same or smaller payload cap for admission and packing, accounting for both caps; revalidate on any cap change. Each tick, advance time, consume inbound data and ACKs, drain deliveries, enqueue new work, then generate and send. For an offline adapter, use distinct data and ACK datagram kinds carrying a 16-bit sequence; ACK accepted data and re-ACK known duplicates without redispatch. Do not ACK a new payload that fails processing; close/reset on fatal channel errors. Ignore unknown ACKs and retry reliable data on a later tick if it does not fit. Scope sequences to a session and bound packet lifetime so stale packets cannot survive sequence reuse. Outer datagram fragmentation is separate and can be omitted from this profile.",
+  "cost": "With 1024 history slots and 256 IDs per packet, the upstream ID slab alone is 2×1024×256 = 524288 bytes per reliable channel, excluding tags and entries. Block scratch adds up to 262144 payload bytes per block-enabled reliable channel at defaults; a completed block has a separate owned copy. A reliable list may inspect 1024 slots per packing call; default fragment selection may scan 256 indexes per pass. Profile selection, serialization, allocation peaks, copied bytes, per-channel budget utilization and ACK age under fixed offered load, loss and reordering.",
+  "risks": "A missing snapshot can be ordinary loss, budget rejection, or a skipped channel: log poll, fit and drop counts separately. A stalled ordered queue can be a delivery gap, block barrier, or never-fitting payload: log both receive cursors and the oldest unacked ID. Growing retries with successful receives warrants checking ACK age against history retention. A block that starves later channels needs a smaller fragment size or an explicit scheduling reservation; ordinary caps do not limit fragments.",
+  "fixture": "Use the proposed codec, 129 available bytes, F=64, block limit 150, and block ID 0 with 150 bytes numbered 0–149 and one metadata byte. The rounded capacity is 128 bytes; fragment lengths are 64, 64, 22. Packet 40 budgets fragment zero at 72+512+8+24=616 bits, leaving 1024−8−16−616=384 bits. An unreliable list with one two-byte body uses 16+8+16+16=56 bits plus its entry header. Packet 40 encodes to exactly 88 bytes. Send fragments 0, 1 and 2 at 0, 0.01 and 0.02 s in packets 40–42. Deliver and ACK 42 then 40; the unreliable message is available with ID 40, but no reliable message is available. Drop 41. At 0.27 s packet 43 carries fragment 1. Its arrival delivers block ID 0 exactly once with bytes 0–149 and the original metadata; ACK 43 empties the reliable send queue.",
+  "test": "Run the fixture with a fake clock and explicit delivery order. Also deliver reliable IDs 1, 0, 0 in distinct packets: polling must yield nothing, then 0 and 1, then nothing. With exactly representable delays and timestamps, verify ordinary retry at equality and fragment retry only afterward. Cross packet and message IDs from 65535 to 0; duplicate and expired-history ACKs must not retire unrelated data. Test a 128-byte exact-multiple block and a 150-byte short-final block. Reject truncated input without delivering any entry, and unit-test the fragment bounds check to confirm rejected writes leave scratch bytes unchanged. Inject allocation failure before packet ownership transfer and verify no outstanding temporary references after reset. These checks are specified, not reported as executed.",
+  "evidence": [
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 245,
+      "end": 290,
+      "symbol": "GeneratePacket"
+    },
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 292,
+      "end": 330,
+      "symbol": "AllocateChannelData"
+    },
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 333,
+      "end": 364,
+      "symbol": "ReadPacket"
+    },
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 366,
+      "end": 398,
+      "symbol": "ProcessPacket"
+    },
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 400,
+      "end": 445,
+      "symbol": "messageBodyFailed"
+    },
+    {
+      "path": "source/yojimbo_connection.cpp",
+      "start": 454,
+      "end": 486,
+      "symbol": "ProcessAcks"
+    },
+    {
+      "path": "include/yojimbo_config.h",
+      "start": 141,
+      "end": 186,
+      "symbol": "ChannelConfig"
+    },
+    {
+      "path": "include/yojimbo_config.h",
+      "start": 206,
+      "end": 227,
+      "symbol": "ConnectionConfig"
+    },
+    {
+      "path": "include/yojimbo_config.h",
+      "start": 236,
+      "end": 269,
+      "symbol": "packetFragmentSize"
+    },
+    {
+      "path": "include/yojimbo_sequence_buffer.h",
+      "start": 100,
+      "end": 150,
+      "symbol": "Advance"
+    },
+    {
+      "path": "include/yojimbo_sequence_buffer.h",
+      "start": 159,
+      "end": 188,
+      "symbol": "Find"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 30,
+      "end": 63,
+      "symbol": "BlockFragmentHeaderBits"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 81,
+      "end": 125,
+      "symbol": "Reset"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 229,
+      "end": 259,
+      "symbol": "ReceiveMessage"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 355,
+      "end": 414,
+      "symbol": "GetMessagesToSend"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 421,
+      "end": 473,
+      "symbol": "AddMessagePacketEntry"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 475,
+      "end": 524,
+      "symbol": "ProcessPacketMessages"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 556,
+      "end": 608,
+      "symbol": "ProcessAck"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 610,
+      "end": 633,
+      "symbol": "UpdateOldestUnackedMessageId"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 650,
+      "end": 709,
+      "symbol": "fragmentSendTime"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 712,
+      "end": 771,
+      "symbol": "AddFragmentPacketEntry"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 774,
+      "end": 829,
+      "symbol": "ProcessPacketFragment"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 831,
+      "end": 886,
+      "symbol": "receivedFragment"
+    },
+    {
+      "path": "source/yojimbo_reliable_ordered_channel.cpp",
+      "start": 886,
+      "end": 921,
+      "symbol": "AttachBlock"
+    },
+    {
+      "path": "source/yojimbo_unreliable_unordered_channel.cpp",
+      "start": 118,
+      "end": 169,
+      "symbol": "messagePackedBits"
+    },
+    {
+      "path": "source/yojimbo_unreliable_unordered_channel.cpp",
+      "start": 190,
+      "end": 249,
+      "symbol": "GetPacketData"
+    },
+    {
+      "path": "source/yojimbo_unreliable_unordered_channel.cpp",
+      "start": 250,
+      "end": 298,
+      "symbol": "usedBits"
+    },
+    {
+      "path": "source/yojimbo_unreliable_unordered_channel.cpp",
+      "start": 300,
+      "end": 338,
+      "symbol": "ProcessAck"
+    }
+  ],
+  "files": [
+    "source/yojimbo_connection.cpp#L245-L290",
+    "source/yojimbo_connection.cpp#L292-L330",
+    "source/yojimbo_connection.cpp#L333-L364",
+    "source/yojimbo_connection.cpp#L366-L398",
+    "source/yojimbo_connection.cpp#L400-L445",
+    "source/yojimbo_connection.cpp#L454-L486",
+    "include/yojimbo_config.h#L141-L186",
+    "include/yojimbo_config.h#L206-L227",
+    "include/yojimbo_config.h#L236-L269",
+    "include/yojimbo_sequence_buffer.h#L100-L150",
+    "include/yojimbo_sequence_buffer.h#L159-L188",
+    "source/yojimbo_reliable_ordered_channel.cpp#L30-L63",
+    "source/yojimbo_reliable_ordered_channel.cpp#L81-L125",
+    "source/yojimbo_reliable_ordered_channel.cpp#L229-L259",
+    "source/yojimbo_reliable_ordered_channel.cpp#L355-L414",
+    "source/yojimbo_reliable_ordered_channel.cpp#L421-L473",
+    "source/yojimbo_reliable_ordered_channel.cpp#L475-L524",
+    "source/yojimbo_reliable_ordered_channel.cpp#L556-L608",
+    "source/yojimbo_reliable_ordered_channel.cpp#L610-L633",
+    "source/yojimbo_reliable_ordered_channel.cpp#L650-L709",
+    "source/yojimbo_reliable_ordered_channel.cpp#L712-L771",
+    "source/yojimbo_reliable_ordered_channel.cpp#L774-L829",
+    "source/yojimbo_reliable_ordered_channel.cpp#L831-L886",
+    "source/yojimbo_reliable_ordered_channel.cpp#L886-L921",
+    "source/yojimbo_unreliable_unordered_channel.cpp#L118-L169",
+    "source/yojimbo_unreliable_unordered_channel.cpp#L190-L249",
+    "source/yojimbo_unreliable_unordered_channel.cpp#L250-L298",
+    "source/yojimbo_unreliable_unordered_channel.cpp#L300-L338"
+  ],
+  "blobs": {
+    "source/yojimbo_connection.cpp": "2e22b0d14ef51966912a79c2b46ff53a66a8a005",
+    "include/yojimbo_config.h": "8af3b66ce462e9cba8e5c01c0e24ff1d4bfc33f4",
+    "include/yojimbo_sequence_buffer.h": "0dc0f59bfda79bde49601c633868478499cff6a1",
+    "source/yojimbo_reliable_ordered_channel.cpp": "e6df23ec8460cecc1bbdc18ac6d9d1782c682d0f",
+    "source/yojimbo_unreliable_unordered_channel.cpp": "4fafe02c4270f6a3bfc2970d55ae01120bb3ac47"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:32:37.275Z"
+  }
+}
