@@ -1,0 +1,514 @@
+// Node side of the pipeline: a file-backed ledger, the local Codex CLI as a
+// model provider, applying an accepted proposal to content/, and the
+// `partsbin pipeline` commands.
+import fs from 'node:fs'
+import path from 'node:path'
+import { tmpdir } from 'node:os'
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { root, content, dir, catalogFile, invalidate } from '../lib/catalog.mjs'
+import { createContext, tick, runRepo } from './run.mjs'
+import { discover, sight } from './feeds.mjs'
+import { triage } from './triage.mjs'
+import { refresh } from './refresh.mjs'
+import { digest } from './digest.mjs'
+import { settleProposal } from './propose.mjs'
+import { removal } from './optout.mjs'
+const safe = (key) =>
+  key
+    .split('/')
+    .map((s) => s.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '_'))
+    .join('/')
+export function fsStore(home) {
+  const file = (key) => path.join(home, safe(key) + '.json')
+  const walk = (d) =>
+    fs.existsSync(d)
+      ? fs
+          .readdirSync(d, { withFileTypes: true })
+          .flatMap((e) =>
+            e.isDirectory()
+              ? walk(path.join(d, e.name))
+              : e.name.endsWith('.json')
+                ? [path.join(d, e.name)]
+                : [],
+          )
+      : []
+  return {
+    async get(key) {
+      return fs.existsSync(file(key))
+        ? JSON.parse(fs.readFileSync(file(key), 'utf8'))
+        : null
+    },
+    async put(key, value) {
+      fs.mkdirSync(path.dirname(file(key)), { recursive: true })
+      const temp = file(key) + '.tmp'
+      fs.writeFileSync(temp, JSON.stringify(value, null, 1))
+      fs.renameSync(temp, file(key))
+    },
+    async del(key) {
+      fs.rmSync(file(key), { force: true })
+    },
+    async list(prefix = '') {
+      const p = safe(prefix)
+      return walk(path.join(home, p.split('/')[0]))
+        .map((f) =>
+          path.relative(home, f).slice(0, -5).split(path.sep).join('/'),
+        )
+        .filter((k) => k.startsWith(p))
+        .sort()
+        .map((key) => ({
+          key,
+          value: JSON.parse(
+            fs.readFileSync(path.join(home, key + '.json'), 'utf8'),
+          ),
+        }))
+    },
+  }
+}
+// The signed-in Codex CLI as a provider. For runs on your own machine only:
+// OpenAI's terms keep ChatGPT-plan Codex sign-ins out of public automation.
+export function codex() {
+  return async ({ system, input, schema }) => {
+    const tmp = await mkdtemp(path.join(tmpdir(), 'partsbin-codex-'))
+    try {
+      await writeFile(path.join(tmp, 'schema.json'), JSON.stringify(schema))
+      await new Promise((ok, fail) => {
+        const p = execFile(
+          'codex',
+          [
+            'exec',
+            '--ephemeral',
+            '--skip-git-repo-check',
+            '--ignore-user-config',
+            '--output-schema',
+            path.join(tmp, 'schema.json'),
+            '-s',
+            'read-only',
+            '-o',
+            path.join(tmp, 'answer.json'),
+            '-',
+          ],
+          {
+            cwd: tmp,
+            timeout: 600000,
+            maxBuffer: 8e6,
+            env: { HOME: process.env.HOME, PATH: process.env.PATH },
+          },
+          (e, _out, err) =>
+            e
+              ? fail(
+                  Error(
+                    'Codex CLI failed: ' +
+                      String(err || e.message)
+                        .trim()
+                        .split('\n')
+                        .at(-1)
+                        .slice(0, 300),
+                  ),
+                )
+              : ok(),
+        )
+        p.stdin.on('error', () => {})
+        p.stdin.end(system + '\n' + input)
+      })
+      return { text: await readFile(path.join(tmp, 'answer.json'), 'utf8') }
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  }
+}
+const has = (cmd) => {
+  try {
+    execFileSync('which', [cmd], { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+export function localContext(extra = {}) {
+  try {
+    process.loadEnvFile(path.join(root, '.env'))
+  } catch {
+    // no .env
+  }
+  const env = { ...process.env }
+  const notes = []
+  if (!env.PARTSBIN_GITHUB_TOKEN && !env.GITHUB_TOKEN && has('gh'))
+    try {
+      env.PARTSBIN_GITHUB_TOKEN = execFileSync('gh', ['auth', 'token'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+      notes.push('GitHub calls use the GitHub CLI login on this machine.')
+    } catch {
+      // not signed in
+    }
+  const file = fs.existsSync(path.join(root, 'pipeline.config.json'))
+    ? JSON.parse(
+        fs.readFileSync(path.join(root, 'pipeline.config.json'), 'utf8'),
+      )
+    : {}
+  const ctx = createContext({
+    env,
+    file,
+    store: fsStore(path.join(dir, 'pipeline')),
+    catalog: async () => catalogFile(),
+    providers: has('codex') ? { codex: codex() } : {},
+    log: (m) => console.error('· ' + m),
+    ...extra,
+  })
+  ctx.notes = notes
+  return ctx
+}
+// Write an accepted proposal into the working tree.
+export function apply(proposal) {
+  for (const f of proposal.files) {
+    if (!f.path.startsWith('content/') || f.path.includes('..'))
+      throw Error('Refusing to write outside content/: ' + f.path)
+    const target = path.join(content, f.path.slice(8))
+    if (f.delete) {
+      fs.rmSync(target, { force: true })
+      // Drop folders the removal left empty.
+      for (
+        let d = path.dirname(target);
+        d.startsWith(content + path.sep) &&
+        fs.existsSync(d) &&
+        !fs.readdirSync(d).length;
+        d = path.dirname(d)
+      )
+        fs.rmdirSync(d)
+      continue
+    }
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(
+      target,
+      f.base64 != null ? Buffer.from(f.base64, 'base64') : f.text,
+    )
+  }
+  invalidate()
+}
+const help = `partsbin pipeline status                      what is queued, waiting and spent
+partsbin pipeline doctor                      check keys, models and GitHub access
+partsbin pipeline run <owner/repo>            take one repository end to end
+partsbin pipeline suggest <owner/repo> [--x <post url> --likes <n>]   queue a repository, with the post that got it noticed
+partsbin pipeline import <survey.json>        queue a list of surveyed leads, with their hints
+partsbin pipeline tick [--stages a,b,c]       discover, triage, map, draft, sync, refresh under today's caps
+partsbin pipeline discover [feed ...]         run the feeds only
+partsbin pipeline refresh                     compare cited files with upstream
+partsbin pipeline review                      proposals waiting for you
+partsbin pipeline show <id>                   one proposal with its report
+partsbin pipeline accept <id>                 write it into content/
+partsbin pipeline reject <id> --reason shallow|wrong|duplicate|not-notable
+partsbin pipeline remove <owner/repo> [--reason "..."]   propose removing a repository and never proposing it again`
+export async function cli(args) {
+  const [cmd, ...rest] = args
+  const flag = (n) => {
+    const i = rest.indexOf('--' + n)
+    return i >= 0 ? rest[i + 1] : ''
+  }
+  const words = rest.filter(
+    (a, i) => !a.startsWith('--') && !rest[i - 1]?.startsWith('--'),
+  )
+  const out = (o) =>
+    console.log(typeof o === 'string' ? o : JSON.stringify(o, null, 2))
+  if (!cmd || cmd === 'help') return out(help)
+  const ctx = localContext()
+  for (const n of ctx.notes) console.error('· ' + n)
+  const proposal = async (id) => {
+    const p = await ctx.store.get('prop/' + id)
+    if (!p) throw Error('Unknown proposal. Run: partsbin pipeline review')
+    return p
+  }
+  switch (cmd) {
+    case 'status':
+    case 'digest':
+      return out((await digest(ctx)).markdown)
+    case 'doctor': {
+      const lines = []
+      const ok = (good, text) => lines.push((good ? '✓ ' : '✗ ') + text)
+      try {
+        const me = await ctx.gh.api('rate_limit')
+        ok(
+          true,
+          'GitHub API: ' +
+            me.resources.core.remaining +
+            ' of ' +
+            me.resources.core.limit +
+            ' requests left this hour' +
+            (ctx.cfg.keys.github ? '' : ' (no token)'),
+        )
+      } catch (e) {
+        ok(false, 'GitHub API: ' + e.message)
+      }
+      const reach = await ctx.models
+        .reach()
+        .catch((e) => ({ error: e.message }))
+      for (const stage of Object.keys(ctx.cfg.models)) {
+        let pick
+        try {
+          pick = ctx.models.pick(stage)
+        } catch (e) {
+          if (stage === 'illustrate')
+            lines.push('· illustrate: off, ' + e.message)
+          else ok(false, stage + ': ' + e.message)
+          continue
+        }
+        const ids = reach[pick.provider]
+        const known = Array.isArray(ids) ? ids.includes(pick.model) : null
+        ok(
+          known !== false && typeof ids !== 'string',
+          stage +
+            ' → ' +
+            pick.provider +
+            (pick.model ? ':' + pick.model : '') +
+            (ctx.cfg.models[stage].startsWith(pick.provider + ':') ||
+            ctx.cfg.force
+              ? ''
+              : ' (fallback, wanted ' + ctx.cfg.models[stage] + ')') +
+            (known === false
+              ? ' · this key cannot see that model id'
+              : typeof ids === 'string'
+                ? ' · key rejected: ' + ids
+                : known
+                  ? ' · model id confirmed'
+                  : ''),
+        )
+      }
+      for (const [name, key] of [
+        ['X feed and traction lookups', 'x'],
+        ['Reddit feed', 'reddit'],
+      ])
+        lines.push(
+          (ctx.cfg.keys[key] ? '✓ ' : '· ') +
+            name +
+            (ctx.cfg.keys[key] ? ': key set' : ': off, no key'),
+        )
+      lines.push(
+        ctx.cfg.repo
+          ? '✓ Proposals open pull requests on ' + ctx.cfg.repo
+          : '· No repository set: proposals wait on this machine (partsbin pipeline review, or the Review tab)',
+      )
+      return out(lines.join('\n'))
+    }
+    case 'run': {
+      if (!words[0]) throw Error('Usage: partsbin pipeline run <owner/repo>')
+      const r = await runRepo(
+        ctx,
+        words[0].replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, ''),
+        { most: Number(flag('most')) || 2 },
+      )
+      return out(
+        [
+          r.repo + ': ' + r.state + (r.reason ? ' (' + r.reason + ')' : ''),
+          ...(r.subsystems || []).map(
+            (s) =>
+              '  ' +
+              s.notability +
+              '/10 ' +
+              s.title +
+              ' · ' +
+              s.verdict.replace('_', ' ') +
+              (s.reason ? ' · ' + s.reason : ''),
+          ),
+          ...r.proposals.map(
+            (p) =>
+              'Proposed: ' + p.title + '\n  partsbin pipeline show ' + p.id,
+          ),
+          ...(r.backlog || []).map(
+            (b) => 'Backlog: ' + b.title + ' · ' + b.reason,
+          ),
+        ].join('\n'),
+      )
+    }
+    case 'suggest':
+      if (!words[0])
+        throw Error('Usage: partsbin pipeline suggest <owner/repo>')
+      // --x <post url> --likes <n> records the post that made it worth a look.
+      await sight(ctx, {
+        repo: words[0],
+        feed: 'suggestion',
+        url: 'https://github.com/' + words[0],
+        note: flag('note') || 'suggested locally',
+        evidence: flag('x')
+          ? {
+              type: 'x',
+              value: Number(flag('likes')) || 0,
+              url: flag('x'),
+              note: 'supplied with the suggestion',
+            }
+          : { type: 'vouched', url: '', note: 'a maintainer on this machine' },
+      })
+      return out('Queued ' + words[0] + '.')
+    case 'import': {
+      // A survey file: { candidates: [{ repo, technique_id, technique, category, where, why, quality }] }
+      if (!words[0])
+        throw Error('Usage: partsbin pipeline import <survey.json>')
+      const { candidates } = JSON.parse(
+        fs.readFileSync(path.resolve(words[0]), 'utf8'),
+      )
+      let added = 0
+      for (const c of candidates) {
+        if (!/^[A-Za-z0-9-]+\/[\w.-]+$/.test(c.repo || '')) continue
+        if (
+          await sight(ctx, {
+            repo: c.repo,
+            feed: 'survey',
+            url: 'https://github.com/' + c.repo,
+            note: String(c.technique || '').slice(0, 120),
+            hint: {
+              technique: String(c.technique_id || ''),
+              goal: String(c.goal_id || ''),
+              variant: String(c.variant || '').slice(0, 120),
+              title: String(c.technique || '').slice(0, 120),
+              category: String(c.category || ''),
+              where: (c.where || [])
+                .map((w) => String(w).slice(0, 200))
+                .slice(0, 6),
+              why: String(c.why || '').slice(0, 300),
+              quality: Math.max(0, Math.min(5, Number(c.quality) || 0)),
+            },
+            // A survey that already checked traction is a curated source, and
+            // the posts it found are kept as proof for the reviewer.
+            evidences: [
+              ...(c.traction?.tier
+                ? [
+                    {
+                      type: 'curated',
+                      url: '',
+                      note:
+                        'a traction-checked survey (' + c.traction.tier + ')',
+                    },
+                  ]
+                : []),
+              ...(c.traction?.evidence || []).flatMap((e) =>
+                e.type === 'x_post'
+                  ? [
+                      {
+                        type: 'x',
+                        value: Number(e.likes) || 0,
+                        url: String(e.url),
+                        note: String(e.note || '').slice(0, 80),
+                      },
+                    ]
+                  : e.type === 'hacker_news'
+                    ? [
+                        {
+                          type: 'hn',
+                          value: Number(e.points) || 0,
+                          url: String(e.url),
+                        },
+                      ]
+                    : [],
+              ),
+            ],
+          })
+        )
+          added++
+      }
+      return out(
+        candidates.length +
+          ' leads read, ' +
+          added +
+          ' repositories new to the ledger.',
+      )
+    }
+    case 'discover':
+      return out(await discover(ctx, words.length ? words : undefined))
+    case 'triage':
+      return out(await triage(ctx, Number(flag('limit')) || undefined))
+    case 'tick':
+      return out(
+        await tick(ctx, {
+          stages: flag('stages') ? flag('stages').split(',') : undefined,
+        }),
+      )
+    case 'refresh':
+      return out(
+        await refresh(
+          ctx,
+          Number(flag('limit')) || 20,
+          flag('force') === 'yes' ? 0 : 24,
+        ),
+      )
+    case 'review': {
+      const open = (await ctx.store.list('prop/'))
+        .map((x) => x.value)
+        .filter((p) => p.state === 'open')
+      return out(
+        open.length
+          ? open
+              .map(
+                (p) =>
+                  p.id +
+                  '\n  ' +
+                  p.title +
+                  (p.score != null
+                    ? ' · ' +
+                      Math.round(p.score * 100) +
+                      '% of claims supported'
+                    : ''),
+              )
+              .join('\n')
+          : 'Nothing is waiting for review.',
+      )
+    }
+    case 'show': {
+      const p = await proposal(words[0])
+      return out(
+        [
+          '# ' + p.title,
+          p.kind + ' · ' + p.state,
+          p.body,
+          '## Files',
+          ...p.files.map(
+            (f) =>
+              (f.delete ? '- delete ' : '- ') +
+              f.path +
+              (f.base64 != null ? ' (image)' : ''),
+          ),
+          flag('files') === 'yes'
+            ? p.files
+                .filter((f) => f.text)
+                .map((f) => '### ' + f.path + '\n' + f.text)
+                .join('\n')
+            : 'Add --files yes to print them.',
+        ].join('\n\n'),
+      )
+    }
+    case 'accept': {
+      const p = await proposal(words[0])
+      if (p.state !== 'open') throw Error('Already ' + p.state + '.')
+      apply(p)
+      await settleProposal(ctx, p.id, 'merged')
+      return out(
+        'Applied ' +
+          p.files.length +
+          ' file change(s) to content/. Review with git diff.',
+      )
+    }
+    case 'reject': {
+      const p = await proposal(words[0])
+      if (p.state !== 'open') throw Error('Already ' + p.state + '.')
+      await settleProposal(ctx, p.id, 'rejected', flag('reason') || 'closed')
+      return out('Rejected.')
+    }
+    case 'remove': {
+      if (!words[0]) throw Error('Usage: partsbin pipeline remove <owner/repo>')
+      const p = await removal(
+        ctx,
+        words[0],
+        flag('reason') || 'Requested by the repository owner.',
+      )
+      return out(
+        'Proposed: ' +
+          p.title +
+          '\n  partsbin pipeline show ' +
+          p.id +
+          '\n  partsbin pipeline accept ' +
+          p.id,
+      )
+    }
+    default:
+      return out(help)
+  }
+}

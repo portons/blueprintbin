@@ -1,0 +1,635 @@
+// The hosted Worker's API with a memory ledger and scripted providers.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+const { handle } = await import('../worker/index.mjs')
+const { memoryStore } = await import('../pipeline/store.mjs')
+const { catalogFile } = await import('../lib/catalog.mjs')
+const origin = 'https://partsbin.example'
+const catalog = catalogFile()
+const ocean = 'ocean-waves--gasgiant-fft-ocean'
+function site(extra = {}) {
+  const store = memoryStore()
+  const seen = []
+  const env = {
+    SESSION_SECRET: 'a-long-test-secret-for-signing-cookies',
+    GITHUB_CLIENT_ID: 'gh-id',
+    GITHUB_CLIENT_SECRET: 'gh-secret',
+    GOOGLE_CLIENT_ID: 'go-id',
+    GOOGLE_CLIENT_SECRET: 'go-secret',
+    X_CLIENT_ID: 'x-id',
+    X_CLIENT_SECRET: 'x-secret',
+    ADMIN_TOKEN: 'admin',
+    PARTSBIN_ADMINS: 'github:maintainer',
+    ASSETS: { fetch: async () => Response.json(catalog) },
+    ...extra.env,
+  }
+  // The providers: one token for any code, one profile per provider.
+  const fetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    seen.push({ url: u.origin + u.pathname, init })
+    if (/access_token$|\/token$/.test(u.pathname))
+      return Response.json({ access_token: 'tok-' + u.host })
+    if (u.href === 'https://api.github.com/user')
+      return Response.json({
+        id: 42,
+        login: extra.login || 'octo',
+        name: 'Octo Cat',
+        avatar_url: 'https://avatars.example/42',
+      })
+    if (u.host === 'openidconnect.googleapis.com')
+      return Response.json({
+        sub: '777',
+        name: 'Goo Gle',
+        picture: 'https://lh3.example/p',
+      })
+    if (u.pathname === '/2/users/me')
+      return Response.json({
+        data: {
+          id: '99',
+          name: 'Ex User',
+          username: 'exuser',
+          profile_image_url: 'https://pbs.example/x',
+        },
+      })
+    if (u.pathname.startsWith('/orgs/'))
+      return new Response(null, { status: extra.member ? 204 : 404 })
+    return Response.json({}, { status: 404 })
+  }
+  const call = (
+    path,
+    { method = 'GET', body, cookie = '', headers = {} } = {},
+  ) =>
+    handle(
+      new Request(origin + path, {
+        method,
+        headers: {
+          ...(cookie ? { Cookie: cookie } : {}),
+          ...(body
+            ? { 'Content-Type': 'application/json', Origin: origin }
+            : {}),
+          ...headers,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+      { store, fetch },
+    )
+  const cookies = (r) =>
+    r.headers
+      .getSetCookie()
+      .map((c) => c.split(';')[0])
+      .filter((c) => !c.endsWith('='))
+  // The whole redirect dance for one provider, ending with a session cookie.
+  async function signIn(provider, next = '') {
+    const a = await call(
+      '/api/auth/' +
+        provider +
+        '/start' +
+        (next ? '?next=' + encodeURIComponent(next) : ''),
+    )
+    const to = new URL(a.headers.get('Location'))
+    const b = await call(
+      '/api/auth/' +
+        provider +
+        '/callback?code=c0de&state=' +
+        to.searchParams.get('state'),
+      { cookie: cookies(a).join('; ') },
+    )
+    return {
+      authorize: to,
+      flow: cookies(a),
+      landed: b.headers.get('Location'),
+      cookie: cookies(b).find((c) => c.startsWith('pb_session=')) || '',
+    }
+  }
+  return { store, env, seen, call, signIn }
+}
+test('Nobody has to sign in, and the page learns which providers are on', async () => {
+  const { call } = site()
+  const me = await (await call('/api/me')).json()
+  assert.equal(me.user, null)
+  assert.deepEqual(me.providers, [
+    { id: 'github', name: 'GitHub' },
+    { id: 'google', name: 'Google' },
+    { id: 'x', name: 'X' },
+  ])
+  const none = site({ env: { GITHUB_CLIENT_ID: '', X_CLIENT_SECRET: '' } })
+  assert.deepEqual(
+    (await (await none.call('/api/me')).json()).providers.map((p) => p.id),
+    ['google'],
+  )
+  assert.deepEqual(await (await call('/api/votes')).json(), {
+    counts: {},
+    mine: [],
+  })
+})
+test('GitHub sign-in asks for a public profile only and lands back on the page', async () => {
+  const { call, signIn, seen, store } = site()
+  const s = await signIn('github', '/#ocean-waves')
+  assert.equal(
+    s.authorize.origin + s.authorize.pathname,
+    'https://github.com/login/oauth/authorize',
+  )
+  assert.equal(s.authorize.searchParams.get('client_id'), 'gh-id')
+  assert.equal(s.authorize.searchParams.get('scope'), 'read:user')
+  assert.equal(
+    s.authorize.searchParams.get('redirect_uri'),
+    origin + '/api/auth/github/callback',
+  )
+  assert.equal(s.authorize.searchParams.get('code_challenge'), null)
+  const exchange = seen.find((x) => x.url.endsWith('/login/oauth/access_token'))
+  assert.match(exchange.init.body, /code=c0de/)
+  assert.match(exchange.init.body, /client_secret=gh-secret/)
+  assert.equal(s.landed, '/#ocean-waves')
+  const me = await (await call('/api/me', { cookie: s.cookie })).json()
+  assert.deepEqual(me.user, {
+    uid: 'github:42',
+    provider: 'github',
+    name: 'Octo Cat',
+    handle: 'octo',
+    avatar: 'https://avatars.example/42',
+  })
+  // What is kept is the public profile. No token, no email.
+  assert.deepEqual(Object.keys(await store.get('user/github:42')).sort(), [
+    'avatar',
+    'handle',
+    'joined',
+    'name',
+    'provider',
+    'uid',
+  ])
+  const out = await call('/api/auth/signout', {
+    method: 'POST',
+    body: {},
+    cookie: s.cookie,
+  })
+  assert.match(out.headers.get('Set-Cookie'), /pb_session=; .*Max-Age=0/)
+})
+test('X and Google sign-in use PKCE, and X sends its client secret as Basic credentials', async () => {
+  const { signIn, seen, call } = site()
+  const x = await signIn('x')
+  assert.equal(
+    x.authorize.origin + x.authorize.pathname,
+    'https://x.com/i/oauth2/authorize',
+  )
+  assert.equal(x.authorize.searchParams.get('scope'), 'users.read tweet.read')
+  assert.equal(x.authorize.searchParams.get('code_challenge_method'), 'S256')
+  const xt = seen.find((c) => c.url === 'https://api.x.com/2/oauth2/token')
+  assert.equal(xt.init.headers.Authorization, 'Basic ' + btoa('x-id:x-secret'))
+  assert.ok(!xt.init.body.includes('client_secret'))
+  const verifier = new URLSearchParams(xt.init.body).get('code_verifier')
+  assert.equal(
+    createHash('sha256').update(verifier).digest('base64url'),
+    x.authorize.searchParams.get('code_challenge'),
+  )
+  assert.equal(
+    (await (await call('/api/me', { cookie: x.cookie })).json()).user.handle,
+    'exuser',
+  )
+  const g = await signIn('google')
+  assert.equal(g.authorize.searchParams.get('scope'), 'openid profile')
+  const gt = seen.find((c) => c.url === 'https://oauth2.googleapis.com/token')
+  assert.match(gt.init.body, /client_secret=go-secret/)
+  assert.match(gt.init.body, /code_verifier=/)
+  assert.equal(
+    (await (await call('/api/me', { cookie: g.cookie })).json()).user.uid,
+    'google:777',
+  )
+  assert.equal(g.landed, '/')
+})
+test('A forged state, a tampered cookie or an outside return address gets nowhere', async () => {
+  const { call, signIn } = site()
+  const a = await call(
+    '/api/auth/github/start?next=' +
+      encodeURIComponent('https://evil.example/'),
+  )
+  const flow = a.headers.getSetCookie()[0].split(';')[0]
+  const bad = await call('/api/auth/github/callback?code=c0de&state=forged', {
+    cookie: flow,
+  })
+  assert.equal(bad.headers.get('Location'), '/#signin-failed')
+  const state = new URL(a.headers.get('Location')).searchParams.get('state')
+  const good = await call(
+    '/api/auth/github/callback?code=c0de&state=' + state,
+    { cookie: flow },
+  )
+  assert.equal(good.headers.get('Location'), '/')
+  const s = await signIn('github')
+  const forged = s.cookie.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'))
+  assert.equal(
+    (await (await call('/api/me', { cookie: forged })).json()).user,
+    null,
+  )
+  assert.equal(
+    (await call('/api/auth/nosuch/start')).headers.get('Location'),
+    '/',
+  )
+})
+test('A signed-in person votes once per implementation, and can take it back', async () => {
+  const { call, signIn } = site()
+  assert.equal(
+    (await call('/api/vote', { method: 'POST', body: { id: ocean } })).status,
+    401,
+  )
+  const a = await signIn('github'),
+    b = await signIn('x')
+  let r = await (
+    await call('/api/vote', {
+      method: 'POST',
+      body: { id: ocean },
+      cookie: a.cookie,
+    })
+  ).json()
+  assert.deepEqual(r, { counts: { [ocean]: 1 }, mine: [ocean] })
+  r = await (
+    await call('/api/vote', {
+      method: 'POST',
+      body: { id: ocean },
+      cookie: b.cookie,
+    })
+  ).json()
+  assert.deepEqual(r.counts, { [ocean]: 2 })
+  r = await (
+    await call('/api/vote', {
+      method: 'POST',
+      body: { id: ocean },
+      cookie: a.cookie,
+    })
+  ).json()
+  assert.deepEqual(r, { counts: { [ocean]: 1 }, mine: [] })
+  assert.equal(
+    (
+      await call('/api/vote', {
+        method: 'POST',
+        body: { id: 'not-a-guide' },
+        cookie: a.cookie,
+      })
+    ).status,
+    404,
+  )
+  // Another site cannot spend someone's session.
+  assert.equal(
+    (
+      await call('/api/vote', {
+        method: 'POST',
+        body: { id: ocean },
+        cookie: a.cookie,
+        headers: { Origin: 'https://evil.example' },
+      })
+    ).status,
+    403,
+  )
+})
+test('Comments are public, their author or a moderator can hide them, and an agent comments through a token', async () => {
+  const { call, signIn } = site()
+  const a = await signIn('github'),
+    b = await signIn('x')
+  const post = (cookie, text, headers) =>
+    call('/api/comment', {
+      method: 'POST',
+      body: { id: ocean, text },
+      cookie,
+      headers,
+    })
+  assert.equal((await post('', 'Hello there')).status, 401)
+  assert.equal((await post(a.cookie, 'no')).status, 400)
+  const made = await (
+    await post(a.cookie, 'The dispersion note saved me a day in Rust.')
+  ).json()
+  assert.equal(made.by.handle, 'octo')
+  assert.equal(made.agent, false)
+  let list = await (await call('/api/comments?id=' + ocean)).json()
+  assert.deepEqual(
+    list.map((c) => [c.text, c.mine]),
+    [['The dispersion note saved me a day in Rust.', false]],
+  )
+  assert.equal(
+    (
+      await call('/api/comment/hide', {
+        method: 'POST',
+        body: { key: made.key },
+        cookie: b.cookie,
+      })
+    ).status,
+    403,
+  )
+  // An agent, holding its person's token, comments and votes as them.
+  const { token } = await (
+    await call('/api/token', { method: 'POST', body: {}, cookie: b.cookie })
+  ).json()
+  assert.match(token, /^pb_/)
+  const bearer = { Authorization: 'Bearer ' + token }
+  const fromAgent = await (
+    await post('', 'Ported to wgpu. The foam threshold needed 0.6.', bearer)
+  ).json()
+  assert.deepEqual([fromAgent.by.handle, fromAgent.agent], ['exuser', true])
+  assert.deepEqual(
+    (
+      await (
+        await call('/api/vote', {
+          method: 'POST',
+          body: { id: ocean },
+          headers: bearer,
+        })
+      ).json()
+    ).mine,
+    [ocean],
+  )
+  assert.equal(
+    (await call('/api/token', { method: 'POST', body: {}, headers: bearer }))
+      .status,
+    401,
+  )
+  // A new token retires the old one.
+  await call('/api/token', { method: 'POST', body: {}, cookie: b.cookie })
+  assert.equal((await post('', 'Still me?', bearer)).status, 401)
+  assert.equal(
+    (
+      await call('/api/comment/hide', {
+        method: 'POST',
+        body: { key: made.key },
+        cookie: a.cookie,
+      })
+    ).status,
+    200,
+  )
+  list = await (
+    await call('/api/comments?id=' + ocean, { cookie: b.cookie })
+  ).json()
+  assert.deepEqual(
+    list.map((c) => c.by.handle),
+    ['exuser'],
+  )
+})
+test('A moderator named in PARTSBIN_ADMINS sees and hides anything', async () => {
+  const { call, signIn } = site({ login: 'maintainer' })
+  const mod = await signIn('github')
+  const x = await signIn('x')
+  const made = await (
+    await call('/api/comment', {
+      method: 'POST',
+      body: { id: ocean, text: 'Buy followers here' },
+      cookie: x.cookie,
+    })
+  ).json()
+  assert.equal(
+    (await (await call('/api/me', { cookie: mod.cookie })).json()).admin,
+    true,
+  )
+  assert.equal(
+    (
+      await call('/api/comment/hide', {
+        method: 'POST',
+        body: { key: made.key },
+        cookie: mod.cookie,
+      })
+    ).status,
+    200,
+  )
+  assert.equal(
+    (await (await call('/api/comments?id=' + ocean)).json()).length,
+    0,
+  )
+  assert.equal(
+    (
+      await (
+        await call('/api/comments?id=' + ocean, { cookie: mod.cookie })
+      ).json()
+    )[0].hidden,
+    true,
+  )
+})
+test('A repository owner signed in with GitHub takes their repository out, and nobody else can', async () => {
+  const owner = site({ login: 'gasgiant' })
+  const s = await owner.signIn('github')
+  const r = await owner.call('/api/removal', {
+    method: 'POST',
+    body: { repo: 'gasgiant/FFT-Ocean' },
+    cookie: s.cookie,
+  })
+  assert.equal(r.status, 200)
+  const p = (await owner.store.list('prop/'))[0].value
+  assert.equal(p.kind, 'removal')
+  assert.match(
+    p.body,
+    /@gasgiant owns the repository and asked while signed in/,
+  )
+  assert.ok(
+    p.files.some(
+      (f) =>
+        f.delete &&
+        f.path.endsWith('ocean-waves/implementations/gasgiant-fft-ocean.json'),
+    ),
+  )
+  const other = site({ login: 'octo' })
+  const o = await other.signIn('github')
+  assert.equal(
+    (
+      await other.call('/api/removal', {
+        method: 'POST',
+        body: { repo: 'gasgiant/FFT-Ocean' },
+        cookie: o.cookie,
+      })
+    ).status,
+    403,
+  )
+  assert.equal(
+    (
+      await other.call('/api/removal', {
+        method: 'POST',
+        body: { repo: 'nobody/nothing' },
+        cookie: o.cookie,
+      })
+    ).status,
+    404,
+  )
+  const x = await other.signIn('x')
+  assert.equal(
+    (
+      await other.call('/api/removal', {
+        method: 'POST',
+        body: { repo: 'gasgiant/FFT-Ocean' },
+        cookie: x.cookie,
+      })
+    ).status,
+    401,
+  )
+  // A public member of the organisation that owns the repository also counts.
+  const member = site({ login: 'someone', member: true })
+  const m = await member.signIn('github')
+  assert.equal(
+    (
+      await member.call('/api/removal', {
+        method: 'POST',
+        body: { repo: 'EmbarkStudios/kajiya' },
+        cookie: m.cookie,
+      })
+    ).status,
+    200,
+  )
+})
+test('Missed searches are counted, and the queue is only for the admin token', async () => {
+  const { call, store } = site()
+  await call('/api/miss', {
+    method: 'POST',
+    body: { q: 'Inverse  Kinematics' },
+  })
+  await call('/api/miss', { method: 'POST', body: { q: 'inverse kinematics' } })
+  assert.equal((await store.get('demand/inverse-kinematics')).count, 2)
+  assert.equal(
+    (await call('/api/suggest', { method: 'POST', body: { repo: 'a/b' } }))
+      .status,
+    401,
+  )
+  const ok = await call('/api/suggest', {
+    method: 'POST',
+    body: { repo: 'team/tide', x: 'https://x.com/a/status/1', likes: 90 },
+    headers: { Authorization: 'Bearer admin' },
+  })
+  assert.equal(ok.status, 200)
+  assert.equal((await store.get('repo/team/tide')).evidence[0].value, 90)
+  assert.equal((await call('/api/nothing')).status, 404)
+})
+test('Likes and packs are kept with the account, and likes, downloads and copies are counted for everyone', async () => {
+  const { call, signIn, store } = site()
+  const a = await signIn('github'),
+    b = await signIn('x')
+  const post = (path, body, cookie, headers) =>
+    call(path, { method: 'POST', body, cookie, headers })
+  assert.equal((await post('/api/like', { id: 'ocean-waves' })).status, 401)
+  assert.equal(
+    (await post('/api/like', { id: 'no-such-thing' }, a.cookie)).status,
+    404,
+  )
+  await post('/api/like', { id: 'ocean-waves' }, a.cookie)
+  await post('/api/like', { id: 'rivers-coasts' }, a.cookie)
+  const r = await (
+    await post('/api/like', { id: 'ocean-waves' }, b.cookie)
+  ).json()
+  assert.deepEqual(r, {
+    counts: { 'ocean-waves': 2, 'rivers-coasts': 1 },
+    mine: ['ocean-waves'],
+  })
+  // A pack built on one device is there on the next.
+  const pack = {
+    id: 'pack-sea-trial-abc',
+    title: ' Sea trial ',
+    ids: [ocean, 'water-surface-effects'],
+    notes: 'Share the water level.',
+  }
+  assert.equal((await post('/api/packs', { packs: [pack] })).status, 401)
+  assert.equal(
+    (
+      await post(
+        '/api/packs',
+        { packs: [{ ...pack, ids: ['made-up'] }] },
+        a.cookie,
+      )
+    ).status,
+    400,
+  )
+  assert.equal(
+    (await post('/api/packs', { packs: [pack] }, a.cookie)).status,
+    200,
+  )
+  // Anyone's download or prompt copy counts once per visitor per day.
+  const from = (ip) => ({ 'CF-Connecting-IP': ip })
+  assert.deepEqual(
+    await (
+      await post(
+        '/api/count',
+        { what: 'download', id: ocean },
+        '',
+        from('203.0.113.7'),
+      )
+    ).json(),
+    { counted: true },
+  )
+  assert.deepEqual(
+    await (
+      await post(
+        '/api/count',
+        { what: 'download', id: ocean },
+        '',
+        from('203.0.113.7'),
+      )
+    ).json(),
+    { counted: false },
+  )
+  await post(
+    '/api/count',
+    { what: 'download', id: ocean },
+    '',
+    from('203.0.113.8'),
+  )
+  await post(
+    '/api/count',
+    { what: 'copy', id: 'ocean-waves' },
+    '',
+    from('203.0.113.8'),
+  )
+  assert.equal(
+    (await post('/api/count', { what: 'views', id: ocean })).status,
+    400,
+  )
+  const state = await (await call('/api/state', { cookie: a.cookie })).json()
+  assert.equal(state.user.handle, 'octo')
+  assert.deepEqual(state.likes, {
+    counts: { 'ocean-waves': 2, 'rivers-coasts': 1 },
+    mine: ['ocean-waves', 'rivers-coasts'],
+  })
+  assert.deepEqual(state.counts, {
+    download: { [ocean]: 2 },
+    copy: { 'ocean-waves': 1 },
+  })
+  assert.deepEqual(
+    state.packs.map((p) => [p.id, p.title, p.local]),
+    [['pack-sea-trial-abc', 'Sea trial', true]],
+  )
+  assert.deepEqual(
+    state.providers.map((p) => p.id),
+    ['github', 'google', 'x'],
+  )
+  const anon = await (await call('/api/state')).json()
+  assert.deepEqual(
+    [anon.user, anon.likes.mine, anon.packs, anon.likes.counts['ocean-waves']],
+    [null, [], [], 2],
+  )
+  // No address is stored, only a keyed hash.
+  assert.ok(
+    (await store.list('seen/')).every(({ key }) => !key.includes('203.0.113')),
+  )
+})
+
+test('A session close to its end is extended on the next visit, a fresh one is left alone', async () => {
+  const { call, signIn, env } = site()
+  const { seal } = await import('../worker/auth.mjs')
+  const fresh = await signIn('github')
+  assert.equal(
+    (await call('/api/state', { cookie: fresh.cookie })).headers.get(
+      'Set-Cookie',
+    ),
+    null,
+  )
+  const user = {
+    uid: 'github:42',
+    provider: 'github',
+    name: 'Octo Cat',
+    handle: 'octo',
+    avatar: '',
+  }
+  const old =
+    'pb_session=' +
+    (await seal(env.SESSION_SECRET, { ...user, exp: Date.now() + 5 * 864e5 }))
+  const r = await call('/api/state', { cookie: old })
+  assert.match(r.headers.get('Set-Cookie'), /^pb_session=.+Max-Age=2592000/)
+  assert.equal((await r.json()).user.handle, 'octo')
+  const expired =
+    'pb_session=' +
+    (await seal(env.SESSION_SECRET, { ...user, exp: Date.now() - 1000 }))
+  assert.equal(
+    (await (await call('/api/state', { cookie: expired })).json()).user,
+    null,
+  )
+})

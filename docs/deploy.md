@@ -1,0 +1,108 @@
+# Publishing Partsbin on Cloudflare
+
+One Worker does three jobs: it serves the site from `dist/`, answers a small API under `/api`, and runs the pipeline on a schedule. The ledger is a D1 database. Keys are Worker secrets and never enter the repository.
+
+Scheduled runs make more than 50 outbound requests, so the Worker needs the Workers Paid plan.
+
+## Once
+
+```sh
+npx wrangler login
+npx wrangler d1 create partsbin
+```
+
+Put the database id it prints into `wrangler.jsonc`, and set `PARTSBIN_REPO` there to the repository's `owner/name`.
+
+```sh
+npx wrangler secret put OPENAI_API_KEY
+npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put PARTSBIN_GITHUB_TOKEN
+npx wrangler secret put ADMIN_TOKEN
+```
+
+`PARTSBIN_GITHUB_TOKEN` is a fine-grained token for the Partsbin repository with read and write access to contents, pull requests and issues. Optional: `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`.
+
+## Optional sign-in
+
+Nobody has to sign in to read. Signing in adds shared votes, comments, likes and packs that follow the person across devices, a token for their agent and, with GitHub, one-click removal of their own repository. What someone saved on a device before signing in moves to their account the first time they do. A provider turns on when its client id and secret are set. Only a public profile is requested and kept: id, display name, handle and avatar address.
+
+```sh
+npx wrangler secret put SESSION_SECRET        # any long random string
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+npx wrangler secret put X_CLIENT_ID
+npx wrangler secret put X_CLIENT_SECRET
+```
+
+| Provider | Where to create the app | Callback URL | Scopes |
+| --- | --- | --- | --- |
+| GitHub | Settings → Developer settings → OAuth Apps | `https://<site>/api/auth/github/callback` | `read:user` |
+| Google | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web | `https://<site>/api/auth/google/callback` | `openid profile` |
+| X | X developer portal → your app → User authentication settings, OAuth 2.0, confidential client | `https://<site>/api/auth/x/callback` | `users.read tweet.read` |
+
+Name the moderators in `wrangler.jsonc` under `vars`, as `PARTSBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
+
+The three sign-in flows are covered by tests against stand-in providers. They have not been run against the real providers yet, which needs the apps above. For a local trial without them, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
+
+Create these labels in the repository: `pipeline`, `suggest-repo`, `removal`, `vouched`, `pipeline-digest`, `shallow`, `wrong`, `duplicate`, `not-notable`.
+
+## Each release
+
+```sh
+npm run deploy
+```
+
+That builds `dist/` and deploys. Deploy after every merge to `main`, so the site and the pipeline's view of the catalog match the repository. Cloudflare's Git integration can do this on push with the build command `npm run build`.
+
+## What runs when
+
+| Schedule | Job |
+| --- | --- |
+| minute 7 of every hour | discover, triage, pull request outcomes, removal requests |
+| every 10 minutes | one map or one draft, under the day's caps |
+| 04:23 UTC daily | check cited files upstream, then update the "Pipeline digest" issue |
+
+## API
+
+| Route | Use |
+| --- | --- |
+| `GET /api/status` | the digest as Markdown |
+| `GET /api/status.json` | the digest as data |
+| `POST /api/miss` `{ "q": "..." }` | the site reports a search that found nothing |
+| `GET /api/me` | who is signed in, and which sign-in providers are on |
+| `GET /api/auth/<provider>/start` | begin sign-in with `github`, `google` or `x` |
+| `GET /api/state` | everything the page needs in one request: who is signed in, votes, likes, download and copy counts, and the person's own packs |
+| `GET /api/votes`, `POST /api/vote` `{ "id": "..." }` | everyone's votes; cast or take back yours |
+| `POST /api/like` `{ "id": "..." }` | save a technique, guide or pack to your account. Likes are counted for everyone |
+| `POST /api/packs` `{ "packs": [...] }` | keep your own packs with your account |
+| `POST /api/count` `{ "what": "download", "id": "..." }` | count a download or a prompt copy, once per visitor per item per day. No address is stored, only a keyed hash that is deleted the next day |
+| `GET /api/comments?id=`, `POST /api/comment` `{ "id": "...", "text": "..." }` | comments on one guide |
+| `POST /api/comment/hide` `{ "key": "..." }` | hide a comment: its author or a moderator |
+| `POST /api/token` | a token for the signed-in person's agent. Send it as `Authorization: Bearer pb_...` |
+| `POST /api/removal` `{ "repo": "owner/name" }` | the repository's owner, signed in with GitHub, takes it out |
+| `POST /api/suggest` `{ "repo": "owner/name", "x": "...", "likes": 0 }` | queue a repository. Needs `Authorization: Bearer <ADMIN_TOKEN>` |
+| `POST /api/run` `{ "job": "hourly" }` | run `hourly`, `work` or `daily` now. Needs the admin token |
+
+## Try it locally
+
+```sh
+npm run build
+npx wrangler dev --test-scheduled
+curl "http://localhost:8787/cdn-cgi/handler/scheduled?cron=7+*+*+*+*"
+```
+
+Local secrets go in `.dev.vars`, which git ignores.
+
+## Where the model budget comes from
+
+Checked against the providers' own pages on 13 December 2026.
+
+**OpenAI.** ChatGPT Pro includes monthly API credits equal to the plan price: $100, $200 or $500. They are not automatic. The subscription owner claims them once, in ChatGPT under Settings → Billing, after the subscription has been active for seven days, and links one API organization. Credits arrive at each renewal and expire at the end of that billing cycle. They pay for the Responses API, images and built-in tools. They do not pay for Codex used through an API key, and they do not raise signed-in Codex limits. The pipeline calls the Responses API directly for that reason. Source: [API credits benefit for eligible ChatGPT subscriptions](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions).
+
+Signed-in Codex has a much larger allowance, but OpenAI's guide on [Codex account auth in CI/CD](https://developers.openai.com/codex/auth/ci-cd-auth) says not to use it for public or open-source repositories. Use it for runs on your own machine only.
+
+**Google.** Google AI Ultra includes monthly Google Cloud credits usable for the Gemini API: $40 on Ultra 5x, $100 on Ultra 20x. The primary subscriber claims them in Google AI Studio under "Claim monthly credits", which needs a Cloud Billing account with at least $5 prepaid. Each grant lasts 12 months and grants stack. The subscription's own quota covers the Gemini app, AI Studio and Antigravity. It does not cover API calls. Source: [Google AI plans](https://aistudio.google.com/docs/google-ai-plans).
+
+So the hosted pipeline uses an OpenAI key from the organization that holds the Pro credits for mapping and drafting, and a Gemini key on the billing account that holds the Ultra credits for auditing and illustrations.

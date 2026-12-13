@@ -1,0 +1,265 @@
+// Drives the local app in installed Chrome against temporary copies of the
+// library and the catalog. LIVE=1 also scans a public repository.
+import { chromium } from 'playwright'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import { join } from 'node:path'
+const home = fs.mkdtempSync(join(os.tmpdir(), 'partsbin-ui-'))
+process.env.PARTSBIN_DATA = join(home, 'data')
+process.env.PARTSBIN_CONTENT = join(home, 'content')
+fs.cpSync(
+  new URL('../content', import.meta.url),
+  process.env.PARTSBIN_CONTENT,
+  {
+    recursive: true,
+  },
+)
+// One proposal waiting for review, shaped like the pipeline writes them.
+const river = JSON.parse(
+  fs.readFileSync(
+    join(
+      process.env.PARTSBIN_CONTENT,
+      'techniques/water-surface-effects/implementations/samg-coder-smartcore-monsoon.json',
+    ),
+    'utf8',
+  ),
+)
+fs.mkdirSync(join(process.env.PARTSBIN_DATA, 'pipeline/prop'), {
+  recursive: true,
+})
+fs.writeFileSync(
+  join(process.env.PARTSBIN_DATA, 'pipeline/prop/team-tide--tidal-pools.json'),
+  JSON.stringify({
+    id: 'team-tide--tidal-pools',
+    kind: 'new-technique',
+    title: 'Add Tidal pools (team/tide)',
+    repo: 'team/tide',
+    technique: 'tidal-pools',
+    score: 0.9,
+    state: 'open',
+    created: '2026-12-13T00:00:00Z',
+    body: 'Report body',
+    files: [
+      {
+        path: 'content/techniques/tidal-pools/technique.json',
+        text: JSON.stringify({
+          id: 'tidal-pools',
+          title: 'Tidal pools',
+          category: 'Water',
+          goal: 'add-water',
+          summary: 'Fill and drain shore basins with the tide.',
+        }),
+      },
+      {
+        path: 'content/techniques/tidal-pools/implementations/team-tide.json',
+        text: JSON.stringify({
+          ...river,
+          id: 'tidal-pools--team-tide',
+          technique: 'tidal-pools',
+          variant: 'Basin flood fill',
+          repo: 'team/tide',
+          license: null,
+          origin: 'pipeline',
+          verify: {
+            score: 0.9,
+            supported: 9,
+            unsupported: 1,
+            contradicted: 0,
+            overlap: 0,
+            flagged: [
+              {
+                section: 'mechanism',
+                claim: 'A claim nobody confirmed',
+                verdict: 'unsupported',
+                note: 'Not in the cited lines.',
+              },
+            ],
+          },
+        }),
+      },
+    ],
+  }),
+)
+const { server } = await import('../server.mjs')
+const app = server()
+await new Promise((r) => app.listen(0, '127.0.0.1', r))
+const origin = 'http://127.0.0.1:' + app.address().port
+const browser = await chromium.launch({
+  channel: process.env.BROWSER || 'chrome',
+})
+const ctx = await browser.newContext({
+  permissions: ['clipboard-read', 'clipboard-write'],
+  acceptDownloads: true,
+})
+const p = await ctx.newPage(),
+  errors = []
+p.setDefaultTimeout(12000)
+p.on('pageerror', (err) => errors.push(err.message))
+const click = (s) => p.locator(s).first().click()
+const check = (s) => p.locator(s).first().waitFor({ state: 'visible' })
+const act = (a) => '[data-a="' + a + '"]'
+const clip = () => p.evaluate(() => navigator.clipboard.readText())
+const toast = () =>
+  p.waitForFunction(() => document.querySelector('#toast.show'))
+const shot = async (name) => {
+  if (process.env.SHOTS)
+    await p.screenshot({ path: join(process.env.SHOTS, 'pb-' + name + '.png') })
+}
+try {
+  await p.setViewportSize({ width: 1540, height: 1080 })
+  await p.goto(origin)
+  await check('.goal')
+  await p.waitForLoadState('load')
+  await p.evaluate(() =>
+    Promise.all(
+      [...document.querySelectorAll('img.tile')].map((img) => img.decode()),
+    ),
+  )
+  await shot('desktop')
+  // The front page is goals. A goal opens its techniques.
+  assert.equal(await p.locator('.goal').count(), 21)
+  assert.equal(await p.locator('.goal.bare').count(), 6)
+  await click('.goal[href="#goal/add-water"]')
+  await check('h1.goal-title')
+  assert.equal(await p.locator('.card').count(), 2)
+  assert.equal(await p.locator('.gap').count(), 2)
+  await shot('goal')
+  // All techniques, with working filters. Proposals are not listed.
+  await click('nav a[href="#browse"]')
+  await check('#filters button')
+  assert.equal(await p.locator('.card').count(), 26)
+  await click('[data-a=filter][data-id=Water]')
+  assert.equal(await p.locator('.card').count(), 2)
+  await click('[data-a=filter][data-id=All]')
+  await p.selectOption('#license', 'MIT')
+  assert.equal(await p.locator('.card').count(), 19)
+  await p.selectOption('#license', '')
+  // A technique with several implementations ranks them.
+  await p.goto(origin + '/#volumetric-clouds')
+  await check('.ranked')
+  assert.equal(await p.locator('.rank').count(), 3)
+  await click('.rank >> nth=1')
+  await check('.rank.on')
+  assert.match(p.url(), /#volumetric-clouds--samg-coder-solstice/)
+  await click('nav a[href="#explore"]')
+  await check('#search')
+  // An entry is a page with sections and the copy-for-AI preview.
+  await p.fill('#search', 'erosion')
+  await click('.card h3 a')
+  await check('.guide h2:text("Worked acceptance case")')
+  assert.match(p.url(), /#terrain-generation-erosion$/)
+  assert.equal(await p.locator('.variant').innerText(), 'Hydraulic erosion')
+  await shot('entry')
+  await click('.lead ' + act('modes'))
+  await p.waitForFunction(() =>
+    document.querySelector('#size')?.textContent.includes('tokens'),
+  )
+  await click('dialog [data-mode=Implement]')
+  await p.fill('#lang', 'Rust + wgpu')
+  await p.waitForFunction(() =>
+    document
+      .querySelector('#preview')
+      ?.textContent.includes('Target Rust + wgpu'),
+  )
+  await click('dialog ' + act('mode'))
+  await check('dialog #toast.show')
+  assert.match(await clip(), /^Implement/)
+  assert.match(await clip(), /Target Rust \+ wgpu/)
+  assert.match(await clip(), /Never copy, paste or transliterate upstream code/)
+  assert.match(await clip(), /Erosion\.compute/)
+  await p.keyboard.press('Escape')
+  // Save, then build a pack that survives a reload and exports both guides.
+  await click('.lead ' + act('like'))
+  await toast()
+  await click('nav a[href="#saved"]')
+  await check('.heart.liked')
+  assert.equal(await p.locator('.card').count(), 1)
+  await click('.card ' + act('add'))
+  await click('dialog ' + act('newpack'))
+  await p.fill('#name', 'Water trial')
+  await p.check('input[value=water-surface-effects]')
+  await click('#edit button.primary')
+  await check('h1:text("Water trial")')
+  await p.reload()
+  await check('h1:text("Water trial")')
+  const [dl] = await Promise.all([
+    p.waitForEvent('download'),
+    click('.lead ' + act('download')),
+  ])
+  const text = fs.readFileSync(await dl.path(), 'utf8')
+  assert.match(text, /Hydraulic erosion/)
+  assert.match(text, /Water surface effects/)
+  // Review: read the proposal in place, see its audit, accept it.
+  await click('#review-link')
+  await check('.proposal')
+  await click('.proposal a.primary')
+  await check('.banner')
+  await check('.guide h2:text("Audit")')
+  assert.match(
+    await p.locator('.flagged').innerText(),
+    /A claim nobody confirmed/,
+  )
+  assert.match(
+    await p.locator('#sec-source .fine').last().innerText(),
+    /declares no permissive license/,
+  )
+  await shot('proposal')
+  await click('.banner ' + act('accept'))
+  await toast()
+  await click('nav a[href="#explore"]')
+  await p.fill('#search', 'tidal')
+  assert.deepEqual(await p.locator('.card h3').allInnerTexts(), ['Tidal pools'])
+  assert.ok(
+    fs.existsSync(
+      join(
+        process.env.PARTSBIN_CONTENT,
+        'techniques/tidal-pools/technique.json',
+      ),
+    ),
+  )
+  // Local research still finds saved sources offline.
+  await click(act('research'))
+  await click('[data-id="SamG-Coder/smartcore-monsoon"]')
+  await check('#results a.choice')
+  await p.keyboard.press('Escape')
+  console.log(
+    'Gallery, filters, entry page, prompt preview, save, pack persistence, two-guide export, review and accept, offline lookup passed',
+  )
+  if (process.env.LIVE) {
+    await click(act('research'))
+    await p.fill('#source', process.env.SOURCE || 'mrdoob/three.js')
+    await p.fill('#focus', 'Water')
+    await click('dialog [data-a=live]')
+    await p.waitForSelector('#results .choice, #results .error', {
+      timeout: 85000,
+    })
+    console.log((await p.locator('#results').innerText()).slice(0, 300))
+    await click('dialog ' + act('group'))
+    await click(process.env.MODEL ? '#guide' : '#submit')
+    await p.waitForSelector('.entry .guide, #progress .error', {
+      timeout: 275000,
+    })
+    if (await p.locator('#progress .error').count())
+      throw Error(await p.locator('#progress').innerText())
+    await shot('import')
+    if (!process.env.SOURCE)
+      assert.match(await p.locator('.entry').innerText(), /Water\.js/)
+    console.log((await p.locator('.entry-head').innerText()).slice(0, 300))
+  }
+  await p.setViewportSize({ width: 390, height: 830 })
+  await p.goto(origin + '/#volumetric-clouds')
+  await check('.guide')
+  await shot('phone')
+  assert.ok(
+    await p.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth + 1,
+    ),
+  )
+  assert.deepEqual(errors, [])
+  console.log('Phone entry page passed. No page errors.')
+} finally {
+  await browser.close()
+  app.close()
+  fs.rmSync(home, { recursive: true, force: true })
+}

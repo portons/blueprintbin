@@ -1,0 +1,1062 @@
+// The pipeline against a fake GitHub and a scripted model. No network.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+const home = fs.mkdtempSync(join(tmpdir(), 'partsbin-pipeline-'))
+process.env.PARTSBIN_DATA = join(home, 'data')
+process.env.PARTSBIN_CONTENT = join(home, 'content')
+fs.cpSync(
+  new URL('../content', import.meta.url),
+  process.env.PARTSBIN_CONTENT,
+  {
+    recursive: true,
+  },
+)
+const { readContent, invalidate, library } = await import('../lib/catalog.mjs')
+const { memoryStore, repoKey, subKey } = await import('../pipeline/store.mjs')
+const { createContext, tick, runRepo } = await import('../pipeline/run.mjs')
+const { discover, sight } = await import('../pipeline/feeds.mjs')
+const { triage } = await import('../pipeline/triage.mjs')
+const { settle, taxonomy } = await import('../pipeline/map.mjs')
+const { overlap, tally } = await import('../pipeline/verify.mjs')
+const { refresh, locate } = await import('../pipeline/refresh.mjs')
+const { settleProposal } = await import('../pipeline/propose.mjs')
+const { removal, optedOut, TOPIC } = await import('../pipeline/optout.mjs')
+const { digest } = await import('../pipeline/digest.mjs')
+const { repoLinks } = await import('../pipeline/github.mjs')
+const { fsStore, apply } = await import('../pipeline/node.mjs')
+const seed = readContent()
+const sha1 = (t) => createHash('sha1').update(t).digest('hex')
+const now = Date.parse('2026-12-13T12:00:00Z')
+const source = [
+  '// Gerstner swell bank',
+  'const WAVE_COUNT = 6',
+  'fn swell_height(p: vec2f, t: f32) -> f32 {',
+  '  var h = 0.0;',
+  '  for (var i = 0; i < WAVE_COUNT; i++) { h += amp(i) * sin(dot(dir(i), p) * freq(i) + t * speed(i)); }',
+  '  return h;',
+  '}',
+  'fn swell_normal(p: vec2f, t: f32) -> vec3f {',
+  '  let e = 0.05;',
+  '  return normalize(vec3f(swell_height(p - vec2f(e, 0.0), t) - swell_height(p + vec2f(e, 0.0), t), 2.0 * e, 0.0));',
+  '}',
+].join('\n')
+// A GitHub small enough to hold in one object. repos[name] = { meta, head, files }
+function world(repos, extra = {}) {
+  const calls = []
+  const meta = (name, r) => ({
+    full_name: name,
+    description: r.description ?? 'A WebGPU ocean renderer for games',
+    topics: r.topics ?? ['webgpu', 'gamedev'],
+    language: r.language ?? 'WGSL',
+    stargazers_count: r.stars ?? 420,
+    fork: !!r.fork,
+    archived: !!r.archived,
+    private: false,
+    size: r.size ?? 900,
+    license: r.license === undefined ? { spdx_id: 'MIT' } : r.license,
+    default_branch: 'main',
+    pushed_at: '2026-12-12T00:00:00Z',
+    created_at: '2026-11-01T00:00:00Z',
+    html_url: 'https://github.com/' + name,
+  })
+  const find = (name) =>
+    Object.entries(repos).find(([k]) => k.toLowerCase() === name.toLowerCase())
+  const fetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    calls.push((init.method || 'GET') + ' ' + u.host + u.pathname)
+    const json = (v, status = 200) => Response.json(v, { status })
+    if (u.host === 'raw.githubusercontent.com') {
+      const [, owner, name, sha, ...rest] = u.pathname.split('/')
+      const hit = find(owner + '/' + name)
+      const text =
+        hit?.[1].at?.[sha]?.[decodeURIComponent(rest.join('/'))] ??
+        (hit?.[1].head === sha
+          ? hit[1].files[decodeURIComponent(rest.join('/'))]
+          : undefined)
+      return text == null
+        ? new Response('', { status: 404 })
+        : new Response(text)
+    }
+    if (u.host === 'hn.algolia.com') return json({ hits: extra.hn || [] })
+    if (u.host === 'www.reddit.com') return new Response('', { status: 403 })
+    if (u.host !== 'api.github.com') {
+      if (extra.other) return extra.other(u, init)
+      throw Error('unexpected host ' + u.host)
+    }
+    if (extra.github) {
+      const r = await extra.github(u, init)
+      if (r) return r
+    }
+    if (u.pathname === '/search/repositories')
+      return json({
+        items: Object.entries(repos)
+          .filter(([, r]) => r.searchable)
+          .map(([n, r]) => meta(n, r)),
+      })
+    let m = u.pathname.match(/^\/users\/([^/]+)\/repos$/)
+    if (m)
+      return json(
+        Object.entries(repos)
+          .filter(([n]) => n.toLowerCase().startsWith(m[1].toLowerCase() + '/'))
+          .map(([n, r]) => meta(n, r)),
+      )
+    m = u.pathname.match(/^\/repos\/([^/]+\/[^/]+)(\/.*)?$/)
+    if (!m) return json({}, 404)
+    const hit = find(m[1])
+    if (!hit || hit[1].gone) return json({ message: 'Not Found' }, 404)
+    const [name, r] = hit
+    const rest = m[2] || ''
+    if (!rest) return json(meta(name, r))
+    if (rest.startsWith('/commits/')) return json({ sha: r.head })
+    if (rest.startsWith('/git/trees/'))
+      return json({
+        tree: Object.entries(r.files).map(([path, text]) => ({
+          type: 'blob',
+          mode: '100644',
+          path,
+          size: text.length,
+          sha: sha1(text),
+        })),
+      })
+    if (rest === '/readme')
+      return json({
+        encoding: 'base64',
+        content: Buffer.from(r.readme || '# ' + name).toString('base64'),
+      })
+    if (rest.startsWith('/contents/')) {
+      const text = r.files[decodeURIComponent(rest.slice(10))]
+      return text == null
+        ? json({ message: 'Not Found' }, 404)
+        : json({ sha: sha1(text) })
+    }
+    if (rest === '/issues') return json(r.issues || [])
+    return json({}, 404)
+  }
+  return { fetch, calls }
+}
+// Prose long enough for the guide checks, taken from a reviewed guide.
+const prose = seed.specs.find((s) => s.variant === 'Shallow river flow')
+const guideFor = (path, more = {}) => ({
+  title: 'Gerstner swell bank',
+  summary:
+    'Sum six directional sine swells into one height field and its normal.',
+  needs: prose.needs,
+  mechanism: prose.mechanism,
+  contract: prose.contract,
+  steps: prose.steps,
+  integration: prose.integration,
+  cost: prose.cost,
+  risks: prose.risks,
+  fixture: prose.fixture,
+  test: prose.test,
+  evidence: [
+    { path, start: 2, end: 7, symbol: 'swell_height' },
+    { path, start: 8, end: 11, symbol: 'swell_normal' },
+  ],
+  ...more,
+})
+const claims = (n, verdict = 'supported') =>
+  Array.from({ length: n }, (_, i) => ({
+    section: 'mechanism',
+    claim: 'Claim ' + i,
+    verdict,
+    path: verdict === 'unsupported' ? '' : 'src/swell.wgsl',
+    start: verdict === 'unsupported' ? 0 : 3,
+    end: verdict === 'unsupported' ? 0 : 6,
+    note: 'n',
+  }))
+function context({
+  repos,
+  script,
+  store = memoryStore(),
+  file = {},
+  extra,
+  env = {},
+}) {
+  const w = world(repos, extra)
+  const asked = []
+  const ctx = createContext({
+    env: { PARTSBIN_PROVIDER: 'fake', PARTSBIN_GITHUB_TOKEN: 't', ...env },
+    file,
+    store,
+    catalog: async () => {
+      invalidate()
+      return { ...readContent(), style: 'Style.' }
+    },
+    providers: {
+      fake: async (req) => {
+        asked.push(req.name)
+        return {
+          text: JSON.stringify(await script(req)),
+          usage: { in: 1000, out: 200 },
+        }
+      },
+    },
+    fetch: w.fetch,
+    now: () => now,
+  })
+  return { ctx, asked, calls: w.calls, store }
+}
+const ocean = (more = {}) => ({
+  head: 'c'.repeat(40),
+  files: { 'src/swell.wgsl': source, 'README.md': 'docs' },
+  searchable: true,
+  ...more,
+})
+
+test('GitHub links are read out of free text', () => {
+  assert.deepEqual(
+    repoLinks(
+      'see https://github.com/Team/Ocean.git and github.com/team/ocean/tree/main, also https://github.com/topics/webgpu',
+    ),
+    ['Team/Ocean'],
+  )
+})
+test('Feeds record sightings once, baseline curated lists, and survive a failing feed', async () => {
+  const { ctx, store } = context({
+    repos: {
+      'team/ocean': ocean(),
+      'lists/awesome': {
+        head: 'a'.repeat(40),
+        files: {},
+        readme: '[one](https://github.com/team/ocean)',
+      },
+    },
+    file: {
+      awesome: ['lists/awesome'],
+      searches: ['topic:webgpu'],
+      follow: [],
+    },
+    extra: {
+      hn: [
+        {
+          objectID: '7',
+          title: 'Show HN: tide',
+          url: 'https://github.com/solo/tide',
+        },
+      ],
+    },
+    script: () => ({}),
+  })
+  let r = await discover(ctx)
+  assert.equal(r.search.added, 1)
+  assert.equal(r.hn.added, 1)
+  assert.equal(r.awesome.found, 0)
+  assert.match(r.reddit.error, /403/)
+  assert.equal((await store.get(repoKey('team/ocean'))).state, 'discovered')
+  r = await discover(ctx, ['search'])
+  assert.equal(r.search.added, 0)
+  assert.equal((await store.get(repoKey('team/ocean'))).feeds.length, 1)
+  // A link added to a curated list after the baseline is a sighting.
+  await store.put('feed/awesome/lists/awesome', { repos: [] })
+  r = await discover(ctx, ['awesome'])
+  assert.equal(r.awesome.found, 1)
+})
+test('Triage scores live repositories and turns the rest away with a reason', async () => {
+  const repos = {
+    'team/ocean': ocean(),
+    'team/forked': ocean({ fork: true }),
+    'team/quiet': ocean({ topics: [TOPIC, 'gamedev'] }),
+    'team/ledger': ocean({
+      description: 'Accounting exports',
+      topics: ['finance'],
+      language: 'Python',
+    }),
+    'team/closed': ocean({ license: null }),
+    'SamG-Coder/smartcore-monsoon': ocean(),
+  }
+  const { ctx, store } = context({
+    repos,
+    script: () => ({}),
+    file: { licenses: ['MIT'] },
+  })
+  for (const repo of [...Object.keys(repos), 'team/vanished'])
+    await sight(ctx, { repo, feed: 'search', url: 'u' })
+  await store.put('demand/ocean-renderer', { term: 'ocean renderer', count: 3 })
+  const r = await triage(ctx)
+  assert.deepEqual(r, { triaged: 1, rejected: 6 })
+  const state = async (n) => {
+    const x = await store.get(repoKey(n))
+    return x.reason || x.state
+  }
+  assert.equal(await state('team/forked'), 'fork')
+  assert.equal(await state('team/quiet'), 'opted out')
+  assert.equal(await state('team/ledger'), 'off topic')
+  assert.equal(await state('team/closed'), 'license not allowed by policy')
+  assert.equal(await state('team/vanished'), 'gone')
+  assert.equal(await state('SamG-Coder/smartcore-monsoon'), 'in catalog')
+  const row = await store.get(repoKey('team/ocean'))
+  assert.equal(row.state, 'triaged')
+  assert.equal(row.parts.demand, 2)
+  assert.ok(row.score > 0)
+})
+test('A repository nobody noticed waits, and proof of traction lets it in', async () => {
+  const few = () => ocean({ stars: 4 })
+  const { ctx, store } = context({
+    repos: {
+      'solo/quiet': few(),
+      'solo/frontpage': few(),
+      'solo/faint': few(),
+      'solo/listed': few(),
+      'solo/starred': ocean({ stars: 100 }),
+    },
+    script: () => ({}),
+  })
+  await sight(ctx, { repo: 'solo/quiet', feed: 'authors', url: 'u' })
+  await sight(ctx, { repo: 'solo/starred', feed: 'search', url: 'u' })
+  await sight(ctx, {
+    repo: 'solo/frontpage',
+    feed: 'hn',
+    url: 'h',
+    evidence: { type: 'hn', value: 85, url: 'h' },
+  })
+  await sight(ctx, {
+    repo: 'solo/faint',
+    feed: 'hn',
+    url: 'f',
+    evidence: { type: 'hn', value: 3, url: 'f' },
+  })
+  await sight(ctx, {
+    repo: 'solo/listed',
+    feed: 'awesome',
+    url: 'l',
+    evidence: { type: 'curated', url: 'l', note: 'lists/awesome' },
+  })
+  assert.deepEqual(await triage(ctx), { triaged: 3, rejected: 2 })
+  const row = (n) => store.get(repoKey(n))
+  assert.equal((await row('solo/quiet')).reason, 'no traction yet')
+  assert.equal((await row('solo/faint')).reason, 'no traction yet')
+  assert.deepEqual(
+    (await row('solo/frontpage')).traction.map((t) => t.text),
+    ['Show HN with 85 points'],
+  )
+  assert.deepEqual(
+    (await row('solo/listed')).traction.map((t) => t.text),
+    ['listed by lists/awesome'],
+  )
+  assert.deepEqual(
+    (await row('solo/starred')).traction.map((t) => t.text),
+    ['100 stars'],
+  )
+  // The same quiet repository, after a post about it travels.
+  await sight(ctx, {
+    repo: 'solo/quiet',
+    feed: 'x',
+    url: 'x1',
+    evidence: { type: 'x', value: 240, url: 'x1', note: '@dev' },
+  })
+  assert.equal((await row('solo/quiet')).state, 'discovered')
+  await triage(ctx)
+  assert.equal((await row('solo/quiet')).state, 'triaged')
+  assert.deepEqual(
+    (await row('solo/quiet')).traction.map((t) => t.text),
+    ['X post with 240 likes'],
+  )
+  // Seen again with nothing new, it stays turned away until two weeks pass.
+  await sight(ctx, { repo: 'solo/faint', feed: 'search', url: 's' })
+  assert.equal((await row('solo/faint')).state, 'rejected')
+})
+test('The X feed keeps the posts people liked and the repositories they link', async () => {
+  const asked = []
+  const { ctx, store } = context({
+    repos: {},
+    script: () => ({}),
+    env: { X_BEARER_TOKEN: 'x-test' },
+    file: { xQueries: ['webgpu url:github.com'] },
+    extra: {
+      other: (u, init) => {
+        asked.push([
+          u.host + u.pathname,
+          u.searchParams.get('query'),
+          init.headers.Authorization,
+        ])
+        return Response.json({
+          data: [
+            {
+              id: '11',
+              author_id: '9',
+              public_metrics: { like_count: 300 },
+              entities: {
+                urls: [{ expanded_url: 'https://github.com/solo/loud' }],
+              },
+            },
+            {
+              id: '12',
+              author_id: '9',
+              public_metrics: { like_count: 5 },
+              entities: {
+                urls: [{ expanded_url: 'https://github.com/solo/hush' }],
+              },
+            },
+          ],
+          includes: { users: [{ id: '9', username: 'dev' }] },
+        })
+      },
+    },
+  })
+  const r = await discover(ctx, ['x'])
+  assert.deepEqual([r.x.found, r.x.added], [1, 1])
+  assert.deepEqual(asked, [
+    [
+      'api.x.com/2/tweets/search/recent',
+      'webgpu url:github.com',
+      'Bearer x-test',
+    ],
+  ])
+  assert.deepEqual(
+    (await store.get(repoKey('solo/loud'))).evidence.map(({ at, ...e }) => e),
+    [
+      {
+        type: 'x',
+        value: 300,
+        url: 'https://x.com/dev/status/11',
+        note: '@dev',
+      },
+    ],
+  )
+  assert.equal(await store.get(repoKey('solo/hush')), null)
+  // Without a token the feed stays silent instead of failing.
+  const off = context({ repos: {}, script: () => ({}) })
+  assert.deepEqual((await discover(off.ctx, ['x'])).x, {
+    at: new Date(now).toISOString(),
+    found: 0,
+    added: 0,
+  })
+})
+test('A map answer is placed in the taxonomy and cut down to what the tree backs up', () => {
+  const sub = (o) => ({
+    category: 'Water',
+    summary: 's',
+    files: ['src/swell.wgsl'],
+    technique: '',
+    variant: '',
+    goal: '',
+    verdict: 'new_technique',
+    notability: 8,
+    reason: 'r',
+    ...o,
+  })
+  const out = settle(
+    {
+      subsystems: [
+        sub({
+          title: 'Gerstner swell bank',
+          variant: 'Six-sine swell sum',
+          goal: 'add-water',
+          files: ['src/swell.wgsl', 'src/invented.wgsl'],
+        }),
+        sub({
+          title: 'Whatever',
+          technique: 'ocean-waves',
+          variant: 'Spectral ocean',
+          goal: 'camera',
+          notability: 7,
+        }),
+        sub({ title: 'Buoyancy', variant: 'Voxel buoyancy' }),
+        sub({ title: 'Made up', files: ['nope.rs'], notability: 9 }),
+        sub({
+          title: 'Build script',
+          category: 'Nonsense',
+          technique: 'not-an-id',
+          goal: 'not-a-goal',
+          notability: 3,
+        }),
+      ],
+    },
+    [{ path: 'src/swell.wgsl' }],
+    taxonomy(seed.goals),
+    seed.goals.map((g) => g.id),
+    seed.techniques.map((t) => t.id),
+  )
+  assert.deepEqual(
+    out.map((s) => [s.slug, s.technique, s.goal, s.verdict, s.files.length]),
+    [
+      // Not in the taxonomy: a new technique under the goal the model named.
+      [
+        'six-sine-swell-sum',
+        'gerstner-swell-bank',
+        'add-water',
+        'new_technique',
+        1,
+      ],
+      // In the taxonomy with guides: another implementation, goal from the taxonomy.
+      ['spectral-ocean', 'ocean-waves', 'add-water', 'new_implementation', 1],
+      // In the taxonomy without a guide yet: the technique's first.
+      ['voxel-buoyancy', 'buoyancy', 'add-water', 'new_technique', 1],
+      ['build-script', 'build-script', '', 'not_notable', 1],
+    ],
+  )
+  assert.equal(out[1].title, 'Ocean waves')
+  assert.equal(out[1].variant, 'Spectral ocean')
+  assert.equal(out[3].category, 'Engineering')
+})
+test('Copied source is measured, prose that only names identifiers is not', () => {
+  const files = [{ path: 'a', text: source }]
+  assert.ok(
+    overlap(
+      {
+        mechanism:
+          'It loops: for (var i = 0; i < WAVE_COUNT; i++) { h += amp(i) * sin(dot(dir(i), p) * freq(i) + t * speed(i)); } and returns.',
+      },
+      files,
+    ).run >= 18,
+  )
+  assert.ok(
+    overlap(
+      {
+        mechanism:
+          'swell_height sums WAVE_COUNT sines of dot(dir, p) scaled by freq, and swell_normal differences it at e = 0.05.',
+      },
+      files,
+    ).run < 18,
+  )
+})
+test('An audit only counts support it can point at', () => {
+  const excerpts = [
+    {
+      path: 'src/swell.wgsl',
+      rows: source.split('\n').map((l, i) => [i + 1, l]),
+    },
+  ]
+  const t = tally(
+    [
+      ...claims(6),
+      { ...claims(1)[0], path: 'elsewhere.rs' },
+      { ...claims(1)[0], start: 90, end: 95 },
+      ...claims(1, 'contradicted'),
+    ],
+    excerpts,
+  )
+  assert.deepEqual([t.supported, t.unsupported, t.contradicted], [6, 2, 1])
+  assert.equal(t.score, 0.6)
+  assert.equal(t.flagged.length, 3)
+})
+test('One repository goes from a link to a reviewed-ready proposal, and acceptance publishes it', async () => {
+  let audits = 0
+  const { ctx, asked, store } = context({
+    repos: { 'team/ocean': ocean() },
+    script: ({ name, input }) => {
+      if (name === 'subsystem_map') {
+        assert.match(input, /src\/swell\.wgsl \(\d+\)/)
+        assert.match(input, /swell_height@L3/)
+        assert.match(
+          input,
+          /"id":"ocean-waves","title":"Ocean waves","goal":"add-water","guides":1/,
+        )
+        assert.match(
+          input,
+          /"id":"buoyancy","title":"Buoyancy","goal":"add-water","guides":0/,
+        )
+        return {
+          subsystems: [
+            {
+              title: 'Gerstner swell bank',
+              category: 'Water',
+              summary: 'Sums six directional sines.',
+              files: ['src/swell.wgsl'],
+              technique: '',
+              variant: 'Six-sine swell sum',
+              goal: 'add-water',
+              verdict: 'new_technique',
+              notability: 8,
+              reason: 'Real parameters.',
+            },
+            {
+              title: 'Glue',
+              category: 'Engineering',
+              summary: 'x',
+              files: ['src/swell.wgsl'],
+              technique: '',
+              variant: '',
+              goal: '',
+              verdict: 'not_notable',
+              notability: 2,
+              reason: 'Boilerplate.',
+            },
+          ],
+        }
+      }
+      if (name === 'engineering_guide') return guideFor('src/swell.wgsl')
+      // The first audit finds a wrong number; the redraft passes.
+      if (name === 'claim_audit')
+        return {
+          claims:
+            ++audits === 1
+              ? [...claims(7), ...claims(1, 'contradicted')]
+              : [...claims(9), ...claims(1, 'unsupported')],
+        }
+      throw Error('unexpected ' + name)
+    },
+  })
+  const r = await runRepo(ctx, 'team/ocean')
+  assert.deepEqual(asked, [
+    'subsystem_map',
+    'engineering_guide',
+    'claim_audit',
+    'engineering_guide',
+    'claim_audit',
+  ])
+  assert.equal(r.proposals.length, 1)
+  const p = r.proposals[0]
+  assert.equal(p.kind, 'new-technique')
+  assert.equal(
+    p.title,
+    'Add Gerstner swell bank · Six-sine swell sum (team/ocean)',
+  )
+  assert.deepEqual(
+    p.files.map((f) => f.path),
+    [
+      'content/techniques/gerstner-swell-bank/technique.json',
+      'content/techniques/gerstner-swell-bank/implementations/team-ocean.json',
+      'content/goals.json',
+    ],
+  )
+  assert.equal(JSON.parse(p.files[0].text).goal, 'add-water')
+  const impl = JSON.parse(p.files[1].text)
+  assert.equal(impl.id, 'gerstner-swell-bank--team-ocean')
+  assert.equal(impl.variant, 'Six-sine swell sum')
+  assert.equal(impl.origin, 'pipeline')
+  assert.equal(impl.license, 'MIT')
+  assert.equal(impl.sha, 'c'.repeat(40))
+  assert.equal(impl.blobs['src/swell.wgsl'], sha1(source))
+  assert.equal(impl.verify.score, 0.9)
+  assert.deepEqual(impl.files, [
+    'src/swell.wgsl#L2-L7',
+    'src/swell.wgsl#L8-L11',
+  ])
+  assert.ok(
+    JSON.parse(p.files[2].text)
+      .find((g) => g.id === 'add-water')
+      .techniques.some((t) => t.id === 'gerstner-swell-bank'),
+  )
+  assert.match(p.body, /90% supported/)
+  assert.match(p.body, /Draft attempts \| 2/)
+  assert.match(p.body, /Traction \| .*420 stars/)
+  const sub = await store.get(subKey('team/ocean', 'six-sine-swell-sum'))
+  assert.equal(sub.state, 'proposed')
+  assert.equal(sub.cost.calls, 5)
+  assert.equal((await store.get('budget/2026-12-13')).calls, 5)
+  // Nothing is published until a person accepts.
+  assert.ok(!library().techniques.some((t) => t.id === 'gerstner-swell-bank'))
+  apply(p)
+  await settleProposal(ctx, p.id, 'merged')
+  const t = library().techniques.find((t) => t.id === 'gerstner-swell-bank')
+  assert.deepEqual(t.implementations, ['gerstner-swell-bank--team-ocean'])
+  assert.equal(t.goal, 'add-water')
+  assert.equal(
+    library().specs.find((s) => s.id === t.implementations[0]).status,
+    'Verified draft',
+  )
+  assert.equal((await store.get(repoKey('team/ocean'))).state, 'done')
+  assert.deepEqual(await store.get('stats/feeds'), {
+    suggestion: { merged: 1, rejected: 0 },
+  })
+})
+test('A draft that keeps failing its audit goes to the backlog, not to review', async () => {
+  const { ctx, store } = context({
+    repos: { 'team/tide': ocean() },
+    script: ({ name }) =>
+      name === 'subsystem_map'
+        ? {
+            subsystems: [
+              {
+                title: 'Swell bank two',
+                category: 'Water',
+                summary: 's',
+                files: ['src/swell.wgsl'],
+                technique: '',
+                verdict: 'new_technique',
+                notability: 8,
+                reason: 'r',
+              },
+            ],
+          }
+        : name === 'engineering_guide'
+          ? guideFor('src/swell.wgsl')
+          : { claims: [...claims(4), ...claims(4, 'unsupported')] },
+  })
+  const r = await runRepo(ctx, 'team/tide')
+  assert.equal(r.proposals.length, 0)
+  assert.match(r.backlog[0].reason, /50% supported/)
+  assert.equal((await store.list('prop/')).length, 0)
+})
+test('A second implementation of a known technique carries how it differs, and a second approach from one repository keeps its own name', async () => {
+  const { ctx } = context({
+    repos: { 'team/spectral': ocean() },
+    script: ({ name, input }) => {
+      if (name === 'subsystem_map')
+        return {
+          subsystems: [
+            {
+              title: 'x',
+              category: 'Water',
+              summary: 's',
+              files: ['src/swell.wgsl'],
+              technique: 'ocean-waves',
+              variant: 'Six-sine swell sum',
+              goal: '',
+              verdict: 'new_implementation',
+              notability: 7,
+              reason: 'r',
+            },
+            {
+              title: 'x',
+              category: 'Water',
+              summary: 's',
+              files: ['src/swell.wgsl'],
+              technique: 'ocean-waves',
+              variant: 'Shoreline swell',
+              goal: '',
+              verdict: 'new_implementation',
+              notability: 6,
+              reason: 'r',
+            },
+          ],
+        }
+      if (name === 'engineering_guide') {
+        assert.match(input, /"existing":\[\{"repo":"gasgiant\/FFT-Ocean"/)
+        return guideFor('src/swell.wgsl', {
+          differs:
+            'Unlike the spectral reference this one sums a fixed bank of six analytic sine swells directly in the shader, so it needs no transform passes or spectrum textures, costs a loop per pixel, and cannot produce the wide band of small waves an inverse transform gives.',
+        })
+      }
+      return { claims: claims(8) }
+    },
+  })
+  const { proposals } = await runRepo(ctx, 'team/spectral')
+  assert.deepEqual(
+    proposals.map((p) => p.kind),
+    ['new-implementation', 'new-implementation'],
+  )
+  assert.deepEqual(
+    proposals[0].files.map((f) => f.path),
+    ['content/techniques/ocean-waves/implementations/team-spectral.json'],
+  )
+  assert.match(
+    JSON.parse(proposals[0].files[0].text).differs,
+    /fixed bank of six/,
+  )
+  apply(proposals[0])
+  await settleProposal(ctx, proposals[0].id, 'merged')
+  assert.equal(
+    library().techniques.find((t) => t.id === 'ocean-waves').implementations
+      .length,
+    2,
+  )
+  // The second approach was proposed while the first name was still free.
+  // Proposed again now, it takes its variant into its name.
+  const again = await (
+    await import('../pipeline/propose.mjs')
+  ).propose(
+    ctx,
+    await ctx.store.get(subKey('team/spectral', 'shoreline-swell')),
+  )
+  assert.deepEqual(
+    again.files.map((f) => f.path),
+    [
+      'content/techniques/ocean-waves/implementations/team-spectral--shoreline-swell.json',
+    ],
+  )
+  assert.equal(
+    JSON.parse(again.files[0].text).id,
+    'ocean-waves--team-spectral--shoreline-swell',
+  )
+})
+test('The daily token cap stops model work and leaves the queue for tomorrow', async () => {
+  const { ctx, store, asked } = context({
+    repos: { 'team/capped': ocean() },
+    script: () => ({ subsystems: [] }),
+    file: { caps: { tokens: 500 } },
+  })
+  await sight(ctx, { repo: 'team/capped', feed: 'search', url: 'u' })
+  await store.put('budget/2026-12-13', { tokens: 600, calls: 1, by: {} })
+  const r = await tick(ctx, { stages: ['triage', 'map', 'draft'] })
+  assert.match(r.stopped, /Daily token cap/)
+  assert.deepEqual(asked, [])
+  assert.equal((await store.get(repoKey('team/capped'))).state, 'triaged')
+})
+test('Refresh leaves unchanged guides alone, re-pins moved lines and queues changed logic', async () => {
+  const pick = (id) => readContent().specs.find((s) => s.technique === id)
+  const a = pick('gerstner-swell-bank')
+  const repos = { 'team/ocean': ocean() }
+  const { ctx, store, calls } = context({ repos, script: () => ({}) })
+  // Only look at the guide under test.
+  for (const s of readContent().specs)
+    if (s.id !== a.id)
+      await store.put('watch/' + s.id, {
+        checked: new Date(now).toISOString(),
+        status: 'current',
+      })
+  assert.deepEqual(await refresh(ctx), { current: 1 })
+  assert.ok(!calls.some((c) => c.includes('raw.githubusercontent')))
+  // Upstream adds a header: the cited blocks move down three lines, unchanged.
+  const moved = '// header\n// more\n\n' + source
+  repos['team/ocean'] = ocean({
+    head: 'd'.repeat(40),
+    files: { 'src/swell.wgsl': moved },
+    at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
+  })
+  await store.del('watch/' + a.id)
+  assert.deepEqual(await refresh(ctx), { moved: 1 })
+  const repin = (await store.list('prop/'))
+    .map((x) => x.value)
+    .find((p) => p.kind === 're-pin')
+  const next = JSON.parse(repin.files[0].text)
+  assert.equal(next.sha, 'd'.repeat(40))
+  assert.deepEqual(next.files, [
+    'src/swell.wgsl#L5-L10',
+    'src/swell.wgsl#L11-L14',
+  ])
+  assert.equal(next.blobs['src/swell.wgsl'], sha1(moved))
+  assert.equal(next.mechanism, a.mechanism)
+  assert.equal(next.title, undefined)
+  // Upstream rewrites the cited function: the guide must be redrafted.
+  repos['team/ocean'] = ocean({
+    head: 'e'.repeat(40),
+    files: {
+      'src/swell.wgsl': source.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 9'),
+    },
+    at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
+  })
+  await store.del('watch/' + a.id)
+  assert.deepEqual(await refresh(ctx), { changed: 1 })
+  const queued = await store.get(subKey('team/ocean', 'team-ocean'))
+  assert.equal(queued.state, 'mapped')
+  assert.equal(queued.replaces, a.id)
+  assert.equal(queued.sha, 'e'.repeat(40))
+  // The cited file disappears, then the whole repository.
+  repos['team/ocean'] = ocean({
+    head: 'f'.repeat(40),
+    files: { 'src/other.wgsl': 'x' },
+  })
+  await store.del('watch/' + a.id)
+  assert.deepEqual(await refresh(ctx), { 'moved on': 1 })
+  repos['team/ocean'] = { gone: true }
+  await store.del('watch/' + a.id)
+  assert.deepEqual(await refresh(ctx), { unavailable: 1 })
+  const flags = (await store.list('prop/'))
+    .map((x) => x.value)
+    .filter((p) => p.kind === 'flag')
+  assert.deepEqual(
+    flags.map((p) => JSON.parse(p.files[0].text).upstream).sort(),
+    ['moved on', 'unavailable'],
+  )
+})
+test('Moved blocks are found by content, nearest first', () => {
+  const lines = ['a', 'b', 'x', 'a', 'b', 'y']
+  assert.equal(locate(['a', 'b'], lines, 5), 4)
+  assert.equal(locate(['a', 'b'], lines, 1), 1)
+  assert.equal(locate(['  a', 'b  '], lines, 1), 1)
+  assert.equal(locate(['a', 'c'], lines, 1), 0)
+})
+test('An owner can take a repository out: guides, empty techniques and pack entries go, and it stays out', async () => {
+  const { ctx, store } = context({ repos: {}, script: () => ({}) })
+  const p = await removal(
+    ctx,
+    'sebLague/hydraulic-erosion',
+    'Requested by the owner.',
+  )
+  const paths = p.files.map((f) => (f.delete ? 'delete ' : 'write ') + f.path)
+  assert.deepEqual(paths, [
+    'delete content/techniques/terrain-generation-erosion/implementations/seblague-hydraulic-erosion.json',
+    'delete content/techniques/terrain-generation-erosion/implementations/seblague-hydraulic-erosion.jpg',
+    'delete content/techniques/terrain-generation-erosion/technique.json',
+    'write content/packs/open-world.json',
+    'write content/packs/rivers-coasts.json',
+    'write content/featured.json',
+    'write content/optout.json',
+  ])
+  apply(p)
+  await settleProposal(ctx, p.id, 'merged')
+  const after = readContent()
+  assert.ok(
+    !after.techniques.some((t) => t.id === 'terrain-generation-erosion'),
+  )
+  assert.ok(
+    !fs.existsSync(
+      join(
+        process.env.PARTSBIN_CONTENT,
+        'techniques',
+        'terrain-generation-erosion',
+      ),
+    ),
+  )
+  assert.ok(
+    after.packs.every(
+      (x) => !x.ids.some((id) => id.startsWith('terrain-generation-erosion')),
+    ),
+  )
+  assert.ok(optedOut(after.optout, 'SebLague/Hydraulic-Erosion'))
+  assert.ok(optedOut([{ repo: 'team/*' }], 'Team/anything'))
+  // No feed brings it back.
+  const again = context({
+    repos: { 'SebLague/Hydraulic-Erosion': ocean() },
+    script: () => ({}),
+    store,
+  })
+  await sight(again.ctx, {
+    repo: 'SebLague/Hydraulic-Erosion',
+    feed: 'search',
+    url: 'u',
+  })
+  await store.put(repoKey('SebLague/Hydraulic-Erosion'), {
+    ...(await store.get(repoKey('SebLague/Hydraulic-Erosion'))),
+    state: 'discovered',
+  })
+  await triage(again.ctx)
+  assert.equal(
+    (await store.get(repoKey('SebLague/Hydraulic-Erosion'))).reason,
+    'opted out',
+  )
+  assert.throws(
+    () => apply({ files: [{ path: '../outside.json', text: '{}' }] }),
+    /outside content/,
+  )
+})
+test('The opt-out topic on a cataloged repository proposes its removal at the next check', async () => {
+  const a = readContent().specs.find(
+    (s) => s.technique === 'vehicle-suspension',
+  )
+  const { ctx, store } = context({
+    repos: { [a.repo]: ocean({ topics: [TOPIC] }) },
+    script: () => ({}),
+  })
+  for (const s of readContent().specs)
+    if (s.id !== a.id)
+      await store.put('watch/' + s.id, {
+        checked: new Date(now).toISOString(),
+        status: 'current',
+      })
+  assert.deepEqual(await refresh(ctx), { 'opted out': 1 })
+  const p = (await store.list('prop/')).map((x) => x.value)
+  assert.equal(p.length, 1)
+  assert.equal(p[0].kind, 'removal')
+  assert.match(p[0].body, /Only maintainers can set repository topics/)
+})
+test('The digest reports the queue, what waits, what was turned away and the spend', async () => {
+  const { ctx } = context({
+    repos: { 'team/harbor': ocean(), 'team/forked': ocean({ fork: true }) },
+    script: () => ({}),
+  })
+  for (const repo of ['team/harbor', 'team/forked'])
+    await sight(ctx, { repo, feed: 'search', url: 'u' })
+  await triage(ctx)
+  const { markdown, data } = await digest(ctx)
+  assert.deepEqual(data.repos, { rejected: 1, triaged: 1 })
+  assert.match(markdown, /team\/harbor · score/)
+  assert.match(markdown, /team\/forked: fork/)
+  assert.match(markdown, /0 of 3000000 tokens/)
+})
+test('The file ledger round-trips keys with slashes and lists by prefix', async () => {
+  const s = fsStore(join(home, 'ledger'))
+  await s.put('repo/team/ocean', { a: 1 })
+  await s.put('repo/team/tide', { a: 2 })
+  await s.put('sub/team/ocean/swell', { b: 1 })
+  assert.deepEqual(await s.get('repo/team/ocean'), { a: 1 })
+  assert.deepEqual(
+    (await s.list('repo/')).map((x) => x.key),
+    ['repo/team/ocean', 'repo/team/tide'],
+  )
+  assert.deepEqual(
+    (await s.list('sub/team/ocean/')).map((x) => x.value),
+    [{ b: 1 }],
+  )
+  await s.del('repo/team/tide')
+  assert.equal(await s.get('repo/team/tide'), null)
+  assert.deepEqual(await s.list('watch/'), [])
+})
+test('OpenAI and Gemini requests have the documented shape and their usage is booked', async () => {
+  const seen = []
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body)
+    seen.push({ url: String(url), headers: init.headers, body })
+    return String(url).includes('openai')
+      ? Response.json({
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              content: [{ type: 'output_text', text: '{"ok":true}' }],
+            },
+          ],
+          usage: { input_tokens: 11, output_tokens: 5 },
+        })
+      : Response.json({
+          candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+          usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 3 },
+        })
+  }
+  const store = memoryStore()
+  const ctx = createContext({
+    env: { OPENAI_API_KEY: 'sk-test', GEMINI_API_KEY: 'g-test' },
+    store,
+    catalog: async () => readContent(),
+    fetch,
+    now: () => now,
+  })
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['ok'],
+    properties: { ok: { type: 'boolean' } },
+  }
+  const a = await ctx.models.call('draft', {
+    name: 'n',
+    schema,
+    system: 'S',
+    input: 'I',
+  })
+  const b = await ctx.models.call('verify', {
+    name: 'n',
+    schema,
+    system: 'S',
+    input: 'I',
+  })
+  assert.deepEqual(
+    [a.json, a.provider, a.model],
+    [{ ok: true }, 'openai', 'gpt-6.3-astra'],
+  )
+  assert.deepEqual(
+    [b.json, b.provider, b.model],
+    [{ ok: true }, 'gemini', 'gemini-4-neon'],
+  )
+  assert.equal(seen[0].url, 'https://api.openai.com/v1/responses')
+  assert.equal(seen[0].headers.Authorization, 'Bearer sk-test')
+  assert.deepEqual(seen[0].body.text.format, {
+    type: 'json_schema',
+    name: 'n',
+    strict: true,
+    schema,
+  })
+  assert.deepEqual(
+    seen[0].body.input.map((m) => m.role),
+    ['system', 'user'],
+  )
+  assert.equal(
+    seen[1].url,
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent',
+  )
+  assert.equal(seen[1].headers['x-goog-api-key'], 'g-test')
+  assert.deepEqual(seen[1].body.generationConfig.responseFormat.text, {
+    mimeType: 'APPLICATION_JSON',
+    schema: {
+      type: 'object',
+      required: ['ok'],
+      properties: { ok: { type: 'boolean' } },
+    },
+  })
+  const day = await store.get('budget/2026-12-13')
+  assert.equal(day.tokens, 26)
+  assert.deepEqual(Object.keys(day.by), [
+    'draft · openai:gpt-6.3-astra',
+    'verify · gemini:gemini-4-neon',
+  ])
+})
+test('No published guide cites an opted-out repository', () => {
+  const real = readContent(new URL('../content', import.meta.url).pathname)
+  for (const s of real.specs) assert.ok(!optedOut(real.optout, s.repo), s.repo)
+})

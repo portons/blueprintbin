@@ -1,0 +1,1687 @@
+const $ = (s) => document.querySelector(s),
+  main = $('#main'),
+  modal = $('#modal'),
+  toast = $('#toast')
+const e = (v) =>
+  String(v ?? '').replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[
+        c
+      ],
+  )
+const ic = (n) => `<i data-lucide="${n}"></i>`
+const github =
+  '<svg class="ico" viewBox="0 0 24 24"><path d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.4-4-1.4-.5-1.3-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.9 2.7 1.4 3.4 1.1.1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.8 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11.4 11.4 0 0 1 5.9 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.5-2.7 5.5-5.3 5.8.4.4.8 1.1.8 2.2v2.9c0 .3.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></svg>'
+const icons = {
+  Atmosphere: 'cloud',
+  Rendering: 'box',
+  Water: 'waves',
+  Terrain: 'mountain',
+  Vegetation: 'trees',
+  Physics: 'orbit',
+  Gameplay: 'gamepad-2',
+  Camera: 'camera',
+  Performance: 'gauge',
+  World: 'globe',
+  Audio: 'volume-2',
+  Animation: 'person-standing',
+  AI: 'brain',
+  Procgen: 'dices',
+  Netcode: 'network',
+  Tools: 'wrench',
+  UI: 'layout-panel-top',
+  Engine: 'cog',
+  Engineering: 'blocks',
+}
+const iconize = () => window.lucide?.createIcons()
+let db,
+  filter = 'All',
+  stack = '',
+  license = '',
+  order = 'Featured',
+  term = '',
+  tab = 'explore',
+  timer,
+  scan,
+  query = '',
+  focus = '',
+  target = localStorage.getItem('pb-target') || '',
+  modalVersion = 0,
+  missing,
+  spy
+const missed = new Set()
+const tech = (id) => db.techniques.find((t) => t.id === id)
+const spec = (id) => db.specs.find((s) => s.id === id)
+const pack = (id) => db.packs.find((p) => p.id === id)
+const lead = (t) => spec(t.implementations[0])
+const techOf = (s) => tech(s.technique)
+const goal = (id) => db.goals.find((g) => g.id === id)
+// What a guide is called: its technique, and its variant when that says more.
+const naming = (s) =>
+  s.variant && s.variant !== s.title ? s.title + ' · ' + s.variant : s.title
+// A pack entry is a technique or one exact guide.
+const entryOf = (id) => spec(id) || tech(id)
+const label = (id) => (spec(id) ? naming(spec(id)) : tech(id)?.title)
+// A pack, an implementation, or the leading implementation of a technique.
+const item = (id) => pack(id) || spec(id) || (tech(id) && lead(tech(id)))
+const permissive = (license) =>
+  /^(MIT|Apache-2\.0|BSD-[23]-Clause|Zlib|ISC|Unlicense|CC0-1\.0|0BSD|BSL-1\.0)$/.test(
+    license || '',
+  )
+function notify(t) {
+  ;(modal.open ? modal : document.body).append(toast)
+  toast.textContent = t
+  toast.className = 'show'
+  clearTimeout(timer)
+  timer = setTimeout(() => (toast.className = ''), 2700)
+}
+// Where this page runs. The local app sets { hosted: false }; the published
+// site is static files plus a small API, and keeps personal state in the
+// browser. repo is the Partsbin repository, for issue links.
+const site = window.PARTSBIN || {}
+const issue = (template, fields = {}) =>
+  site.repo
+    ? 'https://github.com/' +
+      site.repo +
+      '/issues/new?template=' +
+      template +
+      Object.entries(fields)
+        .map(([k, v]) => '&' + k + '=' + encodeURIComponent(v))
+        .join('')
+    : ''
+let catalog, format
+const texts = new Map()
+// Shared state on the published site: who is signed in, if anyone, and the
+// votes everyone cast. Reading needs neither.
+let account = { user: null, providers: [], admin: false },
+  tally = { counts: {}, mine: [] },
+  hearts = { counts: {}, mine: [] },
+  // A comment written before sign-in, waiting to be posted.
+  draft = null,
+  totals = { download: {}, copy: {} },
+  cloud = []
+const social = () => site.hosted && !!site.api
+async function remote(path, data) {
+  const r = await fetch(
+    site.api + path,
+    data
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        }
+      : {},
+  )
+  const j = await r.json()
+  if (!r.ok) throw Object.assign(Error(j.error), { status: r.status })
+  return j
+}
+const votesFor = (id) => tally.counts[id] || 0
+// One request brings who is signed in and everything shared: votes, likes,
+// download counts and, for a signed-in person, their own packs.
+async function sync() {
+  const s = await remote('/state')
+  account = { user: s.user, providers: s.providers, admin: s.admin }
+  tally = s.votes
+  hearts = s.likes
+  totals = s.counts
+  cloud = s.packs
+  // What was saved on this device before signing in moves to the account once.
+  if (account.user && !localStorage.getItem('pb-moved-' + account.user.uid)) {
+    const local = mine()
+    for (const id of local.likes)
+      if (!hearts.mine.includes(id))
+        hearts = await remote('/like', { id }).catch(() => hearts)
+    const fresh = local.packs.filter((p) => !cloud.some((c) => c.id === p.id))
+    if (fresh.length)
+      cloud = await remote('/packs', { packs: [...fresh, ...cloud] }).catch(
+        () => cloud,
+      )
+    localStorage.setItem('pb-moved-' + account.user.uid, '1')
+  }
+}
+const initials = (u) =>
+  `<span class="who">${e((u.name || u.handle || '?').trim().slice(0, 1).toUpperCase())}</span>`
+function mine() {
+  try {
+    return {
+      likes: [],
+      counts: {},
+      packs: [],
+      ...JSON.parse(localStorage.getItem('pb-library') || '{}'),
+    }
+  } catch {
+    return { likes: [], counts: {}, packs: [] }
+  }
+}
+// The hosted site's stand-in for the local server's API.
+async function hosted(path, data) {
+  format ||= await import('/format.mjs')
+  catalog ||= await (await fetch('/catalog.json')).json()
+  const me = mine()
+  const keep = () => localStorage.setItem('pb-library', JSON.stringify(me))
+  const view = () => ({
+    proposals: [],
+    goals: catalog.goals,
+    techniques: catalog.techniques.map((t) => ({
+      ...t,
+      // Ranked by everyone's votes.
+      implementations: [...t.implementations].sort(
+        (a, b) => votesFor(b) - votesFor(a),
+      ),
+    })),
+    specs: catalog.specs,
+    // Signed in, saved items and packs live with the account.
+    packs: [...(account.user ? cloud : me.packs), ...catalog.packs],
+    likes: account.user ? hearts.mine : me.likes,
+    counts: social() ? totals.download : me.counts,
+    watches: [],
+  })
+  if (path === 'library') return view()
+  if (path.startsWith('source?id=')) {
+    const s = catalog.specs.find(
+      (x) => x.id === decodeURIComponent(path.slice(10)),
+    )
+    const ranges = []
+    for (const r of s.evidence) {
+      const url =
+        'https://raw.githubusercontent.com/' +
+        s.repo +
+        '/' +
+        s.sha +
+        '/' +
+        r.path.split('/').map(encodeURIComponent).join('/')
+      if (!texts.has(url)) {
+        const res = await fetch(url)
+        if (!res.ok) throw Error('Source not reachable')
+        texts.set(url, (await res.text()).split(/\r?\n/))
+      }
+      ranges.push({
+        ...r,
+        lines: texts
+          .get(url)
+          .slice(r.start - 1, r.end)
+          .map((line, i) => [r.start + i, line]),
+      })
+    }
+    return { ranges }
+  }
+  const id = data?.id
+  switch (path) {
+    case 'like':
+      if (account.user) {
+        hearts = await remote('/like', { id })
+        return { ok: true }
+      }
+      me.likes = me.likes.includes(id)
+        ? me.likes.filter((x) => x !== id)
+        : [...me.likes, id]
+      keep()
+      return { ok: true }
+    case 'download': {
+      me.counts[id] = (me.counts[id] || 0) + 1
+      keep()
+      if (social()) {
+        const r = await remote('/count', { what: 'download', id }).catch(
+          () => ({}),
+        )
+        if (r.counted) totals.download[id] = (totals.download[id] || 0) + 1
+      }
+      return {
+        markdown: format.markdown(format.resolveItem(view(), id), view()),
+        count: social() ? totals.download[id] || 0 : me.counts[id],
+      }
+    }
+    case 'pack': {
+      const own = account.user ? cloud : me.packs
+      const ids = [...new Set(data.ids || [])]
+      if (
+        !String(data.title || '').trim() ||
+        !ids.length ||
+        !ids.every((a) =>
+          [...catalog.techniques, ...catalog.specs].some((t) => t.id === a),
+        )
+      )
+        throw Error('Choose a name and at least one technique.')
+      const made = {
+        id:
+          data.id && own.some((p) => p.id === data.id)
+            ? data.id
+            : 'pack-' + format.slug(data.title) + '-' + Date.now().toString(36),
+        local: true,
+        title: data.title.trim().slice(0, 100),
+        ids,
+        summary: String(data.summary || '').slice(0, 450),
+        notes: String(data.notes || '').slice(0, 4000),
+      }
+      if (account.user)
+        cloud = await remote('/packs', {
+          packs: [made, ...cloud.filter((p) => p.id !== made.id)],
+        })
+      else {
+        me.packs = [made, ...me.packs.filter((p) => p.id !== made.id)]
+        keep()
+      }
+      return made
+    }
+    case 'remove':
+      if (account.user)
+        cloud = await remote('/packs', {
+          packs: cloud.filter((p) => p.id !== id),
+        })
+      else {
+        me.packs = me.packs.filter((p) => p.id !== id)
+        me.likes = me.likes.filter((x) => x !== id)
+        keep()
+      }
+      return { ok: true }
+    case 'miss':
+      if (site.api)
+        fetch(site.api + '/miss', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        }).catch(() => {})
+      return { ok: true }
+  }
+  throw Error('That needs the local app.')
+}
+async function api(path, data) {
+  if (site.hosted) return hosted(path, data)
+  const r = await fetch(
+    '/api/' + path,
+    data
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        }
+      : {},
+  )
+  const j = await r.json()
+  if (!r.ok) throw Error(j.error)
+  return j
+}
+async function load() {
+  db = await api('library')
+}
+const button = (action, text, icon = '', id = '', cls = '', label = text) =>
+  `<button type="button" class="${cls}" data-a="${action}" data-id="${e(id)}" title="${e(label)}" aria-label="${e(label)}">${icon ? ic(icon) : ''}${e(text)}</button>`
+function popup(s) {
+  modalVersion++
+  if (modal.contains(toast)) document.body.append(toast)
+  modal.innerHTML = s
+  if (!modal.open) modal.showModal()
+  modal.scrollTop = 0
+  iconize()
+}
+const close = () => button('close', '', 'x', '', 'plain x', 'Close panel')
+function panel(title, content) {
+  popup(
+    `<div class="panel"><div class="split"><h2>${e(title)}</h2>${close()}</div>${content}</div>`,
+  )
+}
+function hero() {
+  const c = $('canvas')
+  if (!c) return
+  const w = c.clientWidth,
+    h = c.clientHeight,
+    dpr = Math.min(2, window.devicePixelRatio)
+  c.width = w * dpr
+  c.height = h * dpr
+  const ctx = c.getContext('2d')
+  ctx.scale(dpr, dpr)
+  let seed = 489,
+    rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  for (let i = 0; i < 180; i++) {
+    let x = rand() * w,
+      y = rand() * h
+    ctx.fillStyle = 'rgba(130,245,200,' + rand() * 0.45 + ')'
+    ctx.fillRect(x, y, 1.2, 1.2)
+  }
+  const g = (x, y, r) => Math.exp(-((x * x + y * y) / r))
+  const height = (x, z) =>
+    0.56 * g(x - 0.64, z - 0.34, 0.027) +
+    0.22 * g(x - 0.36, z - 0.12, 0.015) +
+    0.33 * g(x - 0.9, z - 0.39, 0.03) +
+    0.39 * g(x - 0.43, z - 0.69, 0.019) +
+    0.21 * g(x - 0.86, z - 0.84, 0.024) +
+    0.09 * Math.sin(x * 22 + z * 4) * Math.cos(z * 8 + x * 4) +
+    0.035 * Math.cos(x * 40 + 5 * z) * Math.sin(z * 16) +
+    0.021 * Math.sin(88 * x + 12 * z + Math.cos(x * 27 + z * 5))
+  let prev = []
+  for (let k = 0; k <= 56; k++) {
+    let z = k / 56,
+      row = []
+    for (let j = -8; j <= 114; j++) {
+      let x = j / 100,
+        y = height(x, z)
+      row.push([
+        (x + (x - 0.6) * z * 0.12 + Math.sin(z * 6) * 0.032) * w,
+        (0.5 + 0.76 * z - y) * h,
+        y,
+      ])
+    }
+    ctx.beginPath()
+    ctx.moveTo(-10, h + 8)
+    for (const p of row) ctx.lineTo(p[0], p[1])
+    ctx.lineTo(w + 80, h + 8)
+    ctx.closePath()
+    ctx.fillStyle = '#101d1d'
+    ctx.fill()
+    if (prev.length) {
+      ctx.beginPath()
+      row.forEach(([x, y, v], i) => {
+        ctx.moveTo(x, y)
+        ctx.lineTo(prev[i][0], prev[i][1])
+      })
+      ctx.strokeStyle = 'rgba(83,208,164,' + (0.19 + 0.16 * z) + ')'
+      ctx.lineWidth = 0.62
+      ctx.stroke()
+    }
+    ctx.beginPath()
+    for (let p of row) ctx.lineTo(p[0], p[1])
+    ctx.lineWidth = 0.74
+    ctx.strokeStyle =
+      'rgba(97,239,181,' + (0.22 + 0.28 * Math.sin(z * 3.14)) + ')'
+    ctx.stroke()
+    for (let i = 0; i < row.length; i += 4) {
+      let [x, y, v] = row[i]
+      if (rand() > 0.96) {
+        ctx.fillStyle = '#94ffca'
+        ctx.fillRect(x - 1, y - 1, 2, 2)
+      }
+    }
+    prev = row
+  }
+  const fade = ctx.createLinearGradient(0, 0, 0, h)
+  fade.addColorStop(0, '#0e121500')
+  fade.addColorStop(0.58, '#0e12150c')
+  fade.addColorStop(1, '#0e1215ed')
+  ctx.fillStyle = fade
+  ctx.fillRect(0, 0, w, h)
+}
+window.addEventListener('resize', hero)
+// x is a technique, shown by its leading guide, or one guide. The picture
+// when the guide has one, otherwise the cited file names.
+function art(x, c = '') {
+  const s = x.implementations ? lead(x) : x
+  if (!s.thumb)
+    return `<div class="art source-art ${c}"><strong>${e(s.repo)}</strong>${[
+      ...new Set(s.files.map((f) => f.split('#')[0].split('/').at(-1))),
+    ]
+      .slice(0, 3)
+      .map((f) => `<span>${e(f)}</span>`)
+      .join('')}</div>`
+  return `<div class="art ${c}"><img class="tile" src="/thumbs/${s.id}.${s.thumb}" alt="${e(naming(s))} illustration" decoding="async"></div>`
+}
+const repoLink = (s) =>
+  github +
+  '<a target="_blank" rel="noreferrer" href="https://github.com/' +
+  e(s.repo) +
+  '">' +
+  e(s.repo) +
+  '</a>'
+const liked = (id) => db.likes.includes(id)
+const likesFor = (id) => hearts.counts[id] || 0
+// Downloads of a technique count every guide under it.
+const downloadsFor = (x) =>
+  [x.id, ...(x.implementations || [])].reduce(
+    (n, id) => n + (db.counts[id] || 0),
+    0,
+  )
+// Shared numbers on a card, shown once there is something to show.
+const stats = (x) =>
+  social() && (likesFor(x.id) || downloadsFor(x))
+    ? `<span class="stats">${likesFor(x.id) ? ic('heart') + likesFor(x.id) : ''}${downloadsFor(x) ? ic('download') + downloadsFor(x) : ''}</span>`
+    : ''
+const heart = (x) =>
+  button(
+    'like',
+    '',
+    'heart',
+    x.id,
+    'heart' + (liked(x.id) ? ' liked' : ''),
+    liked(x.id) ? 'Remove from saved' : 'Save ' + x.title,
+  )
+// x is a technique or a pack.
+function actions(x) {
+  return `<div class="actions">${button('copy', 'Copy for AI', 'sparkles', x.id, 'copy')}${button('modes', '', 'chevron-down', x.id, 'mode', 'Preview prompt, choose mode and language')}${button('download', '', 'download', x.id, 'push', 'Download Markdown' + (downloadsFor(x) ? ' · ' + downloadsFor(x) + (social() ? ' downloads' : ' local downloads') : ''))}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div>`
+}
+function card(x) {
+  const s = x.ids ? null : lead(x),
+    more = x.ids ? 0 : x.implementations.length - 1
+  return `<article class="card" data-item="${x.id}">${
+    x.ids
+      ? '<div class="packart">' +
+        x.ids
+          .slice(0, 3)
+          .map((id) => art(entryOf(id)))
+          .join('') +
+        '</div>'
+      : art(x)
+  }<span class="badge">${ic(icons[x.category] || 'layers')}${e(x.ids ? 'Pack' : x.local ? s.status : x.category)}</span>${heart(x)}
+ <div class="body"><h3><a href="#${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3><div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
+}
+const empty = (title, body, btn = '') =>
+  `<div class="empty"><h3>${e(title)}</h3>${e(body)}<div>${btn}</div></div>`
+const stacks = (t) =>
+  t.implementations.flatMap((id) => spec(id).tech.split(' / '))
+// Published techniques only. Proposals live on the Review screen.
+const shelf = () => db.techniques.filter((t) => !t.preview)
+const licenseFits = (t) =>
+  !license ||
+  t.implementations.some((id) =>
+    license === 'permissive'
+      ? permissive(spec(id).license)
+      : spec(id).license === license,
+  )
+function grid() {
+  let list =
+    tab === 'saved'
+      ? [...shelf(), ...db.packs].filter((x) => liked(x.id))
+      : tab === 'packs'
+        ? [...db.packs]
+        : shelf().filter(
+            (t) =>
+              (filter === 'All' || filter === t.category) &&
+              (!stack || stacks(t).includes(stack)) &&
+              licenseFits(t),
+          )
+  // The front page shows goals until someone searches.
+  $('#grid').className =
+    tab === 'explore' && !term.trim()
+      ? 'goals'
+      : 'grid' + (tab === 'packs' ? ' packgrid' : '')
+  if (tab === 'explore' && !term.trim()) {
+    $('#grid').innerHTML = goals()
+    return iconize()
+  }
+  if (tab === 'explore') list = shelf()
+  if (tab === 'explore' && term.trim()) {
+    const words = term.toLowerCase().trim().split(/\s+/)
+    list = list.filter((t) => {
+      const text = [
+        t.title,
+        t.summary,
+        t.category,
+        t.id,
+        ...t.implementations.flatMap((id) => {
+          const s = spec(id)
+          return [s.repo, s.tech, s.mechanism, s.contract, s.integration]
+        }),
+      ]
+        .join(' ')
+        .toLowerCase()
+      return words.every((w) => text.includes(w))
+    })
+  }
+  if (order === 'Downloads')
+    list.sort((a, b) => downloadsFor(b) - downloadsFor(a))
+  if (order === 'Name') list.sort((a, b) => a.title.localeCompare(b.title))
+  if (order === 'Liked')
+    list.sort((a, b) =>
+      social()
+        ? likesFor(b.id) - likesFor(a.id)
+        : Number(liked(b.id)) - Number(liked(a.id)),
+    )
+  if (order === 'Newest')
+    list.sort((a, b) =>
+      (lead(b).verified_at || lead(b).created || '').localeCompare(
+        lead(a).verified_at || lead(a).created || '',
+      ),
+    )
+  $('#grid').innerHTML =
+    list.map(card).join('') ||
+    (tab === 'saved'
+      ? empty(
+          'Nothing saved yet',
+          'Use the heart on a technique or pack to keep it here.',
+          button('explore', 'Explore gallery', 'compass'),
+        )
+      : empty(
+          'No matching techniques',
+          site.hosted
+            ? 'Nothing in the catalog covers that yet. Searches that come up empty tell the pipeline what to look for next.'
+            : 'Try a different category or research this topic on GitHub.',
+          site.hosted
+            ? site.repo
+              ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml')}">${ic('plus')}Suggest a repository</a>`
+              : ''
+            : button('query', 'Research this topic', 'search'),
+        ))
+  iconize()
+  // A search that found nothing is worth remembering, once it settles.
+  clearTimeout(missing)
+  const q = term.trim().toLowerCase()
+  if (tab === 'explore' && !list.length && q.length > 3 && !missed.has(q))
+    missing = setTimeout(() => {
+      missed.add(q)
+      api('miss', { q }).catch(() => {})
+    }, 2500)
+}
+function filters() {
+  const cats = [
+    'All',
+    'Rendering',
+    'Physics',
+    'Terrain',
+    'Water',
+    'Atmosphere',
+    'Vegetation',
+    'Gameplay',
+    'World',
+    'Camera',
+    'Performance',
+    ...shelf().map((t) => t.category),
+  ]
+  const categories = [...new Set(cats)].filter(
+    (c) => c === 'All' || shelf().some((t) => t.category === c),
+  )
+  let top = categories.slice(0, 7),
+    rest = categories.slice(7)
+  if (rest.includes(filter)) {
+    rest.push(top.pop())
+    top.push(filter)
+    rest = rest.filter((c) => c !== filter)
+  }
+  $('#filters').innerHTML =
+    top
+      .map((c) =>
+        button(
+          'filter',
+          c,
+          c === 'All' ? 'layout-grid' : icons[c],
+          c,
+          c === filter ? 'on' : '',
+        ),
+      )
+      .join('') +
+    (rest.length
+      ? `<div class="more"><span class="chip">More ${ic('chevron-down')}</span><select aria-label="More categories" id="more"><option value="">More</option>${rest.map((c) => '<option>' + e(c) + '</option>').join('')}</select></div>`
+      : '')
+}
+const pick = (id, label, icon, text, options) =>
+  `<label class="sort">${ic(icon)}<span>${e(text)}</span>${ic('chevron-down')}<select id="${id}" aria-label="${label}">${options}</select></label>`
+// Goals first: what a game developer wants to do, in their words. Goals with
+// guides lead; the rest show what is mapped and still missing.
+const guided = (g) =>
+  g.techniques.filter((t) => tech(t.id) && !tech(t.id).preview)
+function goals() {
+  const want = (g) => e(g.title.replace(/^I want to /, ''))
+  const row = (g) => {
+    const have = guided(g)
+    const count = have.reduce(
+      (n, t) => n + tech(t.id).implementations.length,
+      0,
+    )
+    return `<a class="goal ${have.length ? '' : 'bare'}" href="#goal/${g.id}">${
+      have.length
+        ? `<div class="goal-art">${have
+            .slice(0, 3)
+            .map((t) => art(tech(t.id)))
+            .join('')}</div>`
+        : ''
+    }<div class="goal-body"><small>I want to</small><h3>${want(g)}</h3><div class="meta">${
+      have.length
+        ? count +
+          (count === 1 ? ' guide' : ' guides') +
+          ' across ' +
+          have.length +
+          ' of ' +
+          g.techniques.length +
+          ' techniques'
+        : g.techniques.length + ' techniques mapped, no guide yet'
+    }</div></div></a>`
+  }
+  const withGuides = db.goals.filter((g) => guided(g).length)
+  const bare = db.goals.filter((g) => !guided(g).length)
+  return (
+    withGuides.map(row).join('') +
+    (bare.length
+      ? `<h2 class="goals-rest">Mapped, waiting for their first guide</h2>` +
+        bare.map(row).join('')
+      : '')
+  )
+}
+function goalPage(g) {
+  tab = 'explore'
+  chrome()
+  const have = guided(g)
+  const gaps = g.techniques.filter((t) => !have.includes(t))
+  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#explore">${ic('arrow-left')}Goals</a>
+ <div class="label">Goal</div><h1 class="goal-title">${e(g.title)}</h1><p class="lede">${g.techniques.length} techniques get you there. ${have.length ? have.length + (have.length === 1 ? ' has' : ' have') + ' guides so far.' : 'None has a guide yet.'}</p>
+ ${have.length ? `<div class="grid goal-grid">${have.map((t) => card(tech(t.id))).join('')}</div>` : ''}
+ ${
+   gaps.length
+     ? `<h2 class="goals-rest">Mapped, no guide yet</h2><div class="gaps">${gaps
+         .map(
+           (t) =>
+             `<div class="gap">${ic(icons[t.category] || 'layers')}<span><strong>${e(t.title)}</strong><small>${e(t.category)}</small></span>${
+               site.hosted
+                 ? site.repo
+                   ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml', { subsystem: t.title })}">Suggest a repository</a>`
+                   : ''
+                 : button('gap', 'Research this', 'search', t.title)
+             }</div>`,
+         )
+         .join('')}</div>`
+     : ''
+ }</div>`
+  iconize()
+  scrollTo(0, 0)
+}
+// Header state: the active tab, and Review only when something waits.
+function chrome() {
+  spy?.disconnect()
+  const link = $('#review-link')
+  link.hidden = !db.proposals.length && tab !== 'review'
+  link.textContent =
+    'Review' + (db.proposals.length ? ' · ' + db.proposals.length : '')
+  document
+    .querySelectorAll('nav a')
+    .forEach((a) => a.classList.toggle('on', a.hash === '#' + tab))
+}
+function review() {
+  const kinds = {
+    'new-technique': 'New technique',
+    'new-implementation': 'New implementation',
+    redraft: 'Refreshed guide',
+    're-pin': 'Re-pin',
+    flag: 'Upstream flag',
+    removal: 'Removal',
+  }
+  main.innerHTML = `<div class="wrap"><div class="subhead"><div><h1>Review</h1><p>What the pipeline wants to publish. Nothing goes into the catalog until you accept it here.</p></div></div>
+ <div class="proposals">${
+   db.proposals
+     .map((p) => {
+       const s = db.specs.find((x) => x.preview === p.id)
+       return `<article class="proposal"><div class="split"><div><div class="label">${e(kinds[p.kind] || p.kind)}</div><h3>${e(p.title)}</h3></div>${p.score != null ? `<span class="fact">${ic('badge-check')}${Math.round(p.score * 100)}% of claims supported</span>` : ''}</div>
+ <ul class="changes">${p.changes.map((c) => '<li>' + e(c) + '</li>').join('')}</ul>
+ <div class="buttons">${s ? `<a class="btn primary" href="#${s.id}">${ic('book-open')}Read the guide</a>` : ''}${button('report', 'Report', 'file-text', p.id)}${
+   p.pr
+     ? `<a class="btn" target="_blank" rel="noreferrer" href="${e(p.pr.url)}">Pull request ${ic('arrow-up-right')}</a>`
+     : button('accept', 'Accept', 'check', p.id) +
+       `<select data-id="${e(p.id)}" class="turn" aria-label="Turn away"><option value="">Turn away…</option><option value="shallow">Too shallow</option><option value="wrong">Wrong</option><option value="duplicate">Duplicate</option><option value="not-notable">Not notable</option><option value="closed">Other</option></select>`
+ }</div></article>`
+     })
+     .join('') ||
+   empty(
+     'Nothing is waiting',
+     'Run the pipeline on a repository, or wait for the next scheduled tick.',
+   )
+ }</div></div>`
+  iconize()
+}
+function render() {
+  chrome()
+  if (tab === 'review') return review()
+  const packs = tab === 'packs',
+    browse = tab === 'browse'
+  const all = [...new Set(shelf().flatMap(stacks))].sort()
+  const names = {
+    Featured: 'Featured',
+    Newest: 'Newest',
+    Downloads: 'Most downloaded',
+    Liked: social() ? 'Most liked' : 'Liked first',
+    Name: 'Name A–Z',
+  }
+  main.innerHTML =
+    (tab === 'explore'
+      ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>Pick a goal. It opens the techniques that get you there and, for each, the best open-source implementations, explained for your AI.</p>
+ <div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="Search techniques, repos, stacks…" value="${e(term)}"><kbd>/</kbd></div></div></div>`
+      : '') +
+    `<div class="wrap">${
+      tab === 'explore'
+        ? '<div class="gap-top"></div>'
+        : browse
+          ? `<div class="subhead slim"><div><h1>All techniques</h1></div></div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
+              'license',
+              'Filter by upstream license',
+              'scale',
+              { '': 'Any license', permissive: 'Permissive', MIT: 'MIT only' }[
+                license
+              ],
+              [
+                ['', 'Any license'],
+                ['permissive', 'Permissive licenses'],
+                ['MIT', 'MIT only'],
+              ]
+                .map(
+                  ([v, l]) =>
+                    '<option value="' +
+                    v +
+                    '" ' +
+                    (v === license ? 'selected' : '') +
+                    '>' +
+                    l +
+                    '</option>',
+                )
+                .join(''),
+            )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
+              'sort',
+              'Sort gallery',
+              'arrow-down-wide-narrow',
+              names[order],
+              Object.entries(names)
+                .map(
+                  ([k, v]) =>
+                    '<option value="' +
+                    k +
+                    '" ' +
+                    (k === order ? 'selected' : '') +
+                    '>' +
+                    v +
+                    '</option>',
+                )
+                .join(''),
+            )}</div></div>`
+          : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs on this device.'}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
+    }
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Partsbin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots · Likes and downloads stay on this device</div></div>`
+  if (tab === 'explore') {
+    hero()
+    $('#search').oninput = (ev) => {
+      term = ev.target.value
+      grid()
+    }
+  }
+  if (browse) filters()
+  grid()
+}
+function route() {
+  const page = decodeURIComponent(location.hash.slice(1))
+  if (modal.open) modal.close()
+  if (page.startsWith('goal/') && goal(page.slice(5)))
+    return goalPage(goal(page.slice(5)))
+  if (page && item(page)) return entry(page)
+  tab = ['saved', 'packs', 'review', 'browse'].includes(page) ? page : 'explore'
+  render()
+  scrollTo(0, 0)
+}
+function choice(x) {
+  return `<a class="choice" href="#${x.id}">${ic(icons[x.category] || 'layers')}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.summary)}</small></span>${ic('arrow-up-right')}</a>`
+}
+// Two or three sentences per paragraph keep dense guide prose readable.
+// A guide's own paragraph breaks are kept.
+function prose(text) {
+  const out = []
+  for (const block of String(text).split(/\n\s*\n/)) {
+    const parts = block.trim().split(/(?<=[.!?])\s+(?=[A-Z(“"])/)
+    for (let i = 0; i < parts.length; i += 3)
+      out.push('<p>' + e(parts.slice(i, i + 3).join(' ')) + '</p>')
+  }
+  return out.join('')
+}
+const fileUrl = (s, f) =>
+  `https://github.com/${e(s.repo)}/blob/${s.sha}/${e(f.split('#')[0].split('/').map(encodeURIComponent).join('/') + (f.includes('#') ? '#' + f.split('#')[1] : ''))}`
+function facts(s) {
+  const origin = {
+    curated: ['badge-check', 'Curated guide'],
+    pipeline: ['bot', 'Pipeline draft, verified'],
+    community: ['users', 'Community guide'],
+  }[s.origin] || ['file-search', s.status]
+  return `<div class="facts"><span class="fact">${ic(icons[s.category] || 'layers')}${e(s.category)}</span><span class="fact">${ic('cpu')}${e(s.tech)}</span><span class="fact ${s.license ? '' : 'warn'}" title="Upstream license. It is shown as information, not as permission to copy.">${ic('scale')}${e(s.license || (s.local ? 'License not checked' : 'No upstream license'))}</span><span class="fact">${ic(origin[0])}${e(origin[1])}${s.verify?.score != null ? ' · ' + Math.round(s.verify.score * 100) + '% of claims supported' : ''}</span>${s.verified_at ? `<span class="fact">${ic('calendar-check')}Checked ${e(s.verified_at)}</span>` : ''}${s.upstream ? `<span class="fact warn">${ic('triangle-alert')}Upstream ${e(s.upstream)}</span>` : ''}</div>`
+}
+function sections(s) {
+  const out = [['Inputs and assumptions', prose(s.needs)]]
+  if (s.mechanism) out.push(['Reference mechanism', prose(s.mechanism)])
+  if (s.differs) out.push(['How this one differs', prose(s.differs)])
+  if (s.contract) out.push(['Data contract', prose(s.contract)])
+  out.push([
+    s.mechanism ? 'Implementation sequence' : 'Preliminary source map',
+    '<ol>' + s.steps.map((x) => '<li>' + e(x) + '</li>').join('') + '</ol>',
+  ])
+  if (s.integration)
+    out.push(['Integration and parameters', prose(s.integration)])
+  if (s.cost) out.push(['Cost and scaling', prose(s.cost)])
+  out.push(['Tradeoffs', prose(s.risks)])
+  if (s.fixture) out.push(['Worked acceptance case', prose(s.fixture)])
+  out.push(['Validation plan', prose(s.test)])
+  if (s.verify)
+    out.push([
+      'Audit',
+      `<p>A second model checked this guide's factual claims against the cited lines before a person reviewed it. ${s.verify.supported} of ${s.verify.supported + s.verify.unsupported + s.verify.contradicted} claims were supported${s.verify.contradicted ? ', ' + s.verify.contradicted + ' contradicted' : ''}. The longest run of text shared with the upstream source is ${s.verify.overlap} tokens.</p>${
+        s.verify.flagged?.length
+          ? '<p>Claims it could not confirm:</p><ul class="flagged">' +
+            s.verify.flagged
+              .map(
+                (c) =>
+                  '<li><strong>' +
+                  e(c.verdict) +
+                  '</strong> ' +
+                  e(c.claim) +
+                  '<small>' +
+                  e(c.note) +
+                  '</small></li>',
+              )
+              .join('') +
+            '</ul>'
+          : ''
+      }`,
+    ])
+  out.push([
+    'Source',
+    `<p class="note">${ic('book-open')}Read the source to understand it, then write your own. Nothing here is meant to be copied.</p>${s.excerpted?.length ? '<p class="fine">Partial file coverage for ' + e(s.excerpted.join(', ')) + '</p>' : ''}<div id="cites" data-id="${s.id}">${s.files
+      .map(
+        (f, i) =>
+          `<div class="cite" data-n="${i}"><div class="cite-head">${ic('file-code')}<a target="_blank" rel="noreferrer" href="${fileUrl(s, f)}">${s.evidence?.[i] ? '<strong>' + e(s.evidence[i].symbol) + '</strong> · ' : ''}${e(f)}</a>${ic('arrow-up-right')}</div></div>`,
+      )
+      .join(
+        '',
+      )}</div><p class="fine">Pinned to ${e(s.sha.slice(0, 10))}. ${permissive(s.license) && s.evidence?.length ? 'Cited lines are shown under the ' + e(s.license) + ' license of ' + e(s.repo) + '.' : s.evidence?.length ? 'Cited lines are not shown here because the repository declares no permissive license. Follow the links to read them on GitHub.' : ''}</p>`,
+  ])
+  return out
+}
+const anchor = (title) => 'sec-' + title.toLowerCase().replace(/[^a-z]+/g, '-')
+function entry(id) {
+  const p = pack(id),
+    s = p ? null : item(id),
+    t = p ? null : techOf(s)
+  tab = p ? 'packs' : s.preview ? 'review' : 'explore'
+  chrome()
+  const save = (x) =>
+    button(
+      'like',
+      liked(x.id) ? 'Saved' : 'Save',
+      'heart',
+      x.id,
+      liked(x.id) ? 'liked' : '',
+      'Toggle saved',
+    )
+  if (p) {
+    main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#packs">${ic('arrow-left')}Packs</a>
+ <div class="entry-head"><div class="packart">${p.ids
+   .slice(0, 3)
+   .map((x) => art(entryOf(x)))
+   .join(
+     '',
+   )}</div><div><div class="label">Pack · ${p.ids.length} guides · ${p.local ? 'Local' : 'Starter'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p>
+ <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('download', 'Download', 'download', p.id)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${save(p)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div></div></div>
+ <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`
+    iconize()
+    return scrollTo(0, 0)
+  }
+  const parts = sections(s),
+    watch = db.watches.find((x) => x.repo === s.repo),
+    many = t.implementations.length > 1
+  const waiting = s.preview && db.proposals.find((x) => x.id === s.preview)
+  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
+ ${
+   waiting
+     ? `<div class="banner">${ic('hourglass')}<span><strong>Proposed, not published.</strong> Check it against the cited lines, then decide.</span>${
+         waiting.pr
+           ? `<a class="btn" target="_blank" rel="noreferrer" href="${e(waiting.pr.url)}">Pull request ${ic('arrow-up-right')}</a>`
+           : button('accept', 'Accept', 'check', waiting.id, 'primary') +
+             `<select data-id="${e(waiting.id)}" class="turn" aria-label="Turn away"><option value="">Turn away…</option><option value="shallow">Too shallow</option><option value="wrong">Wrong</option><option value="duplicate">Duplicate</option><option value="not-notable">Not notable</option><option value="closed">Other</option></select>`
+       }</div>`
+     : ''
+ }
+ <div class="entry-head">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
+ <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
+ ${
+   many
+     ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
+         .map((x, n) => {
+           const i = spec(x)
+           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'no license')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
+         })
+         .join('')}</div>`
+     : ''
+ }
+ <div class="entry-body"><nav class="toc" aria-label="Sections">${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}</nav>
+ <article class="guide">${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
+ ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
+ ${
+   site.repo && !s.local
+     ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('remove-my-repo.yml', { repository: s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>partsbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
+     : ''
+ }
+ ${
+   site.hosted
+     ? ''
+     : `<section class="local-tools"><h2>On this device</h2><div class="buttons"><a class="btn" href="/specs/${s.id}.md" target="_blank">View Markdown ${ic('arrow-up-right')}</a>${button('rescan', 'Scan repository', 'scan-search', s.id)}<select id="watch" data-id="${s.id}" aria-label="Watch repository">${[0, 1, 24].map((n, i) => `<option value="${n}" ${watch?.hours === n ? 'selected' : ''}>${['Watch for updates', 'Check hourly', 'Check daily'][i]}</option>`).join('')}</select>${s.local ? button('remove', 'Remove', 'trash-2', s.id, 'plain') : ''}</div>
+ ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Partsbin is open.</div>` : ''}</section>`
+ }</article></div></div>`
+  iconize()
+  scrollTo(0, 0)
+  const links = [...document.querySelectorAll('.toc button')]
+  spy = new IntersectionObserver(
+    (rows) => {
+      for (const r of rows)
+        if (r.isIntersecting)
+          links.forEach((l) => {
+            const on = l.dataset.id === r.target.id
+            l.classList.toggle('on', on)
+            // The index is a horizontal strip on narrow screens.
+            if (on && innerWidth <= 980)
+              l.parentNode.scrollTo({
+                left: l.offsetLeft - 16,
+                behavior: 'smooth',
+              })
+          })
+    },
+    { rootMargin: '-10% 0px -75% 0px' },
+  )
+  document.querySelectorAll('.guide section[id]').forEach((x) => spy.observe(x))
+  if (permissive(s.license) && s.evidence?.length) cites(s)
+  if (social()) {
+    talk(s.id)
+    // Someone else may have voted since this page loaded.
+    remote('/votes')
+      .then(async (fresh) => {
+        if (JSON.stringify(fresh) === JSON.stringify(tally)) return
+        tally = fresh
+        await load()
+        if (item(decodeURIComponent(location.hash.slice(1))) === item(id)) {
+          const y = scrollY
+          entry(id)
+          scrollTo(0, y)
+        }
+      })
+      .catch(() => {})
+  }
+}
+// The vote button on the published site: everyone's count, and yours.
+function ballot(s) {
+  const n = votesFor(s.id),
+    mine = tally.mine.includes(s.id)
+  return button(
+    'vote',
+    (mine ? 'Voted' : 'Vote') + (n ? ' · ' + n : ''),
+    'thumbs-up',
+    s.id,
+    'vote' + (mine ? ' liked' : ''),
+    mine ? 'Take your vote back' : 'Vote for this implementation',
+  )
+}
+const ago = (iso) => {
+  const d = (Date.now() - new Date(iso)) / 864e5
+  return d < 1 ? 'today' : d < 2 ? 'yesterday' : Math.floor(d) + ' days ago'
+}
+async function talk(id) {
+  const box = $('#comments')
+  try {
+    const list = await remote('/comments?id=' + encodeURIComponent(id))
+    if ($('#talk')?.dataset.id !== id) return
+    box.className = ''
+    box.innerHTML =
+      (list
+        .map(
+          (c) =>
+            `<article class="say">${initials(c.by)}<div><div class="by"><strong>${e(c.by.name)}</strong>${c.by.handle ? ' <span>@' + e(c.by.handle) + '</span>' : ''}${c.agent ? ' <span class="tag">through their agent</span>' : ''}${c.hidden ? ' <span class="tag">hidden</span>' : ''} <span>· ${ago(c.at)}</span>${c.mine && !c.hidden ? button('hide', 'Hide', '', c.key, 'plain small') : ''}</div><p>${e(c.text)}</p></div></article>`,
+        )
+        .join('') || '<p class="fine">Nobody has commented yet.</p>') +
+      (account.user || account.providers.length
+        ? `<form id="say"><textarea id="said" maxlength="2000" placeholder="What worked, what did not, what the guide got wrong. Agents can comment too, with a token from your account menu." required>${e(draft?.id === id ? draft.text : '')}</textarea><div class="buttons spacer"><button class="primary">${account.user ? 'Comment' : 'Sign in and post'}</button></div></form>`
+        : '')
+    iconize()
+    const form = $('#say')
+    if (form)
+      form.onsubmit = async (ev) => {
+        ev.preventDefault()
+        // Signed out: keep what was written and post it after sign-in.
+        if (!account.user)
+          return signin({ a: 'comment', id, text: $('#said').value })
+        try {
+          draft = null
+          await remote('/comment', { id, text: $('#said').value })
+          await talk(id)
+          notify('Comment posted')
+        } catch (err) {
+          notify(err.message)
+        }
+      }
+  } catch {
+    box.textContent = 'Comments could not be loaded.'
+  }
+}
+// intent: what the person was doing when sign-in came up, such as
+// { a: 'vote', id } or { a: 'comment', id, text }. It is finished for them
+// when they come back, on the page and at the scroll position they left.
+function signin(intent = null) {
+  sessionStorage.setItem(
+    'pb-resume',
+    JSON.stringify({ intent, hash: location.hash, y: scrollY }),
+  )
+  panel(
+    'Sign in',
+    `<p>${
+      intent?.a === 'vote'
+        ? 'One step and your vote is in. You will come straight back here.'
+        : intent?.a === 'comment'
+          ? 'One step and your comment is posted. What you wrote is kept.'
+          : 'Optional. Reading, copying and saving need no account. Signing in keeps your likes and packs with you, and lets you vote and comment.'
+    }</p>${account.providers
+      .map(
+        (p) =>
+          `<a class="choice" href="${site.api}/auth/${p.id}/start?next=${encodeURIComponent('/' + location.hash)}">${p.id === 'github' ? github : ic(p.id === 'x' ? 'at-sign' : p.id === 'google' ? 'circle-user' : 'flask-conical')}<span><strong>Continue with ${e(p.name)}</strong></span>${ic('arrow-right')}</a>`,
+      )
+      .join(
+        '',
+      )}<p class="fine spacer">Partsbin keeps your public name, handle and avatar address. It does not ask for your email or for access to anything else.</p>`,
+  )
+}
+// Back from signing in: finish what was started, where it was started.
+async function resume(failed) {
+  let was
+  try {
+    was = JSON.parse(sessionStorage.getItem('pb-resume'))
+  } catch {
+    // nothing to pick up
+  }
+  sessionStorage.removeItem('pb-resume')
+  if (failed) {
+    if (was?.intent?.a === 'comment') draft = was.intent
+    history.replaceState(null, '', '/' + (was?.hash || ''))
+    route()
+    return notify('Sign-in did not complete. Nothing was changed.')
+  }
+  if (!was || !account.user) return
+  // Whatever the provider did to the address, land on the page left behind.
+  if (was.hash && location.hash !== was.hash) {
+    history.replaceState(null, '', '/' + was.hash)
+    route()
+  }
+  const name = account.user.handle
+    ? '@' + account.user.handle
+    : account.user.name
+  const { intent } = was
+  let said = 'Signed in as ' + name + '.'
+  try {
+    if (intent?.a === 'vote') {
+      if (!tally.mine.includes(intent.id))
+        tally = await remote('/vote', { id: intent.id })
+      await load()
+      route()
+      said += ' Your vote is in.'
+    }
+    if (intent?.a === 'comment') {
+      await remote('/comment', { id: intent.id, text: intent.text })
+      said += ' Your comment is posted.'
+    }
+  } catch (err) {
+    if (intent?.a === 'comment') draft = intent
+    said += ' ' + err.message
+  }
+  if (intent?.a === 'comment') {
+    route()
+    setTimeout(() => $('#talk')?.scrollIntoView({ block: 'center' }), 400)
+  } else scrollTo(0, was.y || 0)
+  notify(said)
+}
+function profile() {
+  const u = account.user
+  panel(
+    u.name,
+    `<p>${u.handle ? '@' + e(u.handle) + ' · ' : ''}signed in with ${e(u.provider)}${account.admin ? ' · moderator' : ''}</p>
+ <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you through the Partsbin MCP server. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>
+ <div class="spacer">${button('signout', 'Sign out', 'log-out', '', 'plain')}</div>`,
+  )
+}
+// The header shows who is signed in, or offers to.
+function who() {
+  $('#who')?.remove()
+  if (!social() || (!account.user && !account.providers.length)) return
+  $('header .right').insertAdjacentHTML(
+    'beforeend',
+    account.user
+      ? `<button id="who" type="button" class="plain" data-a="profile" title="Your account">${initials(account.user)}${e(account.user.handle || account.user.name)}</button>`
+      : `<button id="who" type="button" class="plain" data-a="signin">${ic('log-in')}Sign in</button>`,
+  )
+  iconize()
+}
+// Cited line ranges, fetched through the local server at the pinned revision.
+async function cites(s) {
+  try {
+    const { ranges } = await api('source?id=' + encodeURIComponent(s.id))
+    ranges.forEach((r, i) => {
+      const box = document.querySelector(
+        '#cites[data-id="' + s.id + '"] .cite[data-n="' + i + '"]',
+      )
+      if (!box || !r.lines || box.querySelector('pre')) return
+      box.insertAdjacentHTML(
+        'beforeend',
+        '<pre>' +
+          r.lines
+            .map(
+              ([n, line]) =>
+                '<span class="ln">' + n + '</span>' + e(line) + '\n',
+            )
+            .join('') +
+          '</pre>',
+      )
+    })
+  } catch {
+    // The links above still lead to the source.
+  }
+}
+
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text)
+    notify('Copied to clipboard')
+  } catch {
+    panel(
+      'Copy text',
+      '<textarea id="manual" style="height:45vh" readonly>' +
+        e(text) +
+        '</textarea>',
+    )
+    $('#manual').select()
+  }
+}
+async function handoffText(s, mode = 'Research') {
+  if (site.hosted) return format.prompt(s, db, mode, target)
+  const res = await fetch(
+    '/prompts/' +
+      s.id +
+      '.md?mode=' +
+      mode +
+      '&target=' +
+      encodeURIComponent(target),
+  )
+  if (!res.ok) throw Error('Could not prepare prompt')
+  return res.text()
+}
+async function handoff(s, mode) {
+  await copy(await handoffText(s, mode))
+  if (social()) remote('/count', { what: 'copy', id: s.id }).catch(() => {})
+}
+function modes(s, mode = 'Research') {
+  const notes = {
+    Research: 'Compare with my project and suggest an experiment. No edits.',
+    Implement: 'Build the relevant parts and validate them.',
+    Improve: 'Target a weakness and check before and after.',
+  }
+  panel(
+    'Copy for AI',
+    `<p>${e(s.title)}${s.repo ? ' · ' + e(s.repo) : ''}</p>
+ <div class="seg" role="tablist">${Object.keys(notes)
+   .map(
+     (m) =>
+       `<button type="button" role="tab" aria-selected="${m === mode}" class="${m === mode ? 'on' : ''}" data-a="modes" data-mode="${m}" data-id="${s.id}">${m}</button>`,
+   )
+   .join('')}</div><small>${notes[mode]}</small>
+ <label class="field" for="lang">Target language or stack</label><input id="lang" class="box" value="${e(target)}" placeholder="Use my project’s stack, or enter e.g. Rust + wgpu">
+ <div class="split spacer"><span class="field flat">What your agent receives</span><span class="fine" id="size"></span></div><pre class="code preview" id="preview" tabindex="0">Preparing…</pre>
+ <div class="buttons spacer">${button('mode', 'Copy prompt', 'copy', s.id, 'primary')}<span class="fine">The guide and pinned links travel with the prompt. Upstream code does not.</span></div>`,
+  )
+  modal.querySelector('[data-a=mode]').dataset.mode = mode
+  const token = modalVersion
+  let wait
+  const show = async () => {
+    try {
+      const text = await handoffText(s, mode)
+      if (token !== modalVersion) return
+      $('#preview').textContent = text
+      $('#size').textContent =
+        text.length.toLocaleString() +
+        ' characters · about ' +
+        Math.round(text.length / 4).toLocaleString() +
+        ' tokens'
+    } catch (err) {
+      $('#preview').textContent = err.message
+    }
+  }
+  $('#lang').oninput = (ev) => {
+    target = ev.target.value.slice(0, 96)
+    localStorage.setItem('pb-target', target)
+    clearTimeout(wait)
+    wait = setTimeout(show, 250)
+  }
+  show()
+}
+function editor(s, add) {
+  const editing = s?.local,
+    ids = s ? [...s.ids] : add ? [add] : []
+  const held = new Set(ids.map((x) => spec(x)?.technique || x))
+  const all = [
+    ...ids.map((x) => ({ id: x, title: label(x) })),
+    ...shelf().filter((x) => !held.has(x.id)),
+  ]
+  panel(
+    editing ? 'Edit pack' : 'New pack',
+    `<form id="edit"><label class="field" for="name">Pack name</label><input id="name" class="box" maxlength="100" required placeholder="Alpine driving" value="${e(s ? s.title + (editing ? '' : ' copy') : '')}">
+ <label class="field" for="notes">How should these work together?</label><textarea id="notes" placeholder="Describe shared inputs, constraints and integration order.">${e(s?.notes)}</textarea>
+ <label class="field">Techniques · drag selected rows into integration order</label>
+ <div class="picklist" id="order">${all.map((x) => `<label class="choice" draggable="true">${ic('grip-vertical')}<input type="checkbox" name="ids" value="${x.id}" ${ids.includes(x.id) ? 'checked' : ''}><span>${e(x.title)}</span></label>`).join('')}</div>
+ <div class="error"></div><button class="primary spacer">Save pack</button></form>`,
+  )
+  let drag
+  $('#order').ondragstart = (ev) => (drag = ev.target.closest('label'))
+  $('#order').ondragover = (ev) => {
+    ev.preventDefault()
+    let row = ev.target.closest('label')
+    if (row && drag && drag !== row)
+      row[
+        ev.clientY > row.getBoundingClientRect().top + row.offsetHeight / 2
+          ? 'after'
+          : 'before'
+      ](drag)
+  }
+  $('#edit').onsubmit = async (ev) => {
+    ev.preventDefault()
+    try {
+      const p = await api('pack', {
+        title: $('#name').value,
+        id: editing ? s.id : undefined,
+        summary: s?.summary,
+        notes: $('#notes').value,
+        ids: new FormData(ev.target).getAll('ids'),
+      })
+      await load()
+      modal.close()
+      if (location.hash === '#' + p.id) route()
+      else location.hash = p.id
+      notify('Pack saved')
+    } catch (err) {
+      $('.error').textContent = err.message
+    }
+  }
+}
+function addTo(t) {
+  const packs = db.packs.filter((p) => p.local)
+  panel(
+    'Add to pack',
+    `<p>${e(t.title)}</p>${packs.map((p) => `<button class="choice" data-id="${p.id}" data-a="append" data-spec="${t.id}" ${p.ids.includes(t.id) ? 'disabled' : ''}>${ic('layers')}<span>${e(p.title)}</span>${ic(p.ids.includes(t.id) ? 'check' : 'plus')}</button>`).join('')}
+ <div class="spacer">${button('newpack', 'Create a pack', 'plus', t.id, 'primary')}</div>`,
+  )
+}
+function research(input = '', hint = '') {
+  query = input
+  focus = hint
+  panel(
+    'New research',
+    `<p>Start with a public GitHub repository, a file or folder URL, or describe one subsystem.</p>
+ <form id="research"><label class="field" for="source">Repository or subsystem</label>
+ <input class="box" id="source" placeholder="owner/repo or procedural cloud shadows" required maxlength="220" value="${e(query)}">
+ <label class="field" for="focus">Focus <small>· optional</small></label><input id="focus" class="box" placeholder="Only the surface ripples in shallow rivers" maxlength="90" value="${e(focus)}">
+ <div class="spacer buttons"><button class="primary">${ic('scan-search')}Find subsystems</button>${button('live', 'Search GitHub', 'globe')}</div></form>
+ <div id="results" class="spacer"><div class="fine">Try a source already in the gallery</div>
+ <div class="buttons spacer">${['SamG-Coder/smartcore-monsoon', 'jrouwe/JoltPhysics', 'lovisdotio/cloud-lab'].map((n) => button('example', n, '', n)).join('')}</div>
+ <p class="fine spacer">Saved sources work offline. Searching GitHub sends the entered query to GitHub. New imports stay on this device.</p>
+ ${db.watches.length ? '<h3>Watched repositories</h3>' + db.watches.map((w) => `<button class="choice" data-a="remote" data-id="${e(w.repo)}">${ic('refresh-cw')}<span><strong>${e(w.repo)}</strong><small>${w.hours === 1 ? 'Hourly' : 'Daily'} · ${e(w.error || (!w.checked ? 'First scan pending' : (w.latest !== w.sha ? 'New revision ' : 'Up to date · ') + w.latest.slice(0, 8)))}${w.groups?.length ? ' · ' + e(w.groups.slice(0, 3).join(', ')) : ''}</small></span>${ic('chevron-right')}</button>`).join('') : ''}</div>`,
+  )
+  $('#research').onsubmit = (ev) => {
+    ev.preventDefault()
+    inspect(false)
+  }
+  $('#source').focus()
+}
+async function inspect(live) {
+  query = $('#source').value.trim()
+  focus = $('#focus').value.trim()
+  if (!query) return $('#source').focus()
+  const results = $('#results')
+  results.innerHTML = '<div class="busy">Reading source index…</div>'
+  const token = ++modalVersion
+  try {
+    const r = await api('inspect', { input: query, focus, live })
+    if (token !== modalVersion) return
+    scan = r
+    results.innerHTML =
+      (r.groups
+        ? `<h3>${e(r.repo)}</h3><small>${r.total} source files · ${r.sha.slice(0, 8)} · ${r.truncated ? 'Partial tree · ' : ''}Suggested from file paths. Select a group to inspect its files.</small>
+   <div class="picklist">${r.groups.map((g, i) => `<button class="choice" data-a="group" data-id="${i}">${ic(icons[g.category])}<span><strong>${e(g.title)}</strong><small>${g.count} files · ${e(g.files[0])}</small></span>${ic('chevron-right')}</button>`).join('')}</div>`
+        : '') +
+      (r.matches?.length
+        ? `<h3>Available in Partsbin</h3>${r.matches.map(choice).join('')}`
+        : '') +
+      (r.repos?.length
+        ? `<h3>Public repositories</h3>${r.repos.map((x) => `<button class="choice" data-id="${e(x.name)}" data-a="remote">${github}<span><strong>${e(x.name)}</strong><small>${e(x.desc)}</small></span>${ic('chevron-right')}</button>`).join('')}`
+        : '') +
+      (r.warning ? `<div class="error">${e(r.warning)}</div>` : '') +
+      (r.saved
+        ? `<div class="spacer">${button('live', 'Scan current revision', 'refresh-cw')}</div>`
+        : '')
+    if (!results.innerHTML)
+      results.textContent =
+        'No matching public sources. Try fewer words or paste a GitHub link.'
+    iconize()
+  } catch (err) {
+    results.innerHTML = '<div class="error">' + e(err.message) + '</div>'
+  }
+}
+function group(i) {
+  const g = scan.groups[i]
+  panel(
+    'Research subsystem',
+    `<p>${e(scan.repo)} · ${scan.sha.slice(0, 8)}</p>
+ <form id="generate"><label class="field" for="topic">Subsystem focus</label><input id="topic" class="box" maxlength="100" required value="${e(focus || g.title)}">
+ <label class="field">Select up to five files · showing ${g.files.length} of ${g.count}</label>
+ <div class="picklist" style="max-height:24vh">${g.files.map((p, j) => `<label class="choice"><input name="file" type="checkbox" value="${e(p)}" ${j < 3 ? 'checked' : ''}><span>${e(p)}</span></label>`).join('')}</div>
+ <p class="fine spacer">Generate guide sends your focus and up to 64,000 characters per selected public file to the model configured for this device. Usage may count toward your plan. Source map only indexes declarations and dependencies locally.</p>
+ <div id="progress"></div><div class="buttons spacer">${button('back', 'Back', 'arrow-left')}<button id="submit" type="submit">Source map only</button><button class="primary" id="guide" type="submit">Generate guide</button></div></form>`,
+  )
+  const form = $('#generate')
+  form.onsubmit = async (ev) => {
+    ev.preventDefault()
+    const data = new FormData(form),
+      selected = data.getAll('file'),
+      ai = ev.submitter?.id === 'guide'
+    const area = $('#progress'),
+      submit = form.querySelectorAll('[type=submit]')
+    if (selected.length > 5 || !selected.length) {
+      area.innerHTML = '<div class="error">Select one to five files.</div>'
+      return
+    }
+    area.innerHTML = `<div class="busy">${ai ? 'Reading the selected files and writing the guide…' : 'Mapping the selected files…'}</div>`
+    submit.forEach((b) => (b.disabled = true))
+    const token = modalVersion
+    try {
+      const made = await api('generate', {
+        key: scan.key,
+        index: Number(i),
+        selected,
+        ai,
+        focus: $('#topic').value,
+      })
+      await load()
+      filter = 'All'
+      stack = ''
+      term = ''
+      order = 'Featured'
+      if (modal.open && modalVersion === token) {
+        modal.close()
+        location.hash = made.id
+      } else render()
+      notify('Saved in your gallery')
+    } catch (err) {
+      area.innerHTML = '<div class="error">' + e(err.message) + '</div>'
+    } finally {
+      submit.forEach((b) => (b.disabled = false))
+    }
+  }
+}
+function cli() {
+  const home = site.repo ? 'https://github.com/' + site.repo : ''
+  const mcp = 'claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs'
+  const cmd =
+    'node cli.mjs search "river" --license MIT\nnode cli.mjs inspect shallow-river-flow\nnode cli.mjs prompt shallow-river-flow --target Rust\nnode cli.mjs pack open-world'
+  panel(
+    'Use it from your agent',
+    `<p>Partsbin is built for coding agents. ${home ? `Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a>, run <code>npm ci</code>, then pick a way in.` : 'From the Partsbin folder, pick a way in.'} Node.js 22 or later is required.</p>
+ <h3>As an MCP server</h3><p class="fine">Your agent gets tools to search techniques, read a guide, take a handoff prompt and compare implementations.</p><pre class="code">${e(mcp)}</pre>
+ <h3>As a command line</h3><pre class="code" id="cmds">${e(cmd)}</pre>${button('copycmd', 'Copy commands', 'copy', '', 'primary')}
+ ${
+   site.hosted
+     ? ''
+     : `<h3>Scan a GitHub repository</h3><pre class="code">node cli.mjs research owner/repo --live\nnode cli.mjs research owner/repo --select 1 --ai</pre>
+ <h3>Run the content pipeline on one repository</h3><pre class="code">node cli.mjs pipeline run owner/repo\nnode cli.mjs pipeline review</pre>
+ <p class="fine">Model stages send selected public source excerpts to the configured model.</p>`
+ }`,
+  )
+}
+// Re-render whatever is on screen after data changed.
+const refresh = () => route()
+document.addEventListener('click', async (ev) => {
+  const b = ev.target.closest('[data-a]')
+  if (!b) return
+  ev.preventDefault()
+  const { a, id, mode, spec: added } = b.dataset,
+    s = item(id)
+  try {
+    switch (a) {
+      case 'close':
+        modal.close()
+        break
+      case 'cli':
+        cli()
+        break
+      case 'copycmd':
+        await copy($('#cmds').textContent)
+        break
+      case 'explore':
+        location.hash = 'explore'
+        break
+      case 'report': {
+        const p = db.proposals.find((x) => x.id === id)
+        panel(p.title, '<pre class="code report">' + e(p.body) + '</pre>')
+        break
+      }
+      case 'accept':
+        b.disabled = true
+        await api('proposal', { id, action: 'accept' })
+        await load()
+        notify('Published to the catalog')
+        if (location.hash === '#review') route()
+        else location.hash = 'review'
+        break
+      case 'signin':
+        signin()
+        break
+      case 'profile':
+        profile()
+        break
+      case 'signout':
+        await remote('/auth/signout', {})
+        await sync()
+        await load()
+        modal.close()
+        who()
+        refresh()
+        break
+      case 'token': {
+        const { token } = await remote('/token', {})
+        $('#minted').innerHTML =
+          `<pre class="code" id="cmds">PARTSBIN_API=${e(location.origin + site.api)} PARTSBIN_TOKEN=${e(token)} node mcp.mjs</pre><p class="fine">Shown once. Copy it now.</p>` +
+          button('copycmd', 'Copy', 'copy', '', 'primary')
+        iconize()
+        break
+      }
+      case 'vote': {
+        if (!account.user) return signin({ a: 'vote', id })
+        const y = scrollY
+        tally = await remote('/vote', { id })
+        await load()
+        refresh()
+        scrollTo(0, y)
+        break
+      }
+      case 'hide':
+        await remote('/comment/hide', { key: id })
+        await talk($('#talk').dataset.id)
+        break
+      case 'removal':
+        if (
+          confirm(
+            'Remove every guide that cites ' +
+              id +
+              ' and keep the repository out of Partsbin?',
+          )
+        ) {
+          await remote('/removal', { repo: id })
+          notify('Removal requested. A maintainer will merge it shortly.')
+        }
+        break
+      case 'jump':
+        document
+          .getElementById(id)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        break
+      case 'modes':
+        modes(s, mode)
+        break
+      case 'mode':
+      case 'copy':
+        await handoff(s, mode)
+        break
+      case 'share':
+        await copy(location.origin + '/#' + id)
+        break
+      case 'like': {
+        const y = scrollY
+        await api('like', { id })
+        await load()
+        if ($('#grid')) grid()
+        else {
+          refresh()
+          scrollTo(0, y)
+        }
+        notify(liked(id) ? 'Saved' : 'Removed from saved')
+        break
+      }
+      case 'filter':
+        filter = id
+        filters()
+        grid()
+        break
+      case 'download': {
+        const result = await api('download', { id })
+        const link = document.createElement('a')
+        link.href = URL.createObjectURL(
+          new Blob([result.markdown], { type: 'text/markdown' }),
+        )
+        link.download = id + '.md'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(link.href), 5000)
+        db.counts[id] = result.count
+        if ($('#grid')) grid()
+        notify('Markdown exported')
+        break
+      }
+      case 'add':
+        addTo(tech(id) || techOf(s))
+        break
+      case 'newpack':
+        editor(null, id)
+        break
+      case 'edit':
+        editor(s)
+        break
+      case 'append':
+        await api('pack', { ...s, ids: [...s.ids, added] })
+        await load()
+        if ($('#grid')) grid()
+        modal.close()
+        notify('Added to ' + s.title)
+        break
+      case 'research':
+        await load()
+        research()
+        break
+      case 'query':
+        research(term)
+        inspect(false)
+        break
+      case 'gap':
+        research(id)
+        inspect(false)
+        break
+      case 'live':
+        inspect(true)
+        break
+      case 'example':
+      case 'remote':
+        $('#source').value = id
+        inspect(a === 'remote')
+        break
+      case 'rescan':
+        research(s.repo, s.title)
+        inspect(true)
+        break
+      case 'group':
+        group(id)
+        break
+      case 'back':
+        research(query, focus)
+        inspect(true)
+        break
+      case 'remove':
+        if (confirm('Remove ' + s.title + ' from your local library?')) {
+          await api('remove', { id })
+          await load()
+          location.hash = s.ids ? 'packs' : 'explore'
+        }
+        break
+    }
+  } catch (err) {
+    notify(err.message)
+  }
+})
+document.addEventListener('change', async (ev) => {
+  const { id, value, dataset } = ev.target
+  if (id === 'more' && value) {
+    filter = value
+    filters()
+    grid()
+  }
+  if (id === 'sort') {
+    order = value
+    render()
+  }
+  if (id === 'license') {
+    license = value
+    render()
+  }
+  if (ev.target.classList.contains('turn') && value) {
+    await api('proposal', { id: dataset.id, action: 'reject', reason: value })
+    await load()
+    notify('Turned away. The pipeline will remember why.')
+    if (location.hash === '#review') route()
+    else location.hash = 'review'
+  }
+  if (id === 'stack') {
+    stack = value
+    render()
+  }
+  if (id === 'watch') {
+    const y = scrollY
+    await api('watch', { id: dataset.id, hours: Number(value) })
+    await load()
+    refresh()
+    scrollTo(0, y)
+    notify(value === '0' ? 'Stopped watching' : 'Watching repository')
+  }
+})
+modal.addEventListener('click', (ev) => {
+  if (ev.target === modal) {
+    let r = modal.getBoundingClientRect()
+    if (
+      ev.clientX < r.left ||
+      ev.clientX > r.right ||
+      ev.clientY < r.top ||
+      ev.clientY > r.bottom
+    )
+      modal.close()
+  }
+})
+window.onhashchange = route
+document.addEventListener('keydown', (ev) => {
+  if (
+    !modal.open &&
+    ev.key === '/' &&
+    $('#search') &&
+    ev.target !== $('#search')
+  ) {
+    ev.preventDefault()
+    $('#search').focus()
+  }
+  if (ev.key === 'Enter' && ev.target.id === 'search' && term && !site.hosted) {
+    research(term)
+    inspect(false)
+  }
+})
+// The published site cannot run local research. Its button suggests a repo.
+if (site.hosted) {
+  const b = $('header [data-a=research]')
+  if (site.repo)
+    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml')}">${ic('plus')}Suggest a repo</a>`
+  else b.remove()
+  $('header [data-a=cli]').lastChild.textContent = ' Agents'
+}
+try {
+  // Votes and the session load first, so ranks are right on the first paint.
+  if (social()) await sync().catch(() => {})
+  await load()
+  who()
+  if (location.hash === '#signin-failed') await resume(true)
+  else {
+    route()
+    if (social()) await resume(false)
+  }
+} catch (err) {
+  main.textContent = 'Could not open Partsbin. ' + err.message
+}

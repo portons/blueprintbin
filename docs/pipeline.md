@@ -1,0 +1,131 @@
+# The content pipeline
+
+The pipeline grows the catalog and keeps it tied to living code. It runs the same way from the command line and on a schedule in a Cloudflare Worker. Every run ends in proposals. A person accepts or turns away each one.
+
+```
+feeds → discover → triage → map → draft → verify → propose → a person decides
+                                              ↑
+                         daily check of cited files (refresh)
+```
+
+## Stages
+
+| Stage | Model | What it does |
+| --- | --- | --- |
+| Discover | none | Reads the feeds and records each repository it sees, with any proof of traction the feed carries. |
+| Triage | none | Reads GitHub metadata, turns away what does not belong, and scores the rest. |
+| Map | small | Reads the file tree, the README and a declaration index of the 36 most telling files. Names up to six subsystems and places each in the taxonomy: an existing technique and this repository's variant of it, or a new technique under one of the goals, or not notable. |
+| Draft | strong | Writes the guide from up to five files, with the schema, directions and validation in `lib/guide.mjs`. An implementation of a known technique also gets a section on how it differs. |
+| Verify | second model | Measures text shared with the source and rejects copies. Then a different model lists the guide's factual claims and marks each supported, unsupported or contradicted against the cited lines. A failed audit sends the notes back for one redraft. |
+| Propose | small, image | Builds the exact content files and a report. Opens a pull request when a repository is configured. Otherwise the proposal waits in the local store. |
+| Refresh | none | Compares the blob id of every cited file with upstream, once a day per guide. |
+
+## Goals, techniques, implementations
+
+`content/goals.json` is the taxonomy: every goal and the techniques under it, including techniques that have no guide yet. The map stage sees all of it, so a new repository lands in the right place, and a technique the taxonomy has never heard of comes with a proposed goal. Within a technique, implementations are ranked by votes on the published site.
+
+A survey file with ready-made leads can be queued in one step: `node cli.mjs pipeline import <survey.json>`. Each lead carries its technique, variant, goal, rough file locations and proof of traction, and the map stage treats them as hints to confirm.
+
+## Feeds
+
+| Feed | Reads | Needs |
+| --- | --- | --- |
+| `search` | GitHub repositories under game and graphics topics, pushed in the last 7 days | GitHub token |
+| `authors` | New repositories from people already in the catalog, and from `follow` | GitHub token |
+| `awesome` | Links added to curated lists since the last look | GitHub token |
+| `pages` | Links added to any page or feed: newsletters, release notes, mirrors | nothing |
+| `hn` | Show HN posts that link a repository, with their points | nothing |
+| `reddit` | New posts in the listed subreddits | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` |
+| `x` | Recent posts that link a repository and passed the like threshold | `X_BEARER_TOKEN` |
+| `suggestions` | Open "Suggest a repository" issues | a configured repository |
+
+The first look at a curated list or page only records what is there. Later looks report what was added.
+
+## Traction
+
+A repository gets a model's time only when there is proof that people noticed it. One of these is enough:
+
+- an X post that links it, with at least 50 likes
+- a Show HN post with at least 30 points
+- a Reddit post with at least 50 points
+- a place on a watched curated list or newsletter
+- at least 100 stars
+- a maintainer vouching: running it by hand, `pipeline suggest`, or the `vouched` label on a suggestion
+
+The thresholds are `traction` in `pipeline.config.json`. A repository without proof is turned away as "no traction yet". It comes back when new proof arrives, or when it is seen again after two weeks.
+
+Without `X_BEARER_TOKEN` the pipeline cannot read X. Post evidence then arrives with a suggestion: `pipeline suggest owner/repo --x <post url> --likes <n>`.
+
+## Triage
+
+Turned away, with the reason kept: forks, archived or private repositories, repositories already in the catalog, opted-out repositories, lists, anything off topic, anything a license policy excludes, and anything without traction.
+
+The rest are ranked by `signal × demand × gap × feed`:
+
+- **signal**: stars, stars gained per day, and a push in the last week
+- **demand**: searches on the site, the CLI or the MCP server that found nothing, and direct requests
+- **gap**: categories with few techniques rank higher
+- **feed**: the share of a feed's past proposals that reviewers accepted
+
+## Keeping guides current
+
+| Upstream | What happens |
+| --- | --- |
+| Cited files unchanged | Nothing. |
+| Cited lines moved, text unchanged | A re-pin proposal with the new revision and line numbers. |
+| Cited logic changed | The guide goes back through draft and verify against the new code. |
+| A cited file is gone | A proposal to flag the entry "upstream moved on". The pinned links still work. |
+| Repository archived or gone | A proposal to flag the entry. |
+| Repository carries `partsbin-optout` | A removal proposal. |
+
+## Opt-out and removal
+
+A removal deletes the repository's guides, removes techniques it leaves empty, takes those out of packs, and adds the repository to `content/optout.json`, which every feed respects. It starts from the `partsbin-optout` topic, a "Remove my repository" issue, or `pipeline remove owner/repo`.
+
+## License policy
+
+`licenses` in `pipeline.config.json` limits what the pipeline takes in: `"any"` (the default), `"permissive"`, or a list such as `["MIT"]`. Readers can also filter by license in the gallery, the CLI and the MCP server.
+
+## Commands
+
+```sh
+node cli.mjs pipeline help
+node cli.mjs pipeline doctor
+node cli.mjs pipeline run owner/repo
+node cli.mjs pipeline tick
+node cli.mjs pipeline status
+node cli.mjs pipeline review
+node cli.mjs pipeline show <id> --files yes
+node cli.mjs pipeline accept <id>
+node cli.mjs pipeline reject <id> --reason shallow
+```
+
+`tick` does everything once under the day's caps. `run` takes one repository end to end and counts as vouching for it.
+
+## Settings
+
+`pipeline.config.json` holds public settings: feeds, thresholds, caps and models. Keys come from the environment, or from a `.env` file locally.
+
+| Variable | Use |
+| --- | --- |
+| `OPENAI_API_KEY` | map, draft and brief stages by default |
+| `GEMINI_API_KEY` | verify stage and illustrations by default |
+| `PARTSBIN_GITHUB_TOKEN` | GitHub reads, and pull requests when a repository is set |
+| `PARTSBIN_REPO` | the Partsbin repository, as owner/name |
+| `X_BEARER_TOKEN` | X feed and traction lookups |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | Reddit feed |
+| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage |
+| `PARTSBIN_PROVIDER` | send every text stage to one provider, such as `codex` |
+| `PARTSBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE` | the day's ceilings |
+
+With no key set, a local run falls back to the signed-in Codex CLI. That is for your own machine. OpenAI's guidance keeps ChatGPT-plan Codex sign-ins out of automation for public repositories, so the hosted pipeline uses API keys.
+
+Drafting and auditing with different model families is deliberate: the auditor does not share the author's blind spots.
+
+## Cost
+
+Measured on two real runs through the Codex CLI, with tokens estimated from text length: about 10,000 tokens to map a repository and about 55,000 to draft and audit one guide. A redraft adds roughly half again. The default caps are 4 maps, 5 drafts and 3,000,000 tokens a day.
+
+## Ledger
+
+Everything the pipeline knows is in a key to JSON store: files under `.local/pipeline/` locally, a D1 table on Cloudflare. `pipeline status` prints the digest: what is queued, what waits for review, what was turned away and why, how each feed is doing and what was spent.

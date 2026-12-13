@@ -1,0 +1,364 @@
+// Partsbin on Cloudflare: one Worker serves the published site from dist/,
+// answers a small API under /api, and runs the content pipeline on a schedule
+// with its ledger in D1. Every key lives in Worker secrets:
+//
+//   OPENAI_API_KEY, GEMINI_API_KEY      model calls
+//   PARTSBIN_GITHUB_TOKEN               reads GitHub, opens pull requests
+//   X_BEARER_TOKEN, REDDIT_CLIENT_*     optional feeds
+//   ADMIN_TOKEN                         guards the manual triggers
+//   SESSION_SECRET                      signs sign-in cookies
+//   GITHUB_CLIENT_*, GOOGLE_CLIENT_*, X_CLIENT_*   optional sign-in providers
+//
+// PARTSBIN_REPO in wrangler.jsonc names the Partsbin repository, and
+// PARTSBIN_ADMINS the moderators, such as "github:someone,x:someone".
+import { createContext, tick } from '../pipeline/run.mjs'
+import { digest } from '../pipeline/digest.mjs'
+import { sight } from '../pipeline/feeds.mjs'
+import { removal } from '../pipeline/optout.mjs'
+import { slug } from '../lib/format.mjs'
+import { d1Store } from './store.mjs'
+import * as auth from './auth.mjs'
+import * as social from './social.mjs'
+import settings from '../pipeline.config.json' with { type: 'json' }
+function context(env, store, fetch = globalThis.fetch) {
+  let catalog
+  return createContext({
+    env,
+    file: settings,
+    store,
+    fetch,
+    // The catalog this deployment was built with, read once per invocation.
+    catalog: () =>
+      (catalog ||= env.ASSETS.fetch('https://assets.local/catalog.json').then(
+        (r) => {
+          if (!r.ok) throw Error('catalog.json is missing from the build')
+          return r.json()
+        },
+      )),
+    log: (m) => console.log(m),
+  })
+}
+// One issue on the repository always holds the latest digest.
+async function publish(ctx) {
+  const { markdown } = await digest(ctx)
+  if (!ctx.cfg.repo || !ctx.cfg.keys.github) return
+  const [issue] = await ctx.gh.issues(ctx.cfg.repo, 'pipeline-digest')
+  if (issue)
+    await ctx.gh.api('repos/' + ctx.cfg.repo + '/issues/' + issue.number, {
+      method: 'PATCH',
+      body: { body: markdown },
+    })
+  else
+    await ctx.gh.api('repos/' + ctx.cfg.repo + '/issues', {
+      method: 'POST',
+      body: {
+        title: 'Pipeline digest',
+        body: markdown,
+        labels: ['pipeline-digest'],
+      },
+    })
+}
+const jobs = {
+  // Hourly, no model: find, sort, and pick up what reviewers decided.
+  hourly: (ctx) => tick(ctx, { stages: ['discover', 'triage', 'sync'] }),
+  // Every ten minutes: one map or one draft, under the day's caps.
+  work: async (ctx) => {
+    if (!ctx.cfg.keys.openai && !ctx.cfg.keys.gemini)
+      return { skipped: 'no model key is set' }
+    const mapped = await tick(ctx, { stages: ['draft'], drafts: 1 })
+    return mapped.drafted ? mapped : tick(ctx, { stages: ['map'], maps: 1 })
+  },
+  // Daily: compare cited files with upstream, then post the digest.
+  daily: async (ctx) => {
+    const report = await tick(ctx, { stages: ['refresh'] })
+    report.forgotten = await social.forget(ctx.store)
+    await publish(ctx)
+    return report
+  },
+}
+async function run(name, env, store, fetch) {
+  const ctx = context(env, store, fetch)
+  // A draft can take minutes; an overlapping run would redo the same work.
+  if (store.lease && !(await store.lease(name, 14 * 60 * 1000)))
+    return { skipped: 'already running' }
+  try {
+    return await jobs[name](ctx)
+  } finally {
+    await store.release?.(name)
+  }
+}
+const json = (v, status = 200, headers = {}) =>
+  new Response(JSON.stringify(v, null, 1), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+  })
+// store and fetch are passed in so the same handler runs in tests.
+export async function handle(request, env, { store, fetch }) {
+  const url = new URL(request.url)
+  const path = url.pathname
+  const is = (method, route) => request.method === method && path === route
+  const body = () => request.json().catch(() => ({}))
+  // Changes from a browser must come from this site's own pages.
+  if (
+    request.method === 'POST' &&
+    request.headers.get('Origin') &&
+    request.headers.get('Origin') !== url.origin
+  )
+    return json({ error: 'Cross-site request refused' }, 403)
+  try {
+    if (is('GET', '/api/status')) {
+      const { markdown } = await digest(context(env, store, fetch))
+      return new Response(markdown, {
+        headers: { 'Content-Type': 'text/markdown; charset=utf-8' },
+      })
+    }
+    if (is('GET', '/api/status.json'))
+      return json((await digest(context(env, store, fetch))).data)
+    // The site reports a search that found nothing. That is the demand signal.
+    if (is('POST', '/api/miss')) {
+      const term = String((await body()).q || '')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
+      if (slug(term).length < 3) return json({ error: 'Too short' }, 400)
+      const row = (await store.get('demand/' + slug(term))) || {
+        term,
+        count: 0,
+      }
+      await store.put('demand/' + slug(term), {
+        ...row,
+        count: row.count + 1,
+        at: new Date().toISOString(),
+      })
+      return json({ ok: true })
+    }
+    // Sign-in.
+    const flow = path.match(/^\/api\/auth\/([a-z]+)\/(start|callback)$/)
+    if (flow && request.method === 'GET') {
+      // A stand-in account for trying the site on a developer's machine.
+      if (flow[1] === 'dev' && env.DEV_LOGIN === '1' && flow[2] === 'start') {
+        const name = (url.searchParams.get('name') || 'tester').slice(0, 30)
+        const user = {
+          uid: 'dev:' + slug(name),
+          provider: 'dev',
+          name,
+          handle: slug(name),
+          avatar: '',
+        }
+        await store.put('user/' + user.uid, {
+          ...user,
+          joined: new Date().toISOString(),
+        })
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: auth.safe(url.searchParams.get('next')),
+            'Set-Cookie': await auth.session(url, env, user),
+          },
+        })
+      }
+      return flow[2] === 'start'
+        ? auth.start(request, env, flow[1])
+        : auth.callback(request, env, flow[1], store, fetch)
+    }
+    if (is('POST', '/api/auth/signout'))
+      return json({ ok: true }, 200, { 'Set-Cookie': auth.signout(request) })
+    const user = await auth.whoami(request, env, store)
+    if (is('GET', '/api/me'))
+      return json({
+        user,
+        admin: auth.isAdmin(env, user),
+        providers: [
+          ...auth.enabled(env).map((id) => ({
+            id,
+            name: auth.providers[id].name,
+          })),
+          ...(env.DEV_LOGIN === '1' && env.SESSION_SECRET
+            ? [{ id: 'dev', name: 'Test account' }]
+            : []),
+        ],
+      })
+    // Votes and comments.
+    const ctx = context(env, store, fetch)
+    const exists = async () => {
+      const ids = new Set((await ctx.catalog()).specs.map((s) => s.id))
+      return (id) => ids.has(id)
+    }
+    // Every id something can be attached to: techniques, guides and packs.
+    const known = async () => {
+      const c = await ctx.catalog()
+      const ids = new Set(
+        [...c.techniques, ...c.specs, ...c.packs].map((x) => x.id),
+      )
+      return (id) => ids.has(id)
+    }
+    const who = {
+      user,
+      admin: auth.isAdmin(env, user),
+      providers: [
+        ...auth.enabled(env).map((id) => ({
+          id,
+          name: auth.providers[id].name,
+        })),
+        ...(env.DEV_LOGIN === '1' && env.SESSION_SECRET
+          ? [{ id: 'dev', name: 'Test account' }]
+          : []),
+      ],
+    }
+    // Everything the page needs to draw itself, in one request.
+    if (is('GET', '/api/state')) {
+      const fresh = await auth.renew(request, env)
+      return json(
+        {
+          ...who,
+          votes: await social.votes(store, user),
+          likes: await social.likes(store, user),
+          counts: await social.counts(store),
+          packs: await social.shelf(store, user),
+        },
+        200,
+        fresh ? { 'Set-Cookie': fresh } : {},
+      )
+    }
+    if (is('POST', '/api/like'))
+      return json(
+        await social.like(store, user, (await body()).id, await known()),
+      )
+    if (is('POST', '/api/packs'))
+      return json(
+        await social.keep(store, user, (await body()).packs, await known()),
+      )
+    if (is('POST', '/api/count')) {
+      const b = await body()
+      const visitor = (
+        await auth.sha256(
+          (env.SESSION_SECRET || '') +
+            (request.headers.get('CF-Connecting-IP') || 'local'),
+        )
+      ).slice(0, 16)
+      return json(
+        await social.count(store, b.what, b.id, visitor, await known()),
+      )
+    }
+    if (is('GET', '/api/votes')) return json(await social.votes(store, user))
+    if (is('POST', '/api/vote'))
+      return json(
+        await social.vote(store, user, (await body()).id, await exists()),
+      )
+    if (is('GET', '/api/comments'))
+      return json(
+        await social.comments(
+          store,
+          env,
+          user,
+          String(url.searchParams.get('id') || '').replace(/[^a-z0-9-]/g, ''),
+        ),
+      )
+    if (is('POST', '/api/comment')) {
+      const b = await body()
+      return json(
+        await social.comment(store, user, b.id, b.text, await exists()),
+      )
+    }
+    if (is('POST', '/api/comment/hide'))
+      return json(await social.hide(store, env, user, (await body()).key))
+    if (is('POST', '/api/token')) return json(await social.mint(store, user))
+    // A repository's owner, signed in with GitHub, takes it out.
+    if (is('POST', '/api/removal')) {
+      const repo = String((await body()).repo || '')
+      const mine = (await ctx.catalog()).specs.some(
+        (s) => s.repo.toLowerCase() === repo.toLowerCase(),
+      )
+      if (!user || user.provider !== 'github' || user.agent)
+        return json(
+          { error: 'Sign in with GitHub to remove a repository.' },
+          401,
+        )
+      if (!mine)
+        return json({ error: 'That repository is not in the catalog.' }, 404)
+      const [owner] = repo.split('/')
+      let proof =
+        owner.toLowerCase() === user.handle.toLowerCase()
+          ? '@' +
+            user.handle +
+            ' owns the repository and asked while signed in.'
+          : ''
+      if (!proof)
+        try {
+          await ctx.gh.api('orgs/' + owner + '/public_members/' + user.handle)
+          proof =
+            '@' +
+            user.handle +
+            ' is a public member of ' +
+            owner +
+            ' and asked while signed in.'
+        } catch {
+          return json(
+            {
+              error:
+                'Sign in as the owner of that repository, or as a public member of its organisation.',
+            },
+            403,
+          )
+        }
+      const p = await removal(
+        ctx,
+        repo,
+        'Requested on the site by @' + user.handle + '.',
+        {
+          verified: proof,
+        },
+      )
+      return json({ ok: true, pr: p.pr?.url || null })
+    }
+    // Everything below changes the queue and needs the admin token.
+    if (is('POST', '/api/run') || is('POST', '/api/suggest')) {
+      if (
+        !env.ADMIN_TOKEN ||
+        request.headers.get('Authorization') !== 'Bearer ' + env.ADMIN_TOKEN
+      )
+        return json({ error: 'Unauthorized' }, 401)
+      const b = await body()
+      if (path === '/api/run')
+        return jobs[b.job]
+          ? json(await run(b.job, env, store, fetch))
+          : json({ error: 'job must be hourly, work or daily' }, 400)
+      if (!/^[A-Za-z0-9-]+\/[\w.-]+$/.test(b.repo || ''))
+        return json({ error: 'repo must be owner/name' }, 400)
+      await sight(ctx, {
+        repo: b.repo,
+        feed: 'suggestion',
+        url: 'https://github.com/' + b.repo,
+        note: String(b.note || 'suggested by a maintainer').slice(0, 140),
+        evidence: b.x
+          ? {
+              type: 'x',
+              value: Number(b.likes) || 0,
+              url: String(b.x),
+              note: 'supplied with the suggestion',
+            }
+          : { type: 'vouched', url: '', note: 'a maintainer' },
+      })
+      return json({ ok: true })
+    }
+    return json({ error: 'Not found' }, 404)
+  } catch (e) {
+    if (e.status) return json({ error: e.message }, e.status)
+    console.log('error', e.stack || e.message)
+    return json({ error: 'Something went wrong.' }, 500)
+  }
+}
+export default {
+  async scheduled(controller, env) {
+    const name = {
+      '7 * * * *': 'hourly',
+      '*/10 * * * *': 'work',
+      '23 4 * * *': 'daily',
+    }[controller.cron]
+    if (name)
+      console.log(name, JSON.stringify(await run(name, env, d1Store(env.DB))))
+  },
+  fetch: (request, env) =>
+    handle(request, env, { store: d1Store(env.DB), fetch }),
+}
