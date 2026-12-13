@@ -585,7 +585,7 @@ function grid() {
             : 'Try a different category or research this topic on GitHub.',
           site.hosted
             ? site.repo
-              ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml')}">${ic('plus')}Suggest a repository</a>`
+              ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('2-request-technique.yml', { technique: term.trim() })}">${ic('message-square-plus')}Ask for this technique</a> <a class="btn" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml', { subsystem: term.trim() })}">${ic('plus')}Suggest a repository</a>`
               : ''
             : button('query', 'Research this topic', 'search'),
         ))
@@ -699,7 +699,7 @@ function goalPage(g) {
              `<div class="gap">${ic(icons[t.category] || 'layers')}<span><strong>${e(t.title)}</strong><small>${e(t.category)}</small></span>${
                site.hosted
                  ? site.repo
-                   ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml', { subsystem: t.title })}">Suggest a repository</a>`
+                   ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml', { subsystem: t.title, goal: g.title })}">Suggest a repository</a>`
                    : ''
                  : button('gap', 'Research this', 'search', t.title)
              }</div>`,
@@ -980,7 +980,7 @@ function entry(id) {
  ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
  ${
    site.repo && !s.local
-     ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('remove-my-repo.yml', { repository: s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>partsbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
+     ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('3-guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('6-remove-my-repo.yml', { repository: 'https://github.com/' + s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>partsbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
      : ''
  }
  ${
@@ -1740,7 +1740,7 @@ document.addEventListener('keydown', (ev) => {
 if (site.hosted) {
   const b = $('header [data-a=research]')
   if (site.repo)
-    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" href="${issue('suggest-repo.yml')}">${ic('plus')}Suggest a repo</a>`
+    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">${ic('plus')}Suggest a repo</a>`
   else b.remove()
   $('header [data-a=cli]').lastChild.textContent = ' Agents'
 }

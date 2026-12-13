@@ -46,7 +46,11 @@ Name the moderators in `wrangler.jsonc` under `vars`, as `PARTSBIN_ADMINS`: `"gi
 
 The three sign-in flows are covered by tests against stand-in providers. They have not been run against the real providers yet, which needs the apps above. For a local trial without them, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
 
-Create these labels in the repository: `pipeline`, `suggest-repo`, `removal`, `vouched`, `pipeline-digest`, `shallow`, `wrong`, `duplicate`, `not-notable`.
+Create the labels the issue forms and the pipeline rely on. GitHub drops a label a form names when the repository does not have it:
+
+```sh
+node scripts/labels.mjs owner/name
+```
 
 ## Each release
 

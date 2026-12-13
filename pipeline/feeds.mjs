@@ -3,6 +3,7 @@
 import { repoLinks } from './github.mjs'
 import { repoKey, update } from './store.mjs'
 import { xPosts } from './traction.mjs'
+import { slug } from '../lib/format.mjs'
 const iso = (ctx) => new Date(ctx.now()).toISOString()
 const ago = (ctx, days) => new Date(ctx.now() - days * 864e5)
 const agent = { 'User-Agent': 'Partsbin-pipeline' }
@@ -249,19 +250,42 @@ export const feeds = {
             })
     return out
   },
-  // Open issues labelled suggest-repo on the Partsbin repository.
+  // Open "Suggest a repository" issues on the Partsbin repository. The form's
+  // answers travel with the sighting: which part is worth a guide, and the
+  // goal it serves, become a lead for the mapping stage.
   async suggestions(ctx) {
     if (!ctx.cfg.repo) return []
     const issues = await ctx.gh.issues(ctx.cfg.repo, 'suggest-repo')
-    return issues.flatMap((i) =>
-      repoLinks(i.title + ' ' + (i.body || ''))
+    const { goals } = await ctx.catalog()
+    return issues.flatMap((i) => {
+      const part = answer(i.body, 'Which part is worth a guide?')
+      const goal = goals.find(
+        (g) => g.title === answer(i.body, 'What does it help someone build?'),
+      )
+      return repoLinks(
+        answer(i.body, 'Repository') || i.title + ' ' + (i.body || ''),
+      )
         .filter((r) => r.toLowerCase() !== ctx.cfg.repo.toLowerCase())
         .slice(0, 3)
         .map((repo) => ({
           repo,
           feed: 'suggestion',
           url: i.html_url,
-          note: i.title,
+          note: part || i.title,
+          ...(part
+            ? {
+                hint: {
+                  technique: '',
+                  goal: goal?.id || '',
+                  variant: part,
+                  title: part,
+                  category: '',
+                  where: [],
+                  why: 'Suggested by a person in an issue.',
+                  quality: 0,
+                },
+              }
+            : {}),
           // A maintainer adds the label `vouched` to wave a suggestion through.
           ...((i.labels || []).some((l) => l.name === 'vouched')
             ? {
@@ -272,9 +296,61 @@ export const feeds = {
                 },
               }
             : {}),
-        })),
-    )
+        }))
+    })
   },
+  // Open "Ask for a technique" issues. Each one is demand, which ranks the
+  // repositories that match it higher at triage. It counts for more than a
+  // search that came up empty, because someone took the time to write it.
+  // Repositories the issue points at are sightings like any other suggestion.
+  async requests(ctx) {
+    if (!ctx.cfg.repo) return []
+    const out = []
+    for (const i of await ctx.gh.issues(ctx.cfg.repo, 'request-technique')) {
+      const term = (
+        answer(i.body, 'What should the guide explain?') ||
+        String(i.title || '').replace(/^Technique:\s*/i, '')
+      )
+        .toLowerCase()
+        .slice(0, 80)
+      const key = 'demand/' + slug(term)
+      if (slug(term).length >= 3) {
+        const row = (await ctx.store.get(key)) || { term, count: 0 }
+        if (!(row.issues || []).includes(i.number))
+          await ctx.store.put(key, {
+            ...row,
+            count: row.count + 5,
+            issues: [...(row.issues || []), i.number],
+            at: iso(ctx),
+          })
+      }
+      for (const repo of repoLinks(i.body || '')
+        .filter((r) => r.toLowerCase() !== ctx.cfg.repo.toLowerCase())
+        .slice(0, 3))
+        out.push({
+          repo,
+          feed: 'suggestion',
+          url: i.html_url,
+          note: term || i.title,
+        })
+    }
+    return out
+  },
+}
+// One answer from an issue form. GitHub writes a form into the issue as a
+// "### Label" heading, a blank line and the answer. An optional field left
+// empty reads "_No response_".
+export function answer(body, label) {
+  const lines = String(body || '').split(/\r?\n/)
+  const at = lines.findIndex((l) => l.trim() === '### ' + label)
+  if (at < 0) return ''
+  const rest = lines.slice(at + 1)
+  const end = rest.findIndex((l) => /^### /.test(l))
+  const text = (end < 0 ? rest : rest.slice(0, end))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return /^(_No response_|None)$/.test(text) ? '' : text.slice(0, 140)
 }
 // Record one sighting. Returns true when the repository is new to the ledger.
 export async function sight(ctx, s) {

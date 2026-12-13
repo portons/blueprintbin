@@ -83,7 +83,15 @@ node cli.mjs pipeline review              # proposals waiting for you
 
 Proposals also appear in the app under **Review**, where each can be read in place before it is accepted.
 
-To add or fix a guide by hand, see [CONTRIBUTING.md](CONTRIBUTING.md).
+## Add to it
+
+Anyone can add to the catalog, and every way in has a preset so that what arrives is quick to go over:
+
+- **Suggest a repository** or **ask for a technique** with an issue form. The pipeline picks both up.
+- **Write a guide yourself.** `node cli.mjs new owner/repo --technique <id>` starts it in the right shape, and `node cli.mjs check --changed --live --fix` compares it with the repository and fills in what can be derived.
+- **Open a pull request.** The same check runs there and writes one comment for the reviewer: what was added, whether every citation exists at the pinned revision, whether any upstream code was carried over, and whether people noticed the repository.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the details.
 
 ## If your repository is here
 

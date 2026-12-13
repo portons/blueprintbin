@@ -1,0 +1,69 @@
+# Reads the guides a pull request changes and writes a summary for the reviewer:
+# what was added, whether the citations exist at the pinned revision, whether
+# the license and blob ids are right, whether any upstream code was carried
+# over, and whether people noticed the repository.
+#
+# It runs on pull_request_target so that it can comment on pull requests from
+# forks. That event gives the job a token that can write, so the job never runs
+# anything the contributor wrote. It checks out the base branch, runs the
+# checker from there, and unpacks the pull request beside it as files to read.
+name: Guide check
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: guide-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # The base branch: the only code this job runs.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Unpack the pull request as files to read
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate \
+            --jq '.[] | [.status, .filename] | @tsv' > "$RUNNER_TEMP/changes.tsv"
+          gh api "repos/$GITHUB_REPOSITORY/tarball/$HEAD_SHA" > "$RUNNER_TEMP/pr.tar.gz"
+          mkdir -p "$RUNNER_TEMP/pr/content"
+          tar -xzf "$RUNNER_TEMP/pr.tar.gz" -C "$RUNNER_TEMP/pr" --strip-components=1
+      - name: Check the guides it changes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PARTSBIN_CONTENT: ${{ runner.temp }}/pr/content
+          PARTSBIN_PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PARTSBIN_PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node cli.mjs check --changes "$RUNNER_TEMP/changes.tsv" --live \
+            --report "$RUNNER_TEMP/report.md"
+      - name: Write the summary on the pull request
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/report.md"
+          if [ ! -s "$report" ]; then
+            printf '%s\n## Partsbin check\n\nThe check could not finish. The job log says why.\n' \
+              '<!-- partsbin-review -->' > "$report"
+          fi
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          # One comment per pull request, rewritten on every push.
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.user.type == "Bot" and (.body | startswith("<!-- partsbin-review -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$report" > /dev/null
+          elif grep -q "$(printf '\t')content/" "$RUNNER_TEMP/changes.tsv"; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$report" > /dev/null
+          fi

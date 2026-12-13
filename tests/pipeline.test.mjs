@@ -18,7 +18,7 @@ fs.cpSync(
 const { readContent, invalidate, library } = await import('../lib/catalog.mjs')
 const { memoryStore, repoKey, subKey } = await import('../pipeline/store.mjs')
 const { createContext, tick, runRepo } = await import('../pipeline/run.mjs')
-const { discover, sight } = await import('../pipeline/feeds.mjs')
+const { discover, sight, answer } = await import('../pipeline/feeds.mjs')
 const { triage } = await import('../pipeline/triage.mjs')
 const { settle, taxonomy } = await import('../pipeline/map.mjs')
 const { overlap, tally } = await import('../pipeline/verify.mjs')
@@ -333,7 +333,7 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   assert.equal((await row('solo/faint')).reason, 'no traction yet')
   assert.deepEqual(
     (await row('solo/frontpage')).traction.map((t) => t.text),
-    ['Show HN with 85 points'],
+    ['Hacker News post with 85 points'],
   )
   assert.deepEqual(
     (await row('solo/listed')).traction.map((t) => t.text),
@@ -360,6 +360,153 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   // Seen again with nothing new, it stays turned away until two weeks pass.
   await sight(ctx, { repo: 'solo/faint', feed: 'search', url: 's' })
   assert.equal((await row('solo/faint')).state, 'rejected')
+})
+test('Triage looks for a Hacker News post about a repository nobody else vouched for', async () => {
+  const { ctx, store } = context({
+    repos: {
+      'solo/posted': ocean({ stars: 9 }),
+      'solo/unposted': ocean({ stars: 9 }),
+    },
+    extra: {
+      hn: [
+        {
+          objectID: '41',
+          title: 'Ocean in WebGPU',
+          points: 212,
+          url: 'https://github.com/solo/posted',
+        },
+        {
+          objectID: '42',
+          title: 'Someone else',
+          points: 900,
+          url: 'https://github.com/solo/posted-too',
+        },
+        {
+          objectID: '43',
+          title: 'Barely seen',
+          points: 4,
+          url: 'https://github.com/solo/unposted',
+        },
+      ],
+    },
+    script: () => ({}),
+  })
+  await sight(ctx, { repo: 'solo/posted', feed: 'search', url: 'u' })
+  await sight(ctx, { repo: 'solo/unposted', feed: 'search', url: 'u' })
+  assert.deepEqual(await triage(ctx), { triaged: 1, rejected: 1 })
+  assert.deepEqual(
+    (await store.get(repoKey('solo/posted'))).traction.map((t) => [
+      t.text,
+      t.url,
+    ]),
+    [
+      [
+        'Hacker News post with 212 points',
+        'https://news.ycombinator.com/item?id=41',
+      ],
+    ],
+  )
+  assert.equal(
+    (await store.get(repoKey('solo/unposted'))).reason,
+    'no traction yet',
+  )
+})
+test('Issue forms feed the pipeline: a suggestion carries its lead, a request becomes demand', async () => {
+  const form = (o) =>
+    Object.entries(o)
+      .map(([k, v]) => '### ' + k + '\n\n' + (v || '_No response_'))
+      .join('\n\n')
+  assert.equal(answer(form({ A: 'one\ntwo', B: '' }), 'A'), 'one two')
+  assert.equal(answer(form({ A: 'one', B: '' }), 'B'), '')
+  assert.equal(answer('free text, no form', 'A'), '')
+  const goal = seed.goals.find((g) => g.id === 'add-water')
+  const issues = (u) => {
+    const label = u.searchParams.get('labels')
+    if (!u.pathname.endsWith('/issues')) return null
+    return Response.json(
+      label === 'suggest-repo'
+        ? [
+            {
+              number: 3,
+              title: 'Suggest: tide',
+              html_url: 'https://github.com/acme/partsbin/issues/3',
+              labels: [{ name: 'suggest-repo' }],
+              // A link in another answer is not the repository being suggested.
+              body: form({
+                Repository: 'https://github.com/team/ocean',
+                'Which part is worth a guide?':
+                  'The swell bank in src/swell.wgsl',
+                'What does it help someone build?': goal.title,
+                'Where did people notice it?':
+                  'https://github.com/other/thread',
+                'How do you know it?': 'I wrote it',
+              }),
+            },
+            {
+              number: 4,
+              title: 'Suggest: https://github.com/solo/tide',
+              html_url: 'https://github.com/acme/partsbin/issues/4',
+              labels: [{ name: 'suggest-repo' }, { name: 'vouched' }],
+              body: 'Written before the form existed.',
+            },
+          ]
+        : label === 'request-technique'
+          ? [
+              {
+                number: 5,
+                title: 'Technique: foot IK',
+                html_url: 'https://github.com/acme/partsbin/issues/5',
+                labels: [{ name: 'request-technique' }],
+                body: form({
+                  'What should the guide explain?':
+                    'Foot placement IK on slopes',
+                  'What does it help someone build?':
+                    'I want to animate characters and creatures',
+                  'What are you building, and where does it get hard?':
+                    'A hiking game.',
+                  'Where have you seen it done well?':
+                    'https://github.com/team/walker does it',
+                }),
+              },
+            ]
+          : [],
+    )
+  }
+  const { ctx, store } = context({
+    repos: { 'acme/partsbin': { head: 'a'.repeat(40), files: {} } },
+    file: { repo: 'acme/partsbin', searches: [], awesome: [], follow: [] },
+    extra: { github: issues },
+    script: () => ({}),
+  })
+  let r = await discover(ctx, ['suggestions', 'requests'])
+  assert.deepEqual([r.suggestions.found, r.requests.found], [2, 1])
+  const lead = await store.get(repoKey('team/ocean'))
+  assert.equal(lead.feeds[0].note, 'The swell bank in src/swell.wgsl')
+  assert.deepEqual(
+    [lead.hints[0].title, lead.hints[0].goal, lead.hints[0].why],
+    [
+      'The swell bank in src/swell.wgsl',
+      'add-water',
+      'Suggested by a person in an issue.',
+    ],
+  )
+  assert.equal(await store.get(repoKey('other/thread')), null)
+  assert.equal(
+    (await store.get(repoKey('solo/tide'))).evidence[0].type,
+    'vouched',
+  )
+  assert.equal(
+    (await store.get(repoKey('team/walker'))).feeds[0].note,
+    'foot placement ik on slopes',
+  )
+  // A request counts once however often the feed runs.
+  await discover(ctx, ['requests'])
+  assert.deepEqual(
+    await store
+      .get('demand/foot-placement-ik-on-slopes')
+      .then((d) => [d.term, d.count, d.issues]),
+    ['foot placement ik on slopes', 5, [5]],
+  )
 })
 test('The X feed keeps the posts people liked and the repositories they link', async () => {
   const asked = []

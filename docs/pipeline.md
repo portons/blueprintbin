@@ -10,15 +10,15 @@ feeds → discover → triage → map → draft → verify → propose → a per
 
 ## Stages
 
-| Stage | Model | What it does |
-| --- | --- | --- |
-| Discover | none | Reads the feeds and records each repository it sees, with any proof of traction the feed carries. |
-| Triage | none | Reads GitHub metadata, turns away what does not belong, and scores the rest. |
-| Map | small | Reads the file tree, the README and a declaration index of the 36 most telling files. Names up to six subsystems and places each in the taxonomy: an existing technique and this repository's variant of it, or a new technique under one of the goals, or not notable. |
-| Draft | strong | Writes the guide from up to five files, with the schema, directions and validation in `lib/guide.mjs`. An implementation of a known technique also gets a section on how it differs. |
-| Verify | second model | Measures text shared with the source and rejects copies. Then a different model lists the guide's factual claims and marks each supported, unsupported or contradicted against the cited lines. A failed audit sends the notes back for one redraft. |
-| Propose | small, image | Builds the exact content files and a report. Opens a pull request when a repository is configured. Otherwise the proposal waits in the local store. |
-| Refresh | none | Compares the blob id of every cited file with upstream, once a day per guide. |
+| Stage    | Model        | What it does                                                                                                                                                                                                                                                            |
+| -------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Discover | none         | Reads the feeds and records each repository it sees, with any proof of traction the feed carries.                                                                                                                                                                       |
+| Triage   | none         | Reads GitHub metadata, turns away what does not belong, and scores the rest.                                                                                                                                                                                            |
+| Map      | small        | Reads the file tree, the README and a declaration index of the 36 most telling files. Names up to six subsystems and places each in the taxonomy: an existing technique and this repository's variant of it, or a new technique under one of the goals, or not notable. |
+| Draft    | strong       | Writes the guide from up to five files, with the schema, directions and validation in `lib/guide.mjs`. An implementation of a known technique also gets a section on how it differs.                                                                                    |
+| Verify   | second model | Measures text shared with the source and rejects copies. Then a different model lists the guide's factual claims and marks each supported, unsupported or contradicted against the cited lines. A failed audit sends the notes back for one redraft.                    |
+| Propose  | small, image | Builds the exact content files and a report. Opens a pull request when a repository is configured. Otherwise the proposal waits in the local store.                                                                                                                     |
+| Refresh  | none         | Compares the blob id of every cited file with upstream, once a day per guide.                                                                                                                                                                                           |
 
 ## Goals, techniques, implementations
 
@@ -28,16 +28,17 @@ A survey file with ready-made leads can be queued in one step: `node cli.mjs pip
 
 ## Feeds
 
-| Feed | Reads | Needs |
-| --- | --- | --- |
-| `search` | GitHub repositories under game and graphics topics, pushed in the last 7 days | GitHub token |
-| `authors` | New repositories from people already in the catalog, and from `follow` | GitHub token |
-| `awesome` | Links added to curated lists since the last look | GitHub token |
-| `pages` | Links added to any page or feed: newsletters, release notes, mirrors | nothing |
-| `hn` | Show HN posts that link a repository, with their points | nothing |
-| `reddit` | New posts in the listed subreddits | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` |
-| `x` | Recent posts that link a repository and passed the like threshold | `X_BEARER_TOKEN` |
-| `suggestions` | Open "Suggest a repository" issues | a configured repository |
+| Feed          | Reads                                                                                                                                                         | Needs                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `search`      | GitHub repositories under game and graphics topics, pushed in the last 7 days                                                                                 | GitHub token                               |
+| `authors`     | New repositories from people already in the catalog, and from `follow`                                                                                        | GitHub token                               |
+| `awesome`     | Links added to curated lists since the last look                                                                                                              | GitHub token                               |
+| `pages`       | Links added to any page or feed: newsletters, release notes, mirrors                                                                                          | nothing                                    |
+| `hn`          | Show HN posts that link a repository, with their points                                                                                                       | nothing                                    |
+| `reddit`      | New posts in the listed subreddits                                                                                                                            | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` |
+| `x`           | Recent posts that link a repository and passed the like threshold                                                                                             | `X_BEARER_TOKEN`                           |
+| `suggestions` | Open "Suggest a repository" issues. The form's answers travel along: which part is worth a guide, and the goal it serves, become a lead for the mapping stage | a configured repository                    |
+| `requests`    | Open "Ask for a technique" issues. Each counts as demand, worth five searches that came up empty, and any repository it links is a sighting                   | a configured repository                    |
 
 The first look at a curated list or page only records what is there. Later looks report what was added.
 
@@ -46,7 +47,7 @@ The first look at a curated list or page only records what is there. Later looks
 A repository gets a model's time only when there is proof that people noticed it. One of these is enough:
 
 - an X post that links it, with at least 50 likes
-- a Show HN post with at least 30 points
+- a Hacker News post that links it, with at least 30 points. The `hn` feed finds Show HN posts as they appear, and triage searches Hacker News once for a repository with no other proof
 - a Reddit post with at least 50 points
 - a place on a watched curated list or newsletter
 - at least 100 stars
@@ -69,14 +70,14 @@ The rest are ranked by `signal × demand × gap × feed`:
 
 ## Keeping guides current
 
-| Upstream | What happens |
-| --- | --- |
-| Cited files unchanged | Nothing. |
-| Cited lines moved, text unchanged | A re-pin proposal with the new revision and line numbers. |
-| Cited logic changed | The guide goes back through draft and verify against the new code. |
-| A cited file is gone | A proposal to flag the entry "upstream moved on". The pinned links still work. |
-| Repository archived or gone | A proposal to flag the entry. |
-| Repository carries `partsbin-optout` | A removal proposal. |
+| Upstream                             | What happens                                                                   |
+| ------------------------------------ | ------------------------------------------------------------------------------ |
+| Cited files unchanged                | Nothing.                                                                       |
+| Cited lines moved, text unchanged    | A re-pin proposal with the new revision and line numbers.                      |
+| Cited logic changed                  | The guide goes back through draft and verify against the new code.             |
+| A cited file is gone                 | A proposal to flag the entry "upstream moved on". The pinned links still work. |
+| Repository archived or gone          | A proposal to flag the entry.                                                  |
+| Repository carries `partsbin-optout` | A removal proposal.                                                            |
 
 ## Opt-out and removal
 
@@ -106,17 +107,17 @@ node cli.mjs pipeline reject <id> --reason shallow
 
 `pipeline.config.json` holds public settings: feeds, thresholds, caps and models. Keys come from the environment, or from a `.env` file locally.
 
-| Variable | Use |
-| --- | --- |
-| `OPENAI_API_KEY` | map, draft and brief stages by default |
-| `GEMINI_API_KEY` | verify stage and illustrations by default |
-| `PARTSBIN_GITHUB_TOKEN` | GitHub reads, and pull requests when a repository is set |
-| `PARTSBIN_REPO` | the Partsbin repository, as owner/name |
-| `X_BEARER_TOKEN` | X feed and traction lookups |
-| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | Reddit feed |
-| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage |
-| `PARTSBIN_PROVIDER` | send every text stage to one provider, such as `codex` |
-| `PARTSBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE` | the day's ceilings |
+| Variable                                                           | Use                                                      |
+| ------------------------------------------------------------------ | -------------------------------------------------------- |
+| `OPENAI_API_KEY`                                                   | map, draft and brief stages by default                   |
+| `GEMINI_API_KEY`                                                   | verify stage and illustrations by default                |
+| `PARTSBIN_GITHUB_TOKEN`                                            | GitHub reads, and pull requests when a repository is set |
+| `PARTSBIN_REPO`                                                    | the Partsbin repository, as owner/name                   |
+| `X_BEARER_TOKEN`                                                   | X feed and traction lookups                              |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`                         | Reddit feed                                              |
+| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage                           |
+| `PARTSBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex`   |
+| `PARTSBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
 
 With no key set, a local run falls back to the signed-in Codex CLI. That is for your own machine. OpenAI's guidance keeps ChatGPT-plan Codex sign-ins out of automation for public repositories, so the hosted pipeline uses API keys.
 

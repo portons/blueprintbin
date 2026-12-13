@@ -9,7 +9,7 @@
 import { repoLinks } from './github.mjs'
 const label = {
   x: (e) => 'X post with ' + e.value + ' likes',
-  hn: (e) => 'Show HN with ' + e.value + ' points',
+  hn: (e) => 'Hacker News post with ' + e.value + ' points',
   reddit: (e) => 'Reddit post with ' + e.value + ' points',
   curated: (e) => 'listed by ' + (e.note || 'a curated source'),
   vouched: (e) => 'vouched for by ' + (e.note || 'a maintainer'),
@@ -35,6 +35,32 @@ export function weigh(cfg, row, meta) {
   const best = new Map()
   for (const p of proofs) if (!best.has(p.type)) best.set(p.type, p)
   return { ok: best.size > 0, proofs: [...best.values()] }
+}
+// The Hacker News story with the most points that links to the repository.
+// Needs no key.
+export async function hnProof(fetch, repo) {
+  const r = await fetch(
+    'https://hn.algolia.com/api/v1/search?tags=story&restrictSearchableAttributes=url&hitsPerPage=20&query=' +
+      encodeURIComponent('github.com/' + repo),
+    { signal: AbortSignal.timeout(15000) },
+  )
+  if (!r.ok) throw Error('Hacker News search ' + r.status)
+  const home = 'github.com/' + repo.toLowerCase()
+  const best = ((await r.json()).hits || [])
+    .filter((h) =>
+      new RegExp(home.replace(/[.]/g, '\\.') + '(/|$|[?#])').test(
+        String(h.url || '').toLowerCase(),
+      ),
+    )
+    .sort((a, b) => (b.points || 0) - (a.points || 0))[0]
+  return best
+    ? {
+        type: 'hn',
+        value: best.points || 0,
+        url: 'https://news.ycombinator.com/item?id=' + best.objectID,
+        note: String(best.title || '').slice(0, 140),
+      }
+    : null
 }
 // Posts from the last seven days that link to a repository, most liked first.
 // Needs X_BEARER_TOKEN; X's recent search is a paid API.

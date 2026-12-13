@@ -10,7 +10,7 @@
 import { guess } from './scan.mjs'
 import { update } from './store.mjs'
 import { optedOut, licenseAllowed, TOPIC } from './optout.mjs'
-import { weigh, xProof } from './traction.mjs'
+import { weigh, xProof, hnProof } from './traction.mjs'
 const relevant =
   /game|engine|render|shader|webgpu|wgpu|three\.?js|bevy|godot|raylib|unity|unreal|physics|voxel|terrain|procedural|simulation|graphics|opengl|vulkan|metal|glsl|wgsl|hlsl|ecs\b|raytrac|pathtrac|sdf\b|particle|animation|navmesh|pathfind|tilemap|sprite|roguelike|platformer/i
 const days = (ctx, t) => Math.max(1, (ctx.now() - new Date(t)) / 864e5)
@@ -88,16 +88,16 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
     } catch (e) {
       if (e.status !== 404) throw e
     }
-    // No proof of traction on file: ask X once, when a token allows it.
+    // No proof of traction on file: ask once. X needs a token; Hacker News
+    // does not.
     let found = null
-    if (
-      meta &&
-      ctx.cfg.keys.x &&
-      lookups > 0 &&
-      !weigh(ctx.cfg, value, meta).ok
-    ) {
+    if (meta && lookups > 0 && !weigh(ctx.cfg, value, meta).ok) {
       lookups--
-      found = await xProof(ctx, meta.full_name).catch(() => null)
+      if (ctx.cfg.keys.x)
+        found = await xProof(ctx, meta.full_name).catch(() => null)
+      if (!found || !weigh(ctx.cfg, { evidence: [found] }, meta).ok)
+        found =
+          (await hnProof(ctx.fetch, meta.full_name).catch(() => null)) || found
     }
     const out = await update(ctx.store, key, (row) => {
       if (found)
