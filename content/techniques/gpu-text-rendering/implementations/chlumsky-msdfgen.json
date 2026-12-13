@@ -1,0 +1,172 @@
+{
+  "id": "gpu-text-rendering--chlumsky-msdfgen",
+  "technique": "gpu-text-rendering",
+  "variant": "Corner colored distance fields",
+  "repo": "Chlumsky/msdfgen",
+  "sha": "ec84cd53590bb114c5a7fa4fe7be5adafec6276a",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Bake three edge-mask distances for sharp text fills and optionally store the true signed distance in alpha for effects.",
+  "needs": "Closed, ordered glyph outlines; basic 2D vector math; a CPU baker; and a GPU that can bilinearly sample a linear-data texture. The minimal build accepts polygons and needs no font parser or external library.",
+  "mechanism": "Observed: coloring is separate from baking. Simple coloring compares the previous edge's end tangent with the current edge's start tangent, including the closing join. With unit tangents u and v, a corner is flagged when dot(u,v) ≤ 0 or |cross(u,v)| > sin(angleThreshold), with the angle in radians. The seeded palette uses cyan, magenta and yellow. A smooth contour gets one mask; a one-corner contour gets two distinct masks separated by white, splitting short edge lists into parameter thirds as needed. Multiple corners delimit constant-mask runs, with the final run avoiding the first run's mask. Two distinct two-channel masks share one channel; near a corner the other two channels can preserve the two incident edge directions independently. Taking the median after interpolation lets two channels determine the fill boundary rather than averaging incompatible distances. The median is not a true Euclidean distance.\nObserved: the baker reorients the output to the shape's Y convention, inverse-projects texel centers, and traverses alternating row directions with a finder per worker. Modern RGB selection tracks the nearest true candidate and separate closest-to-zero positive and negative perpendicular candidates per channel. Endpoint extension candidates require both a positive neighbor-bisector domain test and projection beyond the corresponding endpoint; their magnitude must be smaller than that edge's true distance. Resolve using the nearest true candidate's sign to choose a perpendicular bucket, then compare against the nearest edge's own endpoint-corrected distance by magnitude. MTSDF alpha instead takes the best uncorrected true candidate across channels. Selector caches use 1.001 times the sample displacement to widen previous bounds and test edge relevance. The legacy path omits the separate endpoint buckets and converts only the winning edge per channel. Generation calls contour combiners and a correction pass; their bodies, the signed-distance comparator, mapping internals and interpolation kernel are not supplied. The CPU preview demonstrates interpolation before median, not a GPU shader.",
+  "contract": "Proposed subset: use Y-up shape coordinates and nonzero-length directed segments, with filled material on the right; require simple, non-touching contours, clockwise for outer boundaries and counterclockwise for holes. Distances are in shape units, positive inside. Masks are three bits; white enables all three. The baker owns its temporary colored outlines and scratch state until upload; the renderer retains the texture, glyph rectangle, projection scale and encoding span. Output is linear RGB or RGBA; alpha is distance data, not opacity. Empty outlines produce no quad. Reject invalid dimensions, nonfinite coordinates and unsupported overlaps rather than silently baking them.",
+  "steps": [
+    "1. Validate and orient contours. Fit the glyph into a tile with uniform scale s in texels per shape unit and translation T in texels. Reserve distance padding before assigning atlas UVs.",
+    "2. Apply the corner test. For the proposed deterministic polygon build, color the runs in contour order using RG, GB, RB, choosing the first mask different from the previous one and, on the last run, also different from the first. Use white for smooth contours. If exactly one corner is detected, route the glyph to scalar SDF rather than approximating upstream's split rule.",
+    "3. For each texel center P, evaluate p=(P−T)/s. For an edge A→B with v=B−A, compute t=dot(p−A,v)/dot(v,v). The true magnitude is the distance to A+clamp(t,0,1)v. Use the sign of cross(p−A,v); choose positive for exact zero cross, and break equal magnitudes by the smaller absolute alignment of the residual with the unit tangent, then by edge order. Use zero alignment for a zero residual. Update the all-edge true winner and the true winner for each enabled channel.",
+    "4. In the same scan, let a and b be the unit start and end tangents, and u and w the previous end and next start tangents. Admit a start extension if dot(p−A,normalize(u+a))>0 and dot(p−A,a)<0; admit an end extension if dot(p−B,normalize(b+w))<0 and dot(p−B,b)>0. Skip a zero bisector. The candidate is cross(p−endpoint,unit tangent); retain it only if its magnitude is strictly smaller than the edge's true distance. Accumulate separate sign buckets for each enabled channel. Then resolve each channel against its own winning true edge, allowing that edge's extension based on t<0 or t>1 without the neighbor gate. If a channel is missing, use the all-edge true distance.",
+    "5. Encode the resolved RGB and optional uncorrected alpha, upload, and draw atlas quads. For scalar fallback, repeat the all-edge true distance in RGB. Start without caching or error correction; this is not a bit-exact port."
+  ],
+  "integration": "Proposed settings: start with angleThreshold=3 radians and a full encoding span of 4 atlas texels. For span D=4/s shape units, encode clamp(0.5+d/D,0,1); reserve at least ceil(sD/2)+1 texels of padding per side. Re-bake when geometry, scale or span changes, not when text quads move. Sample bilinearly with sRGB and mipmaps disabled initially. For uniform screen scale k in screen pixels per atlas texel, use coverage=clamp(0.5+k·sD·(median(R,G,B)−0.5),0,1). Use a hard comparison at 0.5 for binary rendering. Multiply text opacity by coverage before compositing. For effects use D·(A−0.5) as the signed shape-space distance within the unsaturated band. Tune span only after testing the required effect radius and smallest draw size.",
+  "cost": "An exhaustive W×H tile with E edges evaluates WHE segment distances and at most 3WHE true-winner comparisons. At 64×64 and 40 edges that is 163,840 distance evaluations; RGBA32F output costs 64 KiB before padding. Precompute tangents and bisectors. Time outline preparation, distance scans, upload and draw separately; record edge evaluations per glyph before adding a cache.",
+  "risks": "Rounded corners can come from identical masks across a join or filtering a precomputed median; inspect individual channels and confirm median follows sampling. Inverted fills suggest reversed winding or a Y flip; probe a known interior texel. Seams between glyphs suggest atlas bleed; inspect edge UVs and padding. Isolated false contours can remain without error correction; compare the RGB median against analytic coverage and use scalar fallback for affected glyphs.",
+  "fixture": "Bake the clockwise square (0,0), (0,8), (8,8), (8,0) with outgoing masks RG, GB, RG, GB, s=1 and T=(1,1). Texel (0,0) samples p=(−0.5,−0.5). The left and bottom edges both have true distance −√0.5, with projection parameters −1/16 and 17/16 respectively. Their perpendicular extensions are both −0.5, so RGB encodes to (0.375,0.375,0.375) and alpha to 0.5−√2/8. At k=1 the expected fill coverage is exactly zero.",
+  "test": "Run the square fixture and compare float channels within 10⁻⁶. Probe p=(0.5,0.5): all four encoded channels must be 0.625. Probe p=(0,1) directly in the distance evaluator: median and alpha must both encode to 0.5. Verify that a zero-length segment is rejected and an empty outline emits no quad. For a filtering regression, sample halfway between RGB texels (0.2,0.8,0.8) and (0.8,0.2,0.8): the decoded median must be 0.5, not 0.8.",
+  "evidence": [
+    {
+      "path": "core/edge-coloring.cpp",
+      "start": 19,
+      "end": 25,
+      "symbol": "isCorner"
+    },
+    {
+      "path": "core/edge-coloring.cpp",
+      "start": 38,
+      "end": 91,
+      "symbol": "edgeColoringSimple"
+    },
+    {
+      "path": "core/edge-coloring.cpp",
+      "start": 93,
+      "end": 142,
+      "symbol": "symmetricalTrichotomy"
+    },
+    {
+      "path": "core/edge-segments.cpp",
+      "start": 508,
+      "end": 527,
+      "symbol": "splitInThirds"
+    },
+    {
+      "path": "core/msdfgen.cpp",
+      "start": 26,
+      "end": 76,
+      "symbol": "generateDistanceField"
+    },
+    {
+      "path": "core/msdfgen.cpp",
+      "start": 92,
+      "end": 106,
+      "symbol": "msdfErrorCorrection"
+    },
+    {
+      "path": "core/msdfgen.cpp",
+      "start": 221,
+      "end": 274,
+      "symbol": "generateMSDF_legacy"
+    },
+    {
+      "path": "core/edge-selectors.cpp",
+      "start": 8,
+      "end": 28,
+      "symbol": "DISTANCE_DELTA_FACTOR"
+    },
+    {
+      "path": "core/edge-selectors.cpp",
+      "start": 42,
+      "end": 94,
+      "symbol": "getPerpendicularDistance"
+    },
+    {
+      "path": "core/edge-selectors.cpp",
+      "start": 108,
+      "end": 121,
+      "symbol": "computeDistance"
+    },
+    {
+      "path": "core/edge-selectors.cpp",
+      "start": 235,
+      "end": 260,
+      "symbol": "MultiAndTrueDistanceSelector"
+    },
+    {
+      "path": "core/edge-segments.cpp",
+      "start": 28,
+      "end": 52,
+      "symbol": "distanceToPerpendicularDistance"
+    },
+    {
+      "path": "core/edge-segments.cpp",
+      "start": 173,
+      "end": 185,
+      "symbol": "signedDistance"
+    },
+    {
+      "path": "core/render-sdf.cpp",
+      "start": 70,
+      "end": 92,
+      "symbol": "renderSDF"
+    },
+    {
+      "path": "core/render-sdf.cpp",
+      "start": 122,
+      "end": 144,
+      "symbol": "median"
+    }
+  ],
+  "files": [
+    "core/edge-coloring.cpp#L19-L25",
+    "core/edge-coloring.cpp#L38-L91",
+    "core/edge-coloring.cpp#L93-L142",
+    "core/edge-segments.cpp#L508-L527",
+    "core/msdfgen.cpp#L26-L76",
+    "core/msdfgen.cpp#L92-L106",
+    "core/msdfgen.cpp#L221-L274",
+    "core/edge-selectors.cpp#L8-L28",
+    "core/edge-selectors.cpp#L42-L94",
+    "core/edge-selectors.cpp#L108-L121",
+    "core/edge-selectors.cpp#L235-L260",
+    "core/edge-segments.cpp#L28-L52",
+    "core/edge-segments.cpp#L173-L185",
+    "core/render-sdf.cpp#L70-L92",
+    "core/render-sdf.cpp#L122-L144"
+  ],
+  "blobs": {
+    "core/edge-coloring.cpp": "9ae843d8656b0f75bfb3d5b691765a8d796fc00f",
+    "core/edge-segments.cpp": "582c6f8b435f6a3c7e2f23f8bac38bf953ed6ad0",
+    "core/msdfgen.cpp": "6681c53140ecaf4ba27558bb4ee68d8c918b20b2",
+    "core/edge-selectors.cpp": "f3559ea35db93c18a6bcc02b3203d51c2e20bd74",
+    "core/render-sdf.cpp": "59c8180b95ac2b7b2e5d7b5c21da6906ed8614d5"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "With the fixture's scale and translation, modern baking samples shape point (−0.5,−0.5) at texel (0,0).",
+        "verdict": "unsupported",
+        "note": "The center offset is shown, but the modern unproject implementation is not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "The baked fixture texel encodes RGB as (0.375,0.375,0.375) and alpha as 0.5−√2/8.",
+        "verdict": "unsupported",
+        "note": "The values fit the proposed encoding, but the supplied lines do not establish the upstream distance mapping or the correction pass's effect on this texel."
+      },
+      {
+        "section": "fixture",
+        "claim": "At screen scale k=1, the fixture's fill coverage is exactly zero.",
+        "verdict": "unsupported",
+        "note": "Zero follows from the proposed shader formula and fixture values, but the supplied upstream code does not establish that shader behavior."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:57:26.780Z"
+  }
+}
