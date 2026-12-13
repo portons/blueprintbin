@@ -3,38 +3,57 @@
 # the license and blob ids are right, whether any upstream code was carried
 # over, and whether people noticed the repository.
 #
-# It runs on pull_request_target so that it can comment on pull requests from
-# forks. That event gives the job a token that can write, so the job never runs
-# anything the contributor wrote. It checks out the base branch, runs the
-# checker from there, and unpacks the pull request beside it as files to read.
+# It starts when CI starts on a pull request. A run started that way comes from
+# the default branch with a token that can comment, on pull requests from forks
+# too, and a public repository allows it without a policy change. The token can
+# write, so the job never runs anything the contributor wrote. It checks out
+# the default branch, runs the checker from there, and unpacks the pull request
+# beside it as files to read.
 name: Guide check
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
 permissions:
   contents: read
   pull-requests: write
 concurrency:
-  group: guide-check-${{ github.event.pull_request.number }}
+  group: guide-check-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 jobs:
   check:
+    if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      PR: ${{ github.event.pull_request.number }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
     steps:
-      # The base branch: the only code this job runs.
+      # The run of CI names a branch and a commit. The open pull request from
+      # that branch at that commit is the one to review. A branch that has
+      # moved on since has a newer run of its own, and this one stops here.
+      - name: Find the pull request
+        run: |
+          number=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
+            --jq '.[] | [.number, .head.sha] | @tsv' |
+            awk -F '\t' -v sha="$HEAD_SHA" '$2 == sha { print $1; exit }')
+          echo "PR=$number" >> "$GITHUB_ENV"
+      # The default branch: the only code this job runs.
       - uses: actions/checkout@v4
+        if: env.PR
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
+        if: env.PR
         with:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
+        if: env.PR
       - name: Unpack the pull request as files to read
+        if: env.PR
         run: |
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate \
             --jq '.[] | [.status, .filename] | @tsv' > "$RUNNER_TEMP/changes.tsv"
@@ -42,16 +61,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pr/content"
           tar -xzf "$RUNNER_TEMP/pr.tar.gz" -C "$RUNNER_TEMP/pr" --strip-components=1
       - name: Check the guides it changes
+        if: env.PR
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PARTSBIN_CONTENT: ${{ runner.temp }}/pr/content
-          PARTSBIN_PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PARTSBIN_PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PARTSBIN_PR_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          PARTSBIN_PR_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           node cli.mjs check --changes "$RUNNER_TEMP/changes.tsv" --live \
             --report "$RUNNER_TEMP/report.md"
       - name: Write the summary on the pull request
-        if: always()
+        if: always() && env.PR
         run: |
           report="$RUNNER_TEMP/report.md"
           if [ ! -s "$report" ]; then

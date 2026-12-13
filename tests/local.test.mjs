@@ -101,17 +101,31 @@ test('Every technique serves a goal, and every goal is in the taxonomy', () => {
     /^# Ocean waves · FFT ocean waves\n/,
   )
 })
-test('The gallery serves one unique picture per guide', async () => {
+test('The gallery serves each guide its own picture, and none for a guide that waits for one', async () => {
+  const kinds = {
+    jpg: ['image/jpeg', 'ffd8'],
+    png: ['image/png', '8950'],
+    webp: ['image/webp', '5249'],
+  }
+  const shown = seed.specs.filter((s) => s.thumb)
   const hashes = new Set()
-  for (const s of seed.specs) {
+  for (const s of shown) {
     const r = await fetch(origin + '/thumbs/' + s.id + '.' + s.thumb)
     assert.equal(r.status, 200, s.id)
-    assert.equal(r.headers.get('content-type'), 'image/jpeg')
+    assert.equal(r.headers.get('content-type'), kinds[s.thumb][0])
     const bytes = Buffer.from(await r.arrayBuffer())
-    assert.equal(bytes.readUInt16BE(), 0xffd8)
+    assert.equal(bytes.subarray(0, 2).toString('hex'), kinds[s.thumb][1])
     hashes.add(createHash('sha256').update(bytes).digest('hex'))
   }
-  assert.equal(hashes.size, seed.specs.length)
+  assert.equal(hashes.size, shown.length)
+  // A pipeline guide is proposed before it has a picture. Its card lists the
+  // files it cites instead.
+  for (const s of seed.specs.filter((s) => !s.thumb))
+    assert.equal(
+      (await fetch(origin + '/thumbs/' + s.id + '.jpg')).status,
+      404,
+      s.id,
+    )
 })
 test('Cited lines are served for permissive sources only', async (t) => {
   const river = seed.specs.find((s) => s.variant === 'Shallow river flow')

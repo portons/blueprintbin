@@ -381,6 +381,22 @@ test('Two guides under one technique cannot share a name', async (t) => {
     [],
   )
 })
+test('A guide may name the files it read only in part, as a list', async (t) => {
+  const base = copy(t)
+  const only = [
+    'content/techniques/ocean-waves/implementations/gasgiant-fft-ocean.json',
+  ]
+  const spec = read(file(base, ocean))
+  write(file(base, ocean), { ...spec, excerpted: [spec.evidence[0].path] })
+  const listed = (await check({ base, only })).selected[0]
+  assert.deepEqual(listed.problems, [])
+  assert.doesNotMatch(listed.notes.join(' '), /Unknown field/)
+  write(file(base, ocean), { ...spec, excerpted: spec.evidence[0].path })
+  assert.match(
+    (await check({ base, only })).selected[0].problems.join(' '),
+    /`excerpted` lists the files/,
+  )
+})
 test('The summary a reviewer reads says what changed, what passed and what is left to judge', async (t) => {
   const base = copy(t)
   const spec = read(file(base, ocean))

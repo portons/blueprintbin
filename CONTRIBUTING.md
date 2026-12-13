@@ -98,4 +98,4 @@ Issue forms and the pipeline rely on labels that a new repository does not have.
 node scripts/labels.mjs owner/name
 ```
 
-The pull request check is [.github/workflows/guide-check.yml](.github/workflows/guide-check.yml). It runs with a token that can comment, so it never runs anything from the pull request: it checks out the base branch and reads the contributor's files as data.
+The pull request check is [.github/workflows/guide-check.yml](.github/workflows/guide-check.yml). It starts when CI starts on a pull request, and runs with a token that can comment, so it never runs anything from the pull request: it checks out the default branch and reads the contributor's files as data. On a first pull request from a new contributor it starts once a maintainer approves the run of CI.
