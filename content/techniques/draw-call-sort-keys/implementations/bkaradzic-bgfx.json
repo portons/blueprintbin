@@ -1,0 +1,147 @@
+{
+  "id": "draw-call-sort-keys--bkaradzic-bgfx",
+  "technique": "draw-call-sort-keys",
+  "variant": "Packed 64-bit keys with radix sort",
+  "repo": "bkaradzic/bgfx",
+  "sha": "885f53c938896cda9623203a9c02569284453794",
+  "tech": "C / C++",
+  "license": "BSD-2-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Encode view and command priorities in unsigned 64-bit keys, then radix-sort key/index pairs to determine execution order without moving render payloads.",
+  "needs": "Unsigned 64-bit arithmetic, frame-local command storage, numeric program IDs, per-view sort modes, a logical-view-to-execution-rank permutation and its inverse, and reusable sort scratch.",
+  "mechanism": "Observed: The most significant field holds the view. The next bit is clear for compute and set for draws, so compute sorts before draws within the same view. Draws then have a two-bit layout tag. From most to least significant after that tag, layout 0 is blend class, alpha-reference presence, program, depth; layout 1 is depth, blend class, alpha-reference presence, program; layout 2 is sequence, blend class, alpha-reference presence, program. Compute has no layout tag: sequence precedes program directly after the kind bit. Blend uses two bits and alpha-reference presence one. The encoder shifts and masks each field; unused low bits remain zero. Unsigned ascending comparison therefore implements lexicographic priority: even in program mode, blend and alpha-reference presence outrank program. View width is derived from the configured view limit; program, depth, and sequence widths are configuration-dependent, and their configured values are not supplied. At frame sort, the code replaces each submitted key's logical view with its execution rank, seeds the paired value with the original item index, and passes both arrays and context-owned scratch to bx::radixSort. The remap loop is dispatched with a grain argument of 16,384 items. The excerpts show the radix call, not its digit width, passes, or equal-key stability, and do not show the renderer's final traversal.",
+  "contract": "Keys are unsigned 64-bit integers. The sort value is a zero-based frame item index, not a program ID; the observed value type is 16 bits when the configured draw limit is below 65,536 and 32 bits otherwise. View IDs, ranks, program IDs, and sequence values are unitless integers. Depth is a caller-supplied unsigned 32-bit sort value; this path does not project geometry or define a world, camera, or clip-space depth convention. The frame owns submitted keys, payloads, and working key/value arrays. In the proposed port, seal the frame before remapping and retain payloads and the inverse rank map until the backend has consumed the sorted list. Output is exactly the accepted command count in sorted pairs; a zero key is valid, not an end marker.",
+  "steps": [
+    "1. Define field widths and derive offsets by allocating fields downward from bit 63 in the priority order above. Check at startup that fields do not overlap, every layout fits in 64 bits, and every allowed slot fits in the sequence field. Use power-of-two view and program capacities with the observed capacity-minus-one masks.",
+    "2. At submission, capture the payload and sort inputs under the same reserved slot. Encode the appropriate layout with unsigned shifts and width masks. Count and reject submissions beyond capacity before writing either array.",
+    "3. After producers finish, validate and snapshot the view permutation and its inverse. For each accepted slot, replace only the view field with its rank and pair the resulting key with that slot index.",
+    "4. Implement an offline replacement for bx::radixSort: perform eight stable least-significant-digit passes. For pass j from 0 through 7, histogram the digit given by the low eight bits of the key shifted right by 8j. Convert counts to exclusive bucket starts, scan input forward, scatter the whole pair at the next position in its bucket, then swap input and output buffers.",
+    "5. Walk the resulting pairs in order. Convert rank back to a logical view for pass setup, use the kind bit to select draw or compute, and fetch the payload by the paired index. If extracting the program from the key, use the offset for that layout."
+  ],
+  "integration": "Observed submission rules: Sequential draws and compute use the reserved frame item index as sequence. DepthAscending uses the supplied value d; DepthDescending uses 4,294,967,295 − d before packing; the default draw mode uses layout 0 with d. An invalid draw program handle maps to index 0. When setting draw state, blend class is 0 if the extracted blend byte is zero; otherwise it is 2 when the low nibble is 2, 3, 5, or 7, and 1 in the other cases. Alpha-reference presence is true for a nonzero extracted alpha-reference byte. Proposed start: use 8 view bits, 10 program bits, 32 depth bits, 16 sequence bits, 32-bit indices, identity view order, and a frame cap of 16,384 commands. Start each frame with count zero and unset sort inputs zero, choose one draw mode per view, and leave remapping serial initially. Skip sorting for fewer than two pairs, but still remap a single pair. On an invalid permutation or unavailable scratch, report frame preparation failure rather than emit a partially sorted frame. Tune capacity and parallel remapping only after measuring.",
+  "cost": "For the proposed eight passes, each pass visits N keys for histogramming and N pairs for scatter, plus 256 buckets. Two parallel-array buffers with 8-byte keys and 4-byte indices plus one 256-entry table of 32-bit counters use 24N + 1,024 bytes. Retaining a separate submitted-key array adds 8N bytes; payloads and view maps are excluded. At 16,384 items the pair buffers and table occupy 385 KiB. Time packing, remapping, radix passes, and backend traversal separately; record allocation counts and compare random keys, equal keys, and a frame dominated by one view.",
+  "risks": "Wrong view order suggests a reversed permutation or signed key comparison; dump logical IDs, packed ranks, and unsigned keys. Incorrect ordering near depth extremes suggests signed arithmetic or depth truncation; inspect encoded depths at both endpoints. If a sorted key retrieves the wrong command, check that every scatter moves the index with the key. Sequential mode preserves draw reservation order within a view, not a global draw/compute interleave; diagnose dependency failures by logging kind as well as sequence.",
+  "fixture": "Use the proposed widths and swap view IDs 0 and 2 in the permutation, leaving all others unchanged. In slot order, submit A: view 2, layout 0, blend 1, alpha presence 0, program 3, depth 7; B: view 2, layout 0, blend 0, alpha presence 1, program 5, depth 9; C: compute in view 2, program 1; D: view 0, layout 0, all other fields zero. After remapping, A is 2^55 + 2^51 + 3×2^40 + 7×2^8 = 0x0088030000000700. B is 0x0084050000000900. C uses sequence 2 and yields 0x0000010020000000. D has rank 2 and yields 0x0280000000000000. The exact sorted index list is [2, 1, 0, 3], and the decoded logical views are [2, 2, 2, 0].",
+  "test": "Run the fixture and require exact key/index and logical-view results. In a single depth-sorted view with identical remaining fields, submit depths 0 and 4,294,967,295; require the first to lead in ascending mode and the second in descending mode. Check empty, singleton, and full frames; the next submission after capacity must add no pair. Submit identical keys at different indices and require stable input order in the proposed sort. For a regression oracle, generate valid commands with a fixed seed, compare against a stable tuple sort using the documented field priorities, and require identical indices and unchanged payloads.",
+  "evidence": [
+    {
+      "path": "src/bgfx_p.h",
+      "start": 268,
+      "end": 272,
+      "symbol": "RenderItemCount"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 1443,
+      "end": 1474,
+      "symbol": "kSortKeyDrawTypeProgram"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 1477,
+      "end": 1511,
+      "symbol": "kSortKeyComputeSeqShift"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 1617,
+      "end": 1667,
+      "symbol": "encodeDraw"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 1669,
+      "end": 1724,
+      "symbol": "remapView"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 1726,
+      "end": 1741,
+      "symbol": "m_depth"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 4688,
+      "end": 4708,
+      "symbol": "m_viewOrder"
+    },
+    {
+      "path": "src/bgfx_p.h",
+      "start": 5009,
+      "end": 5035,
+      "symbol": "setState"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1664,
+      "end": 1711,
+      "symbol": "renderItemIdx"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1732,
+      "end": 1739,
+      "symbol": "m_renderItem"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1785,
+      "end": 1824,
+      "symbol": "encodeCompute"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1865,
+      "end": 1875,
+      "symbol": "remapSortKeys"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1914,
+      "end": 1927,
+      "symbol": "radixSort"
+    },
+    {
+      "path": "src/bgfx.cpp",
+      "start": 1988,
+      "end": 2001,
+      "symbol": "m_sortValues"
+    }
+  ],
+  "files": [
+    "src/bgfx_p.h#L268-L272",
+    "src/bgfx_p.h#L1443-L1474",
+    "src/bgfx_p.h#L1477-L1511",
+    "src/bgfx_p.h#L1617-L1667",
+    "src/bgfx_p.h#L1669-L1724",
+    "src/bgfx_p.h#L1726-L1741",
+    "src/bgfx_p.h#L4688-L4708",
+    "src/bgfx_p.h#L5009-L5035",
+    "src/bgfx.cpp#L1664-L1711",
+    "src/bgfx.cpp#L1732-L1739",
+    "src/bgfx.cpp#L1785-L1824",
+    "src/bgfx.cpp#L1865-L1875",
+    "src/bgfx.cpp#L1914-L1927",
+    "src/bgfx.cpp#L1988-L2001"
+  ],
+  "excerpted": [
+    "src/bgfx_p.h",
+    "src/bgfx.cpp"
+  ],
+  "blobs": {
+    "src/bgfx_p.h": "6f4fdaa2bd101c7e85cfcb2cf63f6c2a6ae3476d",
+    "src/bgfx.cpp": "24e6035c7526a2792c19e85c1d453b482deb8a2e"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:07:27.840Z"
+  }
+}

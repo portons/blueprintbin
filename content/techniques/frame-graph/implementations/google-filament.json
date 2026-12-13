@@ -1,0 +1,215 @@
+{
+  "id": "frame-graph--google-filament",
+  "technique": "frame-graph",
+  "variant": "Reference counted transient graph",
+  "repo": "google/filament",
+  "sha": "e0f90eb519105fa148c750c0f771fce2404043ed",
+  "tech": "C++",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Prune unused passes by peeling unneeded graph sinks, then create and release transient resources around the surviving passes in declaration order.",
+  "needs": "A pass builder, callback registry, resource descriptors, and a backend that can acquire and safely retire resources; a logging backend is enough to validate the compiler offline.",
+  "mechanism": "Observed: a write points from a pass to a resource-version node; a read points from that node to a consumer. Count outgoing edges, seed a stack with unpinned zero-count nodes, and on each pop decrement the sources of its incoming edges, pushing sources that reach zero. A target bit keeps explicitly side-effecting passes, successful imported-resource writers, and the present pass from being peeled. On a DAG this leaves exactly the targets and their prerequisites. Survivors retain declaration order; compilation does not topologically sort them. Graph-node liveness and backing-resource use are distinct: every surviving pass registers its inputs and all its outputs, even an output whose version node was peeled. Registration records the declared slot and calls the virtual resource's use tracker. Compilation resolves each active pass, builds allocation and release lists from backing resources' first and last users, then invokes usage resolution on resource nodes whose backing resource is referenced. The supplied files show those calls, not the usage merge or texture-cache reuse policy. The present node itself executes no presentation command.",
+  "differs": "Magpie uses contiguous numbered compute passes, ordered binding lists, and separate ownership of compute shader bytecode and executable shaders. This frame graph also preserves a supplied order, but it derives which callbacks survive and when their backing resources are needed from declared dependencies. It does not prescribe compute dispatch geometry or shader ownership. Choose this approach when a renderer builds different workloads from frame to frame or needs explicit transient lifetimes; choose the fixed pass table when a linear effect chain already defines what runs and how each stage binds its inputs and outputs.",
+  "contract": "Observed: a handle carries a slot index and version; the slot maps separately to a current graph node and a virtual resource. A new version changes the graph node without creating a new backing resource. Declaration checks the current version; callback lookup checks the declared slot index, not current-version equality. Passes, nodes and virtual-resource metadata are graph-owned and cleared on reset. The compiled output is an ordered callback list with per-pass acquisition and retirement lists. A transient is available through both ends of its inclusive first-to-last pass interval. Imported targets use an external backend handle. Graph indices are dimensionless and no world-space transform applies; texture and viewport extents are in pixels, with mip and layer indices selecting attachment subresources. Physical reclamation need not coincide with the CPU retirement call.",
+  "steps": [
+    "1. Record passes in submission order. Give each resource a descriptor, backing ID, current version and current graph-node ID. Add producer and consumer edges while validating declarations.",
+    "2. Pin observable passes. For a minimal present operation, append a pinned no-op that declares a read of the final output. Reject cyclic graphs before peeling.",
+    "3. Initialize ordinary counts to zero and keep a separate pin flag in the port. Increment each edge's source count, peel unpinned sinks through incoming adjacency, then filter the original pass list without reordering it.",
+    "4. Scan surviving passes and register backing IDs from both incoming and outgoing pass edges, including writes to peeled nodes. Record first and last user, and emit one acquire and one retire entry per used transient.",
+    "5. For each survivor, acquire its scheduled resources, bind declared handles, invoke its callback, and retire its last-use resources. Keep external handles borrowed and clear all graph metadata before building the next frame."
+  ],
+  "integration": "Observed: a first write reuses a node with no recorded readers or writer; a repeat write by the same pass stays on that node; otherwise the write advances the version. For read-modify-write, declare the old read before the new write. For render attachments, the executable predicates set discard-start when no matching input has a writer edge, and discard-end when a matching output has no active consumer. Clear also implies discard-start for ordinary attachments; zero viewport dimensions fall back independently to attachment dimensions. Owned render-target wrappers are created after texture acquisition and retired before texture release. Proposed minimal port: start versions at 0, support whole textures only, reject unsupported subresources and forwarding, and compile once per frame build. Reject stale declarations, unwritten non-imported reads, and producer-after-consumer order rather than substituting a dummy handle. Use a single ordered command stream with explicit backend transitions and fence-safe retirement. Connect the final pass to an imported output or a real presentation callback; pinning alone does not display anything. The observed reserves are capacities, not limits: 512 slots, virtual resources and resource nodes each, 128 passes, and 512 dependency nodes and 1,024 edges.",
+  "cost": "For the proposed indexed adjacency, with N graph nodes, E edges, and R backing resources, compile time and metadata are O(N + E + R): one edge count, at most one peel traversal per edge, and at most one active-pass registration per edge endpoint. The peak logical transient byte budget is the maximum sum of descriptor sizes over inclusive live intervals, excluding allocator padding, cached allocations and in-flight frames. Profile compile phases, peak live bytes, backend allocation count and fence-retirement backlog independently. The supplied graph's explicit edge-list query helpers scan all edges; the iterator implementations are not supplied, so the indexed-adjacency bound is for the port.",
+  "risks": "If dead work survives, inspect pins and cycles: a cycle need not contain a zero-count sink. The supplied acyclicity query is debug-only and compilation does not call it. If a surviving callback has a missing output, check whether the lifetime scan incorrectly filtered writes by edge validity. If output flickers despite a correct lifetime trace, verify pass order, attachment discard flags and whether the allocator reused storage before GPU completion.",
+  "fixture": "Use edges P→A, A→Q, A→D, Q→S, Q→O, O→T, D→X, X→E, E→Y. T is pinned; A, S and O are 64×32 RGBA8 textures. Peeling Y removes E, then X, then D; A's count falls from 2 to 1. Peeling S drops Q's count from 2 to 1. The callbacks are exactly P, Q, T. Acquire A before P; acquire S and O before Q; retire A and S after Q; retire O after T. S has a peeled node but still needs storage. With four bytes per pixel and no padding, each texture is 8,192 bytes and the peak is 24,576 bytes during Q.",
+  "test": "Run the fixture against a logging backend and compare callback order and the acquire/retire sets at each boundary; require exactly three acquisitions. Remove T's pin and require no callbacks or transient acquisitions. Pin a sole writer with one unread output and require acquire, callback, retire in that order. Write an imported target and require that its writer survives without a transient allocation or a release of the borrowed handle. For version regression, declare a reader, then overwrite the resource in a later pass: require a new graph node, the same backing ID, rejection of the stale handle in subsequent declarations, and no change to the already-recorded reader. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "filament/src/fg/DependencyGraph.cpp",
+      "start": 35,
+      "end": 93,
+      "symbol": "getIncomingEdges"
+    },
+    {
+      "path": "filament/src/fg/DependencyGraph.cpp",
+      "start": 104,
+      "end": 142,
+      "symbol": "cull"
+    },
+    {
+      "path": "filament/src/fg/DependencyGraph.cpp",
+      "start": 250,
+      "end": 290,
+      "symbol": "isAcyclic"
+    },
+    {
+      "path": "filament/src/fg/DependencyGraph.cpp",
+      "start": 295,
+      "end": 306,
+      "symbol": "makeTarget"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 54,
+      "end": 60,
+      "symbol": "sideEffect"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 89,
+      "end": 142,
+      "symbol": "reset"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 156,
+      "end": 194,
+      "symbol": "registerResource"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 196,
+      "end": 244,
+      "symbol": "resolveResourceUsage"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 273,
+      "end": 316,
+      "symbol": "addPresentPass"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 327,
+      "end": 369,
+      "symbol": "createNewVersion"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 372,
+      "end": 394,
+      "symbol": "readInternal"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 430,
+      "end": 477,
+      "symbol": "writeInternal"
+    },
+    {
+      "path": "filament/src/fg/FrameGraph.cpp",
+      "start": 518,
+      "end": 548,
+      "symbol": "isValid"
+    },
+    {
+      "path": "filament/src/fg/PassNode.cpp",
+      "start": 54,
+      "end": 91,
+      "symbol": "neededByPass"
+    },
+    {
+      "path": "filament/src/fg/PassNode.cpp",
+      "start": 125,
+      "end": 176,
+      "symbol": "discardEnd"
+    },
+    {
+      "path": "filament/src/fg/PassNode.cpp",
+      "start": 195,
+      "end": 254,
+      "symbol": "discardStart"
+    },
+    {
+      "path": "filament/src/fg/PassNode.cpp",
+      "start": 256,
+      "end": 298,
+      "symbol": "createRenderTarget"
+    },
+    {
+      "path": "filament/src/fg/PassNode.cpp",
+      "start": 388,
+      "end": 415,
+      "symbol": "PresentPassNode"
+    },
+    {
+      "path": "filament/src/fg/ResourceNode.cpp",
+      "start": 74,
+      "end": 99,
+      "symbol": "hasActiveWriters"
+    },
+    {
+      "path": "filament/src/fg/ResourceNode.cpp",
+      "start": 139,
+      "end": 145,
+      "symbol": "resolveUsage"
+    },
+    {
+      "path": "filament/src/fg/FrameGraphResources.cpp",
+      "start": 31,
+      "end": 58,
+      "symbol": "getResource"
+    }
+  ],
+  "files": [
+    "filament/src/fg/DependencyGraph.cpp#L35-L93",
+    "filament/src/fg/DependencyGraph.cpp#L104-L142",
+    "filament/src/fg/DependencyGraph.cpp#L250-L290",
+    "filament/src/fg/DependencyGraph.cpp#L295-L306",
+    "filament/src/fg/FrameGraph.cpp#L54-L60",
+    "filament/src/fg/FrameGraph.cpp#L89-L142",
+    "filament/src/fg/FrameGraph.cpp#L156-L194",
+    "filament/src/fg/FrameGraph.cpp#L196-L244",
+    "filament/src/fg/FrameGraph.cpp#L273-L316",
+    "filament/src/fg/FrameGraph.cpp#L327-L369",
+    "filament/src/fg/FrameGraph.cpp#L372-L394",
+    "filament/src/fg/FrameGraph.cpp#L430-L477",
+    "filament/src/fg/FrameGraph.cpp#L518-L548",
+    "filament/src/fg/PassNode.cpp#L54-L91",
+    "filament/src/fg/PassNode.cpp#L125-L176",
+    "filament/src/fg/PassNode.cpp#L195-L254",
+    "filament/src/fg/PassNode.cpp#L256-L298",
+    "filament/src/fg/PassNode.cpp#L388-L415",
+    "filament/src/fg/ResourceNode.cpp#L74-L99",
+    "filament/src/fg/ResourceNode.cpp#L139-L145",
+    "filament/src/fg/FrameGraphResources.cpp#L31-L58"
+  ],
+  "blobs": {
+    "filament/src/fg/DependencyGraph.cpp": "a32e7c5fd20a329f8a5f801bfca2e37bf35feda5",
+    "filament/src/fg/FrameGraph.cpp": "26bfd4d3453ab94ca1d68cc64c2c3af564c37179",
+    "filament/src/fg/PassNode.cpp": "29a7154d49d8bb56764bcbf3f57b32b3993c3071",
+    "filament/src/fg/ResourceNode.cpp": "267052e15086ce0437fc6dae0f39bbe81e1e2b9a",
+    "filament/src/fg/FrameGraphResources.cpp": "a6f25411ae751d9a02358397a3f6c541f04556d2"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Magpie uses contiguous numbered compute passes, ordered binding lists, and separate ownership of shader bytecode and executable shaders.",
+        "verdict": "unsupported",
+        "note": "The supplied lines contain no Magpie implementation."
+      },
+      {
+        "section": "contract",
+        "claim": "Texture and viewport extents are measured in pixels.",
+        "verdict": "unsupported",
+        "note": "The lines propagate width and height values but do not state the units of the texture or backend viewport fields."
+      },
+      {
+        "section": "contract",
+        "claim": "Physical reclamation need not coincide with the CPU retirement call.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show retirement calls but do not establish when the backend physically reclaims storage or when its texture cache reuses it."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:21:50.044Z"
+  }
+}
