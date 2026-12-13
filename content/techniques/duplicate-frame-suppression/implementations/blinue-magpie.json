@@ -1,0 +1,109 @@
+{
+  "id": "duplicate-frame-suppression--blinue-magpie",
+  "technique": "duplicate-frame-suppression",
+  "variant": "Compute texture comparison",
+  "repo": "Blinue/Magpie",
+  "sha": "3f421b58f11ade67221ec9bdb5e303cafa0b525b",
+  "tech": "C++ / HLSL",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Compare the current capture against a retained texture before scaling, and reuse the last scaled output when no RGB texel has changed.",
+  "needs": "A capture source that reports new, waiting, or error; two compatible shader-readable 2D textures; compute dispatch, texture copy, a writable 32-bit GPU flag, and a synchronized CPU readback path; and a renderer that can retain its last scaled output.",
+  "mechanism": "The host dispatches ceil(width/16) × ceil(height/16) × 1 groups. Each group has 8 × 8 × 1 threads. Group (gx, gy) and local thread (tx, ty) cover a 2 × 2 footprint anchored at (16gx + 2tx, 16gy + 2ty). The shader queries the current texture dimensions and gathers at the normalized coordinate ((anchorX + 1)/width, (anchorY + 1)/height) using a point/clamp sampler. Padded edge work clamps to border texels. Each thread checks red, then green, then blue across all four corresponding samples, stopping at its first mismatch. Alpha is never checked. Equality is exact on shader-visible values, not on raw texture bytes. The host clears the flag to zero; mismatching threads only write one. A thread that sees one may exit early, but a thread that misses that write merely does extra work. After dispatch, the host copies the flag to CPU-readable staging and maps it. Only zero means duplicate; map failure leaves the result nonzero. The shader source shows the comparison; the renderer is a caller and shows which work is skipped, not how the comparison runs.",
+  "contract": "Width and height are positive integers in source texels, not window, DPI, or destination pixels. Compare the same source-local coordinates in both images. The capture source supplies the current texture; the detector retains a same-format, same-size snapshot, a GPU result element (R32_UINT), and a separate four-byte staging buffer across updates. The snapshot is not necessarily the immediately preceding capture during unchecked runs. Keep the current contents stable until queued reads and copies finish. An eligible duplicate becomes Waiting; a changed, unchecked, or unclassifiable capture remains NewFrame. Non-new capture states pass through unchanged.",
+  "steps": [
+    "1. Gate detection after the capture update. Pass through non-new states and bypass detection in 3D game mode or Never mode.",
+    "2. On the first eligible NewFrame without a snapshot, allocate a compatible snapshot and view, the GPU flag and its view, the staging buffer, and the compute pipeline. Copy the current capture into the snapshot and forward the frame without comparing. If setup fails, forward the frame and retry on a later eligible capture.",
+    "3. Clear the flag, make the clear and capture writes visible, then dispatch. Proposed portable kernel: load the four integer coordinates of each footprint with each axis clamped to its valid range, compare view-decoded RGB, and atomically OR one on mismatch. The atomic operation is a portability choice, not an upstream operation.",
+    "4. Order dispatch completion before copying the flag, and copy completion before reading it on the CPU. Treat missing readback as changed. Consume the comparison before overwriting the snapshot.",
+    "5. Apply the mode policy below and route the resulting frame state to the scaling scheduler. Retain the previously published scaled image on ordinary Waiting updates."
+  ],
+  "integration": "Observed Always mode compares every eligible capture after seeding, copies only on a changed verdict, and suppresses matches. Dynamic mode starts with a recorded budget of 16 and next skip length 1; the initial checking boolean's declaration is not supplied, so start in checking mode in the proposed port. On a checking update, decrement the budget first. At zero, enter skip mode with the current next skip length and increment that length up to 16, but still compare this update. A match returns Waiting and resets checking, budget 16, and next skip length 1. A mismatch returns NewFrame and copies only if still checking or statistics are enabled. On a skip update, decrement the skip budget. At zero, enter checking with floor((78 − 4 × next skip length)/7), using the already incremented length; this gives 10 at length 2 and 2 at length 16. Without statistics, copy on that last skipped update to seed the next comparison. With statistics, compare on every skipped update, copy on mismatch, and increment the skipped total and, on matches, the missed-duplicate count. Skipped updates always return NewFrame. The renderer runs effects for NewFrame or a forced Waiting update, then publishes the scaled result. Ordinary Waiting skips effects but can still notify the frontend about FPS changes. Proposed lifecycle rule: reset and reseed on source replacement, dimension or format changes, or re-enabling detection.",
+  "cost": "At 1920 × 1080, 120 × 68 groups launch 522,240 threads. With no early exits, six gathers per thread yield 3,133,440 gather calls and up to 6,266,880 component-pair comparisons. Assuming one 4-byte-per-texel level, the snapshot and two flags add 8,294,408 logical bytes, excluding alignment and descriptors. Each refresh copies 8,294,400 bytes of image payload. Timestamp dispatch and snapshot copying separately, measure CPU readback wait, and compare end-to-end timings with detection off on static, sparse-change, and continuously changing streams.",
+  "risks": "A frozen alpha-sensitive output can result from alpha being ignored; verify downstream alpha usage before enabling suppression. Missed edge changes suggest floor-divided dispatch or incorrect coordinates; mutate the final valid texel and inspect coverage. A first mismatch followed by perpetual NewFrame suggests a flag that is not cleared or read back correctly; log clear, dispatch, copy, and map status. Intermittent false duplicates warrant checking view formats, barriers, and snapshot lifetime. Stalls with changing content warrant measuring readback wait rather than assuming a four-byte transfer is cheap.",
+  "fixture": "Use Always mode with 17 × 3 RGBA8 textures. Seed RGB zero and alpha 255 everywhere: NewFrame. Next change only alpha at (16,2) to 0: dispatch 2 × 1 × 1, flag 0, Waiting. Then set blue at (16,2) to 255: group (1,0), local thread (0,1) has anchor (16,2) and gather coordinate (1,1). Its clamped footprint includes the corner with sampled blue 1 versus 0, so the flag is 1, the result is NewFrame, and the snapshot updates. Repeating that capture gives flag 0 and Waiting.",
+  "test": "Run the fixture and assert exact verdicts and copy counts: seed plus one refresh. On 1 × 1, 16 × 16, and 17 × 17 images, independently mutate each RGB channel at the last texel and require NewFrame followed by Waiting on repetition. For dynamic mode starting in checking, feed distinct RGB captures numbered from 1: 1 seeds, 2–17 compare, 18 skips and reseeds, 19–28 compare, and 29–30 skip. Assert the next checking budget is 9 after frame 30. Repeat with statistics on and make frame 18 match frame 17; require NewFrame and statistics (1,1) at frame 18. Inject setup and readback failures and require NewFrame, not suppression. Instrument effect calls: ordinary Waiting adds zero calls; forced Waiting runs the chain.",
+  "evidence": [
+    {
+      "path": "src/Magpie.Core/FrameSourceBase.cpp",
+      "start": 15,
+      "end": 20,
+      "symbol": "INITIAL_CHECK_COUNT"
+    },
+    {
+      "path": "src/Magpie.Core/FrameSourceBase.cpp",
+      "start": 40,
+      "end": 91,
+      "symbol": "_outputSrv"
+    },
+    {
+      "path": "src/Magpie.Core/FrameSourceBase.cpp",
+      "start": 99,
+      "end": 155,
+      "symbol": "_nextSkipCount"
+    },
+    {
+      "path": "src/Magpie.Core/FrameSourceBase.cpp",
+      "start": 248,
+      "end": 306,
+      "symbol": "BLOCK_SIZE"
+    },
+    {
+      "path": "src/Magpie.Core/FrameSourceBase.cpp",
+      "start": 308,
+      "end": 339,
+      "symbol": "_IsDuplicateFrame"
+    },
+    {
+      "path": "src/Magpie.Core/shaders/DuplicateFrameCS.hlsl",
+      "start": 2,
+      "end": 35,
+      "symbol": "GatherBlue"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 873,
+      "end": 904,
+      "symbol": "ForceNewFrame"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 1007,
+      "end": 1061,
+      "symbol": "_BackendRender"
+    }
+  ],
+  "files": [
+    "src/Magpie.Core/FrameSourceBase.cpp#L15-L20",
+    "src/Magpie.Core/FrameSourceBase.cpp#L40-L91",
+    "src/Magpie.Core/FrameSourceBase.cpp#L99-L155",
+    "src/Magpie.Core/FrameSourceBase.cpp#L248-L306",
+    "src/Magpie.Core/FrameSourceBase.cpp#L308-L339",
+    "src/Magpie.Core/shaders/DuplicateFrameCS.hlsl#L2-L35",
+    "src/Magpie.Core/Renderer.cpp#L873-L904",
+    "src/Magpie.Core/Renderer.cpp#L1007-L1061"
+  ],
+  "blobs": {
+    "src/Magpie.Core/FrameSourceBase.cpp": "0abe277ebf73ab5ea1a62539b77ee5c95dc1944e",
+    "src/Magpie.Core/shaders/DuplicateFrameCS.hlsl": "5de33809b66ff5306df591793fce42404924c85a",
+    "src/Magpie.Core/Renderer.cpp": "de8476f5a8ced53a64d3aa993582c8e3349fb2d8"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The fixture's blue byte values 255 and 0 are sampled as exactly 1 and 0.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not show the fixture's shader-resource view format, which determines whether the blue bytes are decoded as normalized values."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T21:41:27.192Z"
+  }
+}
