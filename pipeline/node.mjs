@@ -192,7 +192,7 @@ partsbin pipeline doctor                      check keys, models and GitHub acce
 partsbin pipeline run <owner/repo>            take one repository end to end
 partsbin pipeline suggest <owner/repo> [--x <post url> --likes <n>]   queue a repository, with the post that got it noticed
 partsbin pipeline import <survey.json>        queue a list of surveyed leads, with their hints
-partsbin pipeline tick [--stages a,b,c]       discover, triage, map, draft, sync, refresh under today's caps
+partsbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, triage, map, draft, sync, refresh under today's caps
 partsbin pipeline discover [feed ...]         run the feeds only
 partsbin pipeline refresh                     compare cited files with upstream
 partsbin pipeline review                      proposals waiting for you
@@ -420,6 +420,8 @@ export async function cli(args) {
       return out(
         await tick(ctx, {
           stages: flag('stages') ? flag('stages').split(',') : undefined,
+          maps: Number(flag('maps')) || undefined,
+          drafts: Number(flag('drafts')) || undefined,
         }),
       )
     case 'refresh':

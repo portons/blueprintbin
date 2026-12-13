@@ -20,15 +20,13 @@ import {
   slug,
 } from './lib/catalog.mjs'
 import { inspect, generate, excerpts } from './lib/research.mjs'
+import { interfaceIcons } from './lib/icons.mjs'
+let icons
 const assets = {
   '/': ['public/index.html', 'text/html'],
   '/format.mjs': ['lib/format.mjs', 'text/javascript'],
   '/ui.js': ['public/ui.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
-  '/icons.js': [
-    'node_modules/lucide/dist/umd/lucide.min.js',
-    'text/javascript',
-  ],
   '/inter.woff2': [
     'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
     'font/woff2',
@@ -79,6 +77,10 @@ export function server() {
           })
           return res.end(fs.readFileSync(image))
         }
+        if (route === '/icons.js') {
+          res.setHeader('Cache-Control', 'private,max-age=3600')
+          return send((icons ||= interfaceIcons()), 200, 'text/javascript')
+        }
         if (route === '/config.js')
           return send(
             'window.PARTSBIN = ' + JSON.stringify(siteConfig()),
@@ -87,7 +89,7 @@ export function server() {
           )
         if (Object.hasOwn(assets, route)) {
           let [path, type] = assets[route]
-          if (route.endsWith('.woff2') || route === '/icons.js')
+          if (route.endsWith('.woff2'))
             res.setHeader('Cache-Control', 'private,max-age=3600')
           const bytes = fs.readFileSync(join(root, path))
           res.writeHead(200, { 'Content-Type': type })

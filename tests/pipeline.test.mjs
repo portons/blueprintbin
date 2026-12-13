@@ -22,6 +22,7 @@ const { discover, sight } = await import('../pipeline/feeds.mjs')
 const { triage } = await import('../pipeline/triage.mjs')
 const { settle, taxonomy } = await import('../pipeline/map.mjs')
 const { overlap, tally } = await import('../pipeline/verify.mjs')
+const { mend } = await import('../pipeline/draft.mjs')
 const { refresh, locate } = await import('../pipeline/refresh.mjs')
 const { settleProposal } = await import('../pipeline/propose.mjs')
 const { removal, optedOut, TOPIC } = await import('../pipeline/optout.mjs')
@@ -1059,4 +1060,41 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
 test('No published guide cites an opted-out repository', () => {
   const real = readContent(new URL('../content', import.meta.url).pathname)
   for (const s of real.specs) assert.ok(!optedOut(real.optout, s.repo), s.repo)
+})
+test('A citation with the wrong symbol is put right, one that cannot be checked is dropped', () => {
+  const rows = source.split('\n').map((l, i) => [i + 1, l])
+  const excerpts = [
+    { path: 'src/swell.wgsl', rows },
+    { path: 'src/part.wgsl', rows: rows.filter(([n]) => n < 4 || n > 6) },
+  ]
+  const out = mend(
+    {
+      mechanism:
+        'The height sums WAVE_COUNT sines and swell_normal differences it.',
+      steps: [],
+      evidence: [
+        { path: 'src/swell.wgsl', start: 3, end: 7, symbol: 'swell_height' },
+        {
+          path: 'src/swell.wgsl',
+          start: 8,
+          end: 11,
+          symbol: 'SomethingElsewhere',
+        },
+        { path: 'src/swell.wgsl', start: 3, end: 7, symbol: 'swell_height' },
+        { path: 'src/part.wgsl', start: 2, end: 7, symbol: 'WAVE_COUNT' },
+        { path: 'src/missing.wgsl', start: 1, end: 2, symbol: 'x' },
+        { path: 'src/swell.wgsl', start: 1, end: 90, symbol: 'swell_height' },
+      ],
+    },
+    excerpts,
+  )
+  assert.deepEqual(out.evidence, [
+    { path: 'src/swell.wgsl', start: 3, end: 7, symbol: 'swell_height' },
+    { path: 'src/swell.wgsl', start: 8, end: 11, symbol: 'swell_normal' },
+  ])
+  assert.equal(out.dropped.length, 4)
+  assert.match(
+    out.dropped.join(' | '),
+    /cited twice.*omitted.*not supplied.*longer than 60/,
+  )
 })

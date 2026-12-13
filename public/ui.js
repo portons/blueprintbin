@@ -10,7 +10,9 @@ const e = (v) =>
         c
       ],
   )
-const ic = (n) => `<i data-lucide="${n}"></i>`
+// Icons are drawn inline from a small set built for this page.
+const ic = (n) =>
+  `<svg class="lucide" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${window.PB_ICONS?.[n] || ''}</svg>`
 const github =
   '<svg class="ico" viewBox="0 0 24 24"><path d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.4-4-1.4-.5-1.3-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.9 2.7 1.4 3.4 1.1.1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.8 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11.4 11.4 0 0 1 5.9 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.5-2.7 5.5-5.3 5.8.4.4.8 1.1.8 2.2v2.9c0 .3.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></svg>'
 const icons = {
@@ -34,7 +36,9 @@ const icons = {
   Engine: 'cog',
   Engineering: 'blocks',
 }
-const iconize = () => window.lucide?.createIcons()
+const iconize = () => {}
+for (const i of document.querySelectorAll('[data-lucide]'))
+  i.outerHTML = ic(i.dataset.lucide)
 let db,
   filter = 'All',
   stack = '',
@@ -156,9 +160,42 @@ function mine() {
   }
 }
 // The hosted site's stand-in for the local server's API.
+// The published site ships a light index. A guide's full text arrives when
+// it is opened, or a moment earlier when the pointer rests on its link.
+const guides = new Map()
+function fetchGuide(id) {
+  if (!guides.has(id))
+    guides.set(
+      id,
+      fetch('/guides/' + id + '.json')
+        .then((r) => (r.ok ? r.json() : Promise.reject(Error('Guide missing'))))
+        .then((g) => {
+          Object.assign(
+            catalog.specs.find((s) => s.id === id),
+            g,
+            { full: true },
+          )
+        })
+        .catch((err) => {
+          guides.delete(id)
+          throw err
+        }),
+    )
+  return guides.get(id)
+}
+// Everything a page or a prompt for `id` needs: one guide, or a pack's guides.
+async function ensure(id) {
+  if (!site.hosted || !db) return
+  const x = item(id)
+  if (!x) return
+  const ids = x.ids ? x.ids.map((i) => item(i)?.id).filter(Boolean) : [x.id]
+  await Promise.all(
+    ids.filter((i) => !spec(i)?.full && !spec(i)?.local).map(fetchGuide),
+  )
+}
 async function hosted(path, data) {
   format ||= await import('/format.mjs')
-  catalog ||= await (await fetch('/catalog.json')).json()
+  catalog ||= await (await fetch('/index.json')).json()
   const me = mine()
   const keep = () => localStorage.setItem('pb-library', JSON.stringify(me))
   const view = () => ({
@@ -220,6 +257,7 @@ async function hosted(path, data) {
       keep()
       return { ok: true }
     case 'download': {
+      await ensure(id)
       me.counts[id] = (me.counts[id] || 0) + 1
       keep()
       if (social()) {
@@ -414,7 +452,7 @@ function art(x, c = '') {
       .slice(0, 3)
       .map((f) => `<span>${e(f)}</span>`)
       .join('')}</div>`
-  return `<div class="art ${c}"><img class="tile" src="/thumbs/${s.id}.${s.thumb}" alt="${e(naming(s))} illustration" decoding="async"></div>`
+  return `<div class="art ${c}"><img class="tile" src="/thumbs/${s.id}.${s.thumb}" alt="${e(naming(s))} illustration" width="640" height="360" decoding="async" ${c.includes('header-art') ? 'fetchpriority="high"' : 'loading="lazy"'}></div>`
 }
 const repoLink = (s) =>
   github +
@@ -790,12 +828,19 @@ function render() {
   if (browse) filters()
   grid()
 }
-function route() {
+async function route() {
   const page = decodeURIComponent(location.hash.slice(1))
   if (modal.open) modal.close()
   if (page.startsWith('goal/') && goal(page.slice(5)))
     return goalPage(goal(page.slice(5)))
-  if (page && item(page)) return entry(page)
+  if (page && item(page)) {
+    if (site.hosted && !item(page).ids && !item(page).full) {
+      await ensure(page).catch(() => {})
+      // Someone who moved on while it loaded gets the page they asked for.
+      if (decodeURIComponent(location.hash.slice(1)) !== page) return
+    }
+    return entry(page)
+  }
   tab = ['saved', 'packs', 'review', 'browse'].includes(page) ? page : 'explore'
   render()
   scrollTo(0, 0)
@@ -919,13 +964,13 @@ function entry(id) {
      : ''
  }
  <div class="entry-head">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
- <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
+ <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
  ${
    many
      ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
          .map((x, n) => {
            const i = spec(x)
-           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'no license')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
+           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'no license')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
          })
          .join('')}</div>`
      : ''
@@ -1173,7 +1218,10 @@ async function copy(text) {
   }
 }
 async function handoffText(s, mode = 'Research') {
-  if (site.hosted) return format.prompt(s, db, mode, target)
+  if (site.hosted) {
+    await ensure(s.id)
+    return format.prompt(s, db, mode, target)
+  }
   const res = await fetch(
     '/prompts/' +
       s.id +
@@ -1189,7 +1237,8 @@ async function handoff(s, mode) {
   await copy(await handoffText(s, mode))
   if (social()) remote('/count', { what: 'copy', id: s.id }).catch(() => {})
 }
-function modes(s, mode = 'Research') {
+function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
+  localStorage.setItem('pb-mode', mode)
   const notes = {
     Research: 'Compare with my project and suggest an experiment. No edits.',
     Implement: 'Build the relevant parts and validate them.',
@@ -1506,7 +1555,7 @@ document.addEventListener('click', async (ev) => {
         break
       case 'mode':
       case 'copy':
-        await handoff(s, mode)
+        await handoff(s, mode || localStorage.getItem('pb-mode') || 'Research')
         break
       case 'share':
         await copy(location.origin + '/#' + id)
@@ -1659,9 +1708,14 @@ document.addEventListener('keydown', (ev) => {
     ev.preventDefault()
     $('#search').focus()
   }
-  if (ev.key === 'Enter' && ev.target.id === 'search' && term && !site.hosted) {
-    research(term)
-    inspect(false)
+  if (ev.key === 'Enter' && ev.target.id === 'search' && term) {
+    // Straight to the best match. With none, the local app offers research.
+    const first = $('#grid .card h3 a')
+    if (first) location.hash = first.getAttribute('href')
+    else if (!site.hosted) {
+      research(term)
+      inspect(false)
+    }
   }
 })
 // The published site cannot run local research. Its button suggests a repo.
@@ -1672,15 +1726,37 @@ if (site.hosted) {
   else b.remove()
   $('header [data-a=cli]').lastChild.textContent = ' Agents'
 }
+// Warm a guide while the pointer is on its way to the click.
+for (const kind of ['pointerover', 'touchstart', 'focusin'])
+  document.addEventListener(
+    kind,
+    (ev) => {
+      const a = ev.target.closest?.('a[href^="#"]')
+      const id = a && decodeURIComponent(a.getAttribute('href').slice(1))
+      if (id && site.hosted && db && item(id) && !item(id).ids)
+        ensure(id).catch(() => {})
+    },
+    { passive: true },
+  )
 try {
-  // Votes and the session load first, so ranks are right on the first paint.
-  if (social()) await sync().catch(() => {})
+  // Paint from the catalog at once. Who is signed in, and everyone's votes
+  // and likes, arrive a moment later and are folded in.
   await load()
-  who()
-  if (location.hash === '#signin-failed') await resume(true)
-  else {
-    route()
-    if (social()) await resume(false)
+  await route()
+  if (social()) {
+    const before = JSON.stringify([tally, hearts, totals])
+    await sync().catch(() => {})
+    await load()
+    who()
+    if (location.hash === '#signin-failed') await resume(true)
+    else {
+      if (account.user || JSON.stringify([tally, hearts, totals]) !== before) {
+        const y = scrollY
+        await route()
+        scrollTo(0, y)
+      }
+      await resume(false)
+    }
   }
 } catch (err) {
   main.textContent = 'Could not open Partsbin. ' + err.message
