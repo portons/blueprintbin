@@ -21,11 +21,13 @@ import {
 } from './lib/catalog.mjs'
 import { inspect, generate, excerpts } from './lib/research.mjs'
 import { interfaceIcons } from './lib/icons.mjs'
+import { docsFile } from './lib/docs.mjs'
 let icons
 const assets = {
   '/': ['public/index.html', 'text/html'],
   '/format.mjs': ['lib/format.mjs', 'text/javascript'],
   '/ui.js': ['public/ui.js', 'text/javascript'],
+  '/docs.js': ['public/docs.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
   '/inter.woff2': [
     'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
@@ -81,6 +83,7 @@ export function server() {
           res.setHeader('Cache-Control', 'private,max-age=3600')
           return send((icons ||= interfaceIcons()), 200, 'text/javascript')
         }
+        if (route === '/docs.json') return send(docsFile())
         if (route === '/config.js')
           return send(
             'window.PARTSBIN = ' + JSON.stringify(siteConfig()),

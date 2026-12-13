@@ -828,9 +828,42 @@ function render() {
   if (browse) filters()
   grid()
 }
+// Docs are their own script and file, fetched the first time they are opened.
+let manual
+async function docsPage(id) {
+  tab = 'docs'
+  chrome()
+  manual ||= Promise.all([
+    import('/docs.js'),
+    fetch('/docs.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ])
+  let docs, file
+  try {
+    ;[docs, file] = await manual
+  } catch {
+    manual = null
+    main.innerHTML = `<div class="wrap"><div class="empty"><h3>The docs did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
+    return
+  }
+  // Someone who moved on while it loaded gets the page they asked for.
+  if (!/^#docs(\/|$)/.test(location.hash)) return
+  main.innerHTML = docs.view(
+    file.pages,
+    id || 'start',
+    { e, ic, command },
+    {
+      site: site.hosted ? location.origin : site.site || 'https://<site>',
+      repo: site.repo,
+      hosted: site.hosted,
+    },
+  ).html
+  scrollTo(0, 0)
+}
 async function route() {
   const page = decodeURIComponent(location.hash.slice(1))
   if (modal.open) modal.close()
+  if (page === 'docs' || page.startsWith('docs/'))
+    return docsPage(page.slice(5))
   if (page.startsWith('goal/') && goal(page.slice(5)))
     return goalPage(goal(page.slice(5)))
   if (page && item(page)) {
@@ -1460,7 +1493,7 @@ function cli() {
   panel(
     'Use it from your agent',
     social()
-      ? `<p>Partsbin is built for coding agents. One line connects yours, with nothing to install.</p>
+      ? `<p>Partsbin is built for coding agents. One line connects yours, with nothing to install. <a class="link inline" href="#docs/mcp">Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
  <h3>Claude Code</h3>${command('claude mcp add --transport http partsbin ' + endpoint())}
  <h3>Codex</h3>${command('codex mcp add partsbin --url ' + endpoint())}
  <h3>Any other agent</h3><p class="fine">Add a remote MCP server (streamable HTTP) at this address. No sign-in is needed to read.</p>${command(endpoint(), 'Copy address')}
@@ -1492,6 +1525,9 @@ document.addEventListener('click', async (ev) => {
         break
       case 'cli':
         cli()
+        break
+      case 'docs':
+        route()
         break
       case 'copycmd':
         await copy(b.closest('.cmd').querySelector('.code').textContent)

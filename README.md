@@ -34,7 +34,7 @@ claude mcp add --transport http partsbin https://<site>/api/mcp
 codex mcp add partsbin --url https://<site>/api/mcp
 ```
 
-Any other agent takes the same address as a remote MCP server (streamable HTTP). The site's Agents panel shows these lines with its own address filled in.
+Any other agent takes the same address as a remote MCP server (streamable HTTP). The site's Docs tab has the lines for Cursor, VS Code and Claude with its own address filled in, and every tool with its arguments. The same pages are in [docs/site/](docs/site).
 
 | Tool                                                       | What the agent gets                                                                  |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |

@@ -5,6 +5,8 @@
 //   guides/<id>.json    one guide's full text, fetched when it is opened
 //   thumbs/<id>.webp    pictures at card size
 //   icons.js            only the icons the interface draws
+//   docs.json           the Docs pages, fetched when Docs is opened
+//   docs/<page>.md      the same pages as Markdown, and llms.txt, for agents
 //   catalog.json        the whole catalog, for the pipeline
 //
 //   PARTSBIN_REPO=owner/name PARTSBIN_API=/api node scripts/build-site.mjs
@@ -19,13 +21,15 @@ import {
   picture,
 } from '../lib/catalog.mjs'
 import { interfaceIcons } from '../lib/icons.mjs'
+import { docsFile, plain, llms } from '../lib/docs.mjs'
 const out = path.join(root, 'dist')
 fs.rmSync(out, { recursive: true, force: true })
-for (const d of ['thumbs', 'guides'])
+for (const d of ['thumbs', 'guides', 'docs'])
   fs.mkdirSync(path.join(out, d), { recursive: true })
 const copy = (from, to) =>
   fs.copyFileSync(path.join(root, from), path.join(out, to))
 copy('public/ui.js', 'ui.js')
+copy('public/docs.js', 'docs.js')
 copy('public/style.css', 'style.css')
 copy('lib/format.mjs', 'format.mjs')
 copy(
@@ -97,10 +101,25 @@ for (const s of catalog.specs)
     path.join(out, 'guides', s.id + '.json'),
     JSON.stringify({ ...s, thumb: s.thumb ? 'webp' : null }),
   )
+const config = siteConfig(true, process.env.PARTSBIN_API ?? '/api')
 fs.writeFileSync(
   path.join(out, 'config.js'),
-  'window.PARTSBIN = ' +
-    JSON.stringify(siteConfig(true, process.env.PARTSBIN_API ?? '/api')),
+  'window.PARTSBIN = ' + JSON.stringify(config),
+)
+// The docs: one file for the page, and the same pages as Markdown and
+// llms.txt for an agent that reads a site before it connects.
+const docs = docsFile()
+const where = { site: config.site || 'https://<site>', repo: config.repo }
+fs.writeFileSync(path.join(out, 'docs.json'), JSON.stringify(docs))
+for (const page of docs.pages)
+  fs.writeFileSync(path.join(out, 'docs', page.id + '.md'), plain(page, where))
+fs.writeFileSync(
+  path.join(out, 'llms.txt'),
+  llms(
+    where,
+    JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
+      .description,
+  ),
 )
 // Cited lines are read straight from GitHub at the pinned revision.
 fs.writeFileSync(

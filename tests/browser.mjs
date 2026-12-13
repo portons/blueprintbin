@@ -223,8 +223,19 @@ try {
   await click('[data-id="SamG-Coder/smartcore-monsoon"]')
   await check('#results a.choice')
   await p.keyboard.press('Escape')
+  // Docs: the pages open from the nav, and a command copies as written.
+  await click('nav a[href="#docs"]')
+  await check('.doc h1:text("Start here")')
+  await click('.docnav a[href="#docs/mcp"]')
+  await check('.doc h1:text("Connect your agent")')
+  assert.ok((await p.locator('.doc h3 code').count()) >= 10)
+  await click('.doc .cmd >> nth=1 >> ' + act('copycmd'))
+  assert.match(await clip(), /^claude mcp add --transport http partsbin /)
+  await click('.steps .next')
+  await check('.doc h1:text("Command line")')
+  await shot('docs')
   console.log(
-    'Gallery, filters, entry page, prompt preview, save, pack persistence, two-guide export, review and accept, offline lookup passed',
+    'Gallery, filters, entry page, prompt preview, save, pack persistence, two-guide export, review and accept, offline lookup, docs passed',
   )
   if (process.env.LIVE) {
     await click(act('research'))

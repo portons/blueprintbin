@@ -60,6 +60,10 @@ npm run deploy
 
 That builds `dist/` and deploys. Deploy after every merge to `main`, so the site and the pipeline's view of the catalog match the repository. Cloudflare's Git integration can do this on push with the build command `npm run build`.
 
+The build takes two addresses from `package.json`: `repository`, for the links to issue forms, and `homepage`, the published site's own address. A fork sets `PARTSBIN_REPO=owner/name` and `PARTSBIN_SITE=https://its.site` for the build instead.
+
+The site's Docs tab is written in [docs/site/](site). The build also publishes those pages as Markdown at `/docs/<page>.md` and an index at `/llms.txt`, for agents that read a site before they connect to it.
+
 ## What runs when
 
 | Schedule               | Job                                                                 |
