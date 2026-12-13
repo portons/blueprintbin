@@ -36,11 +36,11 @@ npx wrangler secret put X_CLIENT_ID
 npx wrangler secret put X_CLIENT_SECRET
 ```
 
-| Provider | Where to create the app | Callback URL | Scopes |
-| --- | --- | --- | --- |
-| GitHub | Settings → Developer settings → OAuth Apps | `https://<site>/api/auth/github/callback` | `read:user` |
-| Google | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web | `https://<site>/api/auth/google/callback` | `openid profile` |
-| X | X developer portal → your app → User authentication settings, OAuth 2.0, confidential client | `https://<site>/api/auth/x/callback` | `users.read tweet.read` |
+| Provider | Where to create the app                                                                      | Callback URL                              | Scopes                  |
+| -------- | -------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------- |
+| GitHub   | Settings → Developer settings → OAuth Apps                                                   | `https://<site>/api/auth/github/callback` | `read:user`             |
+| Google   | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web                | `https://<site>/api/auth/google/callback` | `openid profile`        |
+| X        | X developer portal → your app → User authentication settings, OAuth 2.0, confidential client | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
 
 Name the moderators in `wrangler.jsonc` under `vars`, as `PARTSBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
 
@@ -58,32 +58,33 @@ That builds `dist/` and deploys. Deploy after every merge to `main`, so the site
 
 ## What runs when
 
-| Schedule | Job |
-| --- | --- |
-| minute 7 of every hour | discover, triage, pull request outcomes, removal requests |
-| every 10 minutes | one map or one draft, under the day's caps |
-| 04:23 UTC daily | check cited files upstream, then update the "Pipeline digest" issue |
+| Schedule               | Job                                                                 |
+| ---------------------- | ------------------------------------------------------------------- |
+| minute 7 of every hour | discover, triage, pull request outcomes, removal requests           |
+| every 10 minutes       | one map or one draft, under the day's caps                          |
+| 04:23 UTC daily        | check cited files upstream, then update the "Pipeline digest" issue |
 
 ## API
 
-| Route | Use |
-| --- | --- |
-| `GET /api/status` | the digest as Markdown |
-| `GET /api/status.json` | the digest as data |
-| `POST /api/miss` `{ "q": "..." }` | the site reports a search that found nothing |
-| `GET /api/me` | who is signed in, and which sign-in providers are on |
-| `GET /api/auth/<provider>/start` | begin sign-in with `github`, `google` or `x` |
-| `GET /api/state` | everything the page needs in one request: who is signed in, votes, likes, download and copy counts, and the person's own packs |
-| `GET /api/votes`, `POST /api/vote` `{ "id": "..." }` | everyone's votes; cast or take back yours |
-| `POST /api/like` `{ "id": "..." }` | save a technique, guide or pack to your account. Likes are counted for everyone |
-| `POST /api/packs` `{ "packs": [...] }` | keep your own packs with your account |
-| `POST /api/count` `{ "what": "download", "id": "..." }` | count a download or a prompt copy, once per visitor per item per day. No address is stored, only a keyed hash that is deleted the next day |
-| `GET /api/comments?id=`, `POST /api/comment` `{ "id": "...", "text": "..." }` | comments on one guide |
-| `POST /api/comment/hide` `{ "key": "..." }` | hide a comment: its author or a moderator |
-| `POST /api/token` | a token for the signed-in person's agent. Send it as `Authorization: Bearer pb_...` |
-| `POST /api/removal` `{ "repo": "owner/name" }` | the repository's owner, signed in with GitHub, takes it out |
-| `POST /api/suggest` `{ "repo": "owner/name", "x": "...", "likes": 0 }` | queue a repository. Needs `Authorization: Bearer <ADMIN_TOKEN>` |
-| `POST /api/run` `{ "job": "hourly" }` | run `hourly`, `work` or `daily` now. Needs the admin token |
+| Route                                                                         | Use                                                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/status`                                                             | the digest as Markdown                                                                                                                                                                                                                             |
+| `GET /api/status.json`                                                        | the digest as data                                                                                                                                                                                                                                 |
+| `POST /api/miss` `{ "q": "..." }`                                             | the site reports a search that found nothing                                                                                                                                                                                                       |
+| `GET /api/me`                                                                 | who is signed in, and which sign-in providers are on                                                                                                                                                                                               |
+| `GET /api/auth/<provider>/start`                                              | begin sign-in with `github`, `google` or `x`                                                                                                                                                                                                       |
+| `GET /api/state`                                                              | everything the page needs in one request: who is signed in, votes, likes, download and copy counts, and the person's own packs                                                                                                                     |
+| `GET /api/votes`, `POST /api/vote` `{ "id": "..." }`                          | everyone's votes; cast or take back yours                                                                                                                                                                                                          |
+| `POST /api/like` `{ "id": "..." }`                                            | save a technique, guide or pack to your account. Likes are counted for everyone                                                                                                                                                                    |
+| `POST /api/packs` `{ "packs": [...] }`                                        | keep your own packs with your account                                                                                                                                                                                                              |
+| `POST /api/count` `{ "what": "download", "id": "..." }`                       | count a download or a prompt copy, once per visitor per item per day. No address is stored, only a keyed hash that is deleted the next day                                                                                                         |
+| `GET /api/comments?id=`, `POST /api/comment` `{ "id": "...", "text": "..." }` | comments on one guide                                                                                                                                                                                                                              |
+| `POST /api/comment/hide` `{ "key": "..." }`                                   | hide a comment: its author or a moderator                                                                                                                                                                                                          |
+| `POST /api/token`                                                             | a token for the signed-in person's agent. Send it as `Authorization: Bearer pb_...`                                                                                                                                                                |
+| `POST /api/mcp`                                                               | the MCP endpoint for coding agents (streamable HTTP, one request at a time, nothing kept between calls). Open for reading. Voting, commenting and suggesting a repository need the person's token, and a person can suggest ten repositories a day |
+| `POST /api/removal` `{ "repo": "owner/name" }`                                | the repository's owner, signed in with GitHub, takes it out                                                                                                                                                                                        |
+| `POST /api/suggest` `{ "repo": "owner/name", "x": "...", "likes": 0 }`        | queue a repository. Needs `Authorization: Bearer <ADMIN_TOKEN>`                                                                                                                                                                                    |
+| `POST /api/run` `{ "job": "hourly" }`                                         | run `hourly`, `work` or `daily` now. Needs the admin token                                                                                                                                                                                         |
 
 ## Try it locally
 

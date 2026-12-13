@@ -1161,7 +1161,7 @@ function profile() {
   panel(
     u.name,
     `<p>${u.handle ? '@' + e(u.handle) + ' · ' : ''}signed in with ${e(u.provider)}${account.admin ? ' · moderator' : ''}</p>
- <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you through the Partsbin MCP server. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>
+ <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you over MCP. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>
  <div class="spacer">${button('signout', 'Sign out', 'log-out', '', 'plain')}</div>`,
   )
 }
@@ -1444,16 +1444,30 @@ function group(i) {
     }
   }
 }
+// The hosted MCP address, for an agent to connect to with nothing installed.
+const endpoint = () => location.origin + site.api + '/mcp'
+// A command in a box, with its copy button in the corner.
+const command = (text, label = 'Copy') =>
+  `<div class="cmd"><pre class="code">${e(text)}</pre><button type="button" data-a="copycmd" title="${label}" aria-label="${label}">${ic('copy')}</button></div>`
 function cli() {
   const home = site.repo ? 'https://github.com/' + site.repo : ''
-  const mcp = 'claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs'
+  const tools =
+    'Your agent gets tools to browse goals, search techniques, read a guide, take a handoff prompt and compare implementations.'
   const cmd =
     'node cli.mjs search "river" --license MIT\nnode cli.mjs inspect shallow-river-flow\nnode cli.mjs prompt shallow-river-flow --target Rust\nnode cli.mjs pack open-world'
+  const local = `<h3>As a local MCP server</h3><pre class="code">claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs</pre>
+ <h3>As a command line</h3>${command(cmd, 'Copy commands')}`
   panel(
     'Use it from your agent',
-    `<p>Partsbin is built for coding agents. ${home ? `Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a>, run <code>npm ci</code>, then pick a way in.` : 'From the Partsbin folder, pick a way in.'} Node.js 22 or later is required.</p>
- <h3>As an MCP server</h3><p class="fine">Your agent gets tools to search techniques, read a guide, take a handoff prompt and compare implementations.</p><pre class="code">${e(mcp)}</pre>
- <h3>As a command line</h3><pre class="code" id="cmds">${e(cmd)}</pre>${button('copycmd', 'Copy commands', 'copy', '', 'primary')}
+    social()
+      ? `<p>Partsbin is built for coding agents. One line connects yours, with nothing to install.</p>
+ <h3>Claude Code</h3>${command('claude mcp add --transport http partsbin ' + endpoint())}
+ <h3>Codex</h3>${command('codex mcp add partsbin --url ' + endpoint())}
+ <h3>Any other agent</h3><p class="fine">Add a remote MCP server (streamable HTTP) at this address. No sign-in is needed to read.</p>${command(endpoint(), 'Copy address')}
+ <p class="fine">${tools} To let it vote and comment as you, ${account.user ? `<button type="button" class="link inline" data-a="profile">create a token</button> in your account.` : `<button type="button" class="link inline" data-a="signin">sign in</button> and create a token.`}</p>
+ ${home ? `<h3>Offline, from a clone</h3><p class="fine">Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a> and run <code>npm ci</code>. Node.js 22 or later is required.</p>${local}` : ''}`
+      : `<p>Partsbin is built for coding agents. ${home ? `Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a>, run <code>npm ci</code>, then pick a way in.` : 'From the Partsbin folder, pick a way in.'} Node.js 22 or later is required.</p>
+ <p class="fine">${tools}</p>${local}
  ${
    site.hosted
      ? ''
@@ -1480,7 +1494,7 @@ document.addEventListener('click', async (ev) => {
         cli()
         break
       case 'copycmd':
-        await copy($('#cmds').textContent)
+        await copy(b.closest('.cmd').querySelector('.code').textContent)
         break
       case 'explore':
         location.hash = 'explore'
@@ -1515,8 +1529,12 @@ document.addEventListener('click', async (ev) => {
       case 'token': {
         const { token } = await remote('/token', {})
         $('#minted').innerHTML =
-          `<pre class="code" id="cmds">PARTSBIN_API=${e(location.origin + site.api)} PARTSBIN_TOKEN=${e(token)} node mcp.mjs</pre><p class="fine">Shown once. Copy it now.</p>` +
-          button('copycmd', 'Copy', 'copy', '', 'primary')
+          `<p class="fine">Shown once. Connect your agent with it now. Run <code>claude mcp remove partsbin</code> first if it is already connected.</p><h3>Claude Code</h3>` +
+          command(
+            `claude mcp add --transport http partsbin ${endpoint()} --header "Authorization: Bearer ${token}"`,
+          ) +
+          `<h3>Any other agent</h3><p class="fine">Send this header to ${e(endpoint())}</p>` +
+          command('Authorization: Bearer ' + token, 'Copy header')
         iconize()
         break
       }

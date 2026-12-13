@@ -58,7 +58,7 @@ function site(extra = {}) {
   }
   const call = (
     path,
-    { method = 'GET', body, cookie = '', headers = {} } = {},
+    { method = 'GET', body, rawBody, cookie = '', headers = {} } = {},
   ) =>
     handle(
       new Request(origin + path, {
@@ -70,7 +70,7 @@ function site(extra = {}) {
             : {}),
           ...headers,
         },
-        body: body ? JSON.stringify(body) : undefined,
+        body: rawBody ?? (body ? JSON.stringify(body) : undefined),
       }),
       env,
       { store, fetch },
@@ -216,11 +216,19 @@ test('A forged state, a tampered cookie or an outside return address gets nowher
   )
   assert.equal(good.headers.get('Location'), '/')
   const s = await signIn('github')
-  const forged = s.cookie.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A'))
-  assert.equal(
-    (await (await call('/api/me', { cookie: forged })).json()).user,
-    null,
-  )
+  // Change one character of the claims, then one of the signature. The first
+  // character of each is used, because the last one of a base64 signature
+  // carries spare bits and two spellings of it can mean the same bytes.
+  const flip = (c) => (c === 'A' ? 'B' : 'A')
+  const [name, body, mark] = s.cookie.match(/^([^=]+=)([^.]+)\.(.+)$/).slice(1)
+  for (const forged of [
+    name + body.replace(/^./, flip) + '.' + mark,
+    name + body + '.' + mark.replace(/^./, flip),
+  ])
+    assert.equal(
+      (await (await call('/api/me', { cookie: forged })).json()).user,
+      null,
+    )
   assert.equal(
     (await call('/api/auth/nosuch/start')).headers.get('Location'),
     '/',
@@ -632,4 +640,152 @@ test('A session close to its end is extended on the next visit, a fresh one is l
     (await (await call('/api/state', { cookie: expired })).json()).user,
     null,
   )
+})
+test('The hosted MCP endpoint serves the same tools over HTTP: open for reading, a token for writing', async () => {
+  const { call, signIn, store } = site()
+  let n = 0
+  const rpc = async (method, params, headers = {}) => {
+    const r = await call('/api/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...headers,
+      },
+      rawBody: JSON.stringify({ jsonrpc: '2.0', id: ++n, method, params }),
+    })
+    return {
+      status: r.status,
+      origin: r.headers.get('Access-Control-Allow-Origin'),
+      body: await r.json(),
+    }
+  }
+  const tool = async (name, args, headers) => {
+    const { body } = await rpc('tools/call', { name, arguments: args }, headers)
+    return { error: !!body.result.isError, text: body.result.content[0].text }
+  }
+  const init = await rpc('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 't', version: '1' },
+  })
+  assert.equal(init.status, 200)
+  assert.equal(init.origin, '*')
+  assert.equal(init.body.result.serverInfo.name, 'partsbin')
+  assert.match(init.body.result.instructions, /Never copy/)
+  const tools = (await rpc('tools/list', {})).body.result.tools.map(
+    (t) => t.name,
+  )
+  assert.deepEqual(tools, [
+    'list_goals',
+    'search_techniques',
+    'get_guide',
+    'get_prompt',
+    'compare_implementations',
+    'list_packs',
+    'suggest_repository',
+    'vote_implementation',
+    'read_comments',
+    'add_comment',
+  ])
+  // Reading needs nothing.
+  assert.equal(JSON.parse((await tool('list_goals', {})).text).length, 21)
+  assert.deepEqual(
+    JSON.parse(
+      (await tool('search_techniques', { query: 'ocean', license: 'MIT' }))
+        .text,
+    ).map((t) => t.id),
+    ['ocean-waves'],
+  )
+  assert.match(
+    (await tool('get_guide', { id: 'ocean-waves' })).text,
+    /^# Ocean waves · FFT ocean waves/,
+  )
+  assert.match(
+    (await tool('get_prompt', { id: ocean, target: 'Zig' })).text,
+    /Target Zig/,
+  )
+  await tool('search_techniques', { query: 'inverse kinematics retargeting' })
+  assert.equal(
+    (await store.get('demand/inverse-kinematics-retargeting')).count,
+    1,
+  )
+  // Writing needs the person's token. A browser session is not enough here.
+  const who = await signIn('x')
+  const anon = await tool('add_comment', {
+    id: ocean,
+    text: 'Hello from nobody',
+  })
+  assert.deepEqual([anon.error, /personal token/.test(anon.text)], [true, true])
+  assert.equal(
+    (await tool('vote_implementation', { id: ocean }, { Cookie: who.cookie }))
+      .error,
+    true,
+  )
+  const { token } = await (
+    await call('/api/token', { method: 'POST', body: {}, cookie: who.cookie })
+  ).json()
+  const bearer = { Authorization: 'Bearer ' + token }
+  const said = JSON.parse(
+    (
+      await tool(
+        'add_comment',
+        { id: ocean, text: 'Cascade two needed a smaller patch in wgpu.' },
+        bearer,
+      )
+    ).text,
+  )
+  assert.deepEqual([said.by.handle, said.agent], ['exuser', true])
+  assert.deepEqual(
+    JSON.parse((await tool('vote_implementation', { id: ocean }, bearer)).text)
+      .counts,
+    { [ocean]: 1 },
+  )
+  assert.equal(
+    JSON.parse((await tool('read_comments', { id: ocean })).text).length,
+    1,
+  )
+  assert.equal(
+    (await tool('vote_implementation', { id: 'not-a-guide' }, bearer)).error,
+    true,
+  )
+  // Asking for a repository to be studied takes an account too, a few a day.
+  const open = await tool('suggest_repository', { repo: 'team/tide' })
+  assert.deepEqual([open.error, /personal token/.test(open.text)], [true, true])
+  assert.equal(await store.get('repo/team/tide'), null)
+  assert.match(
+    (
+      await tool(
+        'suggest_repository',
+        { repo: 'https://github.com/team/tide' },
+        bearer,
+      )
+    ).text,
+    /Queued team\/tide/,
+  )
+  assert.equal((await store.get('repo/team/tide')).feeds[0].feed, 'suggestion')
+  for (let i = 0; i < 9; i++)
+    await tool('suggest_repository', { repo: 'team/r' + i }, bearer)
+  const over = await tool(
+    'suggest_repository',
+    { repo: 'team/one-too-many' },
+    bearer,
+  )
+  assert.deepEqual(
+    [over.error, /enough for today/.test(over.text)],
+    [true, true],
+  )
+  // A person who opens the address in a browser is told what it is.
+  const seen = await call('/api/mcp', { headers: { Accept: 'text/html' } })
+  assert.match(
+    await seen.text(),
+    /claude mcp add --transport http partsbin https?:\/\/[^ ]+\/api\/mcp/,
+  )
+  // A browser-based client may ask first.
+  const pre = await call('/api/mcp', {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://inspector.example' },
+  })
+  assert.equal(pre.status, 204)
+  assert.match(pre.headers.get('Access-Control-Allow-Headers'), /Authorization/)
 })

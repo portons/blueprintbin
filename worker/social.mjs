@@ -19,6 +19,12 @@ async function spend(store, user, what, limit) {
     throw fail(429, 'That is enough for today. Try again tomorrow.')
   await store.put(key, { ...row, [what]: (row[what] || 0) + 1 })
 }
+// Asking for a repository to be studied costs the pipeline work, so it takes
+// an account and a few a day.
+export async function ask(store, user) {
+  if (!user) throw fail(401, 'Sign in to suggest a repository.')
+  await spend(store, user, 'suggestions', 10)
+}
 // Everyone's marks under one prefix, and which of them are the asker's.
 async function marks(store, prefix, user) {
   const counts = {},

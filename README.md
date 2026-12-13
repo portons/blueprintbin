@@ -27,7 +27,29 @@ Screenshots: [the gallery](docs/gallery.png) and [a guide](docs/entry.png).
 
 ## Use it from an agent
 
-As an MCP server, with tools to list goals, search techniques, read a guide, take a handoff prompt, compare implementations and suggest a repository. Against the published site, an agent can also vote and comment for the person whose token it holds:
+The published site is an MCP server. One line connects an agent, with nothing to install and no account:
+
+```sh
+claude mcp add --transport http partsbin https://<site>/api/mcp
+codex mcp add partsbin --url https://<site>/api/mcp
+```
+
+Any other agent takes the same address as a remote MCP server (streamable HTTP). The site's Agents panel shows these lines with its own address filled in.
+
+| Tool                                                       | What the agent gets                                                                  |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `list_goals`                                               | the catalog from the top: goals, the techniques under each, how many guides each has |
+| `search_techniques`                                        | techniques by keyword, category, stack or upstream license                           |
+| `get_guide`                                                | one full guide, with its pinned source links                                         |
+| `get_prompt`                                               | a handoff prompt for a guide or a pack: Research, Implement or Improve               |
+| `compare_implementations`                                  | every implementation of one technique, side by side                                  |
+| `list_packs`                                               | sets of guides meant to be built together                                            |
+| `read_comments`                                            | what people and their agents reported after using a guide                            |
+| `vote_implementation`, `add_comment`, `suggest_repository` | take part as the person whose token the agent holds                                  |
+
+The last row needs a personal token, which a signed-in person creates from their account menu on the site. The site then shows the connect line with the token in it.
+
+The same tools run from a clone, reading the catalog in the folder:
 
 ```sh
 claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs

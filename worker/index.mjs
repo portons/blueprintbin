@@ -19,6 +19,7 @@ import { slug } from '../lib/format.mjs'
 import { d1Store } from './store.mjs'
 import * as auth from './auth.mjs'
 import * as social from './social.mjs'
+import { serve as mcp } from './mcp.mjs'
 import settings from '../pipeline.config.json' with { type: 'json' }
 function context(env, store, fetch = globalThis.fetch) {
   let catalog
@@ -93,11 +94,90 @@ const json = (v, status = 200, headers = {}) =>
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
   })
 // store and fetch are passed in so the same handler runs in tests.
+// A search that found nothing is demand: the pipeline looks for what people
+// asked for and did not get.
+async function missed(store, q) {
+  const term = String(q || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+  if (slug(term).length < 3) return false
+  const key = 'demand/' + slug(term)
+  const row = (await store.get(key)) || { term, count: 0 }
+  await store.put(key, {
+    ...row,
+    count: row.count + 1,
+    at: new Date().toISOString(),
+  })
+  return true
+}
 export async function handle(request, env, { store, fetch }) {
   const url = new URL(request.url)
   const path = url.pathname
   const is = (method, route) => request.method === method && path === route
   const body = () => request.json().catch(() => ({}))
+  // Agents: the catalog's tools over MCP. A token, never a cookie, says who.
+  if (path === '/api/mcp') {
+    // Someone opened the address in a browser.
+    if (
+      request.method === 'GET' &&
+      (request.headers.get('Accept') || '').includes('text/html')
+    )
+      return new Response(
+        'This is the Partsbin MCP endpoint, for coding agents.\n\n  claude mcp add --transport http partsbin ' +
+          url.origin +
+          '/api/mcp\n  codex mcp add partsbin --url ' +
+          url.origin +
+          '/api/mcp\n\nAny other agent: add it as a remote MCP server (streamable HTTP).\n',
+        { headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+      )
+    const ctx = context(env, store, fetch)
+    const bearer = /^Bearer pb_/.test(
+      request.headers.get('Authorization') || '',
+    )
+    const user = bearer ? await auth.whoami(request, env, store) : null
+    const exists = async (id) =>
+      (await ctx.catalog()).specs.some((s) => s.id === id)
+    const need = () => {
+      if (!user)
+        throw Error(
+          'This needs a personal token. Create one from your account menu on the site and send it as "Authorization: Bearer pb_...".',
+        )
+    }
+    return mcp(request, {
+      library: () => ctx.catalog(),
+      miss: (term) => missed(store, term),
+      async suggest(repo, note) {
+        need()
+        await social.ask(store, user)
+        await sight(ctx, {
+          repo,
+          feed: 'suggestion',
+          url: 'https://github.com/' + repo,
+          note: note || 'suggested by an agent',
+        })
+        return 'Queued ' + repo + ' for the content pipeline.'
+      },
+      async vote(id) {
+        need()
+        const ok = await exists(id)
+        return social.vote(store, user, id, () => ok)
+      },
+      comments: (id) =>
+        social.comments(
+          store,
+          env,
+          user,
+          String(id).replace(/[^a-z0-9-]/g, ''),
+        ),
+      async comment(id, text) {
+        need()
+        const ok = await exists(id)
+        return social.comment(store, user, id, text, () => ok)
+      },
+    })
+  }
   // Changes from a browser must come from this site's own pages.
   if (
     request.method === 'POST' &&
@@ -115,24 +195,10 @@ export async function handle(request, env, { store, fetch }) {
     if (is('GET', '/api/status.json'))
       return json((await digest(context(env, store, fetch))).data)
     // The site reports a search that found nothing. That is the demand signal.
-    if (is('POST', '/api/miss')) {
-      const term = String((await body()).q || '')
-        .toLowerCase()
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 80)
-      if (slug(term).length < 3) return json({ error: 'Too short' }, 400)
-      const row = (await store.get('demand/' + slug(term))) || {
-        term,
-        count: 0,
-      }
-      await store.put('demand/' + slug(term), {
-        ...row,
-        count: row.count + 1,
-        at: new Date().toISOString(),
-      })
-      return json({ ok: true })
-    }
+    if (is('POST', '/api/miss'))
+      return (await missed(store, (await body()).q))
+        ? json({ ok: true })
+        : json({ error: 'Too short' }, 400)
     // Sign-in.
     const flow = path.match(/^\/api\/auth\/([a-z]+)\/(start|callback)$/)
     if (flow && request.method === 'GET') {
