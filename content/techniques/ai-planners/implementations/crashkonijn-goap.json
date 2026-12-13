@@ -1,0 +1,166 @@
+{
+  "id": "ai-planners--crashkonijn-goap",
+  "technique": "ai-planners",
+  "variant": "Jobified backward GOAP search",
+  "repo": "crashkonijn/GOAP",
+  "sha": "7fb29cfe59dc61aa8cf1f69880d3ef95fc29126c",
+  "tech": "C#",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "The runner fills its builders, filters out satisfied requested goals, and only then constructs the worker’s NativeArray inputs for a backward search that returns an immediately executable action and its chain to a goal.",
+  "needs": "A catalog of goals and actions with conditions and effects; condition/effect key and conflict functions; per-agent world sensing, condition evaluation, action eligibility, costs, and optional target positions; and a worker scheduler with a completion barrier.",
+  "mechanism": "The graph builder indexes producers by effect key and consumers by condition key. Starting at goal roots, it links each condition to same-key producers, rejecting a producer if any of its effects conflicts with any condition on the consuming node. It recurses through those links, skips conditions with existing links, and reports nodes not reached from the roots. It also writes consumer metadata to the producer’s first matching effect; the worker only reads node-to-condition and condition-to-producer maps. The supplied files show the builder and the worker interfaces, but not the resolver’s index assignment or map conversion. The Burst job follows links for conditions false in the snapshot, so it searches from desired outcomes toward actions the agent can execute now. The frontier is a native hash map keyed by node ID: each iteration copies its values, sorts by G + H, and takes the first record. The separate NativeHeap is not used by this search. Executability ends the search before dead-end checking. Otherwise the worker closes the node, then prunes it if any unmet condition has no producer link. That prune tests link existence, not whether a producer is enabled. The job does not simulate effects or track a set of outstanding requirements, so a returned chain is neither a proof that every later action will be executable nor a globally optimal plan.",
+  "contract": "A graph owner supplies read-only integer adjacency maps. Each request snapshots start goal IDs, a Boolean per condition, enabled and executable flags per node, scalar costs, optional node positions, agent position, and a distance multiplier. Use one shared 3D coordinate space for agent and targets; distance is in engine coordinate units and the multiplier converts it to planner cost units. The source does not establish meters or a multiplier default. A missing source position is represented by a vector with three float.MaxValue components; a port can use an explicit validity bit. IDs must be valid in the corresponding arrays. The graph must outlive its jobs. The runner creates per-request arrays; the resolve handle waits, translates IDs into objects, disposes request and output buffers, and releases itself. The ordered action list starts with the executable action and excludes the selected goal, which is returned separately. An empty start list or exhausted frontier produces no action and no selected goal.",
+  "steps": [
+    "1. Give goals, actions, and condition occurrences stable integer IDs. Build the key indexes, walk from goal roots, and record producer links that survive the conflict predicate. Flatten the worker’s two adjacencies into offset and ID arrays, preserving empty lists.",
+    "2. Sample agent state into reusable builders, filter requested goals against observed conditions, then copy the builder data and retained goal IDs into a private request snapshot. Allocate empty result buffers before scheduling.",
+    "3. Put every retained goal in the closed table and expand it once. For each unmet condition, consider only enabled producers not already closed. Keep one frontier record per producer ID and replace its path only when the new G is strictly smaller.",
+    "4. Select the frontier minimum by G + H. If executable, append that node and follow closed-table parent IDs until the goal sentinel; return the root separately without reversing the action list. Otherwise close the node and expand it unless an unmet condition has no links.",
+    "5. Join the job before reading results or releasing memory. Resolve IDs against the same graph version and pass the first action, selected goal, and full chain to the execution layer."
+  ],
+  "integration": "Observed update order: update sensors and sense global state before processing agents. For a valid agent of the matching type, locally refresh and check its current goal, clearing and reporting it if complete; respect pause and run-state resolve gates. For a non-null request, sense locally, fill builders, filter requested goals whose conditions all pass, then construct arrays and start resolution. Builders evaluate goal costs and conditions; actions supply an all-conditions-met flag to their executability callback, an independent enabled flag, target position if available, and a queried cost if enabled or zero if disabled. For each goal initialize P = G = goal cost, H from int.MaxValue, parent = −1, and position missing. For a producer use its target position or inherit its downstream parent’s position. Let D(a,b) be Euclidean distance times the request multiplier, or zero if either endpoint is missing. Set P = parent.P + producer cost + D(parent position, producer position), and G = P + D(agent, producer position). On insertion, H is the sum of the minimum raw producer cost for each unmet condition; it does not filter disabled producers, uses float.MaxValue when no link exists, and is unchanged on replacement. Completion discards stale requests and invalid providers, reports no action if the goal or first usable action is missing, and installs the result only when the first action differs from the current one. Proposed port choices: start the multiplier at 1 cost unit per coordinate unit, tune against recorded route choices, and use node ID as a deterministic secondary sort key; the observed comparator has no secondary key.",
+  "cost": "For frontier sizes k_i, copying costs O(Σk_i) and comparison sorting typically costs O(Σ k_i log k_i). Count condition and producer visits separately, including the extra producer scans done when computing H. In the proposed layout, assuming 32-bit IDs and floats, each search record takes 32 bytes before container overhead; 1,000 copied frontier entries therefore require about 32 KB of temporary record storage. Two flattened adjacency tables require four bytes per link or offset. Profile graph construction, sensing and snapshot copy, frontier selection, peak scratch bytes, and completion wait separately on identical recorded requests.",
+  "risks": "If a returned chain stalls after its first action, trace which unmet conditions on later actions remain false: the search follows individual producer links, not the full conjunction. If priority looks wrong, log raw costs, inherited positions, and P, G, and H separately; zero-cost disabled producers can lower H despite being ineligible for expansion. If an agent receives an outdated action, trace the request token through submission and completion and verify that the snapshot was not reused while the job was running.",
+  "fixture": "Use goal Done with cost 2 and one false condition Done. Finish is its only producer, costs 3, targets (10,0,0), and is enabled but not executable because Ready is false. Gather is the only Ready producer, costs 4, targets (4,0,0), and is enabled and executable with no prerequisites. Place the agent at (0,0,0) and use multiplier 0.5. Finish has P = 2 + 3 + 0 = 5, G = 5 + 5 = 10, H = 4, F = 14. Gather has P = 5 + 4 + 3 = 12, G = 12 + 2 = 14, H = 0, F = 14. Exact output: actions [Gather, Finish], goal Done, first action Gather.",
+  "test": "Run the fixture and assert the exact chain, goal, and scores. Remove Gather's position and expect inheritance of (10,0,0), P = 9 and G = 14, with the same chain. Remove the Ready link and expect no result; restore the link but disable Gather and again expect no result. Mark Done true in a fresh request and instrument calls: builder filling must precede goal filtering, worker array construction must follow filtering, and the start array must be empty. Finally change the request token after scheduling and before consuming the result; assert completion releases the worker buffers without dispatching an action. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphBuilder.cs",
+      "start": 16,
+      "end": 74,
+      "symbol": "ConnectNodes"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphBuilder.cs",
+      "start": 76,
+      "end": 128,
+      "symbol": "AreConflicting"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 9,
+      "end": 57,
+      "symbol": "NodeSorter"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 60,
+      "end": 114,
+      "symbol": "RunData"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 116,
+      "end": 145,
+      "symbol": "openList"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 147,
+      "end": 205,
+      "symbol": "AddConnections"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 210,
+      "end": 256,
+      "symbol": "GetDistanceCost"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs",
+      "start": 258,
+      "end": 300,
+      "symbol": "GetCheapestCostForCondition"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/NativeHeap.cs",
+      "start": 343,
+      "end": 377,
+      "symbol": "TryPop"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/ResolveHandle.cs",
+      "start": 20,
+      "end": 51,
+      "symbol": "Schedule"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Resolver/ResolveHandle.cs",
+      "start": 54,
+      "end": 87,
+      "symbol": "Complete"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs",
+      "start": 41,
+      "end": 90,
+      "symbol": "NoActionFound"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs",
+      "start": 108,
+      "end": 160,
+      "symbol": "FillBuilders"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs",
+      "start": 163,
+      "end": 210,
+      "symbol": "SetExecutable"
+    },
+    {
+      "path": "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs",
+      "start": 212,
+      "end": 251,
+      "symbol": "MayResolve"
+    }
+  ],
+  "files": [
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphBuilder.cs#L16-L74",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphBuilder.cs#L76-L128",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L9-L57",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L60-L114",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L116-L145",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L147-L205",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L210-L256",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs#L258-L300",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/NativeHeap.cs#L343-L377",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/ResolveHandle.cs#L20-L51",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/ResolveHandle.cs#L54-L87",
+    "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs#L41-L90",
+    "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs#L108-L160",
+    "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs#L163-L210",
+    "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs#L212-L251"
+  ],
+  "blobs": {
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphBuilder.cs": "48f04f418ec69fcf7e32b9bf5ae3c69bc189fd88",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/GraphResolverJob.cs": "bb938d50295507b2461d786024d7546252bdb49c",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/NativeHeap.cs": "04421db2970370905f20c636ea60640c2639252f",
+    "Package/Runtime/CrashKonijn.Goap.Resolver/ResolveHandle.cs": "c678da7446b144525ffcbc00e5b97f630eb6f8ca",
+    "Package/Runtime/CrashKonijn.Goap.Runtime/Classes/Runners/AgentTypeJobRunner.cs": "6c6feaeeb643fb09bd00326769d7ec95c7b45689"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Distance is measured in engine coordinate units, and the multiplier converts it to planner cost units.",
+        "verdict": "unsupported",
+        "note": "The code shows a scaled distance added to costs but does not define physical units or a formal unit conversion."
+      },
+      {
+        "section": "cost",
+        "claim": "Across frontier selections, copying costs O(Σk_i) and comparison sorting typically costs O(Σk_i log k_i).",
+        "verdict": "unsupported",
+        "note": "The job calls the collection copy and sort routines, but the supplied lines do not show their implementations or establish their complexity."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:29:17.183Z"
+  }
+}
