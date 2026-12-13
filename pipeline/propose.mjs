@@ -38,7 +38,17 @@ export function implementation(ctx, sub, technique, id) {
     verify: sub.verify,
   }
 }
-async function illustration(ctx, sub, style) {
+// The pictures that lead the catalog set the look of a new one: the first
+// three, no two from one technique.
+export const lookalikes = (specs) => {
+  const seen = new Set()
+  return specs
+    .filter((s) => s.thumb && !seen.has(s.technique) && seen.add(s.technique))
+    .slice(0, 3)
+    .map((s) => s.id)
+}
+// sub: { title, guide: { mechanism } }. Returns the brief and the picture.
+export async function illustration(ctx, sub, style, specs) {
   const { json: out } = await ctx.models.call('brief', {
     name: 'image_brief',
     schema: {
@@ -54,7 +64,10 @@ async function illustration(ctx, sub, style) {
       mechanism: sub.guide.mechanism,
     }),
   })
-  const image = await ctx.models.image(style + ' ' + out.brief)
+  const image = await ctx.models.image(
+    style + ' ' + out.brief,
+    await ctx.pictures(lookalikes(specs)),
+  )
   return {
     brief: out.brief,
     ext:
@@ -204,7 +217,7 @@ export async function propose(ctx, sub) {
   if (!sub.replaces) {
     if (ctx.models.canIllustrate())
       try {
-        const art = await illustration(ctx, sub, style || '')
+        const art = await illustration(ctx, sub, style || '', specs)
         guide.brief = art.brief
         files.push({ path: stem + '.' + art.ext, base64: art.base64 })
       } catch (e) {

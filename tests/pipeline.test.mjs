@@ -28,7 +28,7 @@ const { settleProposal } = await import('../pipeline/propose.mjs')
 const { removal, optedOut, TOPIC } = await import('../pipeline/optout.mjs')
 const { digest } = await import('../pipeline/digest.mjs')
 const { repoLinks } = await import('../pipeline/github.mjs')
-const { fsStore, apply } = await import('../pipeline/node.mjs')
+const { fsStore, apply, illustrate } = await import('../pipeline/node.mjs')
 const seed = readContent()
 const sha1 = (t) => createHash('sha1').update(t).digest('hex')
 const now = Date.parse('2026-12-13T12:00:00Z')
@@ -989,6 +989,161 @@ test('Two waiting proposals for one new technique write different guides and the
       .implementations.toSorted(),
     ['buoyancy--team-pair', 'buoyancy--team-pair--spring-buoyancy'],
   )
+})
+// An OpenAI images endpoint that records what it was asked.
+function painter() {
+  const asked = []
+  return {
+    asked,
+    other: async (u, init) => {
+      assert.equal(u.host, 'api.openai.com')
+      asked.push({ path: u.pathname, body: JSON.parse(init.body) })
+      return Response.json({
+        data: [{ b64_json: Buffer.from('a picture').toString('base64') }],
+        usage: { input_tokens: 1400, output_tokens: 900 },
+      })
+    },
+  }
+}
+// The pictures that lead the catalog, no two from one technique.
+const leading = () => {
+  const seen = new Set()
+  return readContent()
+    .specs.filter(
+      (s) => s.thumb && !seen.has(s.technique) && seen.add(s.technique),
+    )
+    .slice(0, 3)
+    .map((s) => s.id)
+}
+test('A new guide gets a picture drawn in the look of the pictures that lead the catalog', async () => {
+  const paint = painter()
+  const { ctx, asked } = context({
+    repos: { 'team/buoys': ocean() },
+    env: { OPENAI_API_KEY: 'k' },
+    extra: { other: paint.other },
+    script: ({ name }) =>
+      name === 'subsystem_map'
+        ? {
+            subsystems: [
+              {
+                title: 'Buoy bobbing',
+                category: 'Water',
+                summary: 's',
+                files: ['src/swell.wgsl'],
+                technique: 'buoy-bobbing',
+                variant: '',
+                goal: '',
+                verdict: 'new_technique',
+                notability: 8,
+                reason: 'r',
+              },
+            ],
+          }
+        : name === 'engineering_guide'
+          ? guideFor('src/swell.wgsl')
+          : name === 'image_brief'
+            ? { brief: 'A red buoy riding a swell, with its sample points.' }
+            : { claims: claims(8) },
+  })
+  const wanted = []
+  ctx.pictures = async (ids) => {
+    wanted.push(ids)
+    return ids.map((id) => ({ mime: 'image/webp', base64: btoa(id) }))
+  }
+  const expected = leading()
+  assert.equal(expected.length, 3)
+  const { proposals } = await runRepo(ctx, 'team/buoys')
+  const dir = 'content/techniques/buoy-bobbing/'
+  assert.deepEqual(
+    proposals[0].files.map((f) => f.path),
+    [
+      dir + 'technique.json',
+      dir + 'implementations/team-buoys.json',
+      dir + 'implementations/team-buoys.jpg',
+    ],
+  )
+  assert.equal(
+    Buffer.from(proposals[0].files[2].base64, 'base64').toString(),
+    'a picture',
+  )
+  assert.match(JSON.parse(proposals[0].files[1].text).brief, /red buoy/)
+  assert.ok(asked.includes('image_brief'))
+  assert.deepEqual(wanted, [expected])
+  // One request: the house style, the brief, the three pictures, and the
+  // instruction to take their look and nothing else.
+  assert.equal(paint.asked.length, 1)
+  const { path, body } = paint.asked[0]
+  assert.equal(path, '/v1/images/edits')
+  assert.equal(body.model, 'gpt-image-2.6-flare')
+  assert.equal(body.size, '1536x864')
+  assert.deepEqual(
+    body.images.map((i) => i.image_url),
+    expected.map((id) => 'data:image/webp;base64,' + btoa(id)),
+  )
+  assert.match(body.prompt, /^Style\. A red buoy riding a swell/)
+  assert.match(body.prompt, /Take only their look/)
+  assert.doesNotMatch(proposals[0].body, /No illustration/)
+  // The picture is booked against the day like any other model call.
+  const spent = await ctx.store.get('budget/2026-12-13')
+  assert.deepEqual(spent.by['illustrate · openai:gpt-image-2.6-flare'], {
+    in: 1400,
+    out: 900,
+    calls: 1,
+  })
+})
+test('With no pictures to go by, a picture is drawn from the words alone', async () => {
+  const paint = painter()
+  const { ctx } = context({
+    repos: {},
+    env: { OPENAI_API_KEY: 'k' },
+    extra: { other: paint.other },
+    script: () => ({}),
+  })
+  const picture = await ctx.models.image('Style. A buoy.')
+  assert.deepEqual(picture, {
+    base64: Buffer.from('a picture').toString('base64'),
+    mime: 'image/jpeg',
+  })
+  const { path, body } = paint.asked[0]
+  assert.equal(path, '/v1/images/generations')
+  assert.equal(body.prompt, 'Style. A buoy.')
+  assert.equal(body.images, undefined)
+})
+test('A picture model without its key draws nothing and says which key it needs', async () => {
+  const { ctx } = context({ repos: {}, script: () => ({}) })
+  assert.equal(ctx.models.canIllustrate(), false)
+  await assert.rejects(
+    ctx.models.image('x'),
+    /Illustrations need OPENAI_API_KEY\./,
+  )
+})
+test('Illustrate draws the picture of a published guide that has none, and leaves the rest alone', async () => {
+  const paint = painter()
+  const { ctx } = context({
+    repos: {},
+    env: { OPENAI_API_KEY: 'k' },
+    extra: { other: paint.other },
+    script: ({ name }) =>
+      name === 'image_brief' ? { brief: 'Agents crossing a mesh.' } : {},
+  })
+  const id = 'navmesh-navigation--recastnavigation-recastnavigation'
+  const stem = join(
+    process.env.BLUEPRINTBIN_CONTENT,
+    'techniques/navmesh-navigation/implementations/recastnavigation-recastnavigation',
+  )
+  assert.ok(!leading().includes(id))
+  fs.rmSync(stem + '.jpg')
+  const before = JSON.parse(fs.readFileSync(stem + '.json', 'utf8'))
+  assert.deepEqual(await illustrate(ctx, [id]), [id])
+  assert.equal(fs.readFileSync(stem + '.jpg', 'utf8'), 'a picture')
+  assert.deepEqual(JSON.parse(fs.readFileSync(stem + '.json', 'utf8')), {
+    ...before,
+    brief: 'Agents crossing a mesh.',
+  })
+  assert.equal(paint.asked.length, 1)
+  // Asked again, there is nothing left to draw for it.
+  assert.deepEqual(await illustrate(ctx, [id]), [])
+  assert.equal(paint.asked.length, 1)
 })
 test('The daily token cap stops model work and leaves the queue for tomorrow', async () => {
   const { ctx, store, asked } = context({

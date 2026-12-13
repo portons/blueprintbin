@@ -119,6 +119,83 @@ async function gemini({ key, fetch, model, system, input, schema }) {
   }
 }
 const builtin = { openai, gemini }
+// With earlier pictures attached, the model is asked for their look and
+// nothing else. Left to itself it redraws one of their subjects.
+const look =
+  'The attached pictures are earlier thumbnails from the same series. Take only their look from them: palette, lighting, materials and the weight of the overlay lines. Draw a new scene for the subject described above, and reuse none of their subjects or layouts.'
+// Left on automatic, the same request came back at two different qualities.
+async function openaiImage({ key, fetch, model, prompt, references }) {
+  const r = await fetch(
+    'https://api.openai.com/v1/images/' +
+      (references.length ? 'edits' : 'generations'),
+    {
+      method: 'POST',
+      signal: timeout(),
+      headers: {
+        Authorization: 'Bearer ' + key,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        prompt: references.length ? prompt + '\n\n' + look : prompt,
+        ...(references.length && {
+          images: references.map((p) => ({
+            image_url: 'data:' + p.mime + ';base64,' + p.base64,
+          })),
+        }),
+        size: '1536x864',
+        quality: 'medium',
+        output_format: 'jpeg',
+      }),
+    },
+  )
+  if (!r.ok) await fail('OpenAI', r)
+  const j = await r.json()
+  const base64 = j.data?.[0]?.b64_json
+  if (!base64) throw Error('OpenAI returned no image.')
+  return {
+    base64,
+    mime: 'image/jpeg',
+    usage: { in: j.usage?.input_tokens || 0, out: j.usage?.output_tokens || 0 },
+  }
+}
+// Gemini draws from the words alone.
+async function geminiImage({ key, fetch, model, prompt }) {
+  const r = await fetch(geminiUrl(model), {
+    method: 'POST',
+    signal: timeout(),
+    headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        responseModalities: ['TEXT', 'IMAGE'],
+        imageConfig: { aspectRatio: '16:9', imageSize: '1K' },
+      },
+    }),
+  })
+  if (!r.ok) await fail('Gemini', r)
+  const j = await r.json()
+  const part = (j.candidates?.[0]?.content?.parts || []).find(
+    (p) => p.inlineData?.data,
+  )
+  if (!part) throw Error('Gemini returned no image.')
+  return {
+    base64: part.inlineData.data,
+    mime: part.inlineData.mimeType,
+    usage: {
+      in: j.usageMetadata?.promptTokenCount || 0,
+      out: j.usageMetadata?.candidatesTokenCount || 0,
+    },
+  }
+}
+const painters = { openai: openaiImage, gemini: geminiImage }
+const keyName = { openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY' }
+const unpainted = (provider) =>
+  Error(
+    painters[provider]
+      ? 'Illustrations need ' + keyName[provider] + '.'
+      : 'No picture model is known for ' + provider + '.',
+  )
 // ctx.providers adds runtime-specific ones, such as the local Codex CLI:
 //   { codex: async ({ system, input, schema, model }) => ({ text, usage? }) }
 export function models(ctx) {
@@ -138,13 +215,13 @@ export function models(ctx) {
     if (stage !== 'illustrate')
       for (const p of ['openai', 'gemini', ...Object.keys(providers)])
         if (has(p)) return { provider: p, model: fallback[p] || '' }
-    throw Error(
-      stage === 'illustrate'
-        ? 'Illustrations need GEMINI_API_KEY.'
-        : 'No model provider is set up for the ' +
+    throw stage === 'illustrate'
+      ? unpainted(wanted)
+      : Error(
+          'No model provider is set up for the ' +
             stage +
             ' stage. Set OPENAI_API_KEY or GEMINI_API_KEY.',
-    )
+        )
   }
   async function spend(stage, provider, model, usage, estimated) {
     await update(
@@ -195,44 +272,24 @@ export function models(ctx) {
       }
       return { json, usage, provider, model }
     },
-    canIllustrate: () => has(split(cfg.models.illustrate)[0]),
-    // One 16:9 image as base64 JPEG or PNG.
-    async image(prompt) {
+    canIllustrate: () => {
+      const [provider] = split(cfg.models.illustrate)
+      return !!painters[provider] && !!cfg.keys[provider]
+    },
+    // One 16:9 picture as base64. references: earlier pictures whose look
+    // the new one should share, as [{ mime, base64 }].
+    async image(prompt, references = []) {
       const [provider, model] = split(cfg.models.illustrate)
-      if (provider !== 'gemini' || !cfg.keys.gemini)
-        throw Error('Illustrations need GEMINI_API_KEY.')
-      const r = await fetch(geminiUrl(model), {
-        method: 'POST',
-        signal: timeout(),
-        headers: {
-          'x-goog-api-key': cfg.keys.gemini,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseModalities: ['TEXT', 'IMAGE'],
-            imageConfig: { aspectRatio: '16:9', imageSize: '1K' },
-          },
-        }),
-      })
-      if (!r.ok) await fail('Gemini', r)
-      const j = await r.json()
-      const part = (j.candidates?.[0]?.content?.parts || []).find(
-        (p) => p.inlineData?.data,
-      )
-      if (!part) throw Error('Gemini returned no image.')
-      await spend(
-        'illustrate',
-        provider,
+      if (!painters[provider] || !cfg.keys[provider]) throw unpainted(provider)
+      const { usage, ...picture } = await painters[provider]({
+        key: cfg.keys[provider],
+        fetch,
         model,
-        {
-          in: j.usageMetadata?.promptTokenCount || 0,
-          out: j.usageMetadata?.candidatesTokenCount || 0,
-        },
-        false,
-      )
-      return { base64: part.inlineData.data, mime: part.inlineData.mimeType }
+        prompt,
+        references,
+      })
+      await spend('illustrate', provider, model, usage, false)
+      return picture
     },
     // Which model ids each key can actually reach. Used by `pipeline doctor`.
     async reach() {

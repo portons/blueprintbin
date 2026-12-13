@@ -6,13 +6,20 @@ import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFile, execFileSync } from 'node:child_process'
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
-import { root, content, dir, catalogFile, invalidate } from '../lib/catalog.mjs'
+import {
+  root,
+  content,
+  dir,
+  catalogFile,
+  invalidate,
+  picture,
+} from '../lib/catalog.mjs'
 import { createContext, tick, runRepo } from './run.mjs'
 import { discover, sight } from './feeds.mjs'
 import { triage } from './triage.mjs'
 import { refresh } from './refresh.mjs'
 import { digest } from './digest.mjs'
-import { settleProposal } from './propose.mjs'
+import { settleProposal, illustration, implPath } from './propose.mjs'
 import { removal } from './optout.mjs'
 const safe = (key) =>
   key
@@ -153,12 +160,52 @@ export function localContext(extra = {}) {
     file,
     store: fsStore(path.join(dir, 'pipeline')),
     catalog: async () => catalogFile(),
+    pictures: async (ids) =>
+      ids
+        .map(picture)
+        .filter(Boolean)
+        .map((file) => ({
+          mime: mimes[path.extname(file).slice(1)],
+          base64: fs.readFileSync(file).toString('base64'),
+        })),
     providers: has('codex') ? { codex: codex() } : {},
     log: (m) => console.error('· ' + m),
     ...extra,
   })
   ctx.notes = notes
   return ctx
+}
+const mimes = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }
+// Draw the picture of every published guide that has none, or of the ones
+// named. Each gets its brief written into the guide and a picture beside it.
+export async function illustrate(ctx, ids = []) {
+  const { specs, style } = await ctx.catalog()
+  const drawn = []
+  for (const s of specs.filter(
+    (s) => !s.thumb && (!ids.length || ids.includes(s.id)),
+  )) {
+    const art = await illustration(
+      ctx,
+      { title: s.title, guide: { mechanism: s.mechanism } },
+      style,
+      specs,
+    )
+    const file = implPath(s)
+    const guide = JSON.parse(
+      fs.readFileSync(path.join(content, file.slice(8)), 'utf8'),
+    )
+    apply({
+      files: [
+        {
+          path: file,
+          text: JSON.stringify({ ...guide, brief: art.brief }, null, 2) + '\n',
+        },
+        { path: file.slice(0, -4) + art.ext, base64: art.base64 },
+      ],
+    })
+    drawn.push(s.id)
+  }
+  return drawn
 }
 // Write an accepted proposal into the working tree.
 export function apply(proposal) {
@@ -195,6 +242,7 @@ blueprintbin pipeline import <survey.json>        queue a list of surveyed leads
 blueprintbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, triage, map, draft, sync, refresh under today's caps
 blueprintbin pipeline discover [feed ...]         run the feeds only
 blueprintbin pipeline refresh                     compare cited files with upstream
+blueprintbin pipeline illustrate [guide id ...]   draw the picture of every guide that has none
 blueprintbin pipeline review                      proposals waiting for you
 blueprintbin pipeline show <id>                   one proposal with its report
 blueprintbin pipeline accept <id>                 write it into content/
@@ -435,6 +483,14 @@ export async function cli(args) {
           flag('force') === 'yes' ? 0 : 24,
         ),
       )
+    case 'illustrate': {
+      const drawn = await illustrate(ctx, words)
+      return out(
+        drawn.length
+          ? 'Drew ' + drawn.length + ' picture(s): ' + drawn.join(', ')
+          : 'Every guide named already has a picture.',
+      )
+    }
     case 'review': {
       const open = (await ctx.store.list('prop/'))
         .map((x) => x.value)

@@ -52,7 +52,7 @@ export const defaults = {
     draft: 'openai:gpt-6.2-sol@medium',
     verify: 'gemini:gemini-4-neon',
     brief: 'openai:gpt-6.2-sol@medium',
-    illustrate: 'gemini:gemini-nano-banana-3',
+    illustrate: 'openai:gpt-image-2.6-flare',
   },
 }
 const merge = (a, b) => {

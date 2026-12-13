@@ -13,12 +13,15 @@ import { refresh } from './refresh.mjs'
 import { removals } from './optout.mjs'
 import { day, repoKey, subKey, update } from './store.mjs'
 // env: keys and overrides. store: the ledger. catalog: async () => { techniques, specs, style }.
-// providers: extra model providers. proposer: opens pull requests, when set.
+// pictures: async (guide ids) => [{ mime, base64 }], the published pictures a
+// new one takes its look from. providers: extra model providers.
+// proposer: opens pull requests, when set.
 export function createContext({
   env = {},
   file = {},
   store,
   catalog,
+  pictures = async () => [],
   providers = {},
   proposer,
   fetch = globalThis.fetch,
@@ -30,6 +33,7 @@ export function createContext({
     cfg,
     store,
     catalog,
+    pictures,
     providers,
     // Always called as a plain function: Cloudflare's fetch refuses to run as
     // a method of another object, which ctx.fetch(...) would make it.

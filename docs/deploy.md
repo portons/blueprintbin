@@ -114,4 +114,4 @@ Signed-in Codex has a much larger allowance, but OpenAI's guide on [Codex accoun
 
 **Google.** Google AI Ultra includes monthly Google Cloud credits usable for the Gemini API: $40 on Ultra 5x, $100 on Ultra 20x. The primary subscriber claims them in Google AI Studio under "Claim monthly credits", which needs a Cloud Billing account with at least $5 prepaid. Each grant lasts 12 months and grants stack. The subscription's own quota covers the Gemini app, AI Studio and Antigravity. It does not cover API calls. Source: [Google AI plans](https://aistudio.google.com/docs/google-ai-plans).
 
-So the hosted pipeline uses an OpenAI key from the organization that holds the Pro credits for mapping and drafting, and a Gemini key on the billing account that holds the Ultra credits for auditing and illustrations.
+So the hosted pipeline uses an OpenAI key from the organization that holds the Pro credits for mapping, drafting and pictures, and a Gemini key on the billing account that holds the Ultra credits for auditing. Without a Gemini key the audit runs on the OpenAI setting too.

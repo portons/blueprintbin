@@ -36,6 +36,23 @@ function context(env, store, fetch = globalThis.fetch) {
           return r.json()
         },
       )),
+    // The card-size pictures this deployment was built with.
+    pictures: async (ids) =>
+      (
+        await Promise.all(
+          ids.map(async (id) => {
+            const r = await env.ASSETS.fetch(
+              'https://assets.local/thumbs/' + id + '.webp',
+            )
+            if (!r.ok) return null
+            const bytes = new Uint8Array(await r.arrayBuffer())
+            let binary = ''
+            for (let i = 0; i < bytes.length; i += 8192)
+              binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+            return { mime: 'image/webp', base64: btoa(binary) }
+          }),
+        )
+      ).filter(Boolean),
     log: (m) => console.log(m),
   })
 }

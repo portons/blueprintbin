@@ -109,8 +109,8 @@ node cli.mjs pipeline reject <id> --reason shallow
 
 | Variable                                                               | Use                                                      |
 | ---------------------------------------------------------------------- | -------------------------------------------------------- |
-| `OPENAI_API_KEY`                                                       | map, draft and brief stages by default                   |
-| `GEMINI_API_KEY`                                                       | verify stage and illustrations by default                |
+| `OPENAI_API_KEY`                                                       | map, draft, brief and pictures by default                |
+| `GEMINI_API_KEY`                                                       | verify stage by default                                  |
 | `BLUEPRINTBIN_GITHUB_TOKEN`                                            | GitHub reads, and pull requests when a repository is set |
 | `BLUEPRINTBIN_REPO`                                                    | the Blueprint Bin repository, as owner/name              |
 | `X_BEARER_TOKEN`                                                       | X feed and traction lookups                              |
@@ -120,6 +120,8 @@ node cli.mjs pipeline reject <id> --reason shallow
 | `BLUEPRINTBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
 
 The text stages run on `openai:gpt-6.2-sol@medium`: GPT-6.2 Sol at medium reasoning effort. The part after `@` is the reasoning effort for an OpenAI model, such as `low`, `medium` or `high`. Leave it off and the model uses its own default. The audit prefers Gemini, and uses the same OpenAI setting when there is no Gemini key.
+
+Pictures come from `openai:gpt-image-2.6-flare`, OpenAI's faster image model. Each request carries the first three pictures of the catalog, no two from one technique, and asks for their look only, so a new picture sits with the rest. `content/featured.json` decides which techniques come first. A fork that starts with no pictures gets its first ones from the words in `content/thumbnail-style.txt` alone. `blueprintbin pipeline illustrate` draws the picture of every published guide that has none.
 
 With no key set, a local run falls back to the signed-in Codex CLI. That is for your own machine. OpenAI's guidance keeps ChatGPT-plan Codex sign-ins out of automation for public repositories, so the hosted pipeline uses API keys.
 
