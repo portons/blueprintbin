@@ -884,6 +884,13 @@ test('A second implementation of a known technique carries how it differs, and a
     proposals[0].files.map((f) => f.path),
     ['content/techniques/ocean-waves/implementations/team-spectral.json'],
   )
+  // The first proposal still waits, so the second cannot take the same file.
+  assert.deepEqual(
+    proposals[1].files.map((f) => f.path),
+    [
+      'content/techniques/ocean-waves/implementations/team-spectral--shoreline-swell.json',
+    ],
+  )
   assert.match(
     JSON.parse(proposals[0].files[0].text).differs,
     /fixed bank of six/,
@@ -895,8 +902,7 @@ test('A second implementation of a known technique carries how it differs, and a
       .length,
     2,
   )
-  // The second approach was proposed while the first name was still free.
-  // Proposed again now, it takes its variant into its name.
+  // Proposed again once the first is published, it keeps that name.
   const again = await (
     await import('../pipeline/propose.mjs')
   ).propose(
@@ -912,6 +918,72 @@ test('A second implementation of a known technique carries how it differs, and a
   assert.equal(
     JSON.parse(again.files[0].text).id,
     'ocean-waves--team-spectral--shoreline-swell',
+  )
+})
+test('Two waiting proposals for one new technique write different guides and the same technique file', async () => {
+  const approach = (variant, notability) => ({
+    title: 'x',
+    category: 'Water',
+    summary: 's',
+    files: ['src/swell.wgsl'],
+    technique: 'buoyancy',
+    variant,
+    goal: '',
+    verdict: 'new_technique',
+    notability,
+    reason: 'r',
+  })
+  let drafts = 0
+  const { ctx } = context({
+    repos: { 'team/pair': ocean() },
+    script: ({ name }) =>
+      name === 'subsystem_map'
+        ? {
+            subsystems: [
+              approach('Voxel buoyancy', 8),
+              approach('Spring buoyancy', 7),
+            ],
+          }
+        : name === 'engineering_guide'
+          ? guideFor('src/swell.wgsl', {
+              summary: 'Summary of draft ' + ++drafts + ' for the swell bank.',
+            })
+          : { claims: claims(8) },
+  })
+  const { proposals } = await runRepo(ctx, 'team/pair')
+  assert.deepEqual(
+    proposals.map((p) => p.kind),
+    ['new-technique', 'new-technique'],
+  )
+  const [a, b] = proposals.map((p) => p.files)
+  const dir = 'content/techniques/buoyancy/'
+  assert.deepEqual(
+    a.map((f) => f.path),
+    [dir + 'technique.json', dir + 'implementations/team-pair.json'],
+  )
+  assert.deepEqual(
+    b.map((f) => f.path),
+    [
+      dir + 'technique.json',
+      dir + 'implementations/team-pair--spring-buoyancy.json',
+    ],
+  )
+  // Each draft had its own summary, and the technique keeps the first one.
+  assert.match(a[0].text, /Summary of draft 1/)
+  assert.equal(b[0].text, a[0].text)
+  assert.doesNotMatch(proposals[0].body, /introduces the same technique/)
+  assert.match(
+    proposals[1].body,
+    /"Add Buoyancy · Voxel buoyancy \(team\/pair\)" introduces the same technique/,
+  )
+  // Merged in either order, both guides are published under one technique.
+  apply(proposals[1])
+  apply(proposals[0])
+  assert.deepEqual(
+    library()
+      .techniques.find((t) => t.id === 'buoyancy')
+      .implementations.toSorted(),
+    ['buoyancy--team-pair', 'buoyancy--team-pair--spring-buoyancy'],
   )
 })
 test('The daily token cap stops model work and leaves the queue for tomorrow', async () => {

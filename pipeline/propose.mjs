@@ -178,15 +178,25 @@ export async function propose(ctx, sub) {
     : home
       ? 'new-implementation'
       : 'new-technique'
+  // Proposals still waiting for a person. What they add is not in the catalog
+  // yet, so two of them could otherwise write the same file.
+  const own = slug(sub.repo) + '--' + sub.slug
+  const waiting = (await ctx.store.list('prop/'))
+    .map(({ value }) => value)
+    .filter((p) => p.state === 'open' && p.id !== own)
+  const claimed = (file) =>
+    waiting.find((p) => p.files.some((f) => f.path === file))
   // A redraft keeps the name of the guide it replaces. Otherwise the guide is
   // named after its repository, plus its variant when that name is taken by
-  // a different approach from the same repository.
-  const taken = specs.find((s) => s.id === implId(technique, sub.repo))
+  // a different approach from the same repository, published or waiting.
+  const plain = implId(technique, sub.repo)
+  const taken = specs.find((s) => s.id === plain)
   const id = sub.replaces
     ? sub.replaces
-    : taken && (taken.variant || '') !== (sub.variant || '')
+    : (taken && (taken.variant || '') !== (sub.variant || '')) ||
+        claimed(implPath({ technique, id: plain }))
       ? implId(technique, sub.repo, sub.variant || sub.slug)
-      : implId(technique, sub.repo)
+      : plain
   const guide = implementation(ctx, sub, technique, id)
   const stem = implPath(guide).slice(0, -5)
   const files = []
@@ -210,17 +220,29 @@ export async function propose(ctx, sub) {
     const listed = goals.find((g) =>
       g.techniques.some((t) => t.id === technique),
     )
-    const goal = listed?.id || sub.goal || ''
-    files.unshift({
-      path: 'content/techniques/' + technique + '/technique.json',
-      text: json({
-        id: technique,
-        title: sub.title,
-        category: sub.category,
-        goal,
-        summary: sentence(sub.guide.summary),
-      }),
-    })
+    // A waiting proposal may already introduce this technique. Both then
+    // carry the same technique.json and the same line in goals.json, so
+    // either one can merge first and the other still merges cleanly.
+    const file = 'content/techniques/' + technique + '/technique.json'
+    const first = claimed(file)
+    const theirs = first?.files.find((f) => f.path === file).text
+    const entry = theirs
+      ? JSON.parse(theirs)
+      : {
+          id: technique,
+          title: sub.title,
+          category: sub.category,
+          goal: listed?.id || sub.goal || '',
+          summary: sentence(sub.guide.summary),
+        }
+    const goal = entry.goal
+    files.unshift({ path: file, text: theirs || json(entry) })
+    if (first)
+      notes.push(
+        '"' +
+          first.title +
+          '" introduces the same technique. Both carry the same technique.json, so either can merge first.',
+      )
     // A technique the taxonomy has never heard of joins its goal.
     if (!listed && goals.some((g) => g.id === goal))
       files.push({
@@ -232,7 +254,11 @@ export async function propose(ctx, sub) {
                   ...g,
                   techniques: [
                     ...g.techniques,
-                    { id: technique, title: sub.title, category: sub.category },
+                    {
+                      id: technique,
+                      title: entry.title,
+                      category: entry.category,
+                    },
                   ],
                 }
               : g,
@@ -246,7 +272,7 @@ export async function propose(ctx, sub) {
   }
   const name = sub.variant ? sub.title + ' · ' + sub.variant : sub.title
   const proposal = {
-    id: slug(sub.repo) + '--' + sub.slug,
+    id: own,
     kind,
     title:
       (kind === 'new-technique'
