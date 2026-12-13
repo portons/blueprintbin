@@ -1205,8 +1205,8 @@ function who() {
   $('header .right').insertAdjacentHTML(
     'beforeend',
     account.user
-      ? `<button id="who" type="button" class="plain" data-a="profile" title="Your account">${initials(account.user)}${e(account.user.handle || account.user.name)}</button>`
-      : `<button id="who" type="button" class="plain" data-a="signin">${ic('log-in')}Sign in</button>`,
+      ? `<button id="who" type="button" class="plain" data-a="profile" title="Your account" aria-label="Your account">${initials(account.user)}<span class="lbl">${e(account.user.handle || account.user.name)}</span></button>`
+      : `<button id="who" type="button" class="plain" data-a="signin" aria-label="Sign in">${ic('log-in')}<span class="lbl">Sign in</span></button>`,
   )
   iconize()
 }
@@ -1776,9 +1776,11 @@ document.addEventListener('keydown', (ev) => {
 if (site.hosted) {
   const b = $('header [data-a=research]')
   if (site.repo)
-    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span>Suggest a repo</span></a>`
+    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span class="lbl">Suggest a repo</span></a>`
   else b.remove()
-  $('header [data-a=cli]').lastChild.textContent = ' Agents'
+  const agents = $('header [data-a=cli]')
+  agents.querySelector('.lbl').textContent = 'Agents'
+  agents.setAttribute('aria-label', 'Agents')
 }
 // Warm a guide while the pointer is on its way to the click.
 for (const kind of ['pointerover', 'touchstart', 'focusin'])
