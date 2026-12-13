@@ -128,6 +128,11 @@ fs.writeFileSync(
     '/*',
     '  X-Content-Type-Options: nosniff',
     "  Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://raw.githubusercontent.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+    // Cloudflare adds its own analytics script to the pages of a domain it
+    // serves, and the policy above then blocks it with an error in the
+    // console. no-transform asks for the page to be sent as it was built.
+    '/',
+    '  Cache-Control: public, max-age=0, must-revalidate, no-transform',
     '/thumbs/*',
     '  Cache-Control: public, max-age=604800',
     '/*.woff2',
