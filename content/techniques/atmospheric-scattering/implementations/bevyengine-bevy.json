@@ -1,0 +1,116 @@
+{
+  "id": "atmospheric-scattering--bevyengine-bevy",
+  "technique": "atmospheric-scattering",
+  "variant": "Hillaire scattering lookup tables",
+  "repo": "bevyengine/bevy",
+  "sha": "68a10d402d5b0c3a16ca110e34e5dcd54a14f484",
+  "tech": "WESL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Precompute light attenuation and multiple scattering in a spherical atmosphere, then cache sky radiance by direction and aerial haze by screen ray and distance.",
+  "needs": "A planet-centered spherical shell, RGB absorption and scattering profiles, ground albedo, directional sun, camera projection and depth buffer, and filterable 2D and 3D textures. The supplied shaders omit shared helpers and host defaults; the proposed choices below make the port self-contained, not bit-identical.",
+  "mechanism": "Observed: The transmittance pass maps texel centers to radius r and zenith cosine μ. It accumulates RGB optical depth using extinction = absorption + scattering and successive sample distances, starting from zero. At sample i the distance is L(i+m)/N, where L is the helper-provided ray limit and m is MIDPOINT_RATIO, whose value is omitted. No final interval from the last sample to L is added. RGB output is exp(−optical depth). Multiple scattering uses 64 directions per texel. For direction n, take the fractional parts of 0.5 + n(1.324717957244746, 1.754877666246693), set z = 2u−1 and azimuth = 2πv, and put the remaining magnitude sqrt(1−z²) in the cosine and sine components. The light direction is normalized (0, mapped μ, −1), not constructed to have zenith cosine equal to mapped μ. Each ray uses fixed-length midpoint segments. For extinction k and segment length Δ, set q = exp(−kΔ) and integrate source S as S(1−q)/max(k, MIN_EXTINCTION), weighted by incoming throughput P, then update P ← Pq. Accumulate this for scattering alone into f and for scattering times unoccluded solar transmittance divided by 4π into l. Stop the ray if every P channel is below 0.001. For a ground hit, add to l the marched attenuation times ground-to-light transmittance times albedo times max(μsun,0)/π. The reduction weights directions by 4π/64 and then applies 1/(4π), yielding means; output is mean(l)/(1−mean(f)) per channel. The sky pass uses index/size rather than texel-center UV, maps it to angles at camera radius, transforms the direction, and stores inscattering from a shared marcher invoked with its flag true. Aerial uses centered screen UV and one cumulative march per ray: sample distance in slice j is L[j+(i+m)/N]/D for D slices. Its cutoff breaks only the inner loop. It stores log(max(accumulated radiance, 10⁻⁶)). The supplied files call but do not define the mappings, boundary helpers, shared marcher, local source, or filtered read helpers.",
+  "contract": "Observed storage: transmittance, multiple scattering, and sky are 2D RGBA16F with alpha 1; aerial is 3D RGBA16F with alpha 0, not opacity. Proposed: use kilometers for positions, radii and path length, km⁻¹ for coefficients, dimensionless unit directions and RGB throughput, and linear scene radiance before exposure. Use planet-centered positions in a world-aligned basis, with local up p/|p|. Own the first two tables per atmosphere and the last two per view. Coefficients vanish outside the shell; ground terminates transport. Use matching generation and sampling coordinates and point-load depth before reconstructing distance.",
+  "steps": [
+    "1. Implement shell geometry. For a unit ray d from p, intersect sphere R using roots −p·d ± sqrt((p·d)²−(|p|²−R²)); reject negative discriminants. Within the shell, use the outer exit or the first inward ground hit, whichever is nearer. An inward ray starting on ground terminates immediately; an outward ray does not.",
+    "2. Build transmittance over linear radius and μ coordinates. March to the outer exit only for unoccluded directions; return zero for ground-blocked solar queries. For the port, directly integrate finite camera segments instead of treating top-of-atmosphere transmittance as segment attenuation.",
+    "3. Build multiple scattering with the 64-direction reduction. To retain the observed light-vector construction without assuming the omitted mapping, choose a linear table parameter a in [−1,1], use normalize(0,a,−1), and look up with a = clamp(μsun/sqrt(1−μsun²),−1,1), handling poles as signed endpoints. This deliberately limits solar elevation coverage; for full coverage, substitute an exact cosine light vector and a linear cosine axis together.",
+    "4. Build sky over full azimuth and zenith, with azimuth zero along the projected sun and a deterministic tangent axis when that projection vanishes. Wrap the azimuth lookup. Build aerial using inverse-projection rays and persist P, radiance, and previous distance across slices. Interpolate stored aerial logs before exponentiating.",
+    "5. Composite after opaque depth is available. For empty depth, use sky radiance plus the solar disk attenuated by view transmittance. For geometry, reconstruct ray distance from depth and use aerial radiance plus separate segment attenuation."
+  ],
+  "integration": "Observed: depth exactly zero selects sky; rendering_method = 1 replaces LUT results with a direct march using sky_max_samples (flag true for sky, false for geometry). Exposure scales inscattering only. The fragment emits RGB transmittance for dual-source blending or its arithmetic mean in alpha otherwise; blend state is not shown. Proposed: composite as exposure × inscattering + T × background in the background's exposure space; use scalar T only when RGB blending is unavailable. Rebuild transmittance before multiple scattering when shell or profiles change, and multiple scattering when albedo changes. Rebuild sky for view-radius or lighting changes and aerial for camera, projection, or lighting changes. For a first port use m=0.5, MIN_EXTINCTION=10⁻⁸ km⁻¹, 16 march samples per pass, 64×16 transmittance, 16×16 multiple scattering, 128×32 sky and 32×18×16 aerial reaching 100 km. Start accumulators at zero and P at one. A minimal isotropic source is scattering × solar radiance × (unblocked solar transmittance/(4π) + sampled multiple scattering). For sky ground hits add attenuated Lambertian ground radiance; omit it for geometry. Use direct shell-clipped marching beyond the aerial range or for exterior cameras, with vacuum giving T=1 and zero inscattering. For aerial lookup, map each slice to its final sample distance, with a zero-distance endpoint handled separately.",
+  "cost": "At the proposed sizes, the four textures occupy 116,224 bytes at eight bytes per texel, excluding padding. A full rebuild issues at most 507,904 generation march samples before cutoffs: 16,384 + 262,144 + 65,536 + 147,456. This excludes final shading and direct segments. Time each pass separately on the GPU and count actual march iterations and fallback pixels before tuning.",
+  "risks": "Horizon seams suggest mismatched angle transforms or wrap modes; compare generation and lookup directions. Bright or nonfinite multiple scattering suggests mean(f) near or above one; inspect it before adding a denominator guard. Haze banding can come from slice-distance mismatch or decoding before filtering; inspect the slice endpoints in a constant medium. The observed aerial XY guard uses > rather than ≥, and the transmittance and sky entry points show no bounds guard; use >= checks for rounded dispatches.",
+  "fixture": "In a uniform, unclipped aerial ray, take L=4 km, D=2, N=1, m=0.5, k=ln(2) km⁻¹ and a prescribed RGB source S=k in matching radiance units. Samples are at 1 and 3 km, so Δ is 1 then 2 km and q is 1/2 then 1/4. First slice radiance is 1/2; second is 1/2+(1/2)(3/4)=7/8. Expected RGB stores are ln(1/2) and ln(7/8), with alpha zero, before half-float rounding. At 3 km, T=1/8; with unit exposure and unit background the composite is exactly 1.",
+  "test": "Run the fixture in float32 to absolute error ≤10⁻⁶, then verify half-float stores against rounded reference logs. Test vacuum: transmittance 1, multiple scattering and sky inscattering 0, aerial decoding at the 10⁻⁶ floor. Check inward and outward surface rays and compare either side of the sky azimuth seam. Dispatch an odd-sized table and require no writes outside its extent. For regression, compare transmittance against the constant-medium reference exp(−kL(N−1+m)/N), not the full-path analytic answer.",
+  "evidence": [
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/transmittance_lut.wesl",
+      "start": 12,
+      "end": 51,
+      "symbol": "ray_optical_depth"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl",
+      "start": 16,
+      "end": 53,
+      "symbol": "s2_sequence"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl",
+      "start": 55,
+      "end": 77,
+      "symbol": "psi_ms"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl",
+      "start": 84,
+      "end": 137,
+      "symbol": "sample_multiscattering_dir"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/sky_view_lut.wesl",
+      "start": 18,
+      "end": 40,
+      "symbol": "raymarch_atmosphere"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/aerial_view_lut.wesl",
+      "start": 12,
+      "end": 63,
+      "symbol": "log_inscattering"
+    },
+    {
+      "path": "crates/bevy_pbr/src/atmosphere/render_sky.wesl",
+      "start": 32,
+      "end": 81,
+      "symbol": "mean_transmittance"
+    }
+  ],
+  "files": [
+    "crates/bevy_pbr/src/atmosphere/transmittance_lut.wesl#L12-L51",
+    "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl#L16-L53",
+    "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl#L55-L77",
+    "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl#L84-L137",
+    "crates/bevy_pbr/src/atmosphere/sky_view_lut.wesl#L18-L40",
+    "crates/bevy_pbr/src/atmosphere/aerial_view_lut.wesl#L12-L63",
+    "crates/bevy_pbr/src/atmosphere/render_sky.wesl#L32-L81"
+  ],
+  "blobs": {
+    "crates/bevy_pbr/src/atmosphere/transmittance_lut.wesl": "3c82194fa8554480139c947204fc100badfc177d",
+    "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl": "3196edf52b6ce81b782fdd4eb805b6f50790be5e",
+    "crates/bevy_pbr/src/atmosphere/sky_view_lut.wesl": "52aad4bd165e1dd31fe4d1f5a4485f9de217c5cd",
+    "crates/bevy_pbr/src/atmosphere/aerial_view_lut.wesl": "e5032b67da86714fe2ede96f5d22a1572f76fb58",
+    "crates/bevy_pbr/src/atmosphere/render_sky.wesl": "13c25160cf71ab8cb1a10cdd3c1a7752557156a9"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "The solar source and post-reduction scaling both use exactly 1/(4π), making the reduced values directional means.",
+        "verdict": "unsupported",
+        "note": "Both operations use FRAC_4_PI, but its numerical definition is not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "With the prescribed source S=k, the upstream aerial pass yields slice radiances 1/2 and 7/8 and stores their natural logs before half-float rounding.",
+        "verdict": "unsupported",
+        "note": "The calculation follows if MIN_EXTINCTION does not exceed the fixture extinction, but the supplied lines do not define that constant."
+      },
+      {
+        "section": "fixture",
+        "claim": "At 3 km the rendered fixture uses T=1/8 and composites to exactly 1 with unit exposure and background.",
+        "verdict": "unsupported",
+        "note": "The fixture's segment attenuations multiply to 1/8, but the aerial pass does not store throughput and the supplied lines do not establish the final lookup and blend behavior needed for exact compositing."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:35:24.609Z"
+  }
+}
