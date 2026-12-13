@@ -1,0 +1,146 @@
+{
+  "id": "strand-hair-rendering--scthe-frostbitten-hair-webgpu",
+  "technique": "strand-hair-rendering",
+  "variant": "Tiled depth slice compositing",
+  "repo": "Scthe/frostbitten-hair-webgpu",
+  "sha": "4478dd129525ff7db92978178b55f760716cbd72",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Bin camera-facing strand ribbons into screen tiles, then let tile workers resolve antialiased coverage and composite it through near-to-far depth slices.",
+  "needs": "Strand points and tangents, fiber radius, model/view/projection transforms, camera position, a hair bounding sphere, opaque depth, and linear strand colors or a shading callback. A CPU reference can use ordinary lists; a compute implementation needs bounded buffers, atomics, and workgroup barriers.",
+  "mechanism": "Observed: the coarse pass dispatches 4×32 lanes, indexing strands by X and adjacent-point segments by Y. At each endpoint it transforms position and tangent by the model matrix (both with homogeneous w=1 in the supplied code), crosses the transformed tangent with the direction toward the camera, normalizes, and scales by fiber radius. Projecting both offsets yields a four-corner ribbon in pixel XY with four post-projection Z values. Floor/ceil corner bounds determine an inclusive candidate tile rectangle; a configurable area cap drops oversized rectangles. Within each tile, four signed edge tests accept integer pixel locations, including edge equality. Depth interpolation uses longitudinal distance along the projected centerline and transverse distance from a side edge divided by estimated width. The width estimate interpolates from start width to start width times the cosine between endpoint edge directions. Both interpolation coordinates are clamped, then used for two transverse depth lerps and one longitudinal lerp. Coarse occlusion rejects hair strictly farther than opaque depth, so equality passes. Among surviving samples it records min/max projected depth and the nearest view-depth bin; that bin receives one segment link for the tile. The view-depth range is the transformed sphere center Z plus or minus its unchanged radius; bin numbering is reversed so zero is nearest.\nObserved: a bucket scatter queues nonempty tiles with higher workload buckets first. Each fine workgroup claims tiles atomically, uses one lane per pixel, and walks bins in ascending order. The leader reprojects each linked segment for the group. A per-worker slice arena is reused between bins; segment traversal is bounded by pointer validity, arena capacity, and strand count times points per strand. Reduction visits slices in ascending order and follows linked records within each slice, decoding RGBA from two packed half-float pairs. It accumulates over the previous bin's output and clears heads, including unvisited slices after early exit. Normal-mode saturation is alpha ≥ 0.999; a tile exits early when all lanes are done. The supplied files call but do not show fine coverage generation, slice insertion, shading lookup, or the tile/bin/bucket helpers. Their exact rules, configured tile and slice counts, and host-side reset sequence are not established.",
+  "contract": "For the port, use frame-stable geometry and opaque depth, integer tile/strand/segment IDs, half-open viewport bounds, and pixel-unit ribbon XY. Use normalized device depth [0,1], smaller nearer, and view-space distance in scene units for coarse bins. Store an explicit empty head and projected depth interval per tile/bin, and one linked record per accepted segment/tile pair. The coarse pass owns those records until the frame completes; each active fine worker exclusively owns its reusable slice storage and each claimed tile's output pixels. Output is linear premultiplied RGBA, transparent where no hair contributes. Partial-tile lanes do not read or write outside the viewport.",
+  "steps": [
+    "1. Project adjacent strand points into endpoint pairs and assemble convex ribbon quads. Reject invalid clip coordinates, zero-length projections, or collapsed sides in the minimal port; use a direction transform for tangents in the port, not the observed point transform.",
+    "2. Intersect conservative ribbon bounds with the viewport. For analytic AA, clip the quad against each candidate pixel's unit square centered at its integer sample position. Use polygon area as coverage and its centroid for depth interpolation. Use this same coverage predicate during coarse binning and fine rasterization so fringe pixels cannot disappear from the tile lists.",
+    "3. Depth-test covered pixels against same-address opaque depth. For each tile with survivors, append one record to the closest occupied view-depth bin, merge its projected depth extrema into that bin, and update the tile count. Compact nonempty tiles into a queue; a descending count sort with tile-ID ties is a simple replacement for bucket scatter.",
+    "4. Claim one tile at a time and traverse its bins near to far. Rerasterize listed ribbons, assign covered samples to per-pixel slices, emit premultiplied records, and reduce the slices into the tile output. Clear slice state before arena reuse. Keep a stable record order within a slice in the reference port.",
+    "5. Blend the resolved hair over opaque color and expose counters for rejected geometry, dropped links, dropped fragments, and early exits."
+  ],
+  "integration": "Proposed starting values, not upstream settings: 8×8 tiles, 4 coarse bins, 4 slices per pixel, tile-area cap 64, and alpha cutoff 0.999. Clear heads, counts, queue cursor, and output each frame. Run opaque depth and strand updates before binning, publish bins before queue construction, and publish the queue before fine workers start. Map view distance d to coarse bin clamp(floor(B(d−near)/(far−near)), 0, B−1), using positive distances and a nonempty hair range. Unproject from NDC using the inverse projection, after converting raster XY to NDC. The observed call instead passes pixel XY to an omitted helper, and the observed coarse texture lookup uses H−y; neither should define the port's mapping. Use one raster/depth address convention, such as top-left for both. Within a bin use slice clamp(floor(S(z−zmin)/(zmax−zmin)), 0, S−1), or slice zero for equal extrema. For coverage c and material opacity m, emit (c·m·RGB, c·m). Accumulate F ← F + (1−F.a)·sample, then composite over opaque RGB with remaining transmittance. On capacity exhaustion drop excess records, count them, and resolve admitted records. Bin overlap and same-slice ordering make this approximate OIT, not a global depth sort.",
+  "cost": "For side T, K candidate segment/tile pairs and L admitted links, budget up to K·T² coarse and L·T² fine pixel tests before early-outs. With 32-bit fields, three words per bin or link cost 12 bytes each, excluding alignment, tile counters, and queue. Per worker the proposed scratch uses 4·T²·S bytes for heads plus 12 bytes per packed fragment. Profile passes separately and record candidate/accepted pairs, queue occupancy, fragment high-water marks, and early-outs.",
+  "risks": "Missing fringes suggest nonconservative binning; compare coarse versus fine coverage masks. Edge occlusion seams suggest mismatched pixel centers or row orientation; probe both border rows with asymmetric depth. Missing near-plane hair can result from using depth zero as an empty sentinel, as the observed fine pass does for maximum depth; use explicit empty heads. Guard queue and tile indices before loading: the supplied queue helper reads after setting its exhaustion flag, and the sort shader loads counts before validity gates writes. Flicker under heavy overlap suggests slice ties, cross-bin overlap, or capacity drops; inspect record order and counters.",
+  "fixture": "With the proposed settings, use one 8×8 tile, clear opaque depth 1, and two projected quads covering x=[0.75,1.25], y=[0,3]. At pixel (1,1), each clips to area 0.5. Use unit opacity, red at constant depth 0.375 and blue at 0.4375, with orthographic view distance equal to normalized depth. Both enter bin 1; its extrema put red in slice 0 and blue in slice 3. After red, F=(0.5,0,0,0.5); after blue, F=(0.5,0,0.25,0.75) exactly.",
+  "test": "Run the fixture with both submission orders and require the exact stated result. Set opaque depth at the test pixel to 0.375 and require red only: (0.5,0,0,0.5). Test an empty queue and a 9×9 viewport with 8×8 tiles: require zero out-of-range accesses and transparent uncovered pixels. Test depth zero and require a visible covered sample. Run an occupied frame followed by an empty frame and require all-zero output. With a one-record arena and two emissions in a documented order, require one recorded drop and a result containing only the admitted record.",
+  "evidence": [
+    {
+      "path": "src/passes/swHair/hairTilesPass.wgsl.ts",
+      "start": 23,
+      "end": 39,
+      "symbol": "SHADER_PARAMS"
+    },
+    {
+      "path": "src/passes/swHair/hairTilesPass.wgsl.ts",
+      "start": 66,
+      "end": 125,
+      "symbol": "INVALID_TILES_PER_SEGMENT_THRESHOLD"
+    },
+    {
+      "path": "src/passes/swHair/hairTilesPass.wgsl.ts",
+      "start": 167,
+      "end": 217,
+      "symbol": "hairDepthBin"
+    },
+    {
+      "path": "src/passes/swHair/hairTilesPass.wgsl.ts",
+      "start": 220,
+      "end": 246,
+      "symbol": "getHairDepthBoundsVS"
+    },
+    {
+      "path": "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts",
+      "start": 27,
+      "end": 68,
+      "symbol": "projectHairSegment"
+    },
+    {
+      "path": "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts",
+      "start": 77,
+      "end": 129,
+      "symbol": "projectHairPoint"
+    },
+    {
+      "path": "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts",
+      "start": 170,
+      "end": 203,
+      "symbol": "interpolateHairQuad"
+    },
+    {
+      "path": "src/passes/swHair/hairTileSortPass.sort.wgsl.ts",
+      "start": 43,
+      "end": 75,
+      "symbol": "calculateOffsetsForEachBucket"
+    },
+    {
+      "path": "src/passes/swHair/hairFinePass.wgsl.ts",
+      "start": 41,
+      "end": 83,
+      "symbol": "ALPHA_CUTOFF"
+    },
+    {
+      "path": "src/passes/swHair/hairFinePass.wgsl.ts",
+      "start": 151,
+      "end": 202,
+      "symbol": "sliceDataOffset"
+    },
+    {
+      "path": "src/passes/swHair/hairFinePass.wgsl.ts",
+      "start": 205,
+      "end": 264,
+      "symbol": "MAX_PROCESSED_SEGMENTS"
+    },
+    {
+      "path": "src/passes/swHair/shaderImpl/reduceHairSlices.wgsl.ts",
+      "start": 9,
+      "end": 51,
+      "symbol": "reduceHairSlices"
+    },
+    {
+      "path": "src/passes/swHair/shaderImpl/reduceHairSlices.wgsl.ts",
+      "start": 61,
+      "end": 78,
+      "symbol": "isPixelDone"
+    }
+  ],
+  "files": [
+    "src/passes/swHair/hairTilesPass.wgsl.ts#L23-L39",
+    "src/passes/swHair/hairTilesPass.wgsl.ts#L66-L125",
+    "src/passes/swHair/hairTilesPass.wgsl.ts#L167-L217",
+    "src/passes/swHair/hairTilesPass.wgsl.ts#L220-L246",
+    "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts#L27-L68",
+    "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts#L77-L129",
+    "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts#L170-L203",
+    "src/passes/swHair/hairTileSortPass.sort.wgsl.ts#L43-L75",
+    "src/passes/swHair/hairFinePass.wgsl.ts#L41-L83",
+    "src/passes/swHair/hairFinePass.wgsl.ts#L151-L202",
+    "src/passes/swHair/hairFinePass.wgsl.ts#L205-L264",
+    "src/passes/swHair/shaderImpl/reduceHairSlices.wgsl.ts#L9-L51",
+    "src/passes/swHair/shaderImpl/reduceHairSlices.wgsl.ts#L61-L78"
+  ],
+  "blobs": {
+    "src/passes/swHair/hairTilesPass.wgsl.ts": "cabdcfa2c768869627c1b6b0684f507a89f2af0e",
+    "src/passes/swHair/shaderImpl/swRasterizeHair.wgsl.ts": "d8c8921b6f030c4c93542b25af2dc01e46bc7d3a",
+    "src/passes/swHair/hairTileSortPass.sort.wgsl.ts": "af589fc17eed5211d5c8e417d4e55136e686361a",
+    "src/passes/swHair/hairFinePass.wgsl.ts": "216c1142e217450596fc9d89f4790e53d28668bb",
+    "src/passes/swHair/shaderImpl/reduceHairSlices.wgsl.ts": "dc97abdfa2a6aca386456d9f3e60f766aebea1b2"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "The upstream fine workers generate antialiased coverage.",
+        "verdict": "unsupported",
+        "note": "The supplied fine shader calls processHairSegment, but its implementation is absent, so the coverage rule cannot be verified."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:41:46.128Z"
+  }
+}

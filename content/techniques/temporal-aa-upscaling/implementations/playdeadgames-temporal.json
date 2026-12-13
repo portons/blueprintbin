@@ -1,0 +1,152 @@
+{
+  "id": "temporal-aa-upscaling--playdeadgames-temporal",
+  "technique": "temporal-aa-upscaling",
+  "variant": "Neighborhood clipped temporal reprojection",
+  "repo": "playdeadgames/temporal",
+  "sha": "4795aa0007d464371abe60b7b28a1cf893a4e349",
+  "tech": "ShaderLab / C# / CGINC",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Accumulate subpixel samples by fetching motion-reprojected history, clipping it to current-frame color bounds, and blending before presentation.",
+  "needs": "A projection override before culling, current color and sampleable depth, a two-channel motion input, two persistent history textures per view, and a fullscreen pass; multiple render targets are optional in the target engine.",
+  "mechanism": "Observed: the default jitter is a 16-point Halton sequence using bases 2 and 3, indices 1–16, centered by subtracting 0.5 and scaled by 1. Clearing restores projection and sets the jitter index to −2. The first eligible pre-cull callback uses zero jitter and moves to −1; subsequent callbacks cycle through the pattern and retain the previous offset. With stereo support compiled in, a stereo-enabled camera clears jitter instead of advancing. The projection helper itself is not supplied. In resolve, the default depth dilation reads a 3×3 footprint using absolute depth texel spacing and selects the nearest raw depth: minimum for normal Z, maximum for reversed Z, first tap in scan order on ties. Only then does it sample velocity at the winning UV. Without dilation it samples velocity and depth at the lookup UV. History is fetched at original resolve UV minus the sampled vector; the producer's calculation, encoding, and axis orientation are not shown. Projection jitter provides different subpixel observations, while the neighborhood limits how much stale or unrelated color can survive reprojection.",
+  "contract": "Observed: source-sized ARGB32 bilinear histories match source anti-aliasing; there are two slots per eye, with right eye mapped to 1 and other views to 0. The effect owns these histories and releases them at application quit. Current and previous jitter pairs are divided by source width and height; only the current pair is used by the shown resolve. Depth ordering is in device space; the optional adaptive footprint uses linear eye distance in scene units. Output 0 is next history; output 1 is display color and may include blur that is not fed back. Proposed: use a common normalized UV space and require the decoded motion at a lookup to equal resolve UV minus the desired previous-history UV. Use point depth and motion, bilinear color, clamp neighborhood taps to the edge, and reject history UV outside [0,1]². These sampling and rejection rules are target choices, not claims about upstream boundaries.",
+  "steps": [
+    "1. Own jitter state per camera. Generate each Halton coordinate by reversing the index's base digits across the radix point. Preserve the unjittered projection; in the target engine calibrate the projection offset so a stationary feature shifts on the input texture by −jitter/sourceSize when current color is sampled at UV minus jitter.",
+    "2. Render current color and depth with that projection and provide decoded motion before resolve. Allocate separate readable and writable histories. On reset, mark both invalid; on first resolve, seed the read slot with current color, as upstream does.",
+    "3. At each resolve pixel, select the depth-dilated motion and fetch history. Gather nine current-color samples one source texel apart. For rounded bounds, compute componentwise minimum, maximum, and mean separately for all nine taps and for center plus four axial taps; average the corresponding statistics.",
+    "4. Optionally transform RGB to YCoCg: Y=(R+2G+B)/4, Co=(R−B)/2, Cg=(−R+2G−B)/4. Replace both chroma intervals with current chroma ± (Ymax−Ymin)/8 and center the mean's chroma there. After blending, invert to (Y+Co−Cg, Y+Cg, Y−Co−Cg) and saturate RGB.",
+    "5. For fast clipping, use box midpoint for color and bounded neighborhood mean for anchor alpha. Divide the history-minus-anchor color by the half-extents plus epsilon and take the largest absolute component m. If m>1, divide the entire RGBA displacement by m; otherwise retain history. Epsilon is 10⁻⁸, or 10⁻⁴ on mobile. Exact clipping instead intersects the segment from the bounded RGBA mean to history with the color box, with epsilon comparisons; clipping off uses componentwise RGBA clamp."
+  ],
+  "integration": "Observed defaults: rounded bounds, current-color unjitter on, neighborhood and velocity/depth unjitter off, YCoCg off, clipping, fast clipping and dilation on. Each unjitter switch subtracts current jitter only from its own lookup; none changes the base history UV. With current and clipped-history luminances L0 and L1, set d=|L0−L1|/max(L0,L1,0.2), h=0.88+(0.97−0.88)(1−d)², and output (1−h)·current+h·history. YCoCg uses Y; RGB calls Unity luminance, whose implementation isn't supplied. The optional four-tap mode gathers diagonally at ±r source texels per axis, r=0.5+0.1666·saturate(0.5/(epsilon+length(velocity/sourceTexelSize)·linearEyeDistance)). Upstream writes history and display together, then advances the read index. Display-only motion blur defaults on at strength 1, subject to stereo and editor play-state gates; both outputs receive the same noise scaled by 1/510 and are saturated. The noise implementation isn't supplied. If material creation fails, upstream blits source. The direct destination path checks only non-null destination and matching AA, not dimensions; otherwise it uses a source-sized temporary and blits afterward. Proposed minimal path: disable blur and noise, use Y for feedback, present by bilinearly scaling the source-grid resolve, and invalidate on resize or camera cut. If inputs are missing, present current color and invalidate history. This scaling is not a dedicated temporal upscaler.",
+  "cost": "With dilation, nine neighborhood taps, and no blur, count 21 logical texture lookups per pixel before compiler reuse: nine depth, one motion, nine neighborhood, one current, one history. Two single-sampled RGBA8 histories cost 8WH bytes per view, excluding display and other inputs. Time resolve and presentation separately with GPU timestamps; compare dilation and neighborhood variants at fixed resolution and inspect bandwidth counters where available.",
+  "risks": "Trailing edges can indicate wrong motion sign or UV orientation: visualize the history address on a translated marker. Foreground halos can indicate reversed depth ordering or filtered depth: record the winning tap. Persistent shimmer can indicate inconsistent projection/sample offsets: compare a static feature with recorded jitter. Never assume differing-size MRT attachments are legal in the target backend.",
+  "fixture": "For a noise-free float test, use a 4×4 source at UV (0.625,0.625), zero jitter, normal Z, and depth 0.2 at the left tap versus 0.8 elsewhere. Its motion (0.25,0) fetches history at (0.375,0.625). Use YCoCg and exact clipping: current is gray 0.25, all eight other neighborhood taps are gray 0.5, history is gray 0.75, and alpha is always 1. Both footprints have Y bounds [0.25,0.5]; history clips to 0.5. Thus d=0.5, h=0.9025, and both outputs are RGBA (0.475625,0.475625,0.475625,1) before storage.",
+  "test": "Run the fixture with absolute error ≤10⁻⁶ in float output. Repeat with depth replaced by 1−depth and reversed Z; require the same tap and color. For equal depth, require the first diagonal tap. At an edge, verify no wrap and current-only output for an invalid history address. After reset, verify zero jitter first, then (0,−1/6) pixels; compiled stereo with stereo enabled must keep zero jitter and index −2. On resize verify reseeding, and assert that read and write resources never alias.",
+  "evidence": [
+    {
+      "path": "Assets/Scripts/FrustumJitter.cs",
+      "start": 114,
+      "end": 150,
+      "symbol": "InitializeHalton_2_3"
+    },
+    {
+      "path": "Assets/Scripts/FrustumJitter.cs",
+      "start": 201,
+      "end": 260,
+      "symbol": "activeIndex"
+    },
+    {
+      "path": "Assets/Scripts/FrustumJitter.cs",
+      "start": 292,
+      "end": 327,
+      "symbol": "SUPPORT_STEREO"
+    },
+    {
+      "path": "Assets/Shaders/IncDepth.cginc",
+      "start": 13,
+      "end": 68,
+      "symbol": "find_closest_fragment_3x3"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 34,
+      "end": 40,
+      "symbol": "FLT_EPS"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 78,
+      "end": 120,
+      "symbol": "RGB_YCoCg"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 122,
+      "end": 161,
+      "symbol": "clip_aabb"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 212,
+      "end": 258,
+      "symbol": "temporal_reprojection"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 260,
+      "end": 319,
+      "symbol": "k_feedback"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 332,
+      "end": 358,
+      "symbol": "_VelocityBuffer"
+    },
+    {
+      "path": "Assets/Shaders/TemporalReprojection.shader",
+      "start": 360,
+      "end": 394,
+      "symbol": "to_screen"
+    },
+    {
+      "path": "Assets/Scripts/TemporalReprojection.cs",
+      "start": 24,
+      "end": 67,
+      "symbol": "feedbackMin"
+    },
+    {
+      "path": "Assets/Scripts/TemporalReprojection.cs",
+      "start": 70,
+      "end": 120,
+      "symbol": "reprojectionMaterial"
+    },
+    {
+      "path": "Assets/Scripts/TemporalReprojection.cs",
+      "start": 122,
+      "end": 159,
+      "symbol": "indexWrite"
+    },
+    {
+      "path": "Assets/Scripts/TemporalReprojection.cs",
+      "start": 162,
+      "end": 187,
+      "symbol": "OnRenderImage"
+    }
+  ],
+  "files": [
+    "Assets/Scripts/FrustumJitter.cs#L114-L150",
+    "Assets/Scripts/FrustumJitter.cs#L201-L260",
+    "Assets/Scripts/FrustumJitter.cs#L292-L327",
+    "Assets/Shaders/IncDepth.cginc#L13-L68",
+    "Assets/Shaders/TemporalReprojection.shader#L34-L40",
+    "Assets/Shaders/TemporalReprojection.shader#L78-L120",
+    "Assets/Shaders/TemporalReprojection.shader#L122-L161",
+    "Assets/Shaders/TemporalReprojection.shader#L212-L258",
+    "Assets/Shaders/TemporalReprojection.shader#L260-L319",
+    "Assets/Shaders/TemporalReprojection.shader#L332-L358",
+    "Assets/Shaders/TemporalReprojection.shader#L360-L394",
+    "Assets/Scripts/TemporalReprojection.cs#L24-L67",
+    "Assets/Scripts/TemporalReprojection.cs#L70-L120",
+    "Assets/Scripts/TemporalReprojection.cs#L122-L159",
+    "Assets/Scripts/TemporalReprojection.cs#L162-L187"
+  ],
+  "blobs": {
+    "Assets/Scripts/FrustumJitter.cs": "daf80a8e8abbbd181936ea6cdded58d28ce73dd9",
+    "Assets/Shaders/IncDepth.cginc": "4675411c61059d855cbf18f45e8ece5c4b5abf33",
+    "Assets/Shaders/TemporalReprojection.shader": "533a05d81db977172886110c27e72f037779e0d3",
+    "Assets/Scripts/TemporalReprojection.cs": "b1e697a6f774e8ba8e224b2c531dda5ee6960b57"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:42:30.634Z"
+  }
+}

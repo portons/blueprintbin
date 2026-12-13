@@ -1,0 +1,180 @@
+{
+  "id": "gaussian-splatting--arthurbrussee-brush",
+  "technique": "gaussian-splatting",
+  "variant": "Differentiable Tiled Rasterizer",
+  "repo": "ArthurBrussee/brush",
+  "sha": "d43bd1e6b232c4d85112bdf7ad1c317b3973915e",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Project anisotropic Gaussians into pixel space, composite depth-ordered tile lists, and replay accepted blends to differentiate the image.",
+  "needs": "A world-to-camera rigid transform, pixel-space camera intrinsics, Gaussian parameters, an RGB background, and an RGBA loss gradient for training. A serial CPU implementation needs only arrays, sorting, and elementary math.",
+  "mechanism": "Projection first rejects nonfinite camera-space means, depths above 1e10, pinhole depths below 0.01, nonfinite scales or opacity logits, and nonfinite quaternion squared norms or norms squared below 1e-6. Distorted cameras instead apply an angular gate: atan2(hypot(x,y),z) must not exceed the smaller of the lens limit and half of min(1.05*hypot(fov_x,fov_y), 2π−1e-6), in radians. Projection normalizes the quaternion, applies sigmoid and optional scale-floor compensation, filters the projected covariance, and uses the resulting peak opacity p. It rejects p below 1/255; ln(255p) defines the ellipse support for bounding and tile counting. Image overlap uses strict inequalities. The renderer reads both counts together, sorts visible IDs by camera-space z using 32 key bits, gathers tile counts in that order, prefix-scans them, then emits and sorts intersection records by tile ID. The supplied files call the scan, tile helpers, and sorting implementation; they do not establish exact tile-overlap arithmetic or sort stability. They also do not supply the exact camera, SH, scale-floor, covariance-filter, or smooth-cutoff helpers. Forward batching shares projected records among pixels. Backward batches 32 splats, with lane s visiting pixel rank i−s on diagonal i, preserving each pixel’s forward order while reducing locally before atomic writes.",
+  "contract": "Inputs are contiguous transforms [D,10] (world mean, wxyz quaternion, log scales), SH coefficients [D,C,3], and opacity logits [D], plus optional scale-floor data and a log-scale offset. Means and linear scales use scene units; projected centers and covariance use pixels and pixels²; inverse covariance uses inverse pixels². The projected record exposes center, three unique conic entries, peak opacity, and RGB in its first nine float lanes. Use positive image dimensions, row-major tiles and pixels, pixel centers at integer coordinates plus 0.5, and half-open tile-list ranges. The renderer owns frame buffers; preserve projected records, sorted IDs, shortened ranges, float RGBA, and the forward parameters until backward finishes. Training emits [H,W,4] float RGBA; display emits one packed word per pixel, low byte red and high byte alpha. Compacted projection gradients reserve row zero for culled splats; visible compact ID k uses row k+1. Auxiliary opacity stores the floor-adjusted value before 2D filter compensation; the radius statistic is max(extent_x/W, extent_y/H), not a pixel length.",
+  "steps": [
+    "1. Implement a pinhole CPU reference. Proposed simplifications: treat coefficient zero as direct RGB, disable scale flooring and 2D filtering, set log-scale offset to zero initially, and reject nonpositive or nonfinite covariance determinants.",
+    "2. Compute camera mean (x,y,z), center (fx*x/z+cx, fy*y/z+cy), and its 2×3 derivative J. Form M from the normalized quaternion rotation times diagonal exp(log scale + offset). With camera rotation V, form S=J V M Mᵀ Vᵀ Jᵀ and Q=S⁻¹. Use extents sqrt(2 ln(255p) Sxx) and sqrt(2 ln(255p) Syy).",
+    "3. Sort survivors by increasing z, breaking ties by input ID in the reference. Enumerate tiles intersecting the clipped ellipse AABB conservatively, using the same enumeration for counting and emission. Build an exclusive prefix of counts and group records stably by tile so their depth order survives. Empty tiles have empty ranges.",
+    "4. Rasterize each tile using the blend rules below. Track the last accepted intersection per pixel, reduce to the greatest one-past index per tile, and retain that shortened range for backward. Mark global visibility only for accepted blends.",
+    "5. Replay the retained range in the same order, reduce projected gradients into zero-initialized compact rows, differentiate projection, and gather back to input order. Start with serial sums; use native float atomics or integer compare-and-swap on float bits if parallelizing."
+  ],
+  "integration": "Initialize RGB accumulation to zero and T=1. With d=center−pixel, σ=dᵀQd/2 and a=min(0.999,p exp(−σ)). The observed hard gate uses a named midpoint whose value is absent; use 1/255 as a reference choice, not a verified match. Smooth mode uses a helper weight w(a). Skip negative σ or zero weight. For b=a w, stop before accepting a blend if T(1−b)≤1e-4. Otherwise add Tb max(RGB,0), then update T. Output accumulated RGB+T background and A=1−T; packed output scales by 255, clamps, and truncates each channel. With no candidates, output background and zero alpha. For backward, set F=1−A, remaining RGB R=outputRGB−F background, and replay from T=1. For upstream (g,h) and clamped color c, the effective-opacity adjoint is [g·(Tc−R)+(h−g·background)F]/(1−b). Subtract Tb c from R after each accepted blend. Color receives Tb g where raw color is nonnegative. Multiply the opacity adjoint by w+a w′, then differentiate p exp(−σ) only when uncapped or exactly at the cap. The refinement statistic sums the norm of the per-pixel center adjoint scaled by (W,H), divided by max(A,1e-5); projection sanitizes and clamps it to [0,1e32]. For the reference, differentiate the explicit projection with fixed membership and order. For inverse covariance, halve the unique off-diagonal adjoint when embedding it into a full symmetric matrix G, then use −QGQ. Differentiate both J and the projected center with respect to camera mean; rotate gradients back to world space. The observed projection backward additionally uses SH direction and floor VJPs; it uses filter compensation in the opacity path but shows no separate derivative of that compensation into covariance.",
+  "cost": "With B pixels per tile and I intersections, each raster pass visits at most BI pixel–splat pairs before edge or termination savings. Two u32 intersection arrays cost 8I bytes before sort scratch; ranges cost 8 bytes per tile; float RGBA costs 16WH bytes; compact raster gradients cost 40 bytes per visible splat. Profile count readback, sorts, forward and backward separately, and log list-length percentiles and accepted blends.",
+  "risks": "Tile seams suggest inconsistent enumeration or pixel-center conventions: compare tile lists against brute-force evaluation. Incorrect opacity gradients on colored backgrounds suggest missing residual background terms: repeat with nonblack background. Depth flicker suggests tie-order drift: dump sorted IDs. Gradient mismatches near culling, cap, or stop boundaries may be branch changes: compare branch traces before trusting finite differences.",
+  "fixture": "Use a 1×1 image, identity view and rotations, fx=fy=2, cx=cy=0.5, blue background, and front/back means (0,0,2)/(0,0,4). Use scales (1,0.5,1)/(2,1,2), peak opacities 0.5/0.25 and colors red/green. Both centers equal the only pixel center and Q=diag(1,4), so σ=0. T goes 1→0.5→0.375. Expected RGBA is (0.5,0.125,0.375,0.625), packed 0x9F5F1F7F. For loss red+alpha, peak-opacity adjoints are 1.75 and 0.5.",
+  "test": "Run the fixture with reversed input order and require identical RGBA and packed output. Test an empty scene and partial edge tile: background and zero alpha at every valid pixel, no padded writes. At a pixel center, two splats capped at 0.999 must accept only the first and trim the range after it. Away from branch changes, compare reference parameter adjoints against float64 central differences with step 1e-5 and absolute error ≤1e-6. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 54,
+      "end": 100,
+      "symbol": "half_max_render_fov"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 168,
+      "end": 214,
+      "symbol": "radix_argsort"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 280,
+      "end": 339,
+      "symbol": "out_img"
+    },
+    {
+      "path": "crates/brush-render/src/kernels/project_forward.rs",
+      "start": 40,
+      "end": 93,
+      "symbol": "mean_c"
+    },
+    {
+      "path": "crates/brush-render/src/kernels/project_forward.rs",
+      "start": 94,
+      "end": 149,
+      "symbol": "power_threshold"
+    },
+    {
+      "path": "crates/brush-render/src/kernels/rasterize.rs",
+      "start": 40,
+      "end": 98,
+      "symbol": "pixel_coord_x"
+    },
+    {
+      "path": "crates/brush-render/src/kernels/rasterize.rs",
+      "start": 101,
+      "end": 159,
+      "symbol": "alpha_eff"
+    },
+    {
+      "path": "crates/brush-render/src/kernels/rasterize.rs",
+      "start": 162,
+      "end": 189,
+      "symbol": "max_useful_isect"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 25,
+      "end": 65,
+      "symbol": "SPLAT_BATCH"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 75,
+      "end": 98,
+      "symbol": "CasAtomicAdd"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 118,
+      "end": 159,
+      "symbol": "v_splats"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 191,
+      "end": 228,
+      "symbol": "load_pixel_state"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 274,
+      "end": 331,
+      "symbol": "pixel_rank"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "start": 332,
+      "end": 389,
+      "symbol": "v_alpha_eff"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/project_backwards.rs",
+      "start": 79,
+      "end": 123,
+      "symbol": "inverse2x2_vjp"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/project_backwards.rs",
+      "start": 200,
+      "end": 249,
+      "symbol": "v_opac_base"
+    },
+    {
+      "path": "crates/brush-render/src/bwd/kernels/project_backwards.rs",
+      "start": 250,
+      "end": 302,
+      "symbol": "v_cov2d"
+    }
+  ],
+  "files": [
+    "crates/brush-render/src/render.rs#L54-L100",
+    "crates/brush-render/src/render.rs#L168-L214",
+    "crates/brush-render/src/render.rs#L280-L339",
+    "crates/brush-render/src/kernels/project_forward.rs#L40-L93",
+    "crates/brush-render/src/kernels/project_forward.rs#L94-L149",
+    "crates/brush-render/src/kernels/rasterize.rs#L40-L98",
+    "crates/brush-render/src/kernels/rasterize.rs#L101-L159",
+    "crates/brush-render/src/kernels/rasterize.rs#L162-L189",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L25-L65",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L75-L98",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L118-L159",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L191-L228",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L274-L331",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs#L332-L389",
+    "crates/brush-render/src/bwd/kernels/project_backwards.rs#L79-L123",
+    "crates/brush-render/src/bwd/kernels/project_backwards.rs#L200-L249",
+    "crates/brush-render/src/bwd/kernels/project_backwards.rs#L250-L302"
+  ],
+  "blobs": {
+    "crates/brush-render/src/render.rs": "89d9105a96ad0e9ff5143b82f68d530ea54c3488",
+    "crates/brush-render/src/kernels/project_forward.rs": "86bcb78998acbb60c1c9109d6403648d6116b756",
+    "crates/brush-render/src/kernels/rasterize.rs": "47b43e11ae08a309225a9d8ca954714b7838cdb8",
+    "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs": "3ff534b92ad6b9f3bb91cd308879f728a3d908ed",
+    "crates/brush-render/src/bwd/kernels/project_backwards.rs": "5eaf6dada2c9016072ffcf3d80aaebbf16e830c3"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The upstream pinhole path uses the guide’s exact center formula, the unclamped derivative of that formula for J, and extents sqrt(2 ln(255p) Sxx) and sqrt(2 ln(255p) Syy).",
+        "verdict": "unsupported",
+        "note": "The supplied lines delegate center projection, covariance construction, and extent calculation to helpers and do not establish those exact formulas."
+      },
+      {
+        "section": "fixture",
+        "claim": "Under the stated fixture inputs, upstream projection places both splat centers at the only pixel center and gives both Q=diag(1,4).",
+        "verdict": "unsupported",
+        "note": "The exact camera projection and covariance helpers needed to obtain those records are absent, and the fixture is specified for a simplified reference."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:40:12.945Z"
+  }
+}
