@@ -1,0 +1,160 @@
+{
+  "id": "procedural-scatter--hungryproton-scatter",
+  "technique": "procedural-scatter",
+  "variant": "Poisson sampling with GPU relaxation",
+  "repo": "HungryProton/scatter",
+  "sha": "7198cc00078ebde61307578137c3f35223c6e438",
+  "tech": "GDScript / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Generate minimum-distance placement transforms with a seeded active list and neighbor grid, then optionally adjust their spacing before instancing.",
+  "needs": "A seeded random generator, vector and affine-transform math, a local bounding box and point-in-domain predicate, an ordered transform list, and an instancing API; the optional GPU path needs compute dispatch, storage buffers and readback.",
+  "mechanism": "Observed: the generator starts from one domain point, initially the bounds center. This seed is active but is not emitted or entered in the grid. Each round chooses an active center uniformly and tries up to 15 candidates by default. It draws a direction uniformly on an XZ circle in height-restricted mode, or on a sphere using uniform azimuth and uniform cosine of polar angle in volume mode. It draws radial distance uniformly from r to 2r, not uniformly by shell area or volume. A candidate must pass the domain predicate and have no indexed neighbor at squared distance below r². Cells are addressed relative to the local bounds minimum, with side r/√2 and an inclusive ±2-cell search on each active axis. Acceptance adds a transform and active center and ends that round; exhausting the budget retires the selected center. The generator appends and requests a seeded shuffle. Relaxation is separate: one GPU invocation per real point scans the same position snapshot, skips itself, and returns its displacement away from the closest point, using a strict comparison of Euclidean distances. The host optionally zeros Y, normalizes and moves the origin. The CPU path instead scans squared distances and updates each origin immediately, so later scans see earlier moves.",
+  "contract": "Positions and step lengths are in placement-space scene units; r is a center-to-center threshold, not a mesh collision radius. Observed defaults are r=1, 15 attempts, local reference frame and restricted height. Restricted sampling holds Y at the bounds center. The generator uses local bounds and candidate origins even in the shown global-reference branch, which changes the basis to the inverse domain world basis. The omitted base modifier, domain and list implementations prevent specifying wrapper conversions, exact shape-boundary semantics or shuffle internals. The stack owns a fresh working list per rebuild; modifiers share it in order. Relaxation edits only origins, reads neither domain nor seed, and does not change count or order. GPU input and output are separate float32 XYZ-plus-padding records, 16 bytes each, with a separate int32 real count. Temporary GPU resources are released after each readback. The final list is handed to the scatter node for rendering.",
+  "steps": [
+    "1. Define an immutable domain snapshot and a placement-local transform list. For a standalone port, require finite bounds, finite positive r and a nonnegative attempt budget; explicitly decide whether the domain includes its upper faces.",
+    "2. Allocate a grid with max(1, ceil(extent/cellSize)) cells per active axis. Proposed corrections: use x-fast strides Nx in 2D and Nx, NxNy in 3D, use empty buckets that retain every occupant, and map an included exact upper face to the last cell after checking bounds. Find a valid seed with a bounded search and emit nothing if it fails.",
+    "3. Run candidate generation and active-list retirement as described above. For each candidate, scan the clipped stencil and reject on the first distance violation. Append accepted transforms with identity bases for a local-only port. Use a seeded final permutation; only promise repeatability for the same RNG, arithmetic and list policies.",
+    "4. Implement the nearest-neighbor pass on a frozen position array. Dispatch ceil(N/64) groups along X; the observed shader uses 8×8×1 invocations per group and guards indices at or above N. Bind input, output and count at bindings 0, 1 and 2 of set 0. Wait for completion before applying the returned directions.",
+    "5. Run the ordered stages on one working list and publish it only after the last stage. For a minimal renderer, use one mesh and submit one local instance transform per final placement under the scatter object's world transform."
+  ],
+  "integration": "Observed: the stack awaits each modifier with the same domain and global seed (default 0). The scatter node accepts the finished list, clears output if it is empty, and in instancing mode sends item-processed transforms to chunked or unchunked batches. Relaxation defaults to compute enabled, three iterations, initial step 0.01 and multiplier 0.5, so step k is 0.01×0.5^k for k=0,1,2. For neighbor j, use d=p_i−p_j; in restricted mode choose j in full 3D before projecting d onto XZ. Then add step×d/|d|. Fewer than two transforms bypass relaxation; failure to create a local compute device disables the compute option and uses the in-place CPU path. Proposed portable fallback: use the same snapshot and ascending-index tie order on CPU as on GPU, start the search with no best neighbor rather than a finite sentinel, and leave zero projected directions stationary. If containment and minimum spacing are mandatory, omit relaxation or validate the complete relaxed result and revert to the generated list on any violation.",
+  "cost": "With A accepted samples, one startup center and no cancellation, there are A successful rounds and A+1 retirements: at most k(2A+1) candidate attempts, excluding startup search. Each attempt inspects up to 25 planar or 125 volumetric cells, plus occupants and one domain query. A dense implementation with a 32-bit bucket head per cell and a 32-bit next index per sample uses about 4(C+A) bytes for the grid and links. Relaxation makes N(N−1) directed comparisons per iteration; at N=1,000 and three iterations that is 2,997,000. With P=64×ceil(N/64), device payload storage is 32P+4 bytes, excluding staging and pipeline overhead. Profile grid initialization, containment tests, neighbor checks, and GPU setup, dispatch, synchronization and readback separately.",
+  "risks": "Holes or duplicate spacings on rectangular bounds warrant an index audit: the observed planar stride is Nz and the volume Y stride is Ny, which can alias cells or exceed the allocation. Even with corrected strides, a single slot is insufficient in 3D at r/√2 because the cell diagonal exceeds r. A startup hang can come from the observed OR condition: once attempts exceed 200, it cannot exit. Missing islands can result from the single startup center. Diagnose relaxation drift by checking post-pass domain membership and closest-pair distance; neither is enforced. Strange long-range directions warrant logging the nearest-neighbor initialization: the CPU uses a squared-distance cutoff of 99999, and the shader uses a dummy point at (999999,999999,999999), neither of which is infinity.",
+  "fixture": "Use closed planar bounds X=[0,4], Z=[0,2], Y=0 and r=1. The planar grid is 6×3. Inject an indexed point at (0.5,0,0.5), cell (0,0), and propose (1.5,0,0.5), cell (2,0). The stencil includes the first cell; squared distance is exactly 1, so the candidate passes with no other points. With only these two points and default snapshot relaxation, the directions remain −X and +X. The total step is 0.01+0.005+0.0025=0.0175, giving exact mathematical positions (0.4825,0,0.5) and (1.5175,0,0.5), separated by 1.035.",
+  "test": "Run the fixture and compare output components within 10⁻⁶. For fixed-seed runs in rectangular planar and volumetric boxes, require nonempty output, identical repeated lists on the same backend, containment, and every pre-relaxation pair at least r apart within numerical tolerance. Inject a candidate 0.75 units from an indexed point and require rejection; inject exact upper-face coordinates and require in-range cell access under the proposed closed-boundary policy. With an always-false predicate, require the proposed startup cap to return empty. For GPU padding, run 65 collinear points spaced by 2 and require exactly 65 results matching the snapshot CPU reference within 10⁻⁶. For an update-order regression, one step of 0.25 on X positions [0,2,4] must yield [−0.25,2.25,4.25] on the snapshot path and [−0.25,1.75,4.25] on the observed in-place CPU path.",
+  "evidence": [
+    {
+      "path": "addons/proton_scatter/src/modifiers/create_inside_poisson.gd",
+      "start": 15,
+      "end": 45,
+      "symbol": "radius"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/create_inside_poisson.gd",
+      "start": 74,
+      "end": 117,
+      "symbol": "_process_transforms"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/create_inside_poisson.gd",
+      "start": 118,
+      "end": 172,
+      "symbol": "_get_starting_point"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/create_inside_poisson.gd",
+      "start": 175,
+      "end": 230,
+      "symbol": "_is_valid"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/relax.gd",
+      "start": 8,
+      "end": 21,
+      "symbol": "offset_step"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/relax.gd",
+      "start": 60,
+      "end": 117,
+      "symbol": "_process_transforms"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/relax.gd",
+      "start": 122,
+      "end": 161,
+      "symbol": "compute_closest"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/relax.gd",
+      "start": 163,
+      "end": 193,
+      "symbol": "retval"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/compute_shaders/compute_relax.glsl",
+      "start": 5,
+      "end": 35,
+      "symbol": "point_count"
+    },
+    {
+      "path": "addons/proton_scatter/src/modifiers/compute_shaders/compute_relax.glsl",
+      "start": 37,
+      "end": 54,
+      "symbol": "closest"
+    },
+    {
+      "path": "addons/proton_scatter/src/stack/modifier_stack.gd",
+      "start": 20,
+      "end": 32,
+      "symbol": "start_update"
+    },
+    {
+      "path": "addons/proton_scatter/src/scatter.gd",
+      "start": 26,
+      "end": 31,
+      "symbol": "global_seed"
+    },
+    {
+      "path": "addons/proton_scatter/src/scatter.gd",
+      "start": 425,
+      "end": 451,
+      "symbol": "_update_multimeshes"
+    },
+    {
+      "path": "addons/proton_scatter/src/scatter.gd",
+      "start": 491,
+      "end": 534,
+      "symbol": "transform_chunks"
+    },
+    {
+      "path": "addons/proton_scatter/src/scatter.gd",
+      "start": 736,
+      "end": 767,
+      "symbol": "_on_transforms_ready"
+    }
+  ],
+  "files": [
+    "addons/proton_scatter/src/modifiers/create_inside_poisson.gd#L15-L45",
+    "addons/proton_scatter/src/modifiers/create_inside_poisson.gd#L74-L117",
+    "addons/proton_scatter/src/modifiers/create_inside_poisson.gd#L118-L172",
+    "addons/proton_scatter/src/modifiers/create_inside_poisson.gd#L175-L230",
+    "addons/proton_scatter/src/modifiers/relax.gd#L8-L21",
+    "addons/proton_scatter/src/modifiers/relax.gd#L60-L117",
+    "addons/proton_scatter/src/modifiers/relax.gd#L122-L161",
+    "addons/proton_scatter/src/modifiers/relax.gd#L163-L193",
+    "addons/proton_scatter/src/modifiers/compute_shaders/compute_relax.glsl#L5-L35",
+    "addons/proton_scatter/src/modifiers/compute_shaders/compute_relax.glsl#L37-L54",
+    "addons/proton_scatter/src/stack/modifier_stack.gd#L20-L32",
+    "addons/proton_scatter/src/scatter.gd#L26-L31",
+    "addons/proton_scatter/src/scatter.gd#L425-L451",
+    "addons/proton_scatter/src/scatter.gd#L491-L534",
+    "addons/proton_scatter/src/scatter.gd#L736-L767"
+  ],
+  "blobs": {
+    "addons/proton_scatter/src/modifiers/create_inside_poisson.gd": "2b2fe47b8244150566466f4132df6bd5f2d1dac8",
+    "addons/proton_scatter/src/modifiers/relax.gd": "d216d3a7ea39668047bd3938a1560e59237c2d31",
+    "addons/proton_scatter/src/modifiers/compute_shaders/compute_relax.glsl": "f16fb1df4cd133b083d4eadb847640280eeb1d26",
+    "addons/proton_scatter/src/stack/modifier_stack.gd": "47fee384b5165c6964e19162721e5f953e385ce3",
+    "addons/proton_scatter/src/scatter.gd": "2f76357d94983f4c7ee69d86f6ecce8eb0b688f2"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Positions and step lengths are expressed in placement-space scene units.",
+        "verdict": "unsupported",
+        "note": "The shown functions operate directly on the coordinates they receive, but the omitted domain and modifier wrappers leave the full coordinate and unit contract unspecified."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:38:26.841Z"
+  }
+}
