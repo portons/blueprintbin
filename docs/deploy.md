@@ -40,7 +40,9 @@ npx wrangler secret put X_CLIENT_SECRET
 | -------- | -------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------- |
 | GitHub   | Settings → Developer settings → OAuth Apps                                                   | `https://<site>/api/auth/github/callback` | `read:user`             |
 | Google   | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web                | `https://<site>/api/auth/google/callback` | `openid profile`        |
-| X        | X developer portal → your app → User authentication settings, OAuth 2.0, confidential client | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
+| X        | console.x.com → Apps → your app → User authentication settings, type "Web app", confidential | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
+
+X bills its API by use, from credits bought in its console. Each sign-in reads one profile, which X prices at $0.01 (December 2026, [X API pricing](https://docs.x.com/x-api/getting-started/pricing)). GitHub and Google charge nothing for a sign-in.
 
 Name the moderators in `wrangler.jsonc` under `vars`, as `BLUEPRINTBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
 

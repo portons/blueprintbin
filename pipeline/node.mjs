@@ -539,6 +539,8 @@ export async function cli(args) {
     case 'accept': {
       const p = await proposal(words[0])
       if (p.state !== 'open') throw Error('Already ' + p.state + '.')
+      if (p.pr)
+        throw Error('This proposal is a pull request. Merge it at ' + p.pr.url)
       apply(p)
       await settleProposal(ctx, p.id, 'merged')
       return out(

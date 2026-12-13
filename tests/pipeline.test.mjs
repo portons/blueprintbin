@@ -1091,6 +1091,61 @@ test('A new guide gets a picture drawn in the look of the pictures that lead the
     calls: 1,
   })
 })
+test('A pull request carries the picture, and the ledger keeps only where it went', async () => {
+  const paint = painter()
+  const { ctx } = context({
+    repos: { 'team/buoys': ocean() },
+    env: { OPENAI_API_KEY: 'k' },
+    extra: { other: paint.other },
+    script: ({ name }) =>
+      name === 'subsystem_map'
+        ? {
+            subsystems: [
+              {
+                title: 'Buoy bobbing',
+                category: 'Water',
+                summary: 's',
+                files: ['src/swell.wgsl'],
+                technique: 'buoy-bobbing',
+                variant: '',
+                goal: '',
+                verdict: 'new_technique',
+                notability: 8,
+                reason: 'r',
+              },
+            ],
+          }
+        : name === 'engineering_guide'
+          ? guideFor('src/swell.wgsl')
+          : name === 'image_brief'
+            ? { brief: 'A red buoy riding a swell.' }
+            : { claims: claims(8) },
+  })
+  const opened = []
+  ctx.proposer = {
+    open: async (p) => {
+      opened.push(structuredClone(p))
+      return { number: 7, url: 'https://github.com/o/r/pull/7' }
+    },
+  }
+  const { proposals } = await runRepo(ctx, 'team/buoys')
+  const file = 'content/techniques/buoy-bobbing/implementations/team-buoys.jpg'
+  assert.equal(
+    Buffer.from(
+      opened[0].files.find((f) => f.path === file).base64,
+      'base64',
+    ).toString(),
+    'a picture',
+  )
+  const kept = await ctx.store.get('prop/' + proposals[0].id)
+  assert.equal(kept.pr.number, 7)
+  assert.deepEqual(
+    kept.files.find((f) => f.path === file),
+    { path: file },
+  )
+  // The text files stay: a later proposal reads them to share a technique.
+  assert.ok(kept.files.every((f) => f.path === file || f.text))
+})
 test('With no pictures to go by, a picture is drawn from the words alone', async () => {
   const paint = painter()
   const { ctx } = context({

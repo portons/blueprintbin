@@ -307,7 +307,17 @@ export async function propose(ctx, sub) {
     created: new Date(ctx.now()).toISOString(),
   }
   if (ctx.proposer) proposal.pr = await ctx.proposer.open(proposal)
-  await ctx.store.put('prop/' + proposal.id, proposal)
+  // A pull request holds the picture from here on. The ledger is read whole
+  // on every run, so it keeps the picture's path and not its bytes.
+  await ctx.store.put(
+    'prop/' + proposal.id,
+    proposal.pr
+      ? {
+          ...proposal,
+          files: files.map((f) => (f.base64 != null ? { path: f.path } : f)),
+        }
+      : proposal,
+  )
   ctx.log(
     'propose ' + proposal.title + (proposal.pr ? ' → ' + proposal.pr.url : ''),
   )
