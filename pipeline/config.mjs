@@ -48,10 +48,10 @@ export const defaults = {
   // its reasoning effort. A stage falls back to the next available provider
   // when its key is missing.
   models: {
-    map: 'openai:gpt-6.3-astra@low',
-    draft: 'openai:gpt-6.3-astra@low',
+    map: 'openai:gpt-6.2-sol@medium',
+    draft: 'openai:gpt-6.2-sol@medium',
     verify: 'gemini:gemini-4-neon',
-    brief: 'openai:gpt-6.3-astra@low',
+    brief: 'openai:gpt-6.2-sol@medium',
     illustrate: 'gemini:gemini-nano-banana-3',
   },
 }
