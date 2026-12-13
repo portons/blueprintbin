@@ -1,4 +1,4 @@
-Partsbin is a catalog of engineering guides to game-engine techniques. Each guide explains how one open-source project builds one thing, such as an FFT ocean, a navmesh or rollback netcode, and links the exact lines it describes at a pinned revision.
+Blueprint Bin is a catalog of engineering guides to game-engine techniques. Each guide explains how one open-source project builds one thing, such as an FFT ocean, a navmesh or rollback netcode, and links the exact lines it describes at a pinned revision.
 
 It is built for coding agents and the people who direct them. An agent looks up a part, reads how a real implementation does it, and builds its own version in your project. It does not start from nothing, and it does not copy.
 

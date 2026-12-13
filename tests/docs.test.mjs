@@ -9,7 +9,10 @@ import { resolveItem } from '../lib/format.mjs'
 import { pages, tools, plain, llms } from '../lib/docs.mjs'
 import { html, view } from '../public/docs.js'
 
-const where = { site: 'https://partsbin.example', repo: 'someone/partsbin' }
+const where = {
+  site: 'https://blueprintbin.example',
+  repo: 'someone/blueprintbin',
+}
 // The interface's helpers, as the docs renderer needs them.
 const h = {
   e: (v) =>
@@ -58,10 +61,13 @@ test('Docs render with no Markdown left showing', () => {
   const bare = html(
     'See [the form]({{repo}}/issues/new).\n\n```sh\ngit clone {{repo}}.git\n```',
     h,
-    { site: 'https://partsbin.example', repo: '' },
+    { site: 'https://blueprintbin.example', repo: '' },
   )
   assert.match(bare, /<p>See the form\.<\/p>/)
-  assert.match(bare, /git clone https:\/\/github\.com\/&lt;owner&gt;\/partsbin/)
+  assert.match(
+    bare,
+    /git clone https:\/\/github\.com\/&lt;owner&gt;\/blueprintbin/,
+  )
   // Bold text can hold code, and markup in a page is shown, not run.
   assert.equal(
     html('**Add `x` now.** <img src=x onerror=alert(1)>', h, where),
@@ -100,7 +106,7 @@ test('Every command the docs show exists, with ids from the catalog', () => {
   // The command line's own usage text, which it prints when run bare.
   const usage = fs
     .readFileSync(path.join(root, 'cli.mjs'), 'utf8')
-    .match(/'partsbin goals[^']*'/)[0]
+    .match(/'blueprintbin goals[^']*'/)[0]
   const db = library()
   let commands = 0
   for (const p of all)
@@ -108,7 +114,7 @@ test('Every command the docs show exists, with ids from the catalog', () => {
       commands++
       const [, name, rest] = line.match(/^node cli\.mjs (\S+)(.*)$/)
       assert.ok(
-        new RegExp('(partsbin|\\|) ' + name + '\\b').test(usage),
+        new RegExp('(blueprintbin|\\|) ' + name + '\\b').test(usage),
         line + ' is not a command',
       )
       for (const [, flag] of rest.matchAll(/\s(--[a-z-]+)/g))
@@ -155,17 +161,17 @@ test('The docs are also published as Markdown and llms.txt for agents', () => {
   )
   assert.match(
     mcp,
-    /claude mcp add --transport http partsbin https:\/\/partsbin\.example\/api\/mcp/,
+    /claude mcp add --transport http blueprintbin https:\/\/blueprintbin\.example\/api\/mcp/,
   )
   assert.match(
     mcp,
-    /\[Command line\]\(https:\/\/partsbin\.example\/docs\/cli\.md\)/,
+    /\[Command line\]\(https:\/\/blueprintbin\.example\/docs\/cli\.md\)/,
   )
   const index = llms(where, 'About.')
-  assert.match(index, /^# Partsbin\n\n> About\.\n/)
+  assert.match(index, /^# Blueprint Bin\n\n> About\.\n/)
   for (const p of all)
     assert.ok(index.includes(where.site + '/docs/' + p.id + '.md'), p.id)
-  assert.match(index, /https:\/\/partsbin\.example\/api\/mcp/)
+  assert.match(index, /https:\/\/blueprintbin\.example\/api\/mcp/)
 })
 
 test('The docs view lists the pages and steps between them', () => {
@@ -177,7 +183,7 @@ test('The docs view lists the pages and steps between them', () => {
   assert.match(first.html, /href="\/docs\/start\.md"/)
   assert.match(
     first.html,
-    /github\.com\/someone\/partsbin\/blob\/main\/docs\/site\/start\.md/,
+    /github\.com\/someone\/blueprintbin\/blob\/main\/docs\/site\/start\.md/,
   )
   const last = view(all, all.at(-1).id, h, where)
   assert.doesNotMatch(last.html, /class="step next"/)

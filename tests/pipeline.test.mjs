@@ -5,12 +5,12 @@ import fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-const home = fs.mkdtempSync(join(tmpdir(), 'partsbin-pipeline-'))
-process.env.PARTSBIN_DATA = join(home, 'data')
-process.env.PARTSBIN_CONTENT = join(home, 'content')
+const home = fs.mkdtempSync(join(tmpdir(), 'blueprintbin-pipeline-'))
+process.env.BLUEPRINTBIN_DATA = join(home, 'data')
+process.env.BLUEPRINTBIN_CONTENT = join(home, 'content')
 fs.cpSync(
   new URL('../content', import.meta.url),
-  process.env.PARTSBIN_CONTENT,
+  process.env.BLUEPRINTBIN_CONTENT,
   {
     recursive: true,
   },
@@ -181,7 +181,11 @@ function context({
   const w = world(repos, extra)
   const asked = []
   const ctx = createContext({
-    env: { PARTSBIN_PROVIDER: 'fake', PARTSBIN_GITHUB_TOKEN: 't', ...env },
+    env: {
+      BLUEPRINTBIN_PROVIDER: 'fake',
+      BLUEPRINTBIN_GITHUB_TOKEN: 't',
+      ...env,
+    },
     file,
     store,
     catalog: async () => {
@@ -429,7 +433,7 @@ test('Issue forms feed the pipeline: a suggestion carries its lead, a request be
             {
               number: 3,
               title: 'Suggest: tide',
-              html_url: 'https://github.com/acme/partsbin/issues/3',
+              html_url: 'https://github.com/acme/blueprintbin/issues/3',
               labels: [{ name: 'suggest-repo' }],
               // A link in another answer is not the repository being suggested.
               body: form({
@@ -445,7 +449,7 @@ test('Issue forms feed the pipeline: a suggestion carries its lead, a request be
             {
               number: 4,
               title: 'Suggest: https://github.com/solo/tide',
-              html_url: 'https://github.com/acme/partsbin/issues/4',
+              html_url: 'https://github.com/acme/blueprintbin/issues/4',
               labels: [{ name: 'suggest-repo' }, { name: 'vouched' }],
               body: 'Written before the form existed.',
             },
@@ -455,7 +459,7 @@ test('Issue forms feed the pipeline: a suggestion carries its lead, a request be
               {
                 number: 5,
                 title: 'Technique: foot IK',
-                html_url: 'https://github.com/acme/partsbin/issues/5',
+                html_url: 'https://github.com/acme/blueprintbin/issues/5',
                 labels: [{ name: 'request-technique' }],
                 body: form({
                   'What should the guide explain?':
@@ -473,8 +477,8 @@ test('Issue forms feed the pipeline: a suggestion carries its lead, a request be
     )
   }
   const { ctx, store } = context({
-    repos: { 'acme/partsbin': { head: 'a'.repeat(40), files: {} } },
-    file: { repo: 'acme/partsbin', searches: [], awesome: [], follow: [] },
+    repos: { 'acme/blueprintbin': { head: 'a'.repeat(40), files: {} } },
+    file: { repo: 'acme/blueprintbin', searches: [], awesome: [], follow: [] },
     extra: { github: issues },
     script: () => ({}),
   })
@@ -1099,7 +1103,7 @@ test('An owner can take a repository out: guides, empty techniques and pack entr
   assert.ok(
     !fs.existsSync(
       join(
-        process.env.PARTSBIN_CONTENT,
+        process.env.BLUEPRINTBIN_CONTENT,
         'techniques',
         'terrain-generation-erosion',
       ),
@@ -1294,7 +1298,10 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   // A stage set to a model with no effort leaves the effort to the model, and
   // with no Gemini key the audit falls back to the OpenAI default.
   const plain = createContext({
-    env: { OPENAI_API_KEY: 'sk-test', PARTSBIN_MODEL_DRAFT: 'openai:gpt-5.5' },
+    env: {
+      OPENAI_API_KEY: 'sk-test',
+      BLUEPRINTBIN_MODEL_DRAFT: 'openai:gpt-5.5',
+    },
     store: memoryStore(),
     catalog: async () => readContent(),
     fetch,

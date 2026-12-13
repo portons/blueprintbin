@@ -2,14 +2,14 @@
 
 Every way in has a preset, so that what arrives is already in the shape a maintainer can go over quickly. Pick the one that fits.
 
-| You want to                                                       | Do this                                                                         | What happens next                                                                              |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Point Partsbin at a repository                                    | Open a **Suggest a repository** issue                                           | The pipeline checks that people noticed it, writes a guide and opens a pull request for review |
-| Ask for a technique nobody covered                                | Open an **Ask for a technique** issue                                           | It counts as demand: repositories that match are studied first                                 |
-| Say a guide is wrong or thin                                      | Open a **Report a problem with a guide** issue                                  | A maintainer fixes it, or the pipeline redrafts it                                             |
-| Write a guide yourself                                            | `node cli.mjs new`, then a pull request                                         | A check compares it with the repository and writes a summary for the reviewer                  |
-| Change the site, the MCP server, the command line or the pipeline | Open a **Propose a feature** issue first, then a pull request                   | Tests run on the pull request                                                                  |
-| Take your repository out                                          | Add the topic `partsbin-optout` to it, or open a **Remove my repository** issue | The guides to it are removed and it stays out                                                  |
+| You want to                                                       | Do this                                                                             | What happens next                                                                              |
+| ----------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Point Blueprint Bin at a repository                               | Open a **Suggest a repository** issue                                               | The pipeline checks that people noticed it, writes a guide and opens a pull request for review |
+| Ask for a technique nobody covered                                | Open an **Ask for a technique** issue                                               | It counts as demand: repositories that match are studied first                                 |
+| Say a guide is wrong or thin                                      | Open a **Report a problem with a guide** issue                                      | A maintainer fixes it, or the pipeline redrafts it                                             |
+| Write a guide yourself                                            | `node cli.mjs new`, then a pull request                                             | A check compares it with the repository and writes a summary for the reviewer                  |
+| Change the site, the MCP server, the command line or the pipeline | Open a **Propose a feature** issue first, then a pull request                       | Tests run on the pull request                                                                  |
+| Take your repository out                                          | Add the topic `blueprintbin-optout` to it, or open a **Remove my repository** issue | The guides to it are removed and it stays out                                                  |
 
 The site links straight to these forms with the fields filled in: from a search that found nothing, from a technique with no guide yet, and from each guide's page.
 

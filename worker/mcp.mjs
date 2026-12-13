@@ -1,7 +1,7 @@
 // The hosted MCP endpoint: the same tools as the local server, over HTTP, with
 // nothing to install.
 //
-//   claude mcp add --transport http partsbin https://<site>/api/mcp
+//   claude mcp add --transport http blueprintbin https://<site>/api/mcp
 //
 // Reading needs no account. Voting and commenting need the person's agent
 // token, sent as `Authorization: Bearer pb_...`. Each request is served on its
@@ -25,7 +25,7 @@ export async function serve(request, api) {
   if (request.method === 'OPTIONS')
     return new Response(null, { status: 204, headers: cors })
   const server = new McpServer(
-    { name: 'partsbin', version: pkg.version },
+    { name: 'blueprintbin', version: pkg.version },
     { instructions },
   )
   register(server, z, api)

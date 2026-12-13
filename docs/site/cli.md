@@ -2,7 +2,7 @@ The command line reads the catalog from a clone of the repository, so it works o
 
 ```sh
 git clone {{repo}}.git
-cd partsbin
+cd blueprintbin
 npm ci
 ```
 

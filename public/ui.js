@@ -82,8 +82,8 @@ function notify(t) {
 }
 // Where this page runs. The local app sets { hosted: false }; the published
 // site is static files plus a small API, and keeps personal state in the
-// browser. repo is the Partsbin repository, for issue links.
-const site = window.PARTSBIN || {}
+// browser. repo is the Blueprint Bin repository, for issue links.
+const site = window.BLUEPRINTBIN || {}
 const issue = (template, fields = {}) =>
   site.repo
     ? 'https://github.com/' +
@@ -817,7 +817,7 @@ function render() {
             )}</div></div>`
           : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs on this device.'}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
     }
- <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Partsbin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots · Likes and downloads stay on this device</div></div>`
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots · Likes and downloads stay on this device</div></div>`
   if (tab === 'explore') {
     hero()
     $('#search').oninput = (ev) => {
@@ -1013,14 +1013,14 @@ function entry(id) {
  ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
  ${
    site.repo && !s.local
-     ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('3-guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('6-remove-my-repo.yml', { repository: 'https://github.com/' + s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>partsbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
+     ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('3-guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('6-remove-my-repo.yml', { repository: 'https://github.com/' + s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>blueprintbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
      : ''
  }
  ${
    site.hosted
      ? ''
      : `<section class="local-tools"><h2>On this device</h2><div class="buttons"><a class="btn" href="/specs/${s.id}.md" target="_blank">View Markdown ${ic('arrow-up-right')}</a>${button('rescan', 'Scan repository', 'scan-search', s.id)}<select id="watch" data-id="${s.id}" aria-label="Watch repository">${[0, 1, 24].map((n, i) => `<option value="${n}" ${watch?.hours === n ? 'selected' : ''}>${['Watch for updates', 'Check hourly', 'Check daily'][i]}</option>`).join('')}</select>${s.local ? button('remove', 'Remove', 'trash-2', s.id, 'plain') : ''}</div>
- ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Partsbin is open.</div>` : ''}</section>`
+ ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Blueprint Bin is open.</div>` : ''}</section>`
  }</article></div></div>`
   iconize()
   scrollTo(0, 0)
@@ -1138,7 +1138,7 @@ function signin(intent = null) {
       )
       .join(
         '',
-      )}<p class="fine spacer">Partsbin keeps your public name, handle and avatar address. It does not ask for your email or for access to anything else.</p>`,
+      )}<p class="fine spacer">Blueprint Bin keeps your public name, handle and avatar address. It does not ask for your email or for access to anything else.</p>`,
   )
 }
 // Back from signing in: finish what was started, where it was started.
@@ -1409,7 +1409,7 @@ async function inspect(live) {
    <div class="picklist">${r.groups.map((g, i) => `<button class="choice" data-a="group" data-id="${i}">${ic(icons[g.category])}<span><strong>${e(g.title)}</strong><small>${g.count} files · ${e(g.files[0])}</small></span>${ic('chevron-right')}</button>`).join('')}</div>`
         : '') +
       (r.matches?.length
-        ? `<h3>Available in Partsbin</h3>${r.matches.map(choice).join('')}`
+        ? `<h3>Available in Blueprint Bin</h3>${r.matches.map(choice).join('')}`
         : '') +
       (r.repos?.length
         ? `<h3>Public repositories</h3>${r.repos.map((x) => `<button class="choice" data-id="${e(x.name)}" data-a="remote">${github}<span><strong>${e(x.name)}</strong><small>${e(x.desc)}</small></span>${ic('chevron-right')}</button>`).join('')}`
@@ -1488,18 +1488,18 @@ function cli() {
     'Your agent gets tools to browse goals, search techniques, read a guide, take a handoff prompt and compare implementations.'
   const cmd =
     'node cli.mjs search "river" --license MIT\nnode cli.mjs inspect shallow-river-flow\nnode cli.mjs prompt shallow-river-flow --target Rust\nnode cli.mjs pack open-world'
-  const local = `<h3>As a local MCP server</h3><pre class="code">claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs</pre>
+  const local = `<h3>As a local MCP server</h3><pre class="code">claude mcp add blueprintbin -- node /path/to/blueprintbin/mcp.mjs</pre>
  <h3>As a command line</h3>${command(cmd, 'Copy commands')}`
   panel(
     'Use it from your agent',
     social()
-      ? `<p>Partsbin is built for coding agents. One line connects yours, with nothing to install. <a class="link inline" href="#docs/mcp">Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
- <h3>Claude Code</h3>${command('claude mcp add --transport http partsbin ' + endpoint())}
- <h3>Codex</h3>${command('codex mcp add partsbin --url ' + endpoint())}
+      ? `<p>Blueprint Bin is built for coding agents. One line connects yours, with nothing to install. <a class="link inline" href="#docs/mcp">Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
+ <h3>Claude Code</h3>${command('claude mcp add --transport http blueprintbin ' + endpoint())}
+ <h3>Codex</h3>${command('codex mcp add blueprintbin --url ' + endpoint())}
  <h3>Any other agent</h3><p class="fine">Add a remote MCP server (streamable HTTP) at this address. No sign-in is needed to read.</p>${command(endpoint(), 'Copy address')}
  <p class="fine">${tools} To let it vote and comment as you, ${account.user ? `<button type="button" class="link inline" data-a="profile">create a token</button> in your account.` : `<button type="button" class="link inline" data-a="signin">sign in</button> and create a token.`}</p>
  ${home ? `<h3>Offline, from a clone</h3><p class="fine">Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a> and run <code>npm ci</code>. Node.js 22 or later is required.</p>${local}` : ''}`
-      : `<p>Partsbin is built for coding agents. ${home ? `Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a>, run <code>npm ci</code>, then pick a way in.` : 'From the Partsbin folder, pick a way in.'} Node.js 22 or later is required.</p>
+      : `<p>Blueprint Bin is built for coding agents. ${home ? `Clone <a class="link inline" target="_blank" rel="noreferrer" href="${home}">${e(site.repo)}</a>, run <code>npm ci</code>, then pick a way in.` : 'From the Blueprint Bin folder, pick a way in.'} Node.js 22 or later is required.</p>
  <p class="fine">${tools}</p>${local}
  ${
    site.hosted
@@ -1565,9 +1565,9 @@ document.addEventListener('click', async (ev) => {
       case 'token': {
         const { token } = await remote('/token', {})
         $('#minted').innerHTML =
-          `<p class="fine">Shown once. Connect your agent with it now. Run <code>claude mcp remove partsbin</code> first if it is already connected.</p><h3>Claude Code</h3>` +
+          `<p class="fine">Shown once. Connect your agent with it now. Run <code>claude mcp remove blueprintbin</code> first if it is already connected.</p><h3>Claude Code</h3>` +
           command(
-            `claude mcp add --transport http partsbin ${endpoint()} --header "Authorization: Bearer ${token}"`,
+            `claude mcp add --transport http blueprintbin ${endpoint()} --header "Authorization: Bearer ${token}"`,
           ) +
           `<h3>Any other agent</h3><p class="fine">Send this header to ${e(endpoint())}</p>` +
           command('Authorization: Bearer ' + token, 'Copy header')
@@ -1592,7 +1592,7 @@ document.addEventListener('click', async (ev) => {
           confirm(
             'Remove every guide that cites ' +
               id +
-              ' and keep the repository out of Partsbin?',
+              ' and keep the repository out of Blueprint Bin?',
           )
         ) {
           await remote('/removal', { repo: id })
@@ -1776,7 +1776,7 @@ document.addEventListener('keydown', (ev) => {
 if (site.hosted) {
   const b = $('header [data-a=research]')
   if (site.repo)
-    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">${ic('plus')}Suggest a repo</a>`
+    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span>Suggest a repo</span></a>`
   else b.remove()
   $('header [data-a=cli]').lastChild.textContent = ' Agents'
 }
@@ -1813,5 +1813,5 @@ try {
     }
   }
 } catch (err) {
-  main.textContent = 'Could not open Partsbin. ' + err.message
+  main.textContent = 'Could not open Blueprint Bin. ' + err.message
 }

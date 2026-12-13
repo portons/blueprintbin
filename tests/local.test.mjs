@@ -4,8 +4,8 @@ import fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-const dir = fs.mkdtempSync(join(tmpdir(), 'partsbin-test-'))
-process.env.PARTSBIN_DATA = dir
+const dir = fs.mkdtempSync(join(tmpdir(), 'blueprintbin-test-'))
+process.env.BLUEPRINTBIN_DATA = dir
 const { library, markdown, prompt, search, resolveItem, implId, NO_COPY } =
   await import('../lib/catalog.mjs')
 const { inspect, generate, parse, facts, excerpts } =

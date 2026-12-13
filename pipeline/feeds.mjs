@@ -6,7 +6,7 @@ import { xPosts } from './traction.mjs'
 import { slug } from '../lib/format.mjs'
 const iso = (ctx) => new Date(ctx.now()).toISOString()
 const ago = (ctx, days) => new Date(ctx.now() - days * 864e5)
-const agent = { 'User-Agent': 'Partsbin-pipeline' }
+const agent = { 'User-Agent': 'BlueprintBin-pipeline' }
 async function json(ctx, url) {
   const r = await ctx.fetch(url, {
     headers: agent,
@@ -250,7 +250,7 @@ export const feeds = {
             })
     return out
   },
-  // Open "Suggest a repository" issues on the Partsbin repository. The form's
+  // Open "Suggest a repository" issues on the Blueprint Bin repository. The form's
   // answers travel with the sighting: which part is worth a guide, and the
   // goal it serves, become a lead for the mapping stage.
   async suggestions(ctx) {

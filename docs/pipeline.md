@@ -70,18 +70,18 @@ The rest are ranked by `signal × demand × gap × feed`:
 
 ## Keeping guides current
 
-| Upstream                             | What happens                                                                   |
-| ------------------------------------ | ------------------------------------------------------------------------------ |
-| Cited files unchanged                | Nothing.                                                                       |
-| Cited lines moved, text unchanged    | A re-pin proposal with the new revision and line numbers.                      |
-| Cited logic changed                  | The guide goes back through draft and verify against the new code.             |
-| A cited file is gone                 | A proposal to flag the entry "upstream moved on". The pinned links still work. |
-| Repository archived or gone          | A proposal to flag the entry.                                                  |
-| Repository carries `partsbin-optout` | A removal proposal.                                                            |
+| Upstream                                 | What happens                                                                   |
+| ---------------------------------------- | ------------------------------------------------------------------------------ |
+| Cited files unchanged                    | Nothing.                                                                       |
+| Cited lines moved, text unchanged        | A re-pin proposal with the new revision and line numbers.                      |
+| Cited logic changed                      | The guide goes back through draft and verify against the new code.             |
+| A cited file is gone                     | A proposal to flag the entry "upstream moved on". The pinned links still work. |
+| Repository archived or gone              | A proposal to flag the entry.                                                  |
+| Repository carries `blueprintbin-optout` | A removal proposal.                                                            |
 
 ## Opt-out and removal
 
-A removal deletes the repository's guides, removes techniques it leaves empty, takes those out of packs, and adds the repository to `content/optout.json`, which every feed respects. It starts from the `partsbin-optout` topic, a "Remove my repository" issue, or `pipeline remove owner/repo`.
+A removal deletes the repository's guides, removes techniques it leaves empty, takes those out of packs, and adds the repository to `content/optout.json`, which every feed respects. It starts from the `blueprintbin-optout` topic, a "Remove my repository" issue, or `pipeline remove owner/repo`.
 
 ## License policy
 
@@ -107,17 +107,17 @@ node cli.mjs pipeline reject <id> --reason shallow
 
 `pipeline.config.json` holds public settings: feeds, thresholds, caps and models. Keys come from the environment, or from a `.env` file locally.
 
-| Variable                                                           | Use                                                      |
-| ------------------------------------------------------------------ | -------------------------------------------------------- |
-| `OPENAI_API_KEY`                                                   | map, draft and brief stages by default                   |
-| `GEMINI_API_KEY`                                                   | verify stage and illustrations by default                |
-| `PARTSBIN_GITHUB_TOKEN`                                            | GitHub reads, and pull requests when a repository is set |
-| `PARTSBIN_REPO`                                                    | the Partsbin repository, as owner/name                   |
-| `X_BEARER_TOKEN`                                                   | X feed and traction lookups                              |
-| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`                         | Reddit feed                                              |
-| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage, see below                |
-| `PARTSBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex`   |
-| `PARTSBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
+| Variable                                                               | Use                                                      |
+| ---------------------------------------------------------------------- | -------------------------------------------------------- |
+| `OPENAI_API_KEY`                                                       | map, draft and brief stages by default                   |
+| `GEMINI_API_KEY`                                                       | verify stage and illustrations by default                |
+| `BLUEPRINTBIN_GITHUB_TOKEN`                                            | GitHub reads, and pull requests when a repository is set |
+| `BLUEPRINTBIN_REPO`                                                    | the Blueprint Bin repository, as owner/name              |
+| `X_BEARER_TOKEN`                                                       | X feed and traction lookups                              |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`                             | Reddit feed                                              |
+| `BLUEPRINTBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage, see below                |
+| `BLUEPRINTBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex`   |
+| `BLUEPRINTBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
 
 The text stages run on `openai:gpt-6.2-sol@medium`: GPT-6.2 Sol at medium reasoning effort. The part after `@` is the reasoning effort for an OpenAI model, such as `low`, `medium` or `high`. Leave it off and the model uses its own default. The audit prefers Gemini, and uses the same OpenAI setting when there is no Gemini key.
 

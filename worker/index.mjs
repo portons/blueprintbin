@@ -1,16 +1,16 @@
-// Partsbin on Cloudflare: one Worker serves the published site from dist/,
+// Blueprint Bin on Cloudflare: one Worker serves the published site from dist/,
 // answers a small API under /api, and runs the content pipeline on a schedule
 // with its ledger in D1. Every key lives in Worker secrets:
 //
 //   OPENAI_API_KEY, GEMINI_API_KEY      model calls
-//   PARTSBIN_GITHUB_TOKEN               reads GitHub, opens pull requests
+//   BLUEPRINTBIN_GITHUB_TOKEN               reads GitHub, opens pull requests
 //   X_BEARER_TOKEN, REDDIT_CLIENT_*     optional feeds
 //   ADMIN_TOKEN                         guards the manual triggers
 //   SESSION_SECRET                      signs sign-in cookies
 //   GITHUB_CLIENT_*, GOOGLE_CLIENT_*, X_CLIENT_*   optional sign-in providers
 //
-// PARTSBIN_REPO in wrangler.jsonc names the Partsbin repository, and
-// PARTSBIN_ADMINS the moderators, such as "github:someone,x:someone".
+// BLUEPRINTBIN_REPO in wrangler.jsonc names the Blueprint Bin repository, and
+// BLUEPRINTBIN_ADMINS the moderators, such as "github:someone,x:someone".
 import { createContext, tick } from '../pipeline/run.mjs'
 import { digest } from '../pipeline/digest.mjs'
 import { sight } from '../pipeline/feeds.mjs'
@@ -125,9 +125,9 @@ export async function handle(request, env, { store, fetch }) {
       (request.headers.get('Accept') || '').includes('text/html')
     )
       return new Response(
-        'This is the Partsbin MCP endpoint, for coding agents.\n\n  claude mcp add --transport http partsbin ' +
+        'This is the Blueprint Bin MCP endpoint, for coding agents.\n\n  claude mcp add --transport http blueprintbin ' +
           url.origin +
-          '/api/mcp\n  codex mcp add partsbin --url ' +
+          '/api/mcp\n  codex mcp add blueprintbin --url ' +
           url.origin +
           '/api/mcp\n\nAny other agent: add it as a remote MCP server (streamable HTTP).\n',
         { headers: { 'Content-Type': 'text/plain; charset=utf-8' } },

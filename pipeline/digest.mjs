@@ -49,7 +49,7 @@ export async function digest(ctx) {
       .map(([k, n]) => n + ' ' + k)
       .join(' · ') || 'none'
   const markdown = [
-    '# Partsbin pipeline · ' + today,
+    '# Blueprint Bin pipeline · ' + today,
     '**Repositories** ' + line(data.repos),
     '**Subsystems** ' + line(data.subsystems),
     '**Proposals** ' + line(data.proposals),

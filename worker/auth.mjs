@@ -70,7 +70,7 @@ export const providers = {
       const r = await fetch('https://api.github.com/user', {
         headers: {
           Authorization: 'Bearer ' + token,
-          'User-Agent': 'Partsbin',
+          'User-Agent': 'BlueprintBin',
           Accept: 'application/vnd.github+json',
         },
       })
@@ -275,10 +275,10 @@ export async function whoami(request, env, store) {
   const { exp, ...user } = s
   return user
 }
-// "github:someone,x:someone" in PARTSBIN_ADMINS names the moderators.
+// "github:someone,x:someone" in BLUEPRINTBIN_ADMINS names the moderators.
 export const isAdmin = (env, user) =>
   !!user &&
-  String(env.PARTSBIN_ADMINS || '')
+  String(env.BLUEPRINTBIN_ADMINS || '')
     .toLowerCase()
     .split(/[\s,]+/)
     .includes(

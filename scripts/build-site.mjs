@@ -9,7 +9,7 @@
 //   docs/<page>.md      the same pages as Markdown, and llms.txt, for agents
 //   catalog.json        the whole catalog, for the pipeline
 //
-//   PARTSBIN_REPO=owner/name PARTSBIN_API=/api node scripts/build-site.mjs
+//   BLUEPRINTBIN_REPO=owner/name BLUEPRINTBIN_API=/api node scripts/build-site.mjs
 import fs from 'node:fs'
 import path from 'node:path'
 import sharp from 'sharp'
@@ -101,10 +101,10 @@ for (const s of catalog.specs)
     path.join(out, 'guides', s.id + '.json'),
     JSON.stringify({ ...s, thumb: s.thumb ? 'webp' : null }),
   )
-const config = siteConfig(true, process.env.PARTSBIN_API ?? '/api')
+const config = siteConfig(true, process.env.BLUEPRINTBIN_API ?? '/api')
 fs.writeFileSync(
   path.join(out, 'config.js'),
-  'window.PARTSBIN = ' + JSON.stringify(config),
+  'window.BLUEPRINTBIN = ' + JSON.stringify(config),
 )
 // The docs: one file for the page, and the same pages as Markdown and
 // llms.txt for an agent that reads a site before it connects.

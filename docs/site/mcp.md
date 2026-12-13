@@ -9,13 +9,13 @@ Reading is open to everyone. The address is:
 ### Claude Code
 
 ```sh
-claude mcp add --transport http partsbin {{mcp}}
+claude mcp add --transport http blueprintbin {{mcp}}
 ```
 
 ### Codex
 
 ```sh
-codex mcp add partsbin --url {{mcp}}
+codex mcp add blueprintbin --url {{mcp}}
 ```
 
 ### Cursor
@@ -25,7 +25,7 @@ Put this in `.cursor/mcp.json` in your project, or in `~/.cursor/mcp.json` to ha
 ```json
 {
   "mcpServers": {
-    "partsbin": { "url": "{{mcp}}" }
+    "blueprintbin": { "url": "{{mcp}}" }
   }
 }
 ```
@@ -33,7 +33,7 @@ Put this in `.cursor/mcp.json` in your project, or in `~/.cursor/mcp.json` to ha
 ### VS Code
 
 ```sh
-code --add-mcp '{"name":"partsbin","type":"http","url":"{{mcp}}"}'
+code --add-mcp '{"name":"blueprintbin","type":"http","url":"{{mcp}}"}'
 ```
 
 Or put this in `.vscode/mcp.json` in your project.
@@ -41,7 +41,7 @@ Or put this in `.vscode/mcp.json` in your project.
 ```json
 {
   "servers": {
-    "partsbin": { "type": "http", "url": "{{mcp}}" }
+    "blueprintbin": { "type": "http", "url": "{{mcp}}" }
   }
 }
 ```
@@ -58,9 +58,9 @@ Add a remote MCP server that uses the streamable HTTP transport, at the address 
 
 Ask your agent for something like this:
 
-- "Use Partsbin to find how open-source projects build ocean waves, and compare the implementations."
-- "Get the Partsbin guide for rollback netcode and plan how it would fit this project. Don't write code yet."
-- "Take the Partsbin Implement prompt for `ocean-waves`, targeting Rust and wgpu, and follow it."
+- "Use Blueprint Bin to find how open-source projects build ocean waves, and compare the implementations."
+- "Get the Blueprint Bin guide for rollback netcode and plan how it would fit this project. Don't write code yet."
+- "Take the Blueprint Bin Implement prompt for `ocean-waves`, targeting Rust and wgpu, and follow it."
 
 ## Tools
 
@@ -77,14 +77,14 @@ Reading needs nothing. Voting, commenting and suggesting a repository happen in 
 For Claude Code:
 
 ```sh
-claude mcp add --transport http partsbin {{mcp}} --header "Authorization: Bearer pb_your_token"
+claude mcp add --transport http blueprintbin {{mcp}} --header "Authorization: Bearer pb_your_token"
 ```
 
 For Codex, which reads the token from an environment variable:
 
 ```sh
-export PARTSBIN_TOKEN=pb_your_token
-codex mcp add partsbin --url {{mcp}} --bearer-token-env-var PARTSBIN_TOKEN
+export BLUEPRINTBIN_TOKEN=pb_your_token
+codex mcp add blueprintbin --url {{mcp}} --bearer-token-env-var BLUEPRINTBIN_TOKEN
 ```
 
 For Cursor and VS Code, add a `headers` object next to `url`:
@@ -102,10 +102,10 @@ Each person gets a daily allowance: 10 suggestions, 30 comments and 200 votes.
 The same tools run from a clone of the repository, reading the catalog in the folder. See [Command line](#docs/cli) for the clone itself.
 
 ```sh
-claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs
+claude mcp add blueprintbin -- node /path/to/blueprintbin/mcp.mjs
 ```
 
-To send votes and comments from the local server to the shared site, set `PARTSBIN_API` to `{{site}}/api` and `PARTSBIN_TOKEN` to your token.
+To send votes and comments from the local server to the shared site, set `BLUEPRINTBIN_API` to `{{site}}/api` and `BLUEPRINTBIN_TOKEN` to your token.
 
 ## If something goes wrong
 

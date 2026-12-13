@@ -2,7 +2,7 @@ Every way in has a preset, so that what arrives is already in a shape that is qu
 
 | You want to                                                      | Do this                                                                           |
 | ---------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| Point Partsbin at a repository                                   | [Suggest a repository]({{repo}}/issues/new?template=1-suggest-repo.yml)           |
+| Point Blueprint Bin at a repository                              | [Suggest a repository]({{repo}}/issues/new?template=1-suggest-repo.yml)           |
 | Ask for a technique nobody covered                               | [Ask for a technique]({{repo}}/issues/new?template=2-request-technique.yml)       |
 | Say a guide is wrong or thin                                     | [Report a problem with a guide]({{repo}}/issues/new?template=3-guide-problem.yml) |
 | Propose a change to the site, the MCP server or the command line | [Propose a feature]({{repo}}/issues/new?template=4-feature.yml)                   |

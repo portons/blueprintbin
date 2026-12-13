@@ -5,12 +5,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
-const home = fs.mkdtempSync(join(os.tmpdir(), 'partsbin-ui-'))
-process.env.PARTSBIN_DATA = join(home, 'data')
-process.env.PARTSBIN_CONTENT = join(home, 'content')
+const home = fs.mkdtempSync(join(os.tmpdir(), 'blueprintbin-ui-'))
+process.env.BLUEPRINTBIN_DATA = join(home, 'data')
+process.env.BLUEPRINTBIN_CONTENT = join(home, 'content')
 fs.cpSync(
   new URL('../content', import.meta.url),
-  process.env.PARTSBIN_CONTENT,
+  process.env.BLUEPRINTBIN_CONTENT,
   {
     recursive: true,
   },
@@ -19,17 +19,20 @@ fs.cpSync(
 const river = JSON.parse(
   fs.readFileSync(
     join(
-      process.env.PARTSBIN_CONTENT,
+      process.env.BLUEPRINTBIN_CONTENT,
       'techniques/water-surface-effects/implementations/samg-coder-smartcore-monsoon.json',
     ),
     'utf8',
   ),
 )
-fs.mkdirSync(join(process.env.PARTSBIN_DATA, 'pipeline/prop'), {
+fs.mkdirSync(join(process.env.BLUEPRINTBIN_DATA, 'pipeline/prop'), {
   recursive: true,
 })
 fs.writeFileSync(
-  join(process.env.PARTSBIN_DATA, 'pipeline/prop/team-tide--tidal-pools.json'),
+  join(
+    process.env.BLUEPRINTBIN_DATA,
+    'pipeline/prop/team-tide--tidal-pools.json',
+  ),
   JSON.stringify({
     id: 'team-tide--tidal-pools',
     kind: 'new-technique',
@@ -213,7 +216,7 @@ try {
   assert.ok(
     fs.existsSync(
       join(
-        process.env.PARTSBIN_CONTENT,
+        process.env.BLUEPRINTBIN_CONTENT,
         'techniques/tidal-pools/technique.json',
       ),
     ),
@@ -230,7 +233,7 @@ try {
   await check('.doc h1:text("Connect your agent")')
   assert.ok((await p.locator('.doc h3 code').count()) >= 10)
   await click('.doc .cmd >> nth=1 >> ' + act('copycmd'))
-  assert.match(await clip(), /^claude mcp add --transport http partsbin /)
+  assert.match(await clip(), /^claude mcp add --transport http blueprintbin /)
   await click('.steps .next')
   await check('.doc h1:text("Command line")')
   await shot('docs')

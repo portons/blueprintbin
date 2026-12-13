@@ -21,8 +21,8 @@ const db = ['check', 'new', 'pipeline'].includes(cmd) ? null : library()
 // A token for reading public repositories: the environment's, or the GitHub
 // CLI's login on this machine.
 function token() {
-  if (process.env.PARTSBIN_GITHUB_TOKEN || process.env.GITHUB_TOKEN)
-    return process.env.PARTSBIN_GITHUB_TOKEN || process.env.GITHUB_TOKEN
+  if (process.env.BLUEPRINTBIN_GITHUB_TOKEN || process.env.GITHUB_TOKEN)
+    return process.env.BLUEPRINTBIN_GITHUB_TOKEN || process.env.GITHUB_TOKEN
   try {
     return execFileSync('gh', ['auth', 'token'], {
       encoding: 'utf8',
@@ -138,8 +138,8 @@ try {
         option('report'),
         markdown(result, {
           changes,
-          repo: process.env.PARTSBIN_PR_REPO || '',
-          sha: process.env.PARTSBIN_PR_SHA || '',
+          repo: process.env.BLUEPRINTBIN_PR_REPO || '',
+          sha: process.env.BLUEPRINTBIN_PR_SHA || '',
         }) + '\n',
       )
     print(
@@ -297,7 +297,7 @@ try {
     }
   } else
     print(
-      'partsbin goals [--json]\npartsbin new owner/repo --technique <id> [--variant "…"] [--goal <id> --title "…" --category <one>]   start a guide by hand\npartsbin check [id or path …] [--changed] [--base <ref>] [--live] [--fix]   what a reviewer would check by hand\npartsbin search "river" [--license MIT|permissive] [--json]\npartsbin inspect <id>\npartsbin prompt <id> --mode Research|Implement|Improve [--target Rust]\npartsbin packs | pack <id>\npartsbin compare <id> <id>\npartsbin research <repo-or-query> [--focus "water"] [--live] [--select 1] [--ai]\npartsbin pipeline help',
+      'blueprintbin goals [--json]\nblueprintbin new owner/repo --technique <id> [--variant "…"] [--goal <id> --title "…" --category <one>]   start a guide by hand\nblueprintbin check [id or path …] [--changed] [--base <ref>] [--live] [--fix]   what a reviewer would check by hand\nblueprintbin search "river" [--license MIT|permissive] [--json]\nblueprintbin inspect <id>\nblueprintbin prompt <id> --mode Research|Implement|Improve [--target Rust]\nblueprintbin packs | pack <id>\nblueprintbin compare <id> <id>\nblueprintbin research <repo-or-query> [--focus "water"] [--live] [--select 1] [--ai]\nblueprintbin pipeline help',
     )
 } catch (e) {
   console.error(e.message)

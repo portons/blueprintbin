@@ -1,6 +1,6 @@
 // Node side of the pipeline: a file-backed ledger, the local Codex CLI as a
 // model provider, applying an accepted proposal to content/, and the
-// `partsbin pipeline` commands.
+// `blueprintbin pipeline` commands.
 import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
@@ -69,7 +69,7 @@ export function fsStore(home) {
 // OpenAI's terms keep ChatGPT-plan Codex sign-ins out of public automation.
 export function codex() {
   return async ({ system, input, schema }) => {
-    const tmp = await mkdtemp(path.join(tmpdir(), 'partsbin-codex-'))
+    const tmp = await mkdtemp(path.join(tmpdir(), 'blueprintbin-codex-'))
     try {
       await writeFile(path.join(tmp, 'schema.json'), JSON.stringify(schema))
       await new Promise((ok, fail) => {
@@ -133,9 +133,9 @@ export function localContext(extra = {}) {
   }
   const env = { ...process.env }
   const notes = []
-  if (!env.PARTSBIN_GITHUB_TOKEN && !env.GITHUB_TOKEN && has('gh'))
+  if (!env.BLUEPRINTBIN_GITHUB_TOKEN && !env.GITHUB_TOKEN && has('gh'))
     try {
-      env.PARTSBIN_GITHUB_TOKEN = execFileSync('gh', ['auth', 'token'], {
+      env.BLUEPRINTBIN_GITHUB_TOKEN = execFileSync('gh', ['auth', 'token'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim()
@@ -187,19 +187,19 @@ export function apply(proposal) {
   }
   invalidate()
 }
-const help = `partsbin pipeline status                      what is queued, waiting and spent
-partsbin pipeline doctor                      check keys, models and GitHub access
-partsbin pipeline run <owner/repo>            take one repository end to end
-partsbin pipeline suggest <owner/repo> [--x <post url> --likes <n>]   queue a repository, with the post that got it noticed
-partsbin pipeline import <survey.json>        queue a list of surveyed leads, with their hints
-partsbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, triage, map, draft, sync, refresh under today's caps
-partsbin pipeline discover [feed ...]         run the feeds only
-partsbin pipeline refresh                     compare cited files with upstream
-partsbin pipeline review                      proposals waiting for you
-partsbin pipeline show <id>                   one proposal with its report
-partsbin pipeline accept <id>                 write it into content/
-partsbin pipeline reject <id> --reason shallow|wrong|duplicate|not-notable
-partsbin pipeline remove <owner/repo> [--reason "..."]   propose removing a repository and never proposing it again`
+const help = `blueprintbin pipeline status                      what is queued, waiting and spent
+blueprintbin pipeline doctor                      check keys, models and GitHub access
+blueprintbin pipeline run <owner/repo>            take one repository end to end
+blueprintbin pipeline suggest <owner/repo> [--x <post url> --likes <n>]   queue a repository, with the post that got it noticed
+blueprintbin pipeline import <survey.json>        queue a list of surveyed leads, with their hints
+blueprintbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, triage, map, draft, sync, refresh under today's caps
+blueprintbin pipeline discover [feed ...]         run the feeds only
+blueprintbin pipeline refresh                     compare cited files with upstream
+blueprintbin pipeline review                      proposals waiting for you
+blueprintbin pipeline show <id>                   one proposal with its report
+blueprintbin pipeline accept <id>                 write it into content/
+blueprintbin pipeline reject <id> --reason shallow|wrong|duplicate|not-notable
+blueprintbin pipeline remove <owner/repo> [--reason "..."]   propose removing a repository and never proposing it again`
 export async function cli(args) {
   const [cmd, ...rest] = args
   const flag = (n) => {
@@ -216,7 +216,7 @@ export async function cli(args) {
   for (const n of ctx.notes) console.error('· ' + n)
   const proposal = async (id) => {
     const p = await ctx.store.get('prop/' + id)
-    if (!p) throw Error('Unknown proposal. Run: partsbin pipeline review')
+    if (!p) throw Error('Unknown proposal. Run: blueprintbin pipeline review')
     return p
   }
   switch (cmd) {
@@ -288,12 +288,13 @@ export async function cli(args) {
       lines.push(
         ctx.cfg.repo
           ? '✓ Proposals open pull requests on ' + ctx.cfg.repo
-          : '· No repository set: proposals wait on this machine (partsbin pipeline review, or the Review tab)',
+          : '· No repository set: proposals wait on this machine (blueprintbin pipeline review, or the Review tab)',
       )
       return out(lines.join('\n'))
     }
     case 'run': {
-      if (!words[0]) throw Error('Usage: partsbin pipeline run <owner/repo>')
+      if (!words[0])
+        throw Error('Usage: blueprintbin pipeline run <owner/repo>')
       const r = await runRepo(
         ctx,
         words[0].replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, ''),
@@ -314,7 +315,7 @@ export async function cli(args) {
           ),
           ...r.proposals.map(
             (p) =>
-              'Proposed: ' + p.title + '\n  partsbin pipeline show ' + p.id,
+              'Proposed: ' + p.title + '\n  blueprintbin pipeline show ' + p.id,
           ),
           ...(r.backlog || []).map(
             (b) => 'Backlog: ' + b.title + ' · ' + b.reason,
@@ -324,7 +325,7 @@ export async function cli(args) {
     }
     case 'suggest':
       if (!words[0])
-        throw Error('Usage: partsbin pipeline suggest <owner/repo>')
+        throw Error('Usage: blueprintbin pipeline suggest <owner/repo>')
       // --x <post url> --likes <n> records the post that made it worth a look.
       await sight(ctx, {
         repo: words[0],
@@ -344,7 +345,7 @@ export async function cli(args) {
     case 'import': {
       // A survey file: { candidates: [{ repo, technique_id, technique, category, where, why, quality }] }
       if (!words[0])
-        throw Error('Usage: partsbin pipeline import <survey.json>')
+        throw Error('Usage: blueprintbin pipeline import <survey.json>')
       const { candidates } = JSON.parse(
         fs.readFileSync(path.resolve(words[0]), 'utf8'),
       )
@@ -497,7 +498,8 @@ export async function cli(args) {
       return out('Rejected.')
     }
     case 'remove': {
-      if (!words[0]) throw Error('Usage: partsbin pipeline remove <owner/repo>')
+      if (!words[0])
+        throw Error('Usage: blueprintbin pipeline remove <owner/repo>')
       const p = await removal(
         ctx,
         words[0],
@@ -506,9 +508,9 @@ export async function cli(args) {
       return out(
         'Proposed: ' +
           p.title +
-          '\n  partsbin pipeline show ' +
+          '\n  blueprintbin pipeline show ' +
           p.id +
-          '\n  partsbin pipeline accept ' +
+          '\n  blueprintbin pipeline accept ' +
           p.id,
       )
     }

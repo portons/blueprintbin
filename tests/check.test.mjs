@@ -14,7 +14,7 @@ const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'))
 const write = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2) + '\n')
 // A private copy of the catalog to change.
 function copy(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'partsbin-check-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'blueprintbin-check-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.cpSync(content, path.join(dir, 'content'), { recursive: true })
   return path.join(dir, 'content')
@@ -269,7 +269,7 @@ test('Against the repository: citations, blob ids, license and own words are all
   // The owner opted out, either way.
   assert.match(
     (
-      await run(() => {}, upstream([spec], { topics: ['partsbin-optout'] }))
+      await run(() => {}, upstream([spec], { topics: ['blueprintbin-optout'] }))
     ).selected[0].problems.join(' '),
     /opted out/,
   )
@@ -417,14 +417,14 @@ test('The summary a reviewer reads says what changed, what passed and what is le
   ]
   let md = markdown(await check({ base, only, live: true, ...world }), {
     changes,
-    repo: 'fork/partsbin',
+    repo: 'fork/blueprintbin',
     sha: 'f'.repeat(40),
   })
   assert.ok(md.startsWith(MARK))
   assert.match(md, /\*\*Everything a machine can check passed\.\*\*/)
   assert.match(
     md,
-    /### ✅ Ocean waves · FFT ocean waves\nNew guide · \[techniques\/ocean-waves\/implementations\/gasgiant-fft-ocean\.json\]\(https:\/\/github\.com\/fork\/partsbin\/blob\/f{40}\/content\/techniques\/ocean-waves\/implementations\/gasgiant-fft-ocean\.json\) · \*\*new technique\*\*/,
+    /### ✅ Ocean waves · FFT ocean waves\nNew guide · \[techniques\/ocean-waves\/implementations\/gasgiant-fft-ocean\.json\]\(https:\/\/github\.com\/fork\/blueprintbin\/blob\/f{40}\/content\/techniques\/ocean-waves\/implementations\/gasgiant-fft-ocean\.json\) · \*\*new technique\*\*/,
   )
   assert.match(
     md,

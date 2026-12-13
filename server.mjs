@@ -86,7 +86,7 @@ export function server() {
         if (route === '/docs.json') return send(docsFile())
         if (route === '/config.js')
           return send(
-            'window.PARTSBIN = ' + JSON.stringify(siteConfig()),
+            'window.BLUEPRINTBIN = ' + JSON.stringify(siteConfig()),
             200,
             'text/javascript',
           )
@@ -272,7 +272,7 @@ export async function checkWatched() {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 4317)
   server().listen(port, '127.0.0.1', () =>
-    console.log('Partsbin  http://127.0.0.1:' + port),
+    console.log('Blueprint Bin  http://127.0.0.1:' + port),
   )
   let checking = false
   const run = async () => {

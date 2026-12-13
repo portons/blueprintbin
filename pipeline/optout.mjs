@@ -1,10 +1,10 @@
-// Opt-out and removal. A repository owner can take their code out of Partsbin
+// Opt-out and removal. A repository owner can take their code out of Blueprint Bin
 // in two ways, and neither needs anyone's permission but theirs:
 //
-//   1. Add the topic `partsbin-optout` to the repository. Only its maintainers
+//   1. Add the topic `blueprintbin-optout` to the repository. Only its maintainers
 //      can set topics, so the topic is its own proof of ownership. The next
 //      upstream check proposes the removal.
-//   2. Open a "Remove my repository" issue on the Partsbin repository.
+//   2. Open a "Remove my repository" issue on the Blueprint Bin repository.
 //
 // A removal deletes the repository's guides, drops techniques it leaves empty,
 // and lists the repository in content/optout.json so no feed brings it back.
@@ -12,7 +12,7 @@ import { slug, licensed } from '../lib/format.mjs'
 import { repoLinks } from './github.mjs'
 import { repoKey, update } from './store.mjs'
 import { implPath } from './propose.mjs'
-export const TOPIC = 'partsbin-optout'
+export const TOPIC = 'blueprintbin-optout'
 const json = (v) => JSON.stringify(v, null, 2) + '\n'
 // list: [{ repo: 'owner/name' | 'owner/*', reason, at }]
 export const optedOut = (list, repo) => {

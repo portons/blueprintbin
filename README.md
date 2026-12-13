@@ -1,4 +1,4 @@
-# Partsbin
+# Blueprint Bin
 
 Engineering guides to game-engine techniques, each tied to the open-source code it describes. Coding agents look up one part, such as a river shader, a suspension model or a streaming scheme, read how a real implementation does it, and build their own. They do not rewrite it from nothing, and they do not ingest a whole repository.
 
@@ -10,7 +10,7 @@ The catalog has three levels:
 
 Every guide has a mechanism breakdown, a data contract, build steps, parameters, cost, failure modes, a worked case, a validation plan and links pinned to exact lines of an upstream revision. Packs group guides that are meant to be integrated together.
 
-**Read, never copy.** Partsbin guides describe how code works. Agents may read the linked source to understand it. Nothing here tells anyone to copy upstream code, whatever its license, and the guides themselves contain none.
+**Read, never copy.** Blueprint Bin guides describe how code works. Agents may read the linked source to understand it. Nothing here tells anyone to copy upstream code, whatever its license, and the guides themselves contain none.
 
 ## Run it
 
@@ -21,7 +21,7 @@ npm ci
 npm start
 ```
 
-Open [Partsbin](http://127.0.0.1:4317). `PORT` picks another port. `npm run dev` restarts on source changes.
+Open [Blueprint Bin](http://127.0.0.1:4317). `PORT` picks another port. `npm run dev` restarts on source changes.
 
 Screenshots: [the gallery](docs/gallery.png) and [a guide](docs/entry.png).
 
@@ -30,8 +30,8 @@ Screenshots: [the gallery](docs/gallery.png) and [a guide](docs/entry.png).
 The published site is an MCP server. One line connects an agent, with nothing to install and no account:
 
 ```sh
-claude mcp add --transport http partsbin https://<site>/api/mcp
-codex mcp add partsbin --url https://<site>/api/mcp
+claude mcp add --transport http blueprintbin https://<site>/api/mcp
+codex mcp add blueprintbin --url https://<site>/api/mcp
 ```
 
 Any other agent takes the same address as a remote MCP server (streamable HTTP). The site's Docs tab has the lines for Cursor, VS Code and Claude with its own address filled in, and every tool with its arguments. The same pages are in [docs/site/](docs/site).
@@ -52,7 +52,7 @@ The last row needs a personal token, which a signed-in person creates from their
 The same tools run from a clone, reading the catalog in the folder:
 
 ```sh
-claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs
+claude mcp add blueprintbin -- node /path/to/blueprintbin/mcp.mjs
 ```
 
 As a command line:
@@ -97,7 +97,7 @@ Anyone can add to the catalog, and every way in has a preset so that what arrive
 
 You decide whether it stays.
 
-- Add the topic `partsbin-optout` to your repository. Only maintainers can set topics, so nothing else is needed. The next upstream check removes your repository and keeps it out.
+- Add the topic `blueprintbin-optout` to your repository. Only maintainers can set topics, so nothing else is needed. The next upstream check removes your repository and keeps it out.
 - Or open a "Remove my repository" issue.
 
 Guides link to your code and describe it. They never reproduce it. Cited lines are displayed next to a guide only when your license is a permissive one, with the license named.

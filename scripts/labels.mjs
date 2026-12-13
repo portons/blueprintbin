@@ -52,7 +52,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
     process.exit(1)
   }
   const token =
-    process.env.PARTSBIN_GITHUB_TOKEN ||
+    process.env.BLUEPRINTBIN_GITHUB_TOKEN ||
     process.env.GITHUB_TOKEN ||
     execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim()
   const gh = github({ token })

@@ -15,7 +15,7 @@ const fill = (text, { site, repo }) =>
         ? (link || '') + 'https://github.com/' + repo
         : link
           ? m
-          : 'https://github.com/<owner>/partsbin',
+          : 'https://github.com/<owner>/blueprintbin',
     )
 function inline(text, h) {
   // Code spans are set aside first, so that bold text can hold one.

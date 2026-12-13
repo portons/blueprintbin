@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
 const { catalogFile } = await import('../lib/catalog.mjs')
-const origin = 'https://partsbin.example'
+const origin = 'https://blueprintbin.example'
 const catalog = catalogFile()
 const ocean = 'ocean-waves--gasgiant-fft-ocean'
 function site(extra = {}) {
@@ -20,7 +20,7 @@ function site(extra = {}) {
     X_CLIENT_ID: 'x-id',
     X_CLIENT_SECRET: 'x-secret',
     ADMIN_TOKEN: 'admin',
-    PARTSBIN_ADMINS: 'github:maintainer',
+    BLUEPRINTBIN_ADMINS: 'github:maintainer',
     ASSETS: { fetch: async () => Response.json(catalog) },
     ...extra.env,
   }
@@ -370,7 +370,7 @@ test('Comments are public, their author or a moderator can hide them, and an age
     ['exuser'],
   )
 })
-test('A moderator named in PARTSBIN_ADMINS sees and hides anything', async () => {
+test('A moderator named in BLUEPRINTBIN_ADMINS sees and hides anything', async () => {
   const { call, signIn } = site({ login: 'maintainer' })
   const mod = await signIn('github')
   const x = await signIn('x')
@@ -671,7 +671,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   })
   assert.equal(init.status, 200)
   assert.equal(init.origin, '*')
-  assert.equal(init.body.result.serverInfo.name, 'partsbin')
+  assert.equal(init.body.result.serverInfo.name, 'blueprintbin')
   assert.match(init.body.result.instructions, /Never copy/)
   const tools = (await rpc('tools/list', {})).body.result.tools.map(
     (t) => t.name,
@@ -779,7 +779,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   const seen = await call('/api/mcp', { headers: { Accept: 'text/html' } })
   assert.match(
     await seen.text(),
-    /claude mcp add --transport http partsbin https?:\/\/[^ ]+\/api\/mcp/,
+    /claude mcp add --transport http blueprintbin https?:\/\/[^ ]+\/api\/mcp/,
   )
   // A browser-based client may ask first.
   const pre = await call('/api/mcp', {

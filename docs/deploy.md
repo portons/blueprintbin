@@ -1,4 +1,4 @@
-# Publishing Partsbin on Cloudflare
+# Publishing Blueprint Bin on Cloudflare
 
 One Worker does three jobs: it serves the site from `dist/`, answers a small API under `/api`, and runs the pipeline on a schedule. The ledger is a D1 database. Keys are Worker secrets and never enter the repository.
 
@@ -8,19 +8,19 @@ Scheduled runs make more than 50 outbound requests, so the Worker needs the Work
 
 ```sh
 npx wrangler login
-npx wrangler d1 create partsbin
+npx wrangler d1 create blueprintbin
 ```
 
-Put the database id it prints into `wrangler.jsonc`, and set `PARTSBIN_REPO` there to the repository's `owner/name`.
+Put the database id it prints into `wrangler.jsonc`, and set `BLUEPRINTBIN_REPO` there to the repository's `owner/name`.
 
 ```sh
 npx wrangler secret put OPENAI_API_KEY
 npx wrangler secret put GEMINI_API_KEY
-npx wrangler secret put PARTSBIN_GITHUB_TOKEN
+npx wrangler secret put BLUEPRINTBIN_GITHUB_TOKEN
 npx wrangler secret put ADMIN_TOKEN
 ```
 
-`PARTSBIN_GITHUB_TOKEN` is a fine-grained token for the Partsbin repository with read and write access to contents, pull requests and issues. Optional: `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`.
+`BLUEPRINTBIN_GITHUB_TOKEN` is a fine-grained token for the Blueprint Bin repository with read and write access to contents, pull requests and issues. Optional: `X_BEARER_TOKEN`, `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`.
 
 ## Optional sign-in
 
@@ -42,7 +42,7 @@ npx wrangler secret put X_CLIENT_SECRET
 | Google   | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web                | `https://<site>/api/auth/google/callback` | `openid profile`        |
 | X        | X developer portal → your app → User authentication settings, OAuth 2.0, confidential client | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
 
-Name the moderators in `wrangler.jsonc` under `vars`, as `PARTSBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
+Name the moderators in `wrangler.jsonc` under `vars`, as `BLUEPRINTBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
 
 The three sign-in flows are covered by tests against stand-in providers. They have not been run against the real providers yet, which needs the apps above. For a local trial without them, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
 
@@ -60,7 +60,7 @@ npm run deploy
 
 That builds `dist/` and deploys. Deploy after every merge to `main`, so the site and the pipeline's view of the catalog match the repository. Cloudflare's Git integration can do this on push with the build command `npm run build`.
 
-The build takes two addresses from `package.json`: `repository`, for the links to issue forms, and `homepage`, the published site's own address. A fork sets `PARTSBIN_REPO=owner/name` and `PARTSBIN_SITE=https://its.site` for the build instead.
+The build takes two addresses from `package.json`: `repository`, for the links to issue forms, and `homepage`, the published site's own address. A fork sets `BLUEPRINTBIN_REPO=owner/name` and `BLUEPRINTBIN_SITE=https://its.site` for the build instead.
 
 The site's Docs tab is written in [docs/site/](site). The build also publishes those pages as Markdown at `/docs/<page>.md` and an index at `/llms.txt`, for agents that read a site before they connect to it.
 

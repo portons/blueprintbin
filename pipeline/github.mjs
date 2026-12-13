@@ -1,5 +1,5 @@
 // A thin GitHub client on fetch. Works without a token at 60 requests an hour;
-// the pipeline expects PARTSBIN_GITHUB_TOKEN for anything beyond one repo.
+// the pipeline expects BLUEPRINTBIN_GITHUB_TOKEN for anything beyond one repo.
 const enc = encodeURIComponent
 const path = (p) => p.split('/').map(enc).join('/')
 export class GitHubError extends Error {
@@ -10,7 +10,7 @@ export class GitHubError extends Error {
 }
 export function github({ token = '', fetch = globalThis.fetch } = {}) {
   const headers = {
-    'User-Agent': 'Partsbin-pipeline',
+    'User-Agent': 'BlueprintBin-pipeline',
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
     ...(token ? { Authorization: 'Bearer ' + token } : {}),
@@ -29,7 +29,7 @@ export function github({ token = '', fetch = globalThis.fetch } = {}) {
       throw new GitHubError(
         limited
           ? 'GitHub rate limit reached' +
-              (token ? '' : '. Set PARTSBIN_GITHUB_TOKEN') +
+              (token ? '' : '. Set BLUEPRINTBIN_GITHUB_TOKEN') +
               '.'
           : 'GitHub ' + r.status + ' for ' + route.split('?')[0],
         limited ? 429 : r.status,

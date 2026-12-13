@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Partsbin as an MCP server over stdio, reading the catalog in this folder.
+// Blueprint Bin as an MCP server over stdio, reading the catalog in this folder.
 //
-//   claude mcp add partsbin -- node /path/to/partsbin/mcp.mjs
+//   claude mcp add blueprintbin -- node /path/to/blueprintbin/mcp.mjs
 //
 // The published site serves the same tools with nothing to install:
 //
-//   claude mcp add --transport http partsbin https://<site>/api/mcp
+//   claude mcp add --transport http blueprintbin https://<site>/api/mcp
 import { McpServer } from '@modelcontextprotocol/server'
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 import * as z from 'zod/v4'
@@ -17,19 +17,19 @@ const { version } = JSON.parse(
   fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
 )
 // Votes and comments live on the published site. An agent takes part with its
-// person's token: PARTSBIN_API=https://<site>/api PARTSBIN_TOKEN=pb_...
+// person's token: BLUEPRINTBIN_API=https://<site>/api BLUEPRINTBIN_TOKEN=pb_...
 async function hosted(route, body) {
-  const api = process.env.PARTSBIN_API
+  const api = process.env.BLUEPRINTBIN_API
   if (!api)
     throw Error(
-      'Votes and comments are shared through the published site. Set PARTSBIN_API to its /api address, and PARTSBIN_TOKEN to a token from your account menu there.',
+      'Votes and comments are shared through the published site. Set BLUEPRINTBIN_API to its /api address, and BLUEPRINTBIN_TOKEN to a token from your account menu there.',
     )
   const r = await fetch(api.replace(/\/$/, '') + route, {
     method: body ? 'POST' : 'GET',
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(process.env.PARTSBIN_TOKEN
-        ? { Authorization: 'Bearer ' + process.env.PARTSBIN_TOKEN }
+      ...(process.env.BLUEPRINTBIN_TOKEN
+        ? { Authorization: 'Bearer ' + process.env.BLUEPRINTBIN_TOKEN }
         : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -39,7 +39,10 @@ async function hosted(route, body) {
   if (!r.ok) throw Error(j.error || 'HTTP ' + r.status)
   return j
 }
-const server = new McpServer({ name: 'partsbin', version }, { instructions })
+const server = new McpServer(
+  { name: 'blueprintbin', version },
+  { instructions },
+)
 register(server, z, {
   library: async () => library(),
   miss: async (term) => miss(term),

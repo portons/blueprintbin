@@ -1,7 +1,7 @@
 // Pipeline settings. Nothing secret lives here: keys arrive through `env`
 // (process.env locally, Worker secrets on Cloudflare).
 export const defaults = {
-  // owner/name of the Partsbin repository. Enables pull requests and the
+  // owner/name of the Blueprint Bin repository. Enables pull requests and the
   // suggest-a-repo issue feed. Empty means proposals stay in the local store.
   repo: '',
   branch: 'main',
@@ -65,21 +65,21 @@ const merge = (a, b) => {
 // file: the parsed pipeline.config.json, if any. env wins over file.
 export function configure(env = {}, file = {}) {
   const cfg = merge(defaults, file)
-  if (env.PARTSBIN_REPO) cfg.repo = env.PARTSBIN_REPO
+  if (env.BLUEPRINTBIN_REPO) cfg.repo = env.BLUEPRINTBIN_REPO
   for (const stage of Object.keys(cfg.models)) {
-    const v = env['PARTSBIN_MODEL_' + stage.toUpperCase()]
+    const v = env['BLUEPRINTBIN_MODEL_' + stage.toUpperCase()]
     if (v) cfg.models[stage] = v
   }
   for (const cap of Object.keys(cfg.caps)) {
-    const v = Number(env['PARTSBIN_CAP_' + cap.toUpperCase()])
+    const v = Number(env['BLUEPRINTBIN_CAP_' + cap.toUpperCase()])
     if (v > 0) cfg.caps[cap] = v
   }
-  // PARTSBIN_PROVIDER=codex sends every text stage to one provider.
-  cfg.force = env.PARTSBIN_PROVIDER || ''
+  // BLUEPRINTBIN_PROVIDER=codex sends every text stage to one provider.
+  cfg.force = env.BLUEPRINTBIN_PROVIDER || ''
   cfg.keys = {
     openai: env.OPENAI_API_KEY || '',
     gemini: env.GEMINI_API_KEY || '',
-    github: env.PARTSBIN_GITHUB_TOKEN || env.GITHUB_TOKEN || '',
+    github: env.BLUEPRINTBIN_GITHUB_TOKEN || env.GITHUB_TOKEN || '',
     x: env.X_BEARER_TOKEN || '',
     reddit:
       env.REDDIT_CLIENT_ID && env.REDDIT_CLIENT_SECRET
