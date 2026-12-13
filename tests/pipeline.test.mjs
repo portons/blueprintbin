@@ -1117,6 +1117,19 @@ test('The file ledger round-trips keys with slashes and lists by prefix', async 
   assert.equal(await s.get('repo/team/tide'), null)
   assert.deepEqual(await s.list('watch/'), [])
 })
+test('The context calls fetch as a plain function, as Cloudflare requires', async () => {
+  const owners = []
+  const ctx = createContext({
+    store: memoryStore(),
+    catalog: async () => readContent(),
+    fetch(url) {
+      owners.push(this)
+      return Response.json({ hits: [] })
+    },
+  })
+  await ctx.fetch('https://example.com/')
+  assert.deepEqual(owners, [undefined])
+})
 test('OpenAI and Gemini requests have the documented shape and their usage is booked', async () => {
   const seen = []
   const fetch = async (url, init) => {

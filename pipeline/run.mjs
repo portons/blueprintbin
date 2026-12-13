@@ -31,7 +31,9 @@ export function createContext({
     store,
     catalog,
     providers,
-    fetch,
+    // Always called as a plain function: Cloudflare's fetch refuses to run as
+    // a method of another object, which ctx.fetch(...) would make it.
+    fetch: (...a) => fetch(...a),
     log,
     now,
     cache: new Map(),
