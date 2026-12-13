@@ -1,0 +1,129 @@
+{
+  "id": "spatial-image-upscaling--blinue-magpie",
+  "technique": "spatial-image-upscaling",
+  "variant": "EASU with RCAS",
+  "repo": "Blinue/Magpie",
+  "sha": "3f421b58f11ade67221ec9bdb5e303cafa0b525b",
+  "tech": "HLSL",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Reconstruct the current frame at display resolution with a gradient-steered 12-tap filter, then sharpen it with a contrast-limited five-sample cross.",
+  "needs": "A nonempty RGB source image, positive target dimensions, integer texel reads, scalar floating-point arithmetic, and separate writable images for reconstruction and sharpening. No motion vectors, depth, or frame history are needed.",
+  "mechanism": "EASU maps each destination pixel center back into source texel space and takes the floor as the anchor. Its 12 taps are four rows of offsets relative to that anchor: x={0,1} at y=-1 and y=2; x={-1,0,1,2} at y=0 and y=1. At each of the four inner taps, the shader estimates a gradient from the opposing neighbors on each axis. It bilinearly combines those gradients and a measure of whether adjacent slopes reinforce or cancel. The resulting direction rotates the filter, while the slope measure changes its axis scales and negative lobe. The signed weights reconstruct detail, and clamping to the four inner taps' per-channel range limits ringing. The shader fetches the footprint with four gather locations per RGB component; the FP16 path packs pairs of taps. RCAS reads the reconstructed center and its four axial neighbors. A shared negative neighbor weight sharpens RGB together; channel-wise limits constrain that weight, and a local luminance residual damps it. These files each define a one-pass effect; they implement the kernels but do not show a host chaining them.",
+  "contract": "Use integer pixel coordinates with x rightward and y downward, and source texel centers at integer positions. EASU offsets are in source texels; RCAS offsets are in target texels. The observed shaders consume RGB, ignore source alpha, and write alpha=1; RCAS preserves its input dimensions. Proposed portable contract: finite RGB in [0,1], no implicit transfer conversion, and clamp-to-edge reads in both passes. The RCAS limiter uses a nominal peak of 1; the supplied files do not establish an upstream transfer function or EASU sampler address mode. RCAS uses unclamped mip-zero loads in the source, so clamp-to-edge can differ from native border behavior. The caller owns the source and final image; the pipeline owns a target-sized intermediate that remains readable until RCAS finishes. Neither pass reads its own output.",
+  "steps": [
+    "1. Allocate the intermediate and final image at target size. Dispatch one logical output pixel per invocation and reject out-of-range coordinates before writing.",
+    "2. Map the output center to source space, load the 12 RGB taps, and compute the luminance proxy L=G+(R+B)/2. Build the four gradient crosses around offsets (0,0), (1,0), (0,1), and (1,1).",
+    "3. Accumulate the bilinear steering terms, evaluate all 12 signed tap weights, divide the weighted RGB sum by the weight sum, and clamp each channel to the four inner samples' extrema.",
+    "4. Finish all intermediate writes before starting RCAS. Read the center and four axial neighbors, compute the shared sharpening weight, and write the normalized RGB result with alpha=1.",
+    "5. Start with scalar float32 and explicit reads. Compare intermediate and final images to a high-precision reference before adding hardware gathers, neighborhood reuse, or packed arithmetic."
+  ],
+  "integration": "Observed EASU: for destination coordinate i, set p=(i+0.5)×sourceSize/targetSize−0.5 componentwise and f=p−floor(p). The inner corners use bilinear weights formed from f and 1−f. For each corner and axis, let a=Lcenter−Lminus and b=Lplus−Lcenter. Add a+b to that axis of the direction and sat(|a+b|/max(|a|,|b|))² to the scalar strength, both multiplied by the corner's weight; sat clamps to [0,1]. Start both accumulators at zero. Square half the accumulated strength to get t. Normalize direction d unless its squared magnitude is below 1/32768; the observed fallback sets dx=1 and leaves dy unchanged. Let S=dot(d,d)/max(|dx|,|dy|). Project each tap offset relative to f onto d and (−dy,dx), scaling those projections by 1+(S−1)t and 1−0.5t respectively. With l=0.5−0.29t, cap their squared length q at 1/l. The weight is [25/16×(0.4q−1)²−9/16]×(lq−1)². Start RGB and weight sums at zero. Observed scalar RCAS: for each channel, take ring minimum m and maximum M, and center C. The channel limit is max(−min(m,C)/(4M), (1−max(M,C))/(4m−4)). Take the maximum of the three channel limits and clamp it to [−3/16,0]. Multiply by sharpness (default 0.87, range 0–1, UI step 0.01) and by 1−0.5×sat(|mean(ring luminance)−center luminance|/range(all five luminances)). With this shared weight w, return (C+w×sum(ring))/(1+4w) per channel; there is no explicit final clamp. Proposed guards: use zero for a zero-slope ratio or zero-range noise ratio, treat an undefined RCAS channel-limit term as nonbinding, and fall back to bilinear RGB if the EASU weight sum is nonfinite or has magnitude below 10⁻⁶. If sharpening is disabled, present the intermediate directly.",
+  "cost": "For N target pixels, explicit reads cost 12N EASU and 5N RCAS logical RGB reads, 12N weight evaluations, and 2N writes. At 16 bytes per texel that is 304N bytes of logical accesses before cache reuse, not measured memory traffic; the intermediate occupies 16N bytes. The observed RCAS four-output tile issues 12 loads per full tile instead of 20 separate reads. Time the two passes separately at fixed size and format, and inspect read traffic, cache behavior, and occupancy before selecting an optimization.",
+  "risks": "Half-pixel shifts suggest incorrect center mapping or gather lane order; compare explicit tap coordinates first. EASU halos suggest missing per-channel bounds; log the unclamped result and the four inner extrema. Border seams or NaNs warrant checking addressing, zero divisors, and partial tiles: EASU and packed RCAS do not individually guard all secondary writes. Precision-mode differences are not necessarily rounding: packed RCAS computes its upper limiter input as max(min(north,west,east),south), unlike the scalar maximum of all four. Keep scalar as the portable reference and test the packed variant separately.",
+  "fixture": "EASU: upscale a constant 4×4 RGB image of (0.25,0.25,0.25) to 8×8. At output (3,3), p=(1.25,1.25), f=(0.25,0.25), and guarded strength is zero. The anchor tap has q=1/8 and weight 48825/65536. The inner clamp bounds coincide, so expected RGBA is exactly (0.25,0.25,0.25,1). Independent RCAS fixture: use a grayscale center of 5/8 and four neighbors of 1/2, with sharpness 1. The limiter is −3/16, the noise factor is 1/2, and w=−3/32. The resolved channel is (7/16)/(5/8)=7/10; expected RGBA is (0.7,0.7,0.7,1).",
+  "test": "Run both fixtures, accepting RGB error ≤10⁻⁶ in float32 and exact alpha. At sharpness zero, require RCAS to preserve every center RGB. Under the proposed clamp policy, upscale constant black, white, and mid-gray from 1×1 to 17×19; require finite unchanged RGB, every destination written exactly once, and no out-of-range writes. For regression, run horizontal and vertical step images plus an asymmetric RGB impulse at a noninteger scaling ratio; compare the scalar intermediate and final images against a float64 implementation of the same rules within 10⁻⁵, and verify the EASU inner bounds per channel independently. These are proposed checks, not reported test results.",
+  "evidence": [
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 10,
+      "end": 24,
+      "symbol": "INPUT"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 35,
+      "end": 65,
+      "symbol": "FsrEasuTapH"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 200,
+      "end": 235,
+      "symbol": "FsrEasuTapF"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 239,
+      "end": 289,
+      "symbol": "FsrEasuSetF"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 292,
+      "end": 338,
+      "symbol": "FsrEasu"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 352,
+      "end": 409,
+      "symbol": "FsrEasuTapF"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_EASU.hlsl",
+      "start": 414,
+      "end": 470,
+      "symbol": "Pass1"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_RCAS.hlsl",
+      "start": 10,
+      "end": 41,
+      "symbol": "sharpness"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_RCAS.hlsl",
+      "start": 69,
+      "end": 105,
+      "symbol": "mx4R"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_RCAS.hlsl",
+      "start": 135,
+      "end": 179,
+      "symbol": "lobe"
+    },
+    {
+      "path": "src/Effects/FSR/FSR_RCAS.hlsl",
+      "start": 184,
+      "end": 237,
+      "symbol": "Pass1"
+    }
+  ],
+  "files": [
+    "src/Effects/FSR/FSR_EASU.hlsl#L10-L24",
+    "src/Effects/FSR/FSR_EASU.hlsl#L35-L65",
+    "src/Effects/FSR/FSR_EASU.hlsl#L200-L235",
+    "src/Effects/FSR/FSR_EASU.hlsl#L239-L289",
+    "src/Effects/FSR/FSR_EASU.hlsl#L292-L338",
+    "src/Effects/FSR/FSR_EASU.hlsl#L352-L409",
+    "src/Effects/FSR/FSR_EASU.hlsl#L414-L470",
+    "src/Effects/FSR/FSR_RCAS.hlsl#L10-L41",
+    "src/Effects/FSR/FSR_RCAS.hlsl#L69-L105",
+    "src/Effects/FSR/FSR_RCAS.hlsl#L135-L179",
+    "src/Effects/FSR/FSR_RCAS.hlsl#L184-L237"
+  ],
+  "blobs": {
+    "src/Effects/FSR/FSR_EASU.hlsl": "24fca0ee8ddbc0e21dc55d624226c33aef6fd2b1",
+    "src/Effects/FSR/FSR_RCAS.hlsl": "09a9229d49f67e5ec005d29c634f92f6caa69b17"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The upstream host owns a target-sized intermediate that remains readable until RCAS finishes.",
+        "verdict": "unsupported",
+        "note": "The shader sources do not establish host resource ownership, lifetime, or chaining."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T21:21:21.009Z"
+  }
+}

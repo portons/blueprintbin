@@ -1,0 +1,222 @@
+{
+  "id": "frame-graph--blinue-magpie",
+  "technique": "frame-graph",
+  "variant": "Declarative compute effect chains",
+  "repo": "Blinue/Magpie",
+  "sha": "3f421b58f11ade67221ec9bdb5e303cafa0b525b",
+  "tech": "C++ / C",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Compile numbered effect declarations into per-pass bytecode, create executable shaders in the drawer, and connect effect textures in order with conditional bicubic resizing.",
+  "needs": "An offline compute compiler or built-in kernel registry, a backend supporting sampled and writable 2D textures, an input frame texture, a target extent and window mode, and a small parser for declarations and size expressions.",
+  "mechanism": "The pass table stores bytecode in `cso`, not executable compute pipelines. The compiler generates an entry point per pass, compiles it into that blob, and rejects missing blobs. The drawer creates device compute shaders from those bytes and owns them separately in `_shaders`; the renderer then clears the configured effects' bytecode references. The cached Bicubic description retains its bytecode for later drawer creation. Passes are sorted by number and must be contiguous from 1. Ordered `IN` and `OUT` lists become zero-based shader-resource and writable-image slots. The fixed execution order makes each earlier write available to later readers; it is not a topological sort. Both styles run as compute. CS-style passes receive a tile origin and local invocation ID; their kernel must handle partial tiles. PS-style passes use 16×16-pixel tiles and 64×1×1 threads. Each thread maps to one coordinate in an 8×8 quadrant and visits four quadrant offsets, checking bounds and evaluating at normalized output pixel centers. The renderer shows when Bicubic is requested and which parameters it receives; the Bicubic shader body is not supplied, so its exact tap layout and edge behavior are not established.",
+  "contract": "Each effect has a texture table: index 0 references upstream input, index 1 is the drawer's RGBA8 UNORM output, and higher indices represent allocated intermediates or file-backed inputs. Pass records hold ordered texture indices, pixel tile dimensions, thread counts, and bytecode during construction. Every pass declares inputs and outputs; no texture can appear twice in one pass, including across read and write lists. `OUTPUT` cannot be read and only the last pass writes it, as its sole output. Earlier passes write at most eight outputs, none of which may be `INPUT` or file-backed. The first output governs dispatch extent and PS-style coordinates; require equal output extents for multi-output passes in the proposed port. Dimensions and tile origins are integer texels; normalized centers are `(pixel + 0.5) / extent`. Keep shaders, views and images across frames, rebuilding affected views when image identity changes. The final active drawer's output is the chain result.",
+  "steps": [
+    "1. Parse a versioned manifest into texture names, paired size expressions, and numbered pass records. Resolve names to indices, sort passes, and validate bindings. For the minimal port, also reject reads of intermediates before their first write; this is an added check, not an observed compiler guarantee.",
+    "2. Generate each kernel interface from its binding order and compile each entry point offline. Create device executables from the resulting blobs. For PS-style coverage, an original port can map lane L to `(L mod 8, floor(L/8))`, then add each combination of x and y offsets in `{0, 8}`; this changes lane order but preserves coverage for independent pixel kernels.",
+    "3. Starting from the captured texture, resolve each effect's output size and then its intermediate sizes. Allocate images and build ordered read/write views. Pass each effect's output handle to the next effect as its input. Apply the Bicubic decision to the actual final texture dimensions.",
+    "4. Upload effect size constants, bind samplers, and dispatch in effect order and pass order. After each dispatch, clear writable bindings as the drawer does, or use the target backend's resource barriers and layout transitions before conflicting access. Publish only a completed final texture.",
+    "5. On resize, walk the chain from the new input, reuse executables, replace resized images and refresh views, dispatch counts and constants as needed. Reevaluate the tail: add it, resize it, or remove it. In the port, propagate failures before publishing replacement state."
+  ],
+  "integration": "Observed: explicit output expressions override scaling options. Otherwise Normal rounds input extent times per-axis scale; Absolute rounds the scale values as pixel dimensions; Fill uses target extent; Fit multiplies input by the smaller target-to-input ratio and then by per-axis scale before rounding. Windowed Fit with both scales approximately one acts as Fill. Rounding follows `lround` (half away from zero). Evaluate intermediate sizes after setting output width and height; reject nonpositive extents. Dispatch `(ceil(W/Bx), ceil(H/By), 1)` for first-output dimensions W,H and pixel tile Bx,By. Constants include effect input/output dimensions, reciprocals and output-to-input ratios; nonfinal PS-style passes also get first-output dimensions and reciprocals. In windowed mode append Bicubic on any mismatch and use Fill; otherwise append only if either axis exceeds target and use Fit. Observed tuning is B=0, C=0.5, forced inline and with FP16 disabled. Proposed port defaults: unity scales and clamp addressing for the fallback. Implement that fallback with separable Catmull–Rom: map destination texel d to source coordinate `(d+0.5)*sourceExtent/destinationExtent-0.5`; for fractional part t weight source indices floor(s)−1 through floor(s)+2 by `−0.5t+t²−0.5t³`, `1−2.5t²+1.5t³`, `0.5t+2t²−1.5t³`, and `−0.5t²+0.5t³`. Clamp indices to the source edge and quantize after filtering. This is a replacement kernel, not a claim of pixel parity.",
+  "cost": "With one mip and no padding, budget 4WH bytes per RGBA8 image. The fixture uses 2,520 bytes for its scratch, effect output and fallback output, excluding capture, presentation copies, views and shader storage. The proposed direct bicubic kernel issues up to 16 texel reads per output pixel. Measure compilation, allocation and resize on the CPU; use GPU timestamps per dispatch and separate copy timings. Track actual allocation sizes and compare identical frames with and without the tail.",
+  "risks": "Missing edge strips suggest floor division or a kernel that fails to cover its declared tile; log dispatch sizes and count pixel writes. Black or stale intermediates suggest wrong slot order, stale views or missing synchronization; inspect texture identities and access transitions at each pass. Unexpected bars may be valid when a nonwindowed result is smaller than the target; inspect actual texture extents and the mode predicate. The observed initial build checks tail creation failure, but the resize branch that newly appends Bicubic ignores its return value. For the port, inject a tail initialization failure and verify that no incomplete chain is published.",
+  "fixture": "Use a constant opaque-red 19×9 RGBA8 input. One effect has PS-style identity into a 19×9 scratch, then CS-style identity into a 19×9 output with 8×8 tiles and 8×8×1 threads. Declare pass 2 before pass 1. Expect sorted execution, PS groups 2×1×1 and CS groups 3×2×1, each writing exactly 171 valid pixels. With a windowed 24×12 target, append Fill Bicubic and produce 288 opaque-red pixels. At destination x=0 the source x is −5/48; the edge indices are clamped and the weights sum to one, preserving the constant red channel. With the same target in nonwindowed mode, append nothing and return 19×9.",
+  "test": "Run the fixture with a per-pass write counter: require one write per valid texel, no out-of-range writes, and exact RGBA8 red after readback. Reject a pass-number gap, an intra-pass read/write alias and a zero-sized texture before dispatch. For windowed targets 19×9 → 24×12 → 30×15 → 19×9 against the fixed effect output, require tail states absent → added → resized → removed while user executable handles remain unchanged. For a nonwindowed target of 18×12, require a tail even though only the width exceeds the target. After initialization, clear configured-effect blobs before rendering and verify unchanged pixels. These are proposed checks, not reported test runs.",
+  "evidence": [
+    {
+      "path": "src/Magpie.Core/include/EffectDesc.h",
+      "start": 69,
+      "end": 107,
+      "symbol": "EffectPassDesc"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 875,
+      "end": 916,
+      "symbol": "passNumbers"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 942,
+      "end": 996,
+      "symbol": "texNames"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1078,
+      "end": 1117,
+      "symbol": "PSStyle"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1161,
+      "end": 1181,
+      "symbol": "passDesc"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1239,
+      "end": 1246,
+      "symbol": "Rmp8x8"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1347,
+      "end": 1391,
+      "symbol": "gxy"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1441,
+      "end": 1455,
+      "symbol": "blockStartExpr"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1549,
+      "end": 1586,
+      "symbol": "CompileComputeShader"
+    },
+    {
+      "path": "src/Magpie.Core/EffectCompiler.cpp",
+      "start": 1768,
+      "end": 1789,
+      "symbol": "outputDesc"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 62,
+      "end": 106,
+      "symbol": "_textures"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 107,
+      "end": 166,
+      "symbol": "_shaders"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 188,
+      "end": 236,
+      "symbol": "ResizeTextures"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 238,
+      "end": 295,
+      "symbol": "anyChange"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 300,
+      "end": 355,
+      "symbol": "_CalcOutputSize"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 356,
+      "end": 405,
+      "symbol": "_dispatches"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 439,
+      "end": 464,
+      "symbol": "constants"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 171,
+      "end": 178,
+      "symbol": "Draw"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 532,
+      "end": 542,
+      "symbol": "_DrawPass"
+    },
+    {
+      "path": "src/Magpie.Core/EffectDrawer.cpp",
+      "start": 623,
+      "end": 630,
+      "symbol": "_PrepareForDraw"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 540,
+      "end": 566,
+      "symbol": "cso"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 610,
+      "end": 663,
+      "symbol": "_AppendBicubic"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 665,
+      "end": 724,
+      "symbol": "_ResizeEffects"
+    },
+    {
+      "path": "src/Magpie.Core/Renderer.cpp",
+      "start": 1007,
+      "end": 1060,
+      "symbol": "_BackendRender"
+    }
+  ],
+  "files": [
+    "src/Magpie.Core/include/EffectDesc.h#L69-L107",
+    "src/Magpie.Core/EffectCompiler.cpp#L875-L916",
+    "src/Magpie.Core/EffectCompiler.cpp#L942-L996",
+    "src/Magpie.Core/EffectCompiler.cpp#L1078-L1117",
+    "src/Magpie.Core/EffectCompiler.cpp#L1161-L1181",
+    "src/Magpie.Core/EffectCompiler.cpp#L1239-L1246",
+    "src/Magpie.Core/EffectCompiler.cpp#L1347-L1391",
+    "src/Magpie.Core/EffectCompiler.cpp#L1441-L1455",
+    "src/Magpie.Core/EffectCompiler.cpp#L1549-L1586",
+    "src/Magpie.Core/EffectCompiler.cpp#L1768-L1789",
+    "src/Magpie.Core/EffectDrawer.cpp#L62-L106",
+    "src/Magpie.Core/EffectDrawer.cpp#L107-L166",
+    "src/Magpie.Core/EffectDrawer.cpp#L188-L236",
+    "src/Magpie.Core/EffectDrawer.cpp#L238-L295",
+    "src/Magpie.Core/EffectDrawer.cpp#L300-L355",
+    "src/Magpie.Core/EffectDrawer.cpp#L356-L405",
+    "src/Magpie.Core/EffectDrawer.cpp#L439-L464",
+    "src/Magpie.Core/EffectDrawer.cpp#L171-L178",
+    "src/Magpie.Core/EffectDrawer.cpp#L532-L542",
+    "src/Magpie.Core/EffectDrawer.cpp#L623-L630",
+    "src/Magpie.Core/Renderer.cpp#L540-L566",
+    "src/Magpie.Core/Renderer.cpp#L610-L663",
+    "src/Magpie.Core/Renderer.cpp#L665-L724",
+    "src/Magpie.Core/Renderer.cpp#L1007-L1060"
+  ],
+  "blobs": {
+    "src/Magpie.Core/EffectCompiler.cpp": "2c0940fcd8ae71a9babc73fd4ce06899e98d85b7",
+    "src/Magpie.Core/EffectDrawer.cpp": "be6460a19fe24b236dea26deebecda161f942e02",
+    "src/Magpie.Core/Renderer.cpp": "de8476f5a8ced53a64d3aa993582c8e3349fb2d8",
+    "src/Magpie.Core/include/EffectDesc.h": "0ed038e9f8a4e1ebb8df98952ab05920553af616"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The fixture's CS identity pass writes exactly 171 valid pixels, and the upstream Bicubic tail produces 288 opaque-red pixels.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not include the fixture's CS kernel or the upstream Bicubic shader body, so they cannot establish those write and color results."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T21:16:04.449Z"
+  }
+}
