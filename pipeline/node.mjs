@@ -254,7 +254,9 @@ export async function cli(args) {
           continue
         }
         const ids = reach[pick.provider]
-        const known = Array.isArray(ids) ? ids.includes(pick.model) : null
+        const known = Array.isArray(ids)
+          ? ids.includes(pick.model.split('@')[0])
+          : null
         ok(
           known !== false && typeof ids !== 'string',
           stage +

@@ -115,9 +115,11 @@ node cli.mjs pipeline reject <id> --reason shallow
 | `PARTSBIN_REPO`                                                    | the Partsbin repository, as owner/name                   |
 | `X_BEARER_TOKEN`                                                   | X feed and traction lookups                              |
 | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`                         | Reddit feed                                              |
-| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage                           |
+| `PARTSBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage, see below                |
 | `PARTSBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex`   |
 | `PARTSBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
+
+The text stages run on `openai:gpt-6.3-astra@low`: GPT-6.3 Astra at low reasoning effort, the setting ChatGPT calls Light. The part after `@` is the reasoning effort for an OpenAI model: `low`, `medium`, `high`, `xhigh` or `max` on Astra. Leave it off and the model uses its own default. The audit prefers Gemini, and uses the same OpenAI setting when there is no Gemini key.
 
 With no key set, a local run falls back to the signed-in Codex CLI. That is for your own machine. OpenAI's guidance keeps ChatGPT-plan Codex sign-ins out of automation for public repositories, so the hosted pipeline uses API keys.
 

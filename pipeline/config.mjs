@@ -44,13 +44,14 @@ export const defaults = {
   // Per-day ceilings. A stage that hits one leaves the rest for tomorrow.
   caps: { triage: 60, maps: 4, drafts: 5, tokens: 3000000 },
   thresholds: { notability: 6, verify: 0.8, overlap: 18 },
-  // provider:model per stage. A stage falls back to the next available
-  // provider when its key is missing.
+  // provider:model per stage, and for OpenAI @effort after the model to fix
+  // its reasoning effort. A stage falls back to the next available provider
+  // when its key is missing.
   models: {
-    map: 'openai:gpt-5.4-mini',
-    draft: 'openai:gpt-6.3-astra',
+    map: 'openai:gpt-6.3-astra@low',
+    draft: 'openai:gpt-6.3-astra@low',
     verify: 'gemini:gemini-4-neon',
-    brief: 'openai:gpt-5.4-mini',
+    brief: 'openai:gpt-6.3-astra@low',
     illustrate: 'gemini:gemini-nano-banana-3',
   },
 }
