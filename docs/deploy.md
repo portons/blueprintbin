@@ -46,7 +46,7 @@ X bills its API by use, from credits bought in its console. Each sign-in reads o
 
 Name the moderators in `wrangler.jsonc` under `vars`, as `BLUEPRINTBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
 
-The three sign-in flows are covered by tests against stand-in providers. They have not been run against the real providers yet, which needs the apps above. For a local trial without them, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
+The three sign-in flows are covered by tests against stand-in providers. Against the real providers, GitHub has been run end to end and X as far as its consent page. Google has not been run yet. For a local trial without the apps above, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
 
 Create the labels the issue forms and the pipeline rely on. GitHub drops a label a form names when the repository does not have it:
 
