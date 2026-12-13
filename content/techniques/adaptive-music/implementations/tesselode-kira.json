@@ -1,0 +1,145 @@
+{
+  "id": "adaptive-music--tesselode-kira",
+  "technique": "adaptive-music",
+  "variant": "Tempo Clock Scheduling",
+  "repo": "tesselode/kira",
+  "sha": "b0325713c2cf090f980b46246505509f838d48f5",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Advance a clock in musical ticks on the audio thread and use its chunk-end position to release every cue scheduled for the same clock time together.",
+  "needs": "An audio callback with a known sample rate and internal chunk size, an audio-thread clock registry, a way to submit control commands at batch boundaries, and PCM sources ready to render. A fixed-rate implementation needs no external libraries or network access.",
+  "mechanism": "Observed: A clock has a ticking flag independent of its NotStarted or Started state. The speed parameter updates before the ticking check, so pausing freezes tick position, not speed-parameter updates. On the first ticking update, the clock enters Started at zero and consumes that update's full duration. It adds rate in ticks per second times elapsed seconds to its fractional position, then subtracts one and increments the whole count for each tick crossed. The update reports the final whole count if any tick was crossed, zero for first activation without a crossing, and otherwise no event. The renderer passes each clock-resource update the chunk duration, after processing modulators and before updating listeners and mixing. The decision helper reads live registry state rather than the handle-facing snapshot: a missing clock means Never; an existing clock that is stopped or below the target means Later; a ticking clock at or beyond the target means Now. Whole ticks compare first and fractions break ties. Checking against an inclusive threshold lets cues share a release even when an update jumps over their target. The static sound calls its start-time updater once per supplied output slice, stops on a terminal result, and zeros the slice unless its start is Immediate and playback is advancing. The supplied files do not include the StartTime updater, clock-resource traversal, or mixer subdivision, so they establish the decision rule and call order but not the exact delegation path, removal timing, or end-to-end sample alignment. Streaming and tween scheduling are documented uses, not traced here.",
+  "contract": "Use a clock identifier, unsigned 64-bit whole ticks, and a binary64 fraction in [0, 1). Tick coordinates are local to the selected clock, not wall time or a PCM sample index; timestamps from different clocks are unordered. Rate is ticks per second internally and elapsed time is in seconds. The audio thread owns live clock and cue state. Observed shared clock fields publish ticking and position with separate atomics; position is published at batch start, not by each Clock.update. Reset returns position to zero without changing the ticking flag. Proposed: issue non-reused IDs or generation-tagged handles, publish a coherent snapshot for UI reads, and keep pending cues alive until release or cancellation. Reject non-finite or negative rates, noncanonical target fractions, nonpositive sample rates, and tick overflow rather than assigning undefined scheduling behavior. Output is silence while pending, normal PCM after release, or a terminal cancellation when lookup fails.",
+  "steps": [
+    "1. Create a clock registry and a command inbox. Each clock starts not ticking and not started, with zero whole ticks and zero fraction. Give each pending cue one clock ID and one normalized target pair.",
+    "2. At batch start, apply rate commands, then the requested ticking flag, then reset commands; publish the resulting control snapshot. Resume without reset preserves phase. Reset leaves the new ticking flag intact.",
+    "3. Split each output batch into chunks of at most the configured number of frames. Use the actual frame count for the final short chunk. For each chunk, advance running clocks by its duration and preserve the fractional remainder.",
+    "4. After clock advancement, evaluate every pending cue against that same clock state. Leave Later pending and silent, cancel Never, and latch Now as active so a later pause, reset, or removal of the clock cannot re-arm that initial start.",
+    "5. Mix active cues from their prepared PCM start positions. For the minimal port, use PCM at the output sample rate and start each newly released cue at frame zero of the evaluated chunk; do not consume source frames while it is pending."
+  ],
+  "integration": "Observed: the renderer uses per-frame dt = 1 / sample_rate and refreshes it on sample-rate change. Its chunk update order is modulators, clocks, listeners, mixer; the mixer receives per-frame dt. The clock's speed parameter is constructed with a 120 ticks/minute fallback argument, whereas the default handleless clock is constructed with fixed 0 ticks/second. Parameter resolution is not supplied. Proposed fixed-rate port: convert positive seconds/tick s to 1/s, ticks/minute m to m/60, and leave ticks/second unchanged; use 120 ticks/minute when no tempo is supplied, or explicit zero to hold phase. Define one tick per beat only when the caller chooses that mapping. For N frames at rate F, compute x = fraction + rate × N/F, add floor(x) to whole ticks, and retain x − floor(x). This is the arithmetic equivalent of repeated carry in exact arithmetic; floating-point boundary behavior should be tested. Use one sound-processing slice per internal chunk in the port. Disable optional modulation and listener processing until needed, and feed gate output to the existing PCM mixer rather than changing playback pitch with clock tempo.",
+  "cost": "For C clocks and P pending cues per chunk, assume constant-time registry lookup and fixed rates: budget C clock visits and P cue checks, with at most one whole-tick comparison and one fractional comparison per successful ticking lookup. Repeated carry adds work proportional to ticks crossed; the proposed floor-based carry avoids that loop. Raw time-pair storage is 16 bytes per clock or target before IDs, flags, padding, and registry metadata. Profile callback duration and worst-case chunk work while sweeping C, P, and chunk size, including batches in which all cues become due together. Track mixer cost separately from gate checks.",
+  "risks": "If cues enter together but earlier than their nominal crossing frame, inspect chunk-end evaluation: the port releases at the start of the chunk whose end reached the target. Reduce internal chunk size if that timing error is unacceptable. If cues remain silent, log the selected ID, ticking flag, current pair, and decision; a paused clock is Later even if already past the target. If UI time appears stale or inconsistent, compare its published snapshot with the live audio-thread state. If an exact boundary fires a chunk late, reproduce with a binary-exact rate and duration before diagnosing floating-point accumulation.",
+  "fixture": "Use a synthetic 8 Hz output, two frames per chunk, a stopped clock at (0, 0), and two cues targeting (1, 0.5) on that clock. Apply start before rendering. At 120 ticks/minute, each chunk adds 2 × 2/8 = 0.5 tick. The first three chunk-end positions are (0, 0.5), (1, 0), and (1, 0.5), with clock update results zero, one, and no event respectively. Both cues are silent at zero-based output frames 0–3 and begin at frame 4 in the proposed port. If their first PCM frames are 0.25 and 0.5 in a unity-gain mono mix, output frame 4 is exactly 0.75.",
+  "test": "Run the fixture offline and assert both first audible frame indices and the exact mix value. Test carry with an already-started position (3, 0.75) plus 2.5 ticks: expect (6, 0.25) and report only whole count 6. Test equality, a target fraction just above the current fraction, a paused clock already beyond the target, and an unknown ID: expect Now, Later, Later, and Never respectively. Reset a running clock at batch start and verify that the next chunk advances from zero; pause and resume another clock without reset and verify phase retention. Cancel a pending cue on registry removal and ensure a newly allocated clock cannot release it through ID reuse. Change sample rate between batches and verify equal elapsed seconds yield equal tick increments for exactly representable durations. These are proposed checks, not execution results.",
+  "evidence": [
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 19,
+      "end": 30,
+      "symbol": "ClockHandle"
+    },
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 105,
+      "end": 134,
+      "symbol": "StartTime"
+    },
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 162,
+      "end": 207,
+      "symbol": "ClockShared"
+    },
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 210,
+      "end": 258,
+      "symbol": "State"
+    },
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 275,
+      "end": 308,
+      "symbol": "on_start_processing"
+    },
+    {
+      "path": "crates/kira/src/clock.rs",
+      "start": 310,
+      "end": 349,
+      "symbol": "Clock"
+    },
+    {
+      "path": "crates/kira/src/clock/time.rs",
+      "start": 11,
+      "end": 28,
+      "symbol": "ClockTime"
+    },
+    {
+      "path": "crates/kira/src/clock/time.rs",
+      "start": 202,
+      "end": 212,
+      "symbol": "partial_cmp"
+    },
+    {
+      "path": "crates/kira/src/backend/renderer.rs",
+      "start": 37,
+      "end": 75,
+      "symbol": "on_change_sample_rate"
+    },
+    {
+      "path": "crates/kira/src/backend/renderer.rs",
+      "start": 77,
+      "end": 102,
+      "symbol": "process_chunk"
+    },
+    {
+      "path": "crates/kira/src/info.rs",
+      "start": 43,
+      "end": 82,
+      "symbol": "when_to_start"
+    },
+    {
+      "path": "crates/kira/src/sound/static_sound/sound.rs",
+      "start": 196,
+      "end": 246,
+      "symbol": "start_time"
+    }
+  ],
+  "files": [
+    "crates/kira/src/clock.rs#L19-L30",
+    "crates/kira/src/clock.rs#L105-L134",
+    "crates/kira/src/clock.rs#L162-L207",
+    "crates/kira/src/clock.rs#L210-L258",
+    "crates/kira/src/clock.rs#L275-L308",
+    "crates/kira/src/clock.rs#L310-L349",
+    "crates/kira/src/clock/time.rs#L11-L28",
+    "crates/kira/src/clock/time.rs#L202-L212",
+    "crates/kira/src/backend/renderer.rs#L37-L75",
+    "crates/kira/src/backend/renderer.rs#L77-L102",
+    "crates/kira/src/info.rs#L43-L82",
+    "crates/kira/src/sound/static_sound/sound.rs#L196-L246"
+  ],
+  "blobs": {
+    "crates/kira/src/clock.rs": "4972f1cea44b3dcb910f20229b64beeab2a9213d",
+    "crates/kira/src/clock/time.rs": "922fb605a08a87a82440df894fbf1f7b530f74c2",
+    "crates/kira/src/backend/renderer.rs": "07db73f1652495f4d77acabdd1968c95a4c5791b",
+    "crates/kira/src/info.rs": "efdd7d09c7f71773e13935912a84c2357315fc1a",
+    "crates/kira/src/sound/static_sound/sound.rs": "4c1e3d69a465e9a956b9b758512749c7a73e3a5b"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "Upstream evaluates every pending cue against the same chunk-end state, cancels it on Never, and latches Now so a later clock change cannot re-arm its initial start.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not show mixer subdivision or StartTime transitions, so they cannot establish this behavior for every cue."
+      },
+      {
+        "section": "fixture",
+        "claim": "In the fixture, 120 ticks per minute resolves upstream to 2 ticks per second and therefore adds 0.5 tick per two-frame chunk at 8 Hz.",
+        "verdict": "unsupported",
+        "note": "The arithmetic is consistent with the stated units, but neither parameter resolution nor the speed conversion implementation is supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:54:44.025Z"
+  }
+}

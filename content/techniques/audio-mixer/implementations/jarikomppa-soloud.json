@@ -1,0 +1,209 @@
+{
+  "id": "audio-mixer--jarikomppa-soloud",
+  "technique": "audio-mixer",
+  "variant": "Audibility Budgeted Bus Mixer",
+  "repo": "jarikomppa/soloud",
+  "sha": "e82fd32c1f62183922f08c14c814a02b58db1873",
+  "tech": "C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Use a shared voice budget to limit mixing work, advance selected inaudible voices without summing them, and render filterable buses as sources for their parents.",
+  "needs": "A block callback, planar float PCM readers with read/end operations and optional loop seeking, per-voice audibility flags and gains, bus handles, preallocated buffers, and an optional in-place filter interface; no device backend is needed for offline verification.",
+  "mechanism": "Observed: A dirty-list rebuild admits occupied slots that are neither paused nor inaudible, plus any slot with the tick flag. Tick entries move to the front even if paused or audible. If candidates fit, all are selected; otherwise the count is capped (constructor default 16), and the remaining suffix is partially partitioned by descending overall volume when tick entries leave room. A saturated tick prefix returns without remapping on the over-budget path. Budget losers are not marked inaudible by this pass. Each bus clears its accumulation and scans only the selected prefix, requiring a matching handle and an unpaused voice. Selected inaudible tick voices still request source blocks and update delay, fixed-point offset and leftover state, but skip filters, interpolation and accumulation. Ordinary PCM reader cursor storage is not shown. Both branches check for end and stop unless looping or autostop is disabled. A bus instance is itself a protected tick voice; its reader pulls children with that bus's handle, rate, channel count and resampler. An unresolved handle yields silence, and a bus reports no natural end. Its instance filters run in the parent's audible source-refill path, after child mixing and before parent resampling.",
+  "contract": "Internal float sample (channel c, frame i) lives at c×stride+i. The root wrapper rounds stride up to a multiple of 16 frames and outputs only the requested frames, interleaved at i×channels+c. Rates are frames/second, clocks are seconds, delay is in destination frames, source phase is in units of 2^-20 source frames, and gains are dimensionless. The engine owns scratch and two source blocks per pool slot; mapping retains matched owners, detaches unmatched owners and zeroes new assignments. Per-voice phase, leftover bookkeeping and current gains are mixer state; no reader-internal representation is assumed. For the proposed minimal engine, accept mono/stereo only, reject cyclic routes and invalid rates, and make zero-frame calls no-ops.",
+  "steps": [
+    "1. Preallocate root accumulation, voice scratch, per-bus scratch and a two-block history pool. Give each voice a stable ID, destination handle, flags, rate, delay, source phase, gains and optional filter instances.",
+    "2. At the callback boundary apply pending controls, admit candidates by the observed flag rule, reserve the tick prefix and fill remaining slots by volume. Proposed: break volume ties by ID and reconcile pool ownership on every rebuild, including tick saturation.",
+    "3. Render root handle zero. For each selected matching voice, consume min(delay, requested frames), then use current and previous source blocks to render or tick the remainder. Refill on block exhaustion; bound loop retries by requiring positive read progress.",
+    "4. When a source is a bus, render its children into the requested source block before applying that bus voice's filters. Scale each rendered lane by its destination gain and add it to the parent; never add a virtual tick lane.",
+    "5. Run master filters after root accumulation, apply master gain and clipping, then interleave the valid frames for the caller."
+  ],
+  "integration": "Observed order: advance the root clock by N/rate and sample the master fader; under the audio lock update unpaused voice clocks, speed, volume, pan and scheduled pause/stop, rebuild if dirty, mix root, then run master filters. Volume fading marks selection dirty. With Q=2^20 and source block size B, step S=floor(Q×voiceRate/busRate). The audible branch sets the ratio to zero above 4096; the tick branch lacks that guard. On refill, rebase phase P to max(0,P−BQ); the audible path zero-pads short reads and filters the full block. Within a block, observed count arithmetic starts at floor((BQ−P)/S)+1 for P<BQ, then decrements if its projected index reaches B. Cap to destination space, record excess and advance P by emitted or ticked count times S. Point reads x[p]; default dispatch is linear between x[p−1] and x[p], weighted by the fractional phase, using previous-block history at p=0. Catmull–Rom uses p−3 through p, with literal 512 for previous-block indexing; B's definition and the configured default selector are not supplied. Mono duplicates to stereo, stereo maps lane-for-lane, and mono output sums source lanes. For scalar paths, target equals channel gain times overall volume, and gain increments by (target−current)/N before each frame, including delay-silenced frames. In SSE mono-to-stereo and stereo-to-stereo, full groups follow that ramp, but tail frame j counted from zero uses original current plus (j+1) times four increments. Stored current becomes target regardless. Master post-init gain is 1; hard clipping clamps to ±1 then scales by 0.95, and its ramp starts at the old gain over the padded stride. Proposed: start at 48 kHz, 256 callback frames, B=512, K=16, zero history and current gains, scalar linear resampling and hard clipping. Use wide arithmetic and ceil((BQ−P)/S) for P<BQ to consume every valid phase, silence invalid or zero steps, and zero-pad short reads in both paths.",
+  "cost": "For K=16, B=512, two channels and four-byte floats, the history pool is 128 KiB excluding pointers. With R root/bus render invocations, list scanning costs at most R×K slot visits; rendering costs scale with the sum of processed frames times lanes, plus reader and filter work. The observed owner comparison loop makes K² checks per remap. Profile selection, remapping, source pulls, filters and total callback time separately under quiet, oversubscribed and nested-bus loads; compare callback percentiles with N/rate.",
+  "risks": "For silence under overload, log tick reservations, selected IDs and pool owners; a full tick prefix can exclude audible voices. For clicks after promotion, inspect history, phase and gain separately. For stereo glitches only at nonmultiples of four, compare scalar and SSE tail gains. For a stalled callback, instrument loop retries: the shown virtual refill has no zero-progress break.",
+  "fixture": "Render four frames into an already registered stereo bus using unity-rate point sampling. The selected mono source supplies 0.5 throughout, has one frame of delay, and ramps left gain 0→1 and right gain 0.5→0.5. A selected tick-only peer contributes nothing. The scalar left gains are 0.25, 0.5, 0.75, 1; the exact raw bus output is L=[0,0.25,0.375,0.5], R=[0,0.25,0.25,0.25]. Applying a half-gain bus filter yields L=[0,0.125,0.1875,0.25], R=[0,0.125,0.125,0.125] before parent resampling.",
+  "test": "Check the fixture exactly and record reader calls plus phase movement for the tick peer, with zero filter calls and zero contribution. With K=2, one tick candidate and audible volumes 0.75 and 0.25, require the tick candidate and 0.75 voice to win. Delay equal to N must yield silence and no source read that block. For a scalar/SSE regression, use six unit frames and a 0→0.75 ramp: scalar tail gains are [0.625,0.75], observed SSE tail gains [0.5,1], and both store 0.75. The proposed scalar engine must match the scalar sequence.",
+  "evidence": [
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 154,
+      "end": 172,
+      "symbol": "mMaxActiveVoices"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 591,
+      "end": 611,
+      "symbol": "postinit_internal"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 910,
+      "end": 935,
+      "symbol": "mPostClipScaler"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 939,
+      "end": 991,
+      "symbol": "resample_catmullrom"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 992,
+      "end": 1049,
+      "symbol": "resample_linear"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1053,
+      "end": 1085,
+      "symbol": "panAndExpand"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1198,
+      "end": 1256,
+      "symbol": "pan1delta"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1598,
+      "end": 1653,
+      "symbol": "mixBus_internal"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1653,
+      "end": 1700,
+      "symbol": "getAudio"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1701,
+      "end": 1743,
+      "symbol": "mLeftoverSamples"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1744,
+      "end": 1801,
+      "symbol": "RESAMPLER_POINT"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1802,
+      "end": 1854,
+      "symbol": "INAUDIBLE_TICK"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1856,
+      "end": 1911,
+      "symbol": "mSrcOffset"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1914,
+      "end": 1964,
+      "symbol": "mapResampleBuffers_internal"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 1966,
+      "end": 2011,
+      "symbol": "calcActiveVoices_internal"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 2015,
+      "end": 2053,
+      "symbol": "mOverallVolume"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 2114,
+      "end": 2161,
+      "symbol": "buffertime"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 2164,
+      "end": 2210,
+      "symbol": "mActiveVoiceDirty"
+    },
+    {
+      "path": "src/core/soloud.cpp",
+      "start": 2254,
+      "end": 2282,
+      "symbol": "interlace_samples_float"
+    },
+    {
+      "path": "src/core/soloud_bus.cpp",
+      "start": 31,
+      "end": 57,
+      "symbol": "BusInstance::getAudio"
+    },
+    {
+      "path": "src/core/soloud_bus.cpp",
+      "start": 99,
+      "end": 119,
+      "symbol": "hasEnded"
+    },
+    {
+      "path": "src/core/soloud_bus.cpp",
+      "start": 146,
+      "end": 176,
+      "symbol": "findBusHandle"
+    },
+    {
+      "path": "src/core/soloud_bus.cpp",
+      "start": 236,
+      "end": 255,
+      "symbol": "setFilter"
+    }
+  ],
+  "files": [
+    "src/core/soloud.cpp#L154-L172",
+    "src/core/soloud.cpp#L591-L611",
+    "src/core/soloud.cpp#L910-L935",
+    "src/core/soloud.cpp#L939-L991",
+    "src/core/soloud.cpp#L992-L1049",
+    "src/core/soloud.cpp#L1053-L1085",
+    "src/core/soloud.cpp#L1198-L1256",
+    "src/core/soloud.cpp#L1598-L1653",
+    "src/core/soloud.cpp#L1653-L1700",
+    "src/core/soloud.cpp#L1701-L1743",
+    "src/core/soloud.cpp#L1744-L1801",
+    "src/core/soloud.cpp#L1802-L1854",
+    "src/core/soloud.cpp#L1856-L1911",
+    "src/core/soloud.cpp#L1914-L1964",
+    "src/core/soloud.cpp#L1966-L2011",
+    "src/core/soloud.cpp#L2015-L2053",
+    "src/core/soloud.cpp#L2114-L2161",
+    "src/core/soloud.cpp#L2164-L2210",
+    "src/core/soloud.cpp#L2254-L2282",
+    "src/core/soloud_bus.cpp#L31-L57",
+    "src/core/soloud_bus.cpp#L99-L119",
+    "src/core/soloud_bus.cpp#L146-L176",
+    "src/core/soloud_bus.cpp#L236-L255"
+  ],
+  "excerpted": [
+    "src/core/soloud.cpp"
+  ],
+  "blobs": {
+    "src/core/soloud.cpp": "e25445720796c65a833186a2b92f826de292f168",
+    "src/core/soloud_bus.cpp": "60754e70afa99c9d8d1cba42a298921f4a67fe5e"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:08:48.539Z"
+  }
+}
