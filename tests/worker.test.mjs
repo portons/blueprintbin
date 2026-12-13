@@ -789,3 +789,20 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   assert.equal(pre.status, 204)
   assert.match(pre.headers.get('Access-Control-Allow-Headers'), /Authorization/)
 })
+
+test('The www address sends every request to the bare address, path and query kept', async () => {
+  const www = (await import('../worker/www.mjs')).default
+  const moved = await www.fetch(
+    new Request('http://www.blueprintbin.example/docs/mcp?tool=search'),
+  )
+  assert.equal(moved.status, 301)
+  assert.equal(
+    moved.headers.get('location'),
+    'https://blueprintbin.example/docs/mcp?tool=search',
+  )
+  // Reached by any other name, it must not redirect a host to itself.
+  const other = await www.fetch(
+    new Request('https://blueprintbin-www.example.workers.dev/'),
+  )
+  assert.equal(other.status, 404)
+})
