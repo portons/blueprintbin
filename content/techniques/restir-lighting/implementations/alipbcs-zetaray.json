@@ -1,0 +1,240 @@
+{
+  "id": "restir-lighting--alipbcs-zetaray",
+  "technique": "restir-lighting",
+  "variant": "Path replay and reconnection",
+  "repo": "alipbcs/ZetaRay",
+  "sha": "6fd82f1e73360aa196e733e91b548bc95e19968a",
+  "tech": "HLSL / HLSLI",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Reuse a selected path by replaying its prefix at another pixel or frame, reconnecting to its stored suffix, and evaluating its contribution and density there.",
+  "needs": "A primary-hit buffer, ray intersection and visibility queries, material and light evaluation, deterministic BSDF sampling, and per-pixel reservoir storage. An offline prototype can use static triangles, a pinhole camera, Lambertian materials, and one directional light.",
+  "mechanism": "Initial tracing starts at the primary surface x₁; the first indirect hit is x₂. At that hit and subsequent hits, each estimate actually offered produces RGB C = throughput × direct estimate, added to the running sum and offered with luminance(C). In the emissive variant the BSDF-ray offer requires an emitter hit, and the separate light-sampling offer is skipped when the base is gloss-specular and metallic or specular-transmissive, with no coat or a specular coat. Thus a specular surface whose BSDF ray misses emitters can make neither offer. The BSDF ray also supplies continuation. The non-emissive branch makes one offer per processed hit. A reservoir counts finite offers, including zero-weight offers, and replaces its selection with probability weight / updated weight sum for positive weights. It retains the selected RGB and reconnection record, not the sum of RGB offers.\n\nReconnection reuses the suffix without retracing it. Case 1 anchors at a surface followed by a non-light vertex; case 2 anchors at a surface followed by a light; case 3 anchors at the light. Cases 1 and 2 require both tested lobe alphas to meet Alpha_min and reject two consecutive glossy-transmission lobes; the distance test is inactive. Case 3 creation tests the lobe leading to the light. A case 1 anchor persists as tracing continues; cases 2 and 3 are cleared before continuation. For a surface anchor, the base density factor is incoming PDF × |−direction·normal| / t², multiplied by the outgoing PDF in case 1 and in case 2 unless the light-sampling lobe is ALL. Case 3 stores 1 for ALL, otherwise pdf_solidAngle × dwdA.\n\nThe destination prefix takes k−2 traced steps to reach yₖ₋₁. Replay invalidates a miss, failed material lookup, zero BSDF factor, or earlier eligible anchor. Surface reconnection evaluates the stored incoming lobe along the normalized direction to the anchor and requires the closest hit to match the stored ID. Case 1 then evaluates the stored outgoing direction and lobe, multiplies throughput by that BSDF-over-PDF and the cached suffix RGB, and multiplies the shifted density by the outgoing PDF. Cases 2 and 3 instead reevaluate lighting; case 2 multiplies the surface density by the returned light-evaluation PDF, while case 3 assigns the returned PDF. The non-emissive case 3 also visibility-tests the shifted light direction. The supplied files implement replay and shifting but do not establish all BSDF, ray-query, and emissive-light helper semantics or show the final cross-reservoir merge.",
+  "contract": "The generation pass owns one reservoir per pixel: RGB target, weight sum S, normalization W, offer count M, and a tagged anchor containing index k, identity, position where needed, lobe tags, replay/lighting seeds, base density and suffix or light data. The replay pass owns transient destination contexts indexed by current pixel and shift direction; history must remain readable until reuse completes. Pixel indices and normalized reprojection UVs are distinct from reconstructed world positions. The source shows selected normalizations and named PDF fields, but does not establish a universal scene-unit, unit-vector, or per-steradian contract. For the prototype, explicitly choose world coordinates in scene units, unit directions and normals, ray t in scene units, and continuous Lambertian density per steradian. Output shifted RGB plus partial density, or an invalid result; do not interpret an unwritten context as valid.",
+  "steps": [
+    "1. Build primary-hit records and a CPU ray adapter. For the proposed Lambertian baseline, cosine-sample the hemisphere; use p = cosθ/π and a continuation multiplier equal to RGB albedo. Directional direct lighting is light RGB × albedo × max(0,n·l)/π when visible.",
+    "2. Generate candidates with separate BSDF and offer RNG streams. Initialize RGB sum, S, M and W to zero; initialize throughput from the first BSDF sample and suffix throughput to one. At each hit apply attenuation if supported, process direct offers, then check the bounce cap before continuing. Snapshot the anchor on reservoir replacement and retain the original BSDF seed.",
+    "3. Freeze candidate buffers. Select a valid neighbor and replay in each required direction using its destination primary hit. For k = 2 start there with throughput one; otherwise resample from the seed for k−2 steps and save the predecessor context. In the prototype, save the exact RNG state rather than reconstructing it from draw counts.",
+    "4. Reconnect the valid context, evaluate shifted RGB and density, then run the current-to-spatial weight adjustment. Keep local RGB as a fallback and expose shift validity and both densities for debugging."
+  ],
+  "integration": "Observed: bounce caps are packed four-bit fields; the actual configured cap and Alpha_min are not supplied. Initial W is max(S/luminance(selected RGB),1) for positive selected luminance and zero otherwise. Temporal lookup uses previous UV = (pixel+0.5)/dimensions − motion, rejects missing depth, calls a plane test with 0.01, and rejects previous emissive surfaces, roughness differences greater than 0.3, or transmission mismatch. Spatial lookup decodes a biased pixel offset and treats x = 255 as absent. For positive shifted luminance B, current-to-spatial computes A = M_current × (S/W if W>0, else 0), J = shifted/base density if base is positive, else 0, and scales S by A/(A+M_neighbor×B×J), using zero for a nonpositive denominator; it writes the adjusted sum, not a merged RGB. Proposed bring-up values: four indirect hits, Alpha_min = 0.2, diffuse lobe alpha = 1, one adjacent neighbor, no roulette or transmission. Bounds-check decoded pixels and reject UV = 1 before indexing. Run generation → replay → reconnect → adjustment with explicit validity clearing between runs; retain local RGB if reuse fails. Enable temporal history only after spatial checks pass.",
+  "cost": "With one neighbor and two directions, replay costs at most 2(k−2) prefix intersections for equal anchor depth k, plus up to two surface-connection intersections and any light visibility queries. The shown four context formats total 42 bytes/pixel/direction before allocation overhead, or about 166 MiB for two full-HD directions. Profile pass times, replay-length histograms, rejection reasons, and context bytes read/written separately.",
+  "risks": "Ghosts can come from stale history or reused visibility: inspect reprojection, frame tags and shadow rays. Bright spikes can come from small base densities or near-zero connection lengths: log both densities and t before division. Replay disagreements can come from RNG consumption or earlier anchor eligibility: compare per-step draws and lobes. Test with unpacked contexts first to separate quantization errors from mapping errors.",
+  "fixture": "Inject grayscale offers (2,2,2) and (6,6,6) with replacement draws 0 and 0.9 and luminance equal to the grayscale value. The first is selected, the second is not (6/8 = 0.75), so local RGB is (8,8,8), M=2, S=8, W=4. Use a case 1 anchor with incoming and outgoing PDFs both 0.5 and absolute anchor cosine 1. Base t=2 gives density 1/16; shifted t=1 gives 1/4. Inject shifted RGB (1,1,1) and neighbor M=1. J=4, A=4, denominator=8, so the adjusted S is exactly 4.",
+  "test": "Run the fixture with stubbed hit and BSDF adapters; require the exact stated values. For an emissive BSDF miss on a surface satisfying the specular predicate, require unchanged RGB and M; on a non-specular miss require one light-sampling offer. Verify finite zero weights increment M without changing selection, while nonfinite weights do not. Require no prefix query for k=2, exactly one for a successful k=3 replay, and invalid reuse for a wrong anchor ID or an earlier accepted anchor. After a valid write, repeat with missing history or an absent neighbor and require local fallback, not the stale result.",
+  "evidence": [
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 55,
+      "end": 102,
+      "symbol": "MaybeSetCase2OrCase3"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 104,
+      "end": 143,
+      "symbol": "EstimateDirectAndUpdateRC"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 145,
+      "end": 192,
+      "symbol": "nextBsdfSample"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 194,
+      "end": 244,
+      "symbol": "PathTrace"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 250,
+      "end": 293,
+      "symbol": "throughput_k"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 318,
+      "end": 355,
+      "symbol": "SetCase1"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 360,
+      "end": 379,
+      "symbol": "rngReplay"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 405,
+      "end": 416,
+      "symbol": "seed_replay"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 462,
+      "end": 480,
+      "symbol": "WorldPosFromScreenSpace2"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl",
+      "start": 517,
+      "end": 558,
+      "symbol": "targetLum"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Reservoir.hlsli",
+      "start": 9,
+      "end": 45,
+      "symbol": "Update"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 65,
+      "end": 117,
+      "symbol": "SetCase2"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 119,
+      "end": 171,
+      "symbol": "SetCase3"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 281,
+      "end": 306,
+      "symbol": "Write"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 422,
+      "end": 473,
+      "symbol": "numBounces"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 476,
+      "end": 535,
+      "symbol": "StepPath"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 537,
+      "end": 545,
+      "symbol": "partialJacobian"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 662,
+      "end": 714,
+      "symbol": "Shift2"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 717,
+      "end": 753,
+      "symbol": "IsCase1"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli",
+      "start": 818,
+      "end": 858,
+      "symbol": "Replay_kGt2"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl",
+      "start": 362,
+      "end": 412,
+      "symbol": "prevUV"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl",
+      "start": 416,
+      "end": 474,
+      "symbol": "ctx_ntc"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl",
+      "start": 476,
+      "end": 533,
+      "symbol": "ctx_ctn"
+    },
+    {
+      "path": "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Reconnect_CtS.hlsl",
+      "start": 179,
+      "end": 229,
+      "symbol": "m_curr"
+    }
+  ],
+  "files": [
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L55-L102",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L104-L143",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L145-L192",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L194-L244",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L250-L293",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L318-L355",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L360-L379",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L405-L416",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L462-L480",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl#L517-L558",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Reservoir.hlsli#L9-L45",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L65-L117",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L119-L171",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L281-L306",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L422-L473",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L476-L535",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L537-L545",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L662-L714",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L717-L753",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli#L818-L858",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl#L362-L412",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl#L416-L474",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl#L476-L533",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Reconnect_CtS.hlsl#L179-L229"
+  ],
+  "blobs": {
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_PathTrace.hlsl": "114d3c391b8c2aaa3420817aa60c44b4e0d3dba3",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Reservoir.hlsli": "73e50158c4ecf4800f63e687991e09d0555a5ab5",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/Shift.hlsli": "96fb5b11ec9a463a15b41bbfdb41ea4b54f44343",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Replay.hlsl": "ceeda7c6e6ca6b2ef69a9ed3cda97ca3f278d9a6",
+    "Source/ZetaRenderPass/IndirectLighting/ReSTIR_PT/ReSTIR_PT_Reconnect_CtS.hlsl": "00a24f88a64507e488772135347fa3739122391a"
+  },
+  "verify": {
+    "score": 0.867,
+    "supported": 26,
+    "unsupported": 4,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "The reservoir counts finite offers, including zero weights, and replaces the selected RGB and reconnection record when the draw is below weight divided by the updated weight sum for a positive weight.",
+        "verdict": "unsupported",
+        "note": "Auditor gave no valid line range. Nonfinite weights return before the count, zero returns after the count, and the replacement branch assigns the offered target and record rather than accumulating RGB."
+      },
+      {
+        "section": "mechanism",
+        "claim": "Case 1 denotes a surface anchor followed by a non-light vertex, case 2 a surface anchor followed by a light, and case 3 an anchor at the light.",
+        "verdict": "unsupported",
+        "note": "Auditor gave no valid line range. The three serialization branches distinguish the cases by whether neither vertex, the following vertex, or the anchor itself is tagged as a light."
+      },
+      {
+        "section": "contract",
+        "claim": "The generation reservoir holds selected RGB, weight sum S, normalization W, offer count M, and a tagged reconnection record with k, identity, position where needed, lobes, replay and lighting seeds, base density, and suffix or light data.",
+        "verdict": "unsupported",
+        "note": "Auditor gave no valid line range. The reservoir fields and per-case serializers show the stated data, with selected RGB written separately through WriteTarget."
+      },
+      {
+        "section": "fixture",
+        "claim": "With grayscale offers 2 and 6, matching luminances, and replacement draws 0 and 0.9, the first offer stays selected, local RGB is (8,8,8), M = 2, S = 8, and W = 4.",
+        "verdict": "unsupported",
+        "note": "Auditor gave no valid line range. The updates accept the first offer and reject the second at the 0.75 threshold, leaving count 2 and sum 8, which give the stated local RGB and W under the generation formulas."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:25:42.783Z"
+  }
+}

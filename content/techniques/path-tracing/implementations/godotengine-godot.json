@@ -1,0 +1,324 @@
+{
+  "id": "path-tracing--godotengine-godot",
+  "technique": "path-tracing",
+  "variant": "GPU path traced lightmaps",
+  "repo": "godotengine/godot",
+  "sha": "f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7",
+  "tech": "C++ / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rasterize surface samples into a UV atlas, trace direct and indirect lighting through a clustered uniform grid, then filter and stitch the baked textures.",
+  "needs": "Static triangles in one scene coordinate space, per-corner secondary UVs and normals, chart-space albedo and emission, lights, and an optional environment. Use layered floating-point images and integer buffers on GPU, or arrays and a CPU rasterizer for the offline reference.",
+  "mechanism": "Observed: the host packs padded material rectangles into slices and remaps each UV by componentwise image-size/atlas-size scaling plus pixel offset/atlas-size. It copies corner normals as supplied; triple iteration is not evidence of validation. UV rasterization interpolates positions and normalizes the interpolated shading normal. If any raw corner-normal pair has dot product below 0.99, the shader tests a barycentric blend of corner-plane projections and accepts it only outward. The host excerpt shows attachment setup, not surface clear flags. Unocclusion casts four tangent-plane rays from a bias-raised point. Any back hit sets the filter mask; the nearest within one texel footprint can move the origin by ten biases along the hit normal. The footprint is √2 times the largest absolute position derivative component.\nThe host expands scene bounds to include supplied probes, grows them by 0.1 scene units, and recursively halves boxes for a 128³ grid. Child acceptance calls triangle_box_overlap; its implementation is not supplied. A reference stores a post-slice-sort triangle index and may appear in multiple cells. Cell-local clusters use full triangle bounds and longest-axis sorting, not clipped references. The ray shader walks cells by DDA and tests cluster and triangle boxes before exact intersections. Closest-hit accepts only intersections assigned to the visited cell, prefers geometric front hits by subtracting bias before ranking, and applies material cull classification afterward. Any-hit can return before the cell-position check.",
+  "differs": "The cataloged TinyBVH kernels group primitives into a hierarchy using scored splits and, in the HQ path, can create clipped references while preserving input primitive IDs. This lightmapper instead walks a fixed-resolution grid with flat per-cell cluster runs, full triangle bounds and indices into a slice-sorted table. Pick the grid when direct texture-addressed lookup is useful and measured duplication fits the bake budget. Compare against a hierarchy when large triangles span many cells or geometry is strongly concentrated in a small part of the scene.",
+  "contract": "A vertex contains scene position, dimensionless normal and normalized atlas UV; a triangle contains three vertex indices and a slice. Use an integer grid lookup by x + G·y + G²·z, giving a reference count and occupied-cell lookup index; an occupied-cell record gives cluster and reference offsets. Keep the sorted triangle table immutable while its references are live. Ray lengths and bias use scene units; padding and filter windows use bake texels. Intersection distance must be strictly between bias and segment length; barycentric edges are inclusive. Observed readback retains RGB half-float lightmaps, one layer per slice or four directional coefficient layers per slice, and returns mesh UV scale, offset and slice. Bake buffers are temporary; the returned images and mapping outlive them.",
+  "steps": [
+    "1. Pack charts and blit their material images. For the offline port, use one shelf-packed atlas first, explicitly clear coverage and normal buffers, and reject malformed or nonfinite inputs before upload. Rasterize texel centers in atlas space and write barycentric position, shading normal and coverage.",
+    "2. Sort triangles by slice before emitting references. Recursively subdivide the scene box; as a proposed overlap implementation, clip the triangle polygon against the six closed child half-spaces and keep nonempty results, including boundary contact. Group references by cell, subdivide long runs along the longest union axis, and store a union box for each final cluster.",
+    "3. Build a brute-force ray oracle before implementing grid traversal. Clip the ray segment to the scene box, traverse cells in increasing boundary time, and test only the actual reference span of each candidate cluster. Feed corrected raster origins into both lighting passes.",
+    "4. Bake scalar direct light and a separate bounce-source texture, then launch cosine-weighted rays per covered texel. At hits, interpolate UVs and sample the hit triangle's atlas slice. Accumulate sample batches into the final image, using the total sample count as the denominator.",
+    "5. Filter out of place, fill padding, then blend paired seam edges from an immutable snapshot. For the minimal port, accept endpoint correspondences as input and blend both directions with equal weight. Export the atlas and the per-mesh UV remap together."
+  ],
+  "integration": "Observed order: raster → unocclude → primary → secondary when bounces are positive → optional directional packing and denoising → dilation → seam blend. Primary writes static direct light separately from the cache. Each light reaching the cache addition is weighted by its indirect energy, but in directional mode a static light with normal·lightDirection ≤ 0.0001 continues before that addition. Secondary can instead retrace lights at hits. It starts throughput at one; on an opaque front hit add throughput × emission, multiply throughput by albedo, then add throughput × hit direct light × bounce energy. A miss adds throughput × environment and stops; deeper paths use cosine sampling and throughput-based roulette. The host clamps quality rays to 16–8192 and submits secondary ranges [kM,min((k+1)M,N)). Built-in denoising compares 7×7 light patches with spatial, albedo, normal and occlusion weights, retaining the original if weights vanish. Observed dilation searches eight directions up to floor(4 × supersampling), and can replace an already valid texel with a valid neighbor. Seam rasterization samples the opposite edge from a pre-copy, draws the center first, masks interiors with depth, then draws eight neighboring offsets; all nine draws pass blend 0.5.\nProposed offline baseline: scalar RGB, opaque diffuse only, hard directional light D = color × energy × max(0,n·l) × visibility, one bounce, 64 rays in batches of 16, cluster size 8, supersampling 1, bias 0.001 scene units for unit-scale geometry, black environment if absent. Skip filtering when disabled; otherwise start with a coverage- and chart-gated 3×3 mean and leave valid texels unchanged during padding. Bind the result as a diffuse lighting multiplier under the same material convention used at bake time.",
+  "cost": "The observed two-uint 128³ grid consumes 16 MiB before references and clusters. For R references and C occupied cells, add 4R + 8C bytes and the cluster bounds. With N samples, P covered texels and depth B, the proposed opaque cached integrator launches at most P×N×B path segments, excluding direct and unocclusion. Profile reference duplication, cells and boxes per segment, exact tests per segment, and time per bake pass separately.",
+  "risks": "Wrong hits near empty cells can be indexing errors: compare each cluster span against its cell range, especially a partial last cluster; the supplied triangle-count expression does not subtract the cluster offset. For axis-parallel misses, inspect DDA progress; the supplied initialization gives stationary axes zero next-boundary time. In the port use infinity for stationary axes and an explicit boundary ownership rule. Diagnose dark seams by visualizing coverage, unocclusion mask and seam endpoints before changing bias or increasing samples.",
+  "fixture": "At an opaque receiver texel, supply static direct RGB (1,1,1), exposure and bounce energy 1, and 16 deterministic one-bounce paths that all hit an opaque front surface with albedo (0.5,0.25,1), emission (0,0,0), and cached direct RGB (2,4,1). Each path returns (1,1,1) after the albedo product. Two batches of eight add (0.5,0.5,0.5) each; the exact scalar output before cleanup is (2,2,2).",
+  "test": "Run the fixture with cleanup off, then verify a zero-bounce bake gives (1,1,1). Compare grid hit IDs and distances with brute force on axis-parallel and cell-boundary rays, using non-tied triangles and distance tolerance 10⁻⁵ scene units; include an empty cell and a partial cluster. Reverse the input order of two triangles on different slices and assert references still address the correct sorted geometry. Inject a nonzero static test contribution with directional dot 0.0001 and verify it does not reach the cache; repeat above threshold and check the indirect-energy-weighted contribution. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 344,
+      "end": 382,
+      "symbol": "atlas_offsets"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 414,
+      "end": 433,
+      "symbol": "blit_rect"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 472,
+      "end": 502,
+      "symbol": "normal_z"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 208,
+      "end": 252,
+      "symbol": "triangle_box_overlap"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 254,
+      "end": 287,
+      "symbol": "cluster_aabb"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 570,
+      "end": 596,
+      "symbol": "triangles"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 638,
+      "end": 659,
+      "symbol": "cluster_indices"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 731,
+      "end": 767,
+      "symbol": "grid_texture"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 1107,
+      "end": 1131,
+      "symbol": "grid_size"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_raster.glsl",
+      "start": 29,
+      "end": 62,
+      "symbol": "FLAT_THRESHOLD"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_raster.glsl",
+      "start": 96,
+      "end": 148,
+      "symbol": "smooth_position"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_raster.glsl",
+      "start": 154,
+      "end": 167,
+      "symbol": "texel_size"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 1045,
+      "end": 1090,
+      "symbol": "unocclude_mask"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 110,
+      "end": 168,
+      "symbol": "ray_hits_triangle"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 170,
+      "end": 224,
+      "symbol": "triangle_test_count"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 226,
+      "end": 274,
+      "symbol": "backface"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 282,
+      "end": 309,
+      "symbol": "iendcell"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 908,
+      "end": 962,
+      "symbol": "light_for_bounces"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 964,
+      "end": 976,
+      "symbol": "accum_light"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 722,
+      "end": 772,
+      "symbol": "throughput"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 789,
+      "end": 804,
+      "symbol": "trace_environment_color"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 993,
+      "end": 1041,
+      "symbol": "light_accum"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 1733,
+      "end": 1758,
+      "symbol": "unocclude_uniform_set"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 1769,
+      "end": 1801,
+      "symbol": "ray_count"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 1913,
+      "end": 1959,
+      "symbol": "p_bounces"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 1971,
+      "end": 2018,
+      "symbol": "ray_iterations"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2165,
+      "end": 2204,
+      "symbol": "_pack_l1"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 1147,
+      "end": 1175,
+      "symbol": "max_radius"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 1212,
+      "end": 1246,
+      "symbol": "HALF_PATCH_WINDOW"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 1252,
+      "end": 1288,
+      "symbol": "patch_square_dist"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_compute.glsl",
+      "start": 1290,
+      "end": 1333,
+      "symbol": "sum_weights"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2222,
+      "end": 2254,
+      "symbol": "_dilate"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2279,
+      "end": 2318,
+      "symbol": "light_accum_tex2"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2336,
+      "end": 2389,
+      "symbol": "uv_offsets"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_blendseams.glsl",
+      "start": 44,
+      "end": 70,
+      "symbol": "src_uv"
+    },
+    {
+      "path": "modules/lightmapper_rd/lm_blendseams.glsl",
+      "start": 95,
+      "end": 107,
+      "symbol": "src_color_tex"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2409,
+      "end": 2449,
+      "symbol": "lightmap_textures"
+    },
+    {
+      "path": "modules/lightmapper_rd/lightmapper_rd.cpp",
+      "start": 2479,
+      "end": 2491,
+      "symbol": "get_bake_mesh_uv_scale"
+    }
+  ],
+  "files": [
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L344-L382",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L414-L433",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L472-L502",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L208-L252",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L254-L287",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L570-L596",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L638-L659",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L731-L767",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L1107-L1131",
+    "modules/lightmapper_rd/lm_raster.glsl#L29-L62",
+    "modules/lightmapper_rd/lm_raster.glsl#L96-L148",
+    "modules/lightmapper_rd/lm_raster.glsl#L154-L167",
+    "modules/lightmapper_rd/lm_compute.glsl#L1045-L1090",
+    "modules/lightmapper_rd/lm_compute.glsl#L110-L168",
+    "modules/lightmapper_rd/lm_compute.glsl#L170-L224",
+    "modules/lightmapper_rd/lm_compute.glsl#L226-L274",
+    "modules/lightmapper_rd/lm_compute.glsl#L282-L309",
+    "modules/lightmapper_rd/lm_compute.glsl#L908-L962",
+    "modules/lightmapper_rd/lm_compute.glsl#L964-L976",
+    "modules/lightmapper_rd/lm_compute.glsl#L722-L772",
+    "modules/lightmapper_rd/lm_compute.glsl#L789-L804",
+    "modules/lightmapper_rd/lm_compute.glsl#L993-L1041",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L1733-L1758",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L1769-L1801",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L1913-L1959",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L1971-L2018",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2165-L2204",
+    "modules/lightmapper_rd/lm_compute.glsl#L1147-L1175",
+    "modules/lightmapper_rd/lm_compute.glsl#L1212-L1246",
+    "modules/lightmapper_rd/lm_compute.glsl#L1252-L1288",
+    "modules/lightmapper_rd/lm_compute.glsl#L1290-L1333",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2222-L2254",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2279-L2318",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2336-L2389",
+    "modules/lightmapper_rd/lm_blendseams.glsl#L44-L70",
+    "modules/lightmapper_rd/lm_blendseams.glsl#L95-L107",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2409-L2449",
+    "modules/lightmapper_rd/lightmapper_rd.cpp#L2479-L2491"
+  ],
+  "excerpted": [
+    "modules/lightmapper_rd/lightmapper_rd.cpp"
+  ],
+  "blobs": {
+    "modules/lightmapper_rd/lightmapper_rd.cpp": "b09a1750ec6f06ee315153dc3ee5a47ced79ad44",
+    "modules/lightmapper_rd/lm_raster.glsl": "875c3e967adaae640b29731e19db93cb594d6251",
+    "modules/lightmapper_rd/lm_compute.glsl": "2a6ce0b4e840ce05a88055b05440ee4ea2fe8d9e",
+    "modules/lightmapper_rd/lm_blendseams.glsl": "70164e27c45aebe8c792decb4650019ac8cb3bca"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "TinyBVH uses scored hierarchy splits, and its HQ path can create clipped references while preserving input primitive IDs.",
+        "verdict": "unsupported",
+        "note": "The supplied excerpts do not include the TinyBVH kernels."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:20:35.114Z"
+  }
+}

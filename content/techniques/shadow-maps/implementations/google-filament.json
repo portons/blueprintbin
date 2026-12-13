@@ -1,0 +1,336 @@
+{
+  "id": "shadow-maps--google-filament",
+  "technique": "shadow-maps",
+  "variant": "Atlas packed filtered cascades",
+  "repo": "google/filament",
+  "sha": "e0f90eb519105fa148c750c0f771fce2404043ed",
+  "tech": "C++ / FS",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Pack directional, spot, and point shadow views into array layers, stabilize directional projections on a texel grid, and select depth comparisons or filtered exponential moments at the receiver.",
+  "needs": "A rasterizer with depth testing and 2D texture arrays; camera and light transforms; caster and receiver bounds and visibility flags; and, for soft shadows, filterable floating-point color targets and explicit mip sampling.",
+  "mechanism": "The manager allocates directional cascades first, then one view per spot and six consecutive views per point light. Each square layer is sized from the largest request. The allocator derives a quadtree depth from the difference in base-two size exponents, finds the deepest available unsplit node at or above that depth, then subdivides if needed. The node's Morton bits give the tile origin and array layer. The feature-off path assigns one layer per view. Use power-of-two requests: allocation rounds sizes down, but viewport dimensions use the original request.\nDirectional updates cull against the whole shadow frustum before fitting individual slices. In light space, receiver XY bounds and caster-near/receiver-far bounds form a box; nonstable caster focusing can intersect its XY with caster bounds. Intersect with the camera slice using contained corners and edge–face intersections in both directions. Empty inputs, fewer than four intersection vertices, or degenerate projected bounds disable the view. Tighten the far plane to the intersection and optionally tighten near with depth clamp. Nonstable focusing maps projected XY bounds to [-1,1] and can use LiSPSM; stable focusing uses reciprocal sphere radius and disables the warp. Without a positive shadow-far override, the sphere uses the eight slice corners' mean and maximum distance from that mean. For each axis, with focus scale s, offset o, light-space reference r, and usable resolution N, subtract fmod((s*r+o)*N/4,1)/(N/4) from o. This pins the reference to an even-texel grid without changing scale.\nPacked views are grouped by layer, cleared once, then drawn with per-tile scissors. Invisible cascades can be omitted; punctual entries still participate in initialization even when no draws execute. The depth path uses DEPTH16. EVSM and the PCSS mode use moment color plus temporary depth; moment format is RG or RGBA, 16F or 32F, with PCSS forcing RGBA. Positive EVSM blur widths b request horizontal then vertical Gaussian passes with sigma b/2.5 and radius min(ceil(b),31), in texels. Normalize symmetric weights exp(-i²/(2*sigma²)). Ordinary EVSM requests mips for mipmapping or anisotropy; PCSS requests Gaussian mips and uses a shader LOD ceiling of 7. The supplied host ranges do not expose the exact mip kernels, final mip-count rule, or caster moment encoding shader.",
+  "differs": "TheRealMJP implementation filters four powers of unwarped depth, then reconstructs a bound using a Hankel solve and support-dependent root handling. This implementation offers direct depth comparisons as well as two or four exponential moments evaluated with variance bounds; its soft mode also uses a mip lookup to estimate blockers and choose a penumbra footprint. Pick this approach when mixed light types, stable directional cascades, and selectable filtering must share an atlas. The trade-offs include exponent and bleed tuning, plus the need to control cross-tile filtering at coarse mips.",
+  "contract": "The manager owns reusable view records and a dynamic receiver buffer; light options are borrowed, while the render graph owns the atlas and pass resources. A record identifies the shadow index, integer layer, pixel tile, world-to-atlas transform, normalized UV clamp, and filter parameters. World distances use meters; cameras look down -Z. NDC XY in [-1,1] maps affinely into the viewport divided by atlas size, with a backend-dependent Y flip also applied to clamp bounds. Every viewport is inset one texel. Directional rasterization excludes the border and clamps lookups to border texel centers; punctual rasterization includes the border and clamps one texel inside the allocation. Point footprint estimation nevertheless uses the full requested size. Depth comparison divides XYZ by W and uses reversed Z; moments divide only XY, with Z=(light distance-near)/(far-near). Output is visibility in [0,1] for multiplying direct light.",
+  "steps": [
+    "1. Build view records and allocate all requested squares before fitting cameras. Track occupancy by quadtree node, then derive the viewport, scissor, and normalized clamp separately.",
+    "2. Compute shared caster and receiver bounds, split the camera frustum, fit each directional view, and snap stable offsets against a fixed world reference. Use square perspective projections for punctual lights: twice the spot outer half-angle or 90 degrees for point faces; near is 0.01 m and far is the light radius.",
+    "3. Build caster commands and receiver records from the same view transforms. Clear and rasterize by layer, then blur selected EVSM tiles and generate mips before making the atlas readable.",
+    "4. In lighting select a cascade or a punctual view and sample its layer. For point lights select the dominant signed component of the light-to-receiver vector, breaking ties X before Y before Z, and add the face index to the light's base record."
+  ],
+  "integration": "Observed: cascade endpoints are sent in signed camera Z with a visibility bit per cascade. Hard PCF uses one comparison lookup; low PCF uses four weighted bilinear comparisons. Per axis, let t=frac(U*A+0.5), base=(floor(U*A+0.5)-0.5)/A for atlas side A. Use weights (3-2t,1+2t) and offsets ((2-t)/(3-2t)-1,1+t/(1+2t)) in texels; clamp the four resulting UVs and divide the product-weighted sum by 16. EVSM evaluates p=exp(c*(2z-1)) and optionally q=-1/p. For either warped value x, return 1 if x<=mean; otherwise use variance max(second-mean²,0.002*x²), probability variance/(variance+(x-mean)²), and remap by saturate((probability-bleed)/(1-bleed)). Take the smaller bound when both warps are used. PCSS fixes c=5.5; otherwise c=max(5.5,min(precision ceiling,42/(max(1,b)*2^lastMip))), with ceilings 5.54 and 42 for half and full precision.\nObserved PCSS receiver: let H=f-n, B be effective bulb radius times both penumbra scales, and K be reciprocal footprint per axis (directional: local inverse-projection footprint; punctual: footprint at 1 m). Search radius is B*z*H directional or B/lightDistance punctual. Cap by the resolved user limit and, for directional, by 128 times the larger cascade-zero world texel size. Fetch moments at clamp(log2(max(1,radius*min(K))),0,7); recover blocker u=clamp((1-log(max(-negativeMean,1e-8))/c)/2,0,z). Scale the separation ratio, (z-u)*H or (z-u)/(n/H+u), by the product of ratio scales. Above the resolved ratio limit T, replace it by T+1-exp(-(ratio-T)). Multiply by B or B/lightDistance respectively, then by K to get width in texels. Default filtering uses log2(max(1,maxAxisWidth))-1, clamped to [0,7]; multiply half-width offsets by 2^max(unclampedLOD-clampedLOD,0). Sample the clamped center and four diagonal corners without jitter, weight them 1/2 and 1/8 each, then evaluate four-channel EVSM.\nProposed minimal port: start with 1024/512 power-of-two tiles, two stable cascades split at 50% of camera depth, no LiSPSM, zero bleed reduction, unit scales, and blur width 2 when enabling EVSM. Choose the first slice whose far distance is at least receiver depth; return lit for an invalid slice or out-of-range receiver. For moments write (p,p²,q,q²) before filtering and use tile-local Gaussian or box downsampling with edge replication. Limit LOD to the last safe, allocated tile level; use separate layers or depth PCF if tile-safe mips cannot be provided. These are port choices, not observed defaults.",
+  "cost": "Assuming four 1024² layers and eight complete mip levels, RGBA16F storage is about 42.7 MiB, excluding temporary depth, blur targets, and MSAA. Default PCSS issues six filtered texture instructions per receiver/light evaluation, not six underlying texel reads. A direct width-2 separable blur uses ten reads per updated texel across both passes. Profile CPU packing, culling and command generation separately; timestamp rasterization, blur, mip generation and receiver lighting while varying tile occupancy and visible light count.",
+  "risks": "Neighbor silhouettes at high LOD indicate a mip footprint crossing a tile; inspect individual mips before adjusting receiver clamps. Swimming on a static scene suggests a moving snap reference or changing focus scale; log both and draw projected reference coordinates. White or nonfinite moment results call for inspecting exponent agreement, clear values and FP16 saturation. Face seams call for checking signed face selection, orientations and border rendering. Working caster silhouettes with inverted receiver shadows point to a depth sign or comparison mismatch.",
+  "fixture": "For atlas side 512 and a directional tile at (256,0) of size 256, the viewport is (257,1,254,254). Unflipped NDC center maps to UV (0.75,0.25); the clamp is (256.5,0.5,511.5,255.5)/512. For one snap axis with N=254 and s*r+o=5/254, the grid coordinate is 1.25. The correction is 1/254 and the snapped coordinate is exactly 4/254 in real arithmetic. In that tile a manual reversed-depth comparison with receiver depth 0.50 and sampled depth 0.75 returns exactly 0; equal depths return 1.",
+  "test": "Reproduce the fixture with UV and snap error below 1e-6 and exact comparison results. Pack one 512 tile and four 256 tiles with side 512; require two layers, no same-layer overlap, and full coverage of the second layer by the smaller tiles. With two adjacent tiles filled with different constant moments, sample the first tile at its edge at every supported LOD; its sampled moments must match an isolated copy within one storage ULP. With no directional casters, require lit output and no stale cascade sample. For a fixed light basis and fixed sphere radius, move the camera without crossing a snap cell; the snapped reference must stay unchanged within 1e-6. These checks are proposed, not executed.",
+  "evidence": [
+    {
+      "path": "filament/src/AtlasAllocator.cpp",
+      "start": 34,
+      "end": 79,
+      "symbol": "unmorton"
+    },
+    {
+      "path": "filament/src/AtlasAllocator.cpp",
+      "start": 142,
+      "end": 195,
+      "symbol": "candidate"
+    },
+    {
+      "path": "filament/src/AtlasAllocator.cpp",
+      "start": 209,
+      "end": 240,
+      "symbol": "found"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 304,
+      "end": 350,
+      "symbol": "shadowMap"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1623,
+      "end": 1677,
+      "symbol": "allocateFromAtlas"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1249,
+      "end": 1299,
+      "symbol": "cullDirectionalShadowCasters"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1305,
+      "end": 1358,
+      "symbol": "splitPercentages"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1374,
+      "end": 1386,
+      "symbol": "cascadeHasVisibleShadows"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 401,
+      "end": 455,
+      "symbol": "computeLightFrustumBounds"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 473,
+      "end": 502,
+      "symbol": "znear"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 821,
+      "end": 847,
+      "symbol": "computeLightFrustumBounds"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 990,
+      "end": 1011,
+      "symbol": "intersectFrustum"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 152,
+      "end": 205,
+      "symbol": "useLispsm"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 605,
+      "end": 645,
+      "symbol": "computeFocusParams"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 754,
+      "end": 765,
+      "symbol": "computeBoundingSphere"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 849,
+      "end": 883,
+      "symbol": "snapLightFrustum"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 647,
+      "end": 703,
+      "symbol": "getTextureCoordsMapping"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 1244,
+      "end": 1284,
+      "symbol": "getScissor"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 1286,
+      "end": 1317,
+      "symbol": "getClampToEdgeCoords"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 268,
+      "end": 296,
+      "symbol": "updatePunctual"
+    },
+    {
+      "path": "filament/src/ShadowMap.cpp",
+      "start": 338,
+      "end": 385,
+      "symbol": "updatePoint"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 399,
+      "end": 455,
+      "symbol": "passList"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 576,
+      "end": 630,
+      "symbol": "renderTargetDesc"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 647,
+      "end": 700,
+      "symbol": "gaussianMipmapPass"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 723,
+      "end": 741,
+      "symbol": "output"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 757,
+      "end": 795,
+      "symbol": "generateGaussianWeights"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 75,
+      "end": 85,
+      "symbol": "computeDynamicMaxSearchRadius"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 165,
+      "end": 222,
+      "symbol": "maxSearchRadius"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 224,
+      "end": 245,
+      "symbol": "projectionParam"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1489,
+      "end": 1514,
+      "symbol": "preparePointShadowMap"
+    },
+    {
+      "path": "filament/src/ShadowMapManager.cpp",
+      "start": 1797,
+      "end": 1839,
+      "symbol": "computeDynamicVsmExponent"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 24,
+      "end": 78,
+      "symbol": "ShadowSample_PCF_Low"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 80,
+      "end": 98,
+      "symbol": "ShadowSample_PCF"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 144,
+      "end": 202,
+      "symbol": "evaluateEVSM"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 215,
+      "end": 272,
+      "symbol": "searchLod"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 277,
+      "end": 334,
+      "symbol": "idealLod"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 351,
+      "end": 388,
+      "symbol": "finalMoments"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 13,
+      "end": 17,
+      "symbol": "SHADOW_SAMPLING_EVSSM_NOISE"
+    },
+    {
+      "path": "shaders/src/surface_shadowing.fs",
+      "start": 485,
+      "end": 517,
+      "symbol": "getPointLightFace"
+    }
+  ],
+  "files": [
+    "filament/src/AtlasAllocator.cpp#L34-L79",
+    "filament/src/AtlasAllocator.cpp#L142-L195",
+    "filament/src/AtlasAllocator.cpp#L209-L240",
+    "filament/src/ShadowMapManager.cpp#L304-L350",
+    "filament/src/ShadowMapManager.cpp#L1623-L1677",
+    "filament/src/ShadowMapManager.cpp#L1249-L1299",
+    "filament/src/ShadowMapManager.cpp#L1305-L1358",
+    "filament/src/ShadowMapManager.cpp#L1374-L1386",
+    "filament/src/ShadowMap.cpp#L401-L455",
+    "filament/src/ShadowMap.cpp#L473-L502",
+    "filament/src/ShadowMap.cpp#L821-L847",
+    "filament/src/ShadowMap.cpp#L990-L1011",
+    "filament/src/ShadowMap.cpp#L152-L205",
+    "filament/src/ShadowMap.cpp#L605-L645",
+    "filament/src/ShadowMap.cpp#L754-L765",
+    "filament/src/ShadowMap.cpp#L849-L883",
+    "filament/src/ShadowMap.cpp#L647-L703",
+    "filament/src/ShadowMap.cpp#L1244-L1284",
+    "filament/src/ShadowMap.cpp#L1286-L1317",
+    "filament/src/ShadowMap.cpp#L268-L296",
+    "filament/src/ShadowMap.cpp#L338-L385",
+    "filament/src/ShadowMapManager.cpp#L399-L455",
+    "filament/src/ShadowMapManager.cpp#L576-L630",
+    "filament/src/ShadowMapManager.cpp#L647-L700",
+    "filament/src/ShadowMapManager.cpp#L723-L741",
+    "filament/src/ShadowMapManager.cpp#L757-L795",
+    "filament/src/ShadowMapManager.cpp#L75-L85",
+    "filament/src/ShadowMapManager.cpp#L165-L222",
+    "filament/src/ShadowMapManager.cpp#L224-L245",
+    "filament/src/ShadowMapManager.cpp#L1489-L1514",
+    "filament/src/ShadowMapManager.cpp#L1797-L1839",
+    "shaders/src/surface_shadowing.fs#L24-L78",
+    "shaders/src/surface_shadowing.fs#L80-L98",
+    "shaders/src/surface_shadowing.fs#L144-L202",
+    "shaders/src/surface_shadowing.fs#L215-L272",
+    "shaders/src/surface_shadowing.fs#L277-L334",
+    "shaders/src/surface_shadowing.fs#L351-L388",
+    "shaders/src/surface_shadowing.fs#L13-L17",
+    "shaders/src/surface_shadowing.fs#L485-L517"
+  ],
+  "excerpted": [
+    "filament/src/ShadowMapManager.cpp"
+  ],
+  "blobs": {
+    "filament/src/AtlasAllocator.cpp": "842b8604fce892aa05e3e3c22641ecdecb82a172",
+    "filament/src/ShadowMapManager.cpp": "bbb229409f06d175b00849179e073e426af368d1",
+    "filament/src/ShadowMap.cpp": "25d730086b4e5e909a179f0d4d82d38cfcd8aec7",
+    "shaders/src/surface_shadowing.fs": "9838e585417e1d0cf4fdf5383d414c463f50a032"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The receiver passes the light-to-receiver vector to point-face selection and adds the returned face index to the light's base shadow record.",
+        "verdict": "unsupported",
+        "note": "The supplied code shows the face-selection helper and the host assignment of the base index, but not the receiver call site that supplies the vector and performs the addition."
+      },
+      {
+        "section": "differs",
+        "claim": "TheRealMJP implementation filters four powers of unwarped depth and reconstructs a bound with a Hankel solve and support-dependent root handling.",
+        "verdict": "unsupported",
+        "note": "None of the supplied lines contains the comparison implementation."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:12:58.076Z"
+  }
+}

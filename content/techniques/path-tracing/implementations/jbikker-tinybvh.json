@@ -1,0 +1,146 @@
+{
+  "id": "path-tracing--jbikker-tinybvh",
+  "technique": "path-tracing",
+  "variant": "Bonsai grid-partitioned SAH construction",
+  "repo": "jbikker/tinybvh",
+  "sha": "58439efd892f6738f7ffc4e7fcf3cd50ecb9a3b2",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Bucket triangle references by position, build independent binned-SAH trees, and join their roots into one ray-traversable BVH.",
+  "needs": "Triangle vertices, optional index triples, an AABB union and slab test, a ray–triangle intersector, and an optional worker pool. Scalar arithmetic is sufficient; SIMD is an optimization.",
+  "mechanism": "The excerpts implement AVX and NEON subtree kernels and AVX2 Bonsai HQ partition kernels, not the complete Bonsai driver. They do not establish the upstream grid resolution, cell assignment, pruning or joining policy, or the HQ split-selection and budget rules. The grid and join below are proposed equivalents, not a reconstruction of those missing rules. Observed preparation computes each triangle's AABB, initializes its reference to the original primitive ID, and reduces slice bounds into a root box. The object splitter assigns each fragment to one of eight bins per axis using its AABB midpoint, not the mean of its vertices. Packing the negated minimum and positive maximum makes a lane-wise maximum a box union; counts add independently across slices. Prefix and suffix unions let the splitter score up to 21 boundaries without rescanning the fragments for each boundary. The NEON sweep visits axes X, Y, Z and boundaries 3, 2, 4, 5, 1, 0, 6, keeping the first strict minimum among nonempty candidates. Two references have one direct candidate; three or four use exhaustive unique bipartitions. Accepted splits change a leaf range into an interior node with two child ranges. Child bounds are recomputed during partitioning because floating-point binning and partitioning can disagree. In the separate HQ path, a plane at p is passed as 2p: midpoint ties go right and only min < p < max counts as straddling. Classification records masks and aggregates disjoint groups; distribution compacts references into child runs, with scalar handling for tails and batches flagged for splitting. The visible clipping helpers interpolate crossing edges, pin the split coordinate, intersect previously clipped bounds with the incoming fragment box, and preserve the original primitive ID on both outputs.",
+  "contract": "Use one mesh coordinate space for vertices, rays, cells and AABBs. Coordinates and extents are in scene length units; areas are in squared units; counts, bin indices and SAH ratios are unitless. The mesh owner keeps vertices and indices immutable and alive while the BVH is in use. The builder owns temporary cell lists, fragment records and scratch; the published tree owns node bounds and leaf references to original triangle IDs. Use closed AABBs, half-open leaf ranges, and an explicit empty-tree sentinel. A cell is only a build bucket: its node bounds enclose the actual references, including geometry outside the nominal cell. In spatial mode a primitive may appear more than once, but closest-hit output still reports its original ID, ray parameter and barycentrics.",
+  "steps": [
+    "1. Validate finite XYZ coordinates and index ranges. Compute each triangle's min, max and AABB midpoint; union all boxes into scene bounds. Return the empty sentinel for zero triangles.",
+    "2. Assign each reference to one proposed grid bucket using its midpoint. Keep only occupied keys, in lexicographic order. Schedule one independent build per occupied key, with local index ranges and scratch; process the same jobs serially without a pool.",
+    "3. Build each local binary tree. Bin references, sweep candidate boundaries, compare against leaf cost, partition accepted splits, and recompute child bounds from emitted references. Use a dynamic work stack and keep any rejected range as a leaf.",
+    "4. Join after all cell jobs complete. For the proposed join, recursively sort cell roots by box midpoint on the axis of greatest midpoint spread and split the list at its median; break axis ties X/Y/Z and midpoint ties by cell key. Reuse a lone root directly, emit no empty or unary nodes, and union both child boxes for every new interior.",
+    "5. Publish the finished tree as an immutable snapshot. If adding spatial mode, first implement it as a bounded alternative at local nodes and test it against the object-only builder before enabling it."
+  ],
+  "integration": "Observed subtree math: for node minimum m and extent d, bin = clamp(trunc((fragmentMin + fragmentMax − 2m) × (8 × 0.49999 / d)), 0, 7), with scale zero for d = 0. Skip candidate axes whose extent is at most 10⁻⁷ times the implementation's root extent on that axis. Let H(B) = dx·dy + dy·dz + dz·dx. Score Ctrav + Cint × (NL·H(L) + NR·H(R))/H(parent); accept only below N·Cint unless forced splitting is enabled. Under forced splitting an empty partition can fall back to halving the range and rebuilding both boxes. Proposed defaults: two cells per nonflat scene axis, one on flat axes; index each nonflat axis by floor(G × (midpoint − sceneMin)/sceneExtent), clamped to [0,G−1]. Use each local root as the axis-threshold reference, Ctrav = Cint = 1, and forced splitting off. Stop on zero parent area. Proposed spatial mode: off initially; when enabled, compare the winning object split (or leaf if none wins) with a midpoint plane on the longest node axis using the same cost and counting both emitted references. Clip crossing polygons to both closed half-spaces, retaining the clipped polygons for later splits. Require two nonempty sides and strict improvement; cap extra references at 10% of the input, rounded down. Use deterministic per-cell budgets proportional to initial counts, rounding down, and fall back to object splitting or a leaf on exhaustion. Traverse the joined root with slab tests and the current closest t, testing original triangles in leaves; use the same tree for bounded any-hit shadow rays. Rebuild after geometry changes before swapping snapshots.",
+  "cost": "For a binned node with M references, budget 3M bin updates, up to 21 scores and M partition visits. A worker's raw bin table is 24 × (32 + 4) = 864 bytes before padding, sweeps and stack. With F final references and 32-byte nodes, the compact binary tree has at most 2F−1 nodes, including the join; its 4-byte leaf references add 4F bytes. Exclude input geometry, temporary trees and optional polygon storage from that bound. Profile phase timings, peak scratch, largest cell, duplicate count, and box and triangle tests per fixed ray set while varying grid resolution and worker count.",
+  "risks": "Misses near cell boundaries suggest using nominal cell boxes instead of reference unions; assert parent containment. Rare misses after partitioning suggest a mismatch between scored and emitted membership; recompute child bounds and compare emitted counts. Poor worker utilization suggests a dominant cell; inspect cell sizes before enabling nested work. Rising triangle tests in spatial mode suggest excessive duplication; inspect reference growth and compare against object-only traversal.",
+  "fixture": "Use six triangles in z=0 with vertices (x,0,0), (x+1,0,0), (x,1,0): x = 0,0,0,4,4,12 for IDs 0–5. With the proposed grid the scene x extent is 13; the first five midpoints are below 6.5 and ID 5 is above. In the first cell the local x extent is 5; doubled midpoint inputs 1 and 9 give bins 0 and 7. Parent H = 5, child H = 1 each, so split cost is 1+(3+2)/5 = 2 versus 5. The two coincident groups remain leaves; the second cell is a singleton. The joined tree has exactly five nodes and leaves containing {0,1,2}, {3,4}, {5}. A ray from (12.25,0.25,1) along (0,0,−1) returns ID 5 at t=1 with u=v=0.25.",
+  "test": "Run the fixture with one and four workers; require identical leaf ID sets and the exact stated hit. Check empty input, a singleton, coincident boxes, and midpoint-to-cell mapping at a grid boundary and at the scene maximum. For an HQ plane at x=1, require [0,1] and [1,2] not to straddle and [0,2] to straddle. Compare scalar and SIMD builds against brute force on a fixed-seed mesh and ray set: require equal hit/miss and occlusion, and nearest t within 10⁻⁵ × max(1,|t|); accept any equally near primitive within tolerance. Run with spatial mode off and on; assert reference budget and node containment. These are acceptance checks, not reported results.",
+  "evidence": [
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 170,
+      "end": 204,
+      "symbol": "PrepareSIMDBuildFragSlice"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 206,
+      "end": 240,
+      "symbol": "PrepareSIMDBuild"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 107,
+      "end": 160,
+      "symbol": "neon_binIdx"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 243,
+      "end": 277,
+      "symbol": "BuildSIMDBinTask"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 286,
+      "end": 324,
+      "symbol": "tinybvh_split_tiny"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 330,
+      "end": 379,
+      "symbol": "keepSplitting"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 380,
+      "end": 432,
+      "symbol": "PROCESS_PLANE"
+    },
+    {
+      "path": "tiny_bvh_arm_float.h",
+      "start": 433,
+      "end": 477,
+      "symbol": "AllocNodePair"
+    },
+    {
+      "path": "tiny_bvh_x86_float.h",
+      "start": 152,
+      "end": 193,
+      "symbol": "BonsaiHQClassify"
+    },
+    {
+      "path": "tiny_bvh_x86_float.h",
+      "start": 214,
+      "end": 250,
+      "symbol": "BonsaiHQDistribute"
+    },
+    {
+      "path": "tiny_bvh_x86_float.h",
+      "start": 269,
+      "end": 300,
+      "symbol": "BonsaiHQDistributeFrag"
+    },
+    {
+      "path": "tiny_bvh_x86_float.h",
+      "start": 517,
+      "end": 569,
+      "symbol": "ClipFragToBins"
+    },
+    {
+      "path": "tiny_bvh_x86_float.h",
+      "start": 601,
+      "end": 622,
+      "symbol": "SplitFragMask"
+    }
+  ],
+  "files": [
+    "tiny_bvh_arm_float.h#L170-L204",
+    "tiny_bvh_arm_float.h#L206-L240",
+    "tiny_bvh_arm_float.h#L107-L160",
+    "tiny_bvh_arm_float.h#L243-L277",
+    "tiny_bvh_arm_float.h#L286-L324",
+    "tiny_bvh_arm_float.h#L330-L379",
+    "tiny_bvh_arm_float.h#L380-L432",
+    "tiny_bvh_arm_float.h#L433-L477",
+    "tiny_bvh_x86_float.h#L152-L193",
+    "tiny_bvh_x86_float.h#L214-L250",
+    "tiny_bvh_x86_float.h#L269-L300",
+    "tiny_bvh_x86_float.h#L517-L569",
+    "tiny_bvh_x86_float.h#L601-L622"
+  ],
+  "excerpted": [
+    "tiny_bvh_x86_float.h"
+  ],
+  "blobs": {
+    "tiny_bvh_arm_float.h": "789f1d142d63dafc8a03f43e2319dbd4452d6df9",
+    "tiny_bvh_x86_float.h": "d4ac59d2303a114d1ce62636ab5a3368b71a7f74"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The parent's SurfaceArea result in the denominator is exactly H(parent), not twice H(parent).",
+        "verdict": "unsupported",
+        "note": "The excerpts show the call to SurfaceArea and the separate packed-box halfArea implementation, but not the definition of SurfaceArea."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:20:39.890Z"
+  }
+}
