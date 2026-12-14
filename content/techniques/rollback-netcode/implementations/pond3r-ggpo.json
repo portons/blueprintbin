@@ -1,0 +1,185 @@
+{
+  "id": "rollback-netcode--pond3r-ggpo",
+  "technique": "rollback-netcode",
+  "variant": "Peer predicted input replay",
+  "repo": "pond3r/ggpo",
+  "sha": "7ddadef8546a7d99ff0b3530c6056bc8ee4b9c0a",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Predict missing peer input, then restore the snapshot before the earliest mismatched tick and replay to the current tick.",
+  "needs": "A deterministic one-tick simulation, game-owned save/restore routines, agreed player slots and input byte layout, and a transport adapter that delivers contiguous numbered inputs per player; a scripted inbox is sufficient offline.",
+  "mechanism": "Each player has an input queue. When not predicting, the queue returns a retained actual input if available. Otherwise it starts a prediction with neutral input for frame zero or when no input has arrived, or copies the latest queued input. It holds that payload across speculative reads, labeling each returned copy with the requested frame. A separate prediction cursor tracks the next actual frame to compare. On insertion, the queue compares the actual input using the equality helper with its second argument set to true, latches only the first mismatch, and advances the cursor unless matching input has caught up to the last requested frame with no mismatch; that case ends prediction. The helper implementation is not supplied. SynchronizeInputs reads the queues directly: it neither finds nor repairs the global mismatch. A queue read asserts that no mismatch is pending. The separate CheckSimulation scans all queues, ignores unset markers, and rolls back to the minimum reported frame. It records the old tick, marks rollback active, loads the target, resets prediction bookkeeping across queues without deleting actual inputs, and calls the advance callback with argument zero once per tick until the old tick is reached. The backend polls incoming events before this consistency check in normal running, and skips that polling during rollback.",
+  "contract": "Frame labels, delays, and prediction limits are integer simulation ticks, not milliseconds. Let F be the next tick to execute; snapshot S[F] represents the state before applying input F. The observed code saves frame zero on accepted local submission at F=0, and increments the frame label before saving after each step. With P players and B bytes per input, the caller owns an output buffer of at least P×B bytes; it is cleared, then filled with one B-byte slice per player in slot order. A disconnected slot is neutral and sets bit i only when F exceeds that slot's last frame. The snapshot ring holds frame label, opaque buffer, length in bytes, and a callback-provided checksum; synchronization manages buffer lifetime through the game's free callback on replacement and teardown. Loading passes only the buffer and length to the game and repositions the write head after the loaded slot. The supplied files call the game callbacks but do not show serialization, coordinate spaces, or restoration semantics.",
+  "steps": [
+    "1. Define a target tick function that consumes the complete input vector. Provide save, load, and release operations for all state needed to repeat a tick, including random generator state if used. Save the initial state before any tick can execute.",
+    "2. Give each slot bounded actual-input storage and fields for latest actual input, held prediction, comparison cursor, latest request, and earliest mismatch. Validate exact payload size and contiguous delivery at insertion. For the target, compare canonical payload bytes without comparing frame labels.",
+    "3. Implement separate input assembly and correction operations. Assembly returns actual bytes or the held prediction and emits the disconnect mask. Correction selects the smallest mismatch, restores that snapshot, clears prediction cursors and mismatch markers, and reruns each tick using the same assembly and simulation operations as forward play.",
+    "4. Store each post-step state under the next tick label. On restore, resume ring writes immediately after the restored slot so replay replaces the discarded timeline. For the target, track slot validity explicitly and reject a missing snapshot before attempting to load it.",
+    "5. Connect a scripted inbox or transport to the host loop. Publish only the final corrected state to presentation; as a target policy, do not resample controls, resend local inputs, or emit irreversible effects during replay."
+  ],
+  "integration": "Observed: F starts at 0, confirmed watermark C at −1, and queue delay at 0. The backend configures M using MAX_PREDICTION_FRAMES; its numeric value and ring capacities are not in the supplied files. Local input is rejected when both F≥M and F−C≥M. Normal backend frame completion increments and saves, then polls; polling drains events and runs correction before updating the regular confirmation watermark. When C>0, synchronization requests input discard through C−1, with each queue capping the cutoff at its latest request when set. The optional queue delay maps source tick f to f+delay: if that precedes the next append label, drop it; if it is later, pad with the previous slot's payload, initially zeroed. Proposed minimal target: use two players, one byte each, 60 ticks/s, M=8, zero fixed delay, nine snapshot slots, and 32 actual-input slots per player. At a tick boundary, drain contiguous arrivals, correct, update C from the minimum contiguous actual label across both players, then attempt local submission, assemble, step, and save. On a barrier rejection, keep polling without stepping. Retain inputs needed by any permitted replay and retain the latest actual payload separately. If history is missing or a queue would overflow, stop and report that a resync is required; do not substitute an unrelated snapshot.",
+  "cost": "For P players, B bytes, ring capacity K, snapshot size S, and rollback depth R, expect one O(P) mismatch scan, up to K label checks for a linear snapshot lookup, one restore, and R simulation steps, snapshots, and P×B-byte input packs. At the proposed sizes with 64 KiB snapshots, nine slots hold 576 KiB of snapshot payload and two 32-slot queues hold 64 input bytes, excluding metadata, live state, and allocator overhead. Eight replay ticks write 512 KiB of snapshot payload. Profile normal ticks and scripted rollback depths 1 through 8 separately, recording step, save, load, and total correction time plus peak allocated memory.",
+  "risks": "A queue assertion after packet receipt suggests input assembly ran before correction; trace arrival, mismatch latch, correction, and read in order. Divergence from an all-actual run suggests incomplete snapshots or nondeterministic stepping; compare per-tick state digests and identify the first differing field. A missing target suggests premature eviction or a bad frame label; log the requested tick, ring labels, oldest retained input, and C. Duplicate effects suggest replay reached presentation or outbound submission; count those calls independently from simulation steps.",
+  "fixture": "Use one local byte fixed at zero and one remote byte. Let x start at 0 and add the remote byte each tick. Receive remote tick 0=1; run ticks 0–3 before further arrivals, yielding x=4 at F=4. Deliver tick 1=1 and tick 2=3. Tick 1 matches and tick 2 latches the mismatch. Correction loads S[2] with x=2, applies actual 3 at tick 2, then predicts 3 at tick 3. Exactly two replay steps produce x=8 at F=4, with replacement S[3]=5 and S[4]=8.",
+  "test": "Run the fixture and compare against an all-actual run with remote bytes 1,1,3,3; final serialized state must match. Deliver tick 3=3 afterward and require no second correction. In a three-slot harness, inject mismatches at ticks 4 and 2 in different slots and require one restore at tick 2 regardless of slot order. At M=8 and C=0, verify that F=7 accepts local submission and F=8 rejects without stepping. For a disconnected slot with last frame 5, verify that frame 5 still reads its queued byte, while frame 6 outputs zero and sets its bit. After the ring wraps, verify that the oldest retained valid snapshot can load and an evicted label takes the target's explicit failure path.",
+  "evidence": [
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 23,
+      "end": 45,
+      "symbol": "InputQueue::Init"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 62,
+      "end": 102,
+      "symbol": "InputQueue::DiscardConfirmedFrames"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 117,
+      "end": 149,
+      "symbol": "InputQueue::GetInput"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 151,
+      "end": 181,
+      "symbol": "_prediction"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 185,
+      "end": 214,
+      "symbol": "InputQueue::AddInput"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 217,
+      "end": 266,
+      "symbol": "InputQueue::AddDelayedInputToQueue"
+    },
+    {
+      "path": "src/lib/ggpo/input_queue.cpp",
+      "start": 269,
+      "end": 304,
+      "symbol": "InputQueue::AdvanceQueueHead"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 10,
+      "end": 44,
+      "symbol": "Sync::Init"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 47,
+      "end": 81,
+      "symbol": "Sync::AddLocalInput"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 106,
+      "end": 141,
+      "symbol": "Sync::SynchronizeInputs"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 144,
+      "end": 195,
+      "symbol": "Sync::AdjustSimulation"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 199,
+      "end": 241,
+      "symbol": "Sync::SaveCurrentFrame"
+    },
+    {
+      "path": "src/lib/ggpo/sync.cpp",
+      "start": 245,
+      "end": 289,
+      "symbol": "Sync::CheckSimulationConsistency"
+    },
+    {
+      "path": "src/lib/ggpo/backends/p2p.cpp",
+      "start": 27,
+      "end": 50,
+      "symbol": "MAX_PREDICTION_FRAMES"
+    },
+    {
+      "path": "src/lib/ggpo/backends/p2p.cpp",
+      "start": 102,
+      "end": 145,
+      "symbol": "Peer2PeerBackend::DoPoll"
+    },
+    {
+      "path": "src/lib/ggpo/backends/p2p.cpp",
+      "start": 264,
+      "end": 304,
+      "symbol": "Peer2PeerBackend::AddLocalInput"
+    },
+    {
+      "path": "src/lib/ggpo/backends/p2p.cpp",
+      "start": 312,
+      "end": 338,
+      "symbol": "Peer2PeerBackend::IncrementFrame"
+    },
+    {
+      "path": "src/lib/ggpo/backends/p2p.cpp",
+      "start": 352,
+      "end": 383,
+      "symbol": "Peer2PeerBackend::OnUdpProtocolPeerEvent"
+    }
+  ],
+  "files": [
+    "src/lib/ggpo/input_queue.cpp#L23-L45",
+    "src/lib/ggpo/input_queue.cpp#L62-L102",
+    "src/lib/ggpo/input_queue.cpp#L117-L149",
+    "src/lib/ggpo/input_queue.cpp#L151-L181",
+    "src/lib/ggpo/input_queue.cpp#L185-L214",
+    "src/lib/ggpo/input_queue.cpp#L217-L266",
+    "src/lib/ggpo/input_queue.cpp#L269-L304",
+    "src/lib/ggpo/sync.cpp#L10-L44",
+    "src/lib/ggpo/sync.cpp#L47-L81",
+    "src/lib/ggpo/sync.cpp#L106-L141",
+    "src/lib/ggpo/sync.cpp#L144-L195",
+    "src/lib/ggpo/sync.cpp#L199-L241",
+    "src/lib/ggpo/sync.cpp#L245-L289",
+    "src/lib/ggpo/backends/p2p.cpp#L27-L50",
+    "src/lib/ggpo/backends/p2p.cpp#L102-L145",
+    "src/lib/ggpo/backends/p2p.cpp#L264-L304",
+    "src/lib/ggpo/backends/p2p.cpp#L312-L338",
+    "src/lib/ggpo/backends/p2p.cpp#L352-L383"
+  ],
+  "blobs": {
+    "src/lib/ggpo/input_queue.cpp": "ee143dc768e2b6f90bc9c7d6f2cc3b3799d13601",
+    "src/lib/ggpo/sync.cpp": "fd134fe5c4c6cb171f6a8409b87a9135ee82781f",
+    "src/lib/ggpo/backends/p2p.cpp": "6aa0f37cd80e4c994492cfd1bd0abc0ac32e9438"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The snapshot length field is measured in bytes.",
+        "verdict": "unsupported",
+        "note": "The supplied code passes and logs cbuf as a size, but does not define its unit or show a callback implementation that establishes it."
+      },
+      {
+        "section": "fixture",
+        "claim": "In the fixture, tick 1 matches, tick 2 latches the mismatch, correction loads S[2] with x=2, and exactly two replay steps yield x=8 at F=4 with replacement snapshots S[3]=5 and S[4]=8.",
+        "verdict": "unsupported",
+        "note": "The replay count follows if tick 2 is the target, but the complete numerical trace depends on the unsupplied equality helper and the fixture's game callbacks."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:11:01.361Z"
+  }
+}

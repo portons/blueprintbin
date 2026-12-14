@@ -1,0 +1,157 @@
+{
+  "id": "radiance-cascades-gi--mxcop-src-dgi",
+  "technique": "radiance-cascades-gi",
+  "variant": "World-space surfel cascades",
+  "repo": "mxcop/src-dgi",
+  "sha": "01fc1465fc296b982c933be5fb051eb21b275b06",
+  "tech": "SLANG / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Trace successive distance bands from world-space surfels, merge coarse results into fine directional tiles, and use the finest tiles to shade visible surfaces.",
+  "needs": "A scene triangle list with emission RGB, live surfels with world positions and unit normals, and a G-buffer with linear albedo, world normals, and distance along each camera ray. A CPU reference needs only vector math and arrays; a GPU port also needs ordered compute passes and storage images or buffers.",
+  "mechanism": "Each surfel stores a square tile of directional samples. At level c the tile width is 4·2^c and the probe capacity is 262144/4^c: coarser levels trade spatial samples for angular samples while keeping the full-capacity ray budget constant. Let B = 0.005·16/12.56637. Level 0 covers [0,4B]; level c>0 covers [4^c B,4^(c+1) B], in scene distance units. Gather octahedrally decodes each texel center, shifts the ray origin by the band start, and traces for the band length. A hit strictly before that length blocks transmission and contributes primitive RGB if any channel is positive. A miss transmits fully and contributes black except at level 5, which samples an imported sky using frame index × 0.01666. Jitter, temporal subsampling, the white furnace, and gather-side cosine weighting are inactive. Merge takes up to four coarse probes from one hash bucket, ranks them by squared world distance plus (1−normal dot)^2, and rejects probes beyond five times their own radius. Each coarse probe contributes the four children of the fine angular texel. For near (L,T) and far (F,U), the joined result is (L+TF,TU): near blockers suppress far light, while clear near intervals pass it through. The four children are averaged before spatial interpolation. Composite instead takes four fine probes with score strictly below 8, integrates their merged RGB against the positive pixel-normal cosine, and multiplies by albedo. This is equal weighting in octahedral tile coordinates, not exact solid-angle quadrature. The supplied files show these consumers and resource allocation, but not surfel placement, hash construction, or the imported BVH, camera-ray, octahedral, sky, and tone-map implementations.",
+  "contract": "Each cascade owns slot-indexed position/radius² and normal/recycle-marker records, plus raw and merged RGBA caches. Radius² is in squared scene units and zero marks an inactive slot; cache RGB is linear radiance and A is dimensionless transmission, binary at gather and potentially fractional after merge. Encoding and decoding are identities; the allocated textures are RGBA16F. Atlas tiles are indexed by row-major probe slot, with integer directional coordinates inside each tile. Bucket offsets require a terminal entry so the last bucket has a valid half-open list range. Merge and composite mark referenced normals with recycle marker 1; the consuming lifecycle is not shown. Keep probe IDs and search lists stable across a gather–merge–composite sequence. Composite writes tone-mapped RGB and alpha 1 back into albedo on eligible pixels and leaves skipped pixels untouched.",
+  "steps": [
+    "1. Allocate raw and merged tiles per level. For an offline reference, supply fixed world-space surfels and use a single bucket of live IDs per level; rebuild it whenever the reference surfel set changes. Use flat arrays if an atlas is inconvenient.",
+    "2. Generate directions once per width. Proposed decodable convention: map the texel center to (x,y) in [-1,1]², set z=1−|x|−|y|, and if z<0 replace x,y simultaneously by (1−|y|)sign(x),(1−|x|)sign(y), with sign(0)=+1. Normalize and use the same axes for tracing and shading.",
+    "3. Gather the closest triangle intersection within each band's local ray range. For the CPU reference, intersect triangle planes, reject parallel rays and points outside the triangle by barycentric coordinates, and keep the smallest valid t. Initialize inactive slots to (0,0,0,1) and seed every merged tile from raw.",
+    "4. Merge from level 4 down through level 0. For fine texel (u,v), read the 2×2 coarse block rooted at (2u,2v) in each selected probe. Join each child with the fine sample, average those four results, then spatially blend and write the fine merged tile.",
+    "5. Shade valid pixels from level 0; expose a linear output for numerical checks before connecting it to the engine's presentation tone mapper."
+  ],
+  "integration": "Observed defaults: grid capacity 262143 plus terminal offset, grid scale 70/2^c, and screen-space probe-radius parameter 0.002·2^(c+1), distinct from stored world radius². The frame index occupies the high 16 bits of the context and the cascade index the low 16. Merge hashes at P+0.01N, but scores from P. Use strict score insertion in list order, skip IDs already selected, and use w=1/(score+0.0001). The shader includes all four weights in the denominator even for missing slots: their scores are 10^30 in merge and 8 in composite, and their numerators are zero. Consequently, an empty merge overwrites the fine value with zero RGBA and an empty composite gives black. Level 5 supplies raw data; lower source levels supply merged data. The composite shader accepts the context level, so bind 0 for finest-level output. It skips 0.4<albedo alpha<0.6 and depths outside (0,1000); otherwise reconstruct P=origin+ray·depth+0.00001N using pixel-index/resolution UV. Before ACES, output albedo × 12.56637 × Σᵢ[wᵢ Σⱼ(Lᵢⱼ·max(0,N·dⱼ)·RPI)/W²]/Σᵢwᵢ, with W the finest width. Proposed port choices: use RPI=1/π, a constant linear RGB environment for top misses, and an engine tone mapper. Start with all gathers, then insert write-to-read synchronization before each descending merge and before composite. Guard padded dispatches explicitly. Preserve empty-merge behavior for parity; retaining the near sample is a separate, optional robustness change.",
+  "cost": "At the observed full capacities, six levels each have 4,194,304 texels in each cache. Two 8-byte caches per level cost 384 MiB total before allocation overhead; the six offset arrays add 6 MiB. A fully live gather issues 25,165,824 rays. Each fine merge texel scans its bucket and reads at most 16 coarse samples; each shaded pixel scans one bucket and reads at most 64 fine samples. Measure gather, each merge, and composite separately; record live occupancy, bucket-length percentiles, and ray-test counts. Reduce reference probe counts before profiling the CPU version.",
+  "risks": "Dark seams can come from empty buckets or missing-slot weights: visualize candidate count, weight sum, and near versus merged RGB. Light leaking across walls can come from coarse probe selection: inspect selected IDs, normal scores, and per-band transmission. Black or stale far light can indicate incorrect pass ordering or top-level binding; compare raw and merged tiles level by level. Directional seams can indicate inconsistent octahedral axes or child addressing; dump texel-center directions and child coordinates. Avoid unsynchronized marker writes in a GPU port by using an atomic usage flag or a separate reduction.",
+  "fixture": "At level 0, texel (2,2) maps to signed octahedral coordinates (0.25,0.25) and proposed direction N=(1,1,2)/√6. Its children are (4,4),(5,4),(4,5),(5,5). Give the near sample RGBA (0.25,0,0,1), and four accepted coarse IDs each with score 1. For coarse candidate k=0,1,2,3, give all four children red k/2, zero green and blue, and transmissions 0,1,1,0. Child averaging after joining yields reds 0.25,0.75,1.25,1.75 and transmission 0.5 for every candidate. Equal weights give exact merged RGBA (1,0,0,0.5). For an isolated composite check, give all four equally weighted fine probes that tile with all other RGB zero. At pixel normal N and albedo (0.5,1,1), expected linear RGB is exactly (12.56637/(32π),0,0) under the proposed RPI.",
+  "test": "Run the fixture in float32 before tone mapping; accept absolute error ≤10⁻⁶. Stub the tracer at band length minus 0.001, exactly band length, and band length plus 0.001: expect transmission 0,1,1, with sky only for top-level misses. Check that a blocked near sample keeps its RGB and zero transmission with four valid coarse candidates. Verify duplicate IDs occupy only one slot, score 8 is excluded in composite, and empty lists give the documented parity outputs. Preload a nonzero red top raw sample with a conflicting merged sample and verify the raw value propagates through clear lower bands in descending order. Verify that depths 0 and 1000 and alpha 0.5 leave albedo unchanged.",
+  "evidence": [
+    {
+      "path": "assets/shaders/surfels/cascade.slang",
+      "start": 3,
+      "end": 34,
+      "symbol": "context_t"
+    },
+    {
+      "path": "assets/shaders/surfels/cascade.slang",
+      "start": 54,
+      "end": 94,
+      "symbol": "get_interval"
+    },
+    {
+      "path": "assets/shaders/surfels/cascade.slang",
+      "start": 97,
+      "end": 138,
+      "symbol": "merge_intervals"
+    },
+    {
+      "path": "assets/shaders/surfels/gather.slang",
+      "start": 67,
+      "end": 124,
+      "symbol": "entry_compute"
+    },
+    {
+      "path": "assets/shaders/surfels/gather.slang",
+      "start": 125,
+      "end": 169,
+      "symbol": "trace_bvh"
+    },
+    {
+      "path": "assets/shaders/surfels/merge.slang",
+      "start": 1,
+      "end": 45,
+      "symbol": "cvt_4x1_2x2"
+    },
+    {
+      "path": "assets/shaders/surfels/merge.slang",
+      "start": 51,
+      "end": 104,
+      "symbol": "src_ptrs"
+    },
+    {
+      "path": "assets/shaders/surfels/merge.slang",
+      "start": 111,
+      "end": 156,
+      "symbol": "weights_sum"
+    },
+    {
+      "path": "assets/shaders/surfels/composite.slang",
+      "start": 39,
+      "end": 94,
+      "symbol": "pixel_pos"
+    },
+    {
+      "path": "assets/shaders/surfels/composite.slang",
+      "start": 96,
+      "end": 150,
+      "symbol": "exitant_radiance"
+    },
+    {
+      "path": "src/wyre/platform/vulkan/pipelines/global-illumination/cascade.cpp",
+      "start": 9,
+      "end": 47,
+      "symbol": "SurfelCascadeParameters"
+    },
+    {
+      "path": "src/wyre/platform/vulkan/pipelines/global-illumination/cascade.cpp",
+      "start": 90,
+      "end": 135,
+      "symbol": "cache_width"
+    }
+  ],
+  "files": [
+    "assets/shaders/surfels/cascade.slang#L3-L34",
+    "assets/shaders/surfels/cascade.slang#L54-L94",
+    "assets/shaders/surfels/cascade.slang#L97-L138",
+    "assets/shaders/surfels/gather.slang#L67-L124",
+    "assets/shaders/surfels/gather.slang#L125-L169",
+    "assets/shaders/surfels/merge.slang#L1-L45",
+    "assets/shaders/surfels/merge.slang#L51-L104",
+    "assets/shaders/surfels/merge.slang#L111-L156",
+    "assets/shaders/surfels/composite.slang#L39-L94",
+    "assets/shaders/surfels/composite.slang#L96-L150",
+    "src/wyre/platform/vulkan/pipelines/global-illumination/cascade.cpp#L9-L47",
+    "src/wyre/platform/vulkan/pipelines/global-illumination/cascade.cpp#L90-L135"
+  ],
+  "blobs": {
+    "assets/shaders/surfels/cascade.slang": "e0cfedbd92a0fc346a10dad4a0ea7fd674ee96b2",
+    "assets/shaders/surfels/gather.slang": "5562bbe30002495785515a9c1f125cb6c9af343f",
+    "assets/shaders/surfels/merge.slang": "d23bf5448e73dd8a621cc9b7b67562fba9aeffbd",
+    "assets/shaders/surfels/composite.slang": "5b65bf965d67db53ffddc0e3e6cf6b1b46188619",
+    "src/wyre/platform/vulkan/pipelines/global-illumination/cascade.cpp": "6250d3cae4ba8b047468476b0684fb5f17aeb259"
+  },
+  "verify": {
+    "score": 0.867,
+    "supported": 26,
+    "unsupported": 4,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The imported tracer returns the closest triangle intersection within the local ray range.",
+        "verdict": "unsupported",
+        "note": "The gather shader passes the ray and range to trace_bvh, but its implementation and hit-selection guarantees are not supplied."
+      },
+      {
+        "section": "integration",
+        "claim": "An empty composite writes black after tone mapping.",
+        "verdict": "unsupported",
+        "note": "The empty candidate set gives zero linear RGB for ordinary finite inputs, but the imported aces implementation is not supplied to establish the stored RGB."
+      },
+      {
+        "section": "contract",
+        "claim": "The G-buffer producers supply linear albedo, world-space normals, and depth measured as distance along each camera ray, and the stored surfel normals are unit length.",
+        "verdict": "unsupported",
+        "note": "The consumers show how these inputs are used, but the producer code and the camera-ray implementation are absent."
+      },
+      {
+        "section": "cost",
+        "claim": "The observed upstream configuration allocates six levels, totaling 384 MiB of cache texels and 6 MiB of offsets, with 25165824 gather rays when fully live.",
+        "verdict": "unsupported",
+        "note": "The figures follow if six levels are allocated and dispatched, but the supplied resource allocator handles one level at a time and no host dispatch sequence is shown."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:19:09.318Z"
+  }
+}

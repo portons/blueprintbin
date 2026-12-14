@@ -1,0 +1,139 @@
+{
+  "id": "particle-fluid-simulation--matsuoka-601-webgpu-ocean",
+  "technique": "particle-fluid-simulation",
+  "variant": "Fixed-point atomic MLS-MPM",
+  "repo": "matsuoka-601/WebGPU-Ocean",
+  "sha": "3bd932778650b5e756ba2590969ed618313843ad",
+  "tech": "WGSL / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Transfer particle mass and affine momentum to a grid, recompute particle volume from that grid for a stress transfer, then update and gather grid velocities.",
+  "needs": "A 3D particle array, a dense Cartesian grid, signed 32-bit atomic addition (or serial integer addition for a reference), and synchronization between stages. No WebGPU or rendering dependency is needed for the reference.",
+  "mechanism": "Observed: Each particle visits 27 cell centers using a separable quadratic stencil. For position x, let b=floor(x) and f=x−(b+0.5). The three weights along each axis are 0.5(0.5−f)², 0.75−f², and 0.5(0.5+f)². For stencil offset h in {−1,0,1}³, let j=b+h, d=j+0.5−x, and w be the product of the three selected weights. The weights sum to one, the weighted offsets sum to zero, and Σw ddᵀ=I/4 in unit-spaced grid coordinates. These identities explain constant-velocity reproduction and the factor of four in affine reconstruction. Encode each contribution separately as trunc(Sa), toward zero for finite in-range inputs; decode an integer q as q/S. Atomics keep concurrent additions from losing updates, but do not remove quantization error or prevent overflow. The first scatter gives the grid unit-particle mass and affine momentum. The second reads the completed mass field to estimate local density and transient volume, then adds stress momentum without changing mass. Grid update replaces momentum with velocity in the same three slots; gathering overwrites particle velocity and affine state before advecting position.",
+  "contract": "Particles persist across substeps with position x, velocity v, and a 3×3 matrix C mapping center offsets to velocity increments. Use grid cells as length units and simulation time units for dt; no physical unit mapping is supplied. Particle mass is one, so interpolated grid mass is numerically a density on unit-volume cells. The host receives the particle buffer and allocates the shared grid. Observed particle stride is 80 bytes with x/v/C at offsets 0/16/32; each cell holds four signed 32-bit fields (16 bytes). A port need not preserve that ABI. Integer allocation dimensions Nx, Ny, Nz define z-fast indexing jx Ny Nz + jy Nz + jz. The real extents R define walls independently of the allocation dimensions. The stencil has no per-neighbor bounds checks: every input particle must have 1 ≤ floor(xa) ≤ Na−2 on each axis. Grid state is transient; updated particles are the simulation output.",
+  "steps": [
+    "1. Allocate a dense grid and initialize active particles. Observed dam-break initialization uses spacing 0.65: y starts at 0 and stops below 0.8Ny, x starts at 3 and stops below Nx−4, and z starts at 3 and stops below Nz/2, with z innermost and the requested particle count as a cap. One random offset in [0,2) is shared across a particle's three axes; velocity and C start zero in the zero-filled buffer. Proposed: use explicit, validated positions for the first port.",
+    "2. Clear the four fields of every active cell. For each particle and stencil cell, encode and add w to mass and the three components of w(v+Cd) to momentum. Finish all writes before reading the mass grid.",
+    "3. For each particle, compute ρ=Σw decode(cell mass) and V=1/ρ. Set p=max(0,K[(ρ/ρ₀)⁵−1]) and σ=−pI+μ(C+Cᵀ). For each stencil cell, encode and add the components of −4V dt w σd to momentum only.",
+    "4. For cells with positive encoded mass, divide decoded momentum by decoded mass, subtract 0.3 dt from y, and re-encode velocity. Zero a component a if its cell index is below 2 or above ceil(Ra)−3; leave tangential components alone. The observed pass skips cells with nonpositive encoded mass.",
+    "5. Decode grid velocities u and gather v=Σwu and C=4Σwudᵀ. Advance x by dt v and clamp each axis to [1,Ra−2]. Form a single prediction s=x+3dt v from that clamped position. For each axis add 0.3(3−sa) to velocity if sa<3, and independently add 0.3(Ra−4−sa) if sa>Ra−4. Do not re-advect or alter C after this correction."
+  ],
+  "integration": "Observed settings: S=10⁷, K=3, ρ₀=4, μ=0.1, dt=0.20. Reset initially sets real and initial extents equal; resizing changes only real extents. Each execute schedules two substeps in the order clear → mass/affine scatter → stress scatter → grid update → gather → copy dispatch. Dispatch counts round up by 64; supplied shaders guard by storage array length, not the host's active count. The clear and copy shader bodies are not supplied: the host shows their placement and bindings, not their implementation or the copy output layout. Proposed: fence each stage, guard by active counts, require integer allocation dimensions and 7≤Ra≤Na, and reject invalid starting stencils. This avoids the observed mismatch between ceil-based grid count and integer-converted shader strides for fractional initial extents. In a robust port, zero nonpositive-mass cell velocities and skip stress for nonfinite or nonpositive ρ while recording an error; neither fallback is shown in the source. Publish updated positions to the renderer after the last gather, with world-space conversion handled outside the solver.",
+  "cost": "For P active particles and G cells, each substep visits 108 stencil entries per particle: 27 each for first scatter, density read, stress scatter, and gather. It issues 189 atomic adds per particle (108+81) and clears/updates O(G) cells. At the observed 64³ capacity the grid occupies 4 MiB, plus 80 bytes per allocated particle in the source ABI. Time each stage separately for uniform versus clustered particles at fixed P and G; record peak cell occupancy and integer sums alongside timing to distinguish contention from numerical failure.",
+  "risks": "A negative mass or sudden velocity spike can indicate integer overflow: at S=10⁷ a signed accumulator covers only about ±214.748 in decoded units. Compare with a wider reference and bound the sum of absolute encoded contributions to each slot, not just the final net sum. A nonfinite stress can come from zero decoded density or an excessive fifth-power pressure term; log density and stress before encoding. Wall leaks or unrelated cells changing suggest invalid stencils or mismatched strides: check coordinates before flattening, especially on the first substep and after resize. Motion in nominally empty cells can come from stale or momentum-only entries; inspect all four fields at stage boundaries.",
+  "fixture": "Proposed exact-arithmetic fixture: one particle in a cleared 12³ grid with R=(12,12,12), x=(5.5,5.5,5.5), v=(0.5,0,0), C=0, S=2²⁰ and dt=0.25; keep K, ρ₀ and μ at observed values. Axis weights are (1/8,3/4,1/8); center mass encodes to 442368 and center x momentum to 221184. All masses are exactly representable and ρ=(19/32)³=6859/32768, so V=32768/6859 and stress is zero. Every occupied cell ends with encoded velocity (524288,−78643,0) after gravity; none is wall-filtered. The exact reference output is v=(1/2,−78643/1048576,0), C=0, x=(45/8,11/2−78643/4194304,11/2). The particle wall correction does not trigger.",
+  "test": "Run the fixture for one substep: require exact encoded center mass, momentum and updated velocity, and compare float particle fields to the exact reference within 2×10⁻⁶ absolute. For an affine gather regression, inject decoded velocities u=(0.25+0.125dy,0,0) at all 27 cells of the same stencil; before advection expect v=(0.25,0,0) and only Cxy=0.125 nonzero, within the same tolerance. For R=12, inject equal positive mass and nonzero momentum into cells with x indices 1, 2, 9 and 10 and y=z=5; require x velocity to be zero only at 1 and 10 and the other encoded components to match across all four. Validate full stencil support at particle x=1 and x=10, reject x just below 1 in the proposed port, and verify that a clear removes all fields from a grid prefilled with nonzero values.",
+  "evidence": [
+    {
+      "path": "mls-mpm/p2g_1.wgsl",
+      "start": 1,
+      "end": 34,
+      "symbol": "encodeFixedPoint"
+    },
+    {
+      "path": "mls-mpm/p2g_1.wgsl",
+      "start": 36,
+      "end": 60,
+      "symbol": "mass_contrib"
+    },
+    {
+      "path": "mls-mpm/p2g_2.wgsl",
+      "start": 13,
+      "end": 59,
+      "symbol": "decodeFixedPoint"
+    },
+    {
+      "path": "mls-mpm/p2g_2.wgsl",
+      "start": 61,
+      "end": 89,
+      "symbol": "stress"
+    },
+    {
+      "path": "mls-mpm/updateGrid.wgsl",
+      "start": 15,
+      "end": 43,
+      "symbol": "updateGrid"
+    },
+    {
+      "path": "mls-mpm/g2p.wgsl",
+      "start": 26,
+      "end": 69,
+      "symbol": "weighted_velocity"
+    },
+    {
+      "path": "mls-mpm/g2p.wgsl",
+      "start": 72,
+      "end": 90,
+      "symbol": "wall_stiffness"
+    },
+    {
+      "path": "mls-mpm/mls-mpm.ts",
+      "start": 10,
+      "end": 45,
+      "symbol": "mlsmpmParticleStructSize"
+    },
+    {
+      "path": "mls-mpm/mls-mpm.ts",
+      "start": 53,
+      "end": 111,
+      "symbol": "constants"
+    },
+    {
+      "path": "mls-mpm/mls-mpm.ts",
+      "start": 122,
+      "end": 142,
+      "symbol": "cellBuffer"
+    },
+    {
+      "path": "mls-mpm/mls-mpm.ts",
+      "start": 184,
+      "end": 222,
+      "symbol": "initDambreak"
+    },
+    {
+      "path": "mls-mpm/mls-mpm.ts",
+      "start": 225,
+      "end": 274,
+      "symbol": "execute"
+    }
+  ],
+  "files": [
+    "mls-mpm/p2g_1.wgsl#L1-L34",
+    "mls-mpm/p2g_1.wgsl#L36-L60",
+    "mls-mpm/p2g_2.wgsl#L13-L59",
+    "mls-mpm/p2g_2.wgsl#L61-L89",
+    "mls-mpm/updateGrid.wgsl#L15-L43",
+    "mls-mpm/g2p.wgsl#L26-L69",
+    "mls-mpm/g2p.wgsl#L72-L90",
+    "mls-mpm/mls-mpm.ts#L10-L45",
+    "mls-mpm/mls-mpm.ts#L53-L111",
+    "mls-mpm/mls-mpm.ts#L122-L142",
+    "mls-mpm/mls-mpm.ts#L184-L222",
+    "mls-mpm/mls-mpm.ts#L225-L274"
+  ],
+  "blobs": {
+    "mls-mpm/p2g_1.wgsl": "ea19280873c87d346ccadc663e4a793895d5120a",
+    "mls-mpm/p2g_2.wgsl": "3039744a395af83aae4c42d41a140dbc2d26005b",
+    "mls-mpm/updateGrid.wgsl": "d7ac8e4f82e08560ba02111f939dd020e9268e8e",
+    "mls-mpm/g2p.wgsl": "72b9389ea9f4bbe8727266f3828ae6aa739ee55e",
+    "mls-mpm/mls-mpm.ts": "7d1cf0bd11d05773a14b8acc5e0c07962e4dc7bb"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The clear dispatch zeros all four fields of every active cell.",
+        "verdict": "unsupported",
+        "note": "The supplied host code schedules a clear dispatch but does not show its writes or invocation guard."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:16:40.910Z"
+  }
+}

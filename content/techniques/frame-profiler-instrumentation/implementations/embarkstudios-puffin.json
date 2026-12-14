@@ -1,0 +1,201 @@
+{
+  "id": "frame-profiler-instrumentation--embarkstudios-puffin",
+  "technique": "frame-profiler-instrumentation",
+  "variant": "Thread-local scope streams",
+  "repo": "EmbarkStudios/puffin",
+  "sha": "65e2bfe6e2902e3ff32b5bcf097e7f811508a462",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Record nested timings in a mutable stream per thread, submit each completed root tree under a collector mutex, and drain reported batches at explicit frame boundaries.",
+  "needs": "Thread-local storage, a shared monotonic nanosecond clock, same-thread scope guards or structured cleanup, a growable byte buffer, a mutex, and one designated frame-boundary caller.",
+  "mechanism": "The macro gate is a relaxed atomic boolean, initially off. An enabled call site caches a nonzero 32-bit ID and queues its source metadata on first registration. Entry increments live depth, writes the record header, then samples and patches the start timestamp. It lowers only the minimum start and latches the thread's first start. Exit samples time before patching, increments the completed count, and updates peak depth from the pre-decrement depth and only the maximum stop time. For current length L and size-field offset p, it patches the descendant byte count to L − (p + 8), then appends the footer. This span lets a reader jump over descendants to the footer or visit them separately. At depth zero, the reporter receives the complete stream and pending metadata; both are then cleared locally, but the first-start latch persists. Local recording shows no explicit collector lock before submission; buffer growth and other operations have no demonstrated lock-free guarantee. The default reporter locks the collector, which appends bytes by thread key, sums counts, and combines peak depths and time ranges. At a boundary it advances the index, drains the pending map and metadata, and passes the outgoing index to FrameData::new. The constructor's implementation is not supplied: only successful results reach sinks, Empty is ignored, and other errors are logged.",
+  "differs": "Compared with Tracy's cataloged timestamp-and-source-location events, this design stores both timestamps and a descendant span in one mutable, thread-local tree. Its explicit frame boundary drains completed reports rather than acting as a timestamp marker. Pick it for an in-process viewer that benefits from skipping subtrees by byte offset and can tolerate delayed visibility until the root closes. The trade-offs are buffering the open tree and taking a shared collector lock on default submission.",
+  "contract": "Each record has a 1-byte opening marker '('; a little-endian u32 nonzero ID; a little-endian i64 start in nanoseconds; a u8 payload byte count and UTF-8 bytes; a little-endian u64 descendant length; the descendant records; and a 1-byte closing marker ')' plus a little-endian i64 stop. The writer truncates at a UTF-8 boundary at or below 127 bytes. The unclosed length is u64::MAX. Offsets are byte positions in the containing stream, not timestamps or pointers; child ranges are half-open. Guards retain size-field offsets and must close in last-in, first-out order on their originating thread. Thread storage owns the mutable bytes; the batch borrow lasts through the callback, and the collector owns its copy. The observed thread key is first start plus thread name. Outputs are shared frames carrying per-thread streams and scope metadata; duration is stop minus start. Boundaries do not inspect open thread-local trees.",
+  "steps": [
+    "1. Define a call-site ID cache and a metadata table keyed by ID. Keep static source details separate from each invocation's dynamic string.",
+    "2. Create thread-local bytes, pending metadata, live depth, peak depth, completed count, and time extrema. Have a guard retain a byte offset, not a buffer address.",
+    "3. On entry, reserve the timestamp and descendant-length fields and fill the timestamp after serializing the header. On exit, patch the descendant length before appending the footer, then report and reset batch state only when depth reaches zero.",
+    "4. Under the collector mutex, append each reported batch to its thread stream. At a boundary detach the map and metadata, retaining the outgoing frame index for the packet.",
+    "5. Build a reader that computes child end as child begin plus descendant length and next sibling as child end plus 9. Verify the footer before returning the interval, and descend only within the child range."
+  ],
+  "integration": "Observed defaults: index 0, zero counts and depths, extrema (i64::MAX, i64::MIN), and no first timestamp. The default clock adds monotonic elapsed time to a lazily sampled epoch base; a custom clock and reporter can replace the defaults. With no web support on WebAssembly, the default clock panics. Call the boundary once per frame; a whole tree enters whichever pending map is active when its report acquires the lock. Successful frames update the metadata collection before sink callbacks; a snapshot request adds the existing catalog to the next construction attempt. Proposed minimal port: use a stable worker ID and a shared monotonic epoch, reserve 4 KiB per active worker initially, and tune from measured peak tree sizes. Publish validated nonempty packets to a timeline after releasing the collector mutex; skip empty packets, log and drop malformed ones, and carry metadata forward when no packet is published. Keep original timestamps even when a tree crosses a boundary.",
+  "cost": "For N scopes and P retained payload bytes, the stream occupies 31N + P bytes, excluding metadata, spare capacity and allocator overhead. There are two clock reads per scope and one collector acquisition and batch append per closed root on the default path. Assuming local and collector capacities fit their contents tightly, a submitted B-byte batch temporarily needs roughly 2B payload bytes across the two buffers, excluding other batches and reallocations. Profile allocations, mutex wait and hold, and boundary and sink latency separately; compare disabled, warmed nested, and many-short-root workloads.",
+  "risks": "Late scopes can be the result of an open root: inspect live depth and report order before blaming the frame renderer. Invalid offsets or reversed durations suggest misordered cleanup, corrupt bytes, or an unsuitable clock; log the guard offsets and sample times. In the port, use checked offset arithmetic and validate child bounds. Stalls at root exit or frame boundaries may be mutex contention or slow sink work; measure callback time separately and check for collector re-entry.",
+  "fixture": "Open empty-payload ID 1 at 100 ns, then ID 2 with payload x at 120 ns. Close ID 2 at 150 ns and ID 1 at 190 ns. The root's size field is at offset 14; its child starts at 22 and occupies 32 bytes. After the child closes, the local count is 1, peak depth 2, and range [100, 150] ns; there has been no submission. At root close the patched length is 54 − (14 + 8) = 32. The exact report is one 63-byte batch, count 2, depth 2, range [100, 190] ns, with durations 90 and 30 ns and root child range [22, 54). If a boundary is called after each exit, a constructor spy receives an empty thread map with index 0 and then the 63-byte tree with index 1. These are constructor inputs, not assertions about upstream sink output.",
+  "test": "Use a scripted clock and capture reporter arguments to verify the fixture. Submit two empty-payload roots on one worker before a boundary and require 62 bytes, two scopes, depth one, and two decoded top-level siblings. Encode 126 ASCII bytes followed by a two-byte code point and require a 126-byte payload. Parse an unfinished header and require an unfinished-record error; accept equal timestamps and reject a stop earlier than its start. Stub frame construction to return success, Empty, and an error on successive calls; require increasing outgoing indices, drained pending maps, and sink dispatch only for success. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "puffin/src/lib.rs",
+      "start": 49,
+      "end": 84,
+      "symbol": "MACROS_ON"
+    },
+    {
+      "path": "puffin/src/lib.rs",
+      "start": 90,
+      "end": 129,
+      "symbol": "now_ns"
+    },
+    {
+      "path": "puffin/src/lib.rs",
+      "start": 134,
+      "end": 169,
+      "symbol": "ProfilerScope"
+    },
+    {
+      "path": "puffin/src/lib.rs",
+      "start": 261,
+      "end": 283,
+      "symbol": "profile_function_if"
+    },
+    {
+      "path": "puffin/src/lib.rs",
+      "start": 333,
+      "end": 356,
+      "symbol": "profile_scope_custom_if"
+    },
+    {
+      "path": "puffin/src/thread_profiler.rs",
+      "start": 15,
+      "end": 60,
+      "symbol": "internal_profile_reporter"
+    },
+    {
+      "path": "puffin/src/thread_profiler.rs",
+      "start": 62,
+      "end": 98,
+      "symbol": "register_named_scope"
+    },
+    {
+      "path": "puffin/src/thread_profiler.rs",
+      "start": 100,
+      "end": 158,
+      "symbol": "end_scope"
+    },
+    {
+      "path": "puffin/src/thread_profiler.rs",
+      "start": 161,
+      "end": 174,
+      "symbol": "ThreadInfo"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 23,
+      "end": 33,
+      "symbol": "SCOPE_BEGIN"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 115,
+      "end": 159,
+      "symbol": "begin_scope"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 161,
+      "end": 186,
+      "symbol": "write_str"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 192,
+      "end": 218,
+      "symbol": "StreamInfo"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 247,
+      "end": 278,
+      "symbol": "extend"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 300,
+      "end": 309,
+      "symbol": "ScopeSize"
+    },
+    {
+      "path": "puffin/src/data.rs",
+      "start": 348,
+      "end": 389,
+      "symbol": "parse_scope"
+    },
+    {
+      "path": "puffin/src/global_profiler.rs",
+      "start": 12,
+      "end": 51,
+      "symbol": "GlobalProfiler"
+    },
+    {
+      "path": "puffin/src/global_profiler.rs",
+      "start": 53,
+      "end": 108,
+      "symbol": "new_frame"
+    },
+    {
+      "path": "puffin/src/global_profiler.rs",
+      "start": 140,
+      "end": 157,
+      "symbol": "report"
+    },
+    {
+      "path": "puffin/src/global_profiler.rs",
+      "start": 168,
+      "end": 188,
+      "symbol": "emit_scope_snapshot"
+    }
+  ],
+  "files": [
+    "puffin/src/lib.rs#L49-L84",
+    "puffin/src/lib.rs#L90-L129",
+    "puffin/src/lib.rs#L134-L169",
+    "puffin/src/lib.rs#L261-L283",
+    "puffin/src/lib.rs#L333-L356",
+    "puffin/src/thread_profiler.rs#L15-L60",
+    "puffin/src/thread_profiler.rs#L62-L98",
+    "puffin/src/thread_profiler.rs#L100-L158",
+    "puffin/src/thread_profiler.rs#L161-L174",
+    "puffin/src/data.rs#L23-L33",
+    "puffin/src/data.rs#L115-L159",
+    "puffin/src/data.rs#L161-L186",
+    "puffin/src/data.rs#L192-L218",
+    "puffin/src/data.rs#L247-L278",
+    "puffin/src/data.rs#L300-L309",
+    "puffin/src/data.rs#L348-L389",
+    "puffin/src/global_profiler.rs#L12-L51",
+    "puffin/src/global_profiler.rs#L53-L108",
+    "puffin/src/global_profiler.rs#L140-L157",
+    "puffin/src/global_profiler.rs#L168-L188"
+  ],
+  "blobs": {
+    "puffin/src/lib.rs": "ef39b965f8f250b7a125282123449ee0c65a2369",
+    "puffin/src/thread_profiler.rs": "f3baecb50bb6c3cafabe5987ace12c857d62fd26",
+    "puffin/src/data.rs": "4e757b82206245a7f23e49aa3bc5efb2763f0768",
+    "puffin/src/global_profiler.rs": "42d0a4f6895adbe74177d46c2ecd3e1de07a93d8"
+  },
+  "verify": {
+    "score": 0.935,
+    "supported": 29,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Shared output frames retain the supplied per-thread streams.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show the map passed to FrameData::new and shared frames passed to sinks, but not how FrameData stores the stream data."
+      },
+      {
+        "section": "differs",
+        "claim": "Tracy uses cataloged timestamp-and-source-location events, in contrast to this profiler's mutable thread-local tree with both timestamps and a descendant span per record.",
+        "verdict": "unsupported",
+        "note": "The supplied Puffin lines establish its tree encoding but provide no evidence about Tracy's event representation."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:31:44.896Z"
+  }
+}

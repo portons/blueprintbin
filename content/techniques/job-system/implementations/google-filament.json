@@ -1,0 +1,165 @@
+{
+  "id": "job-system--google-filament",
+  "technique": "job-system",
+  "variant": "Parent child work stealing",
+  "repo": "google/filament",
+  "sha": "e0f90eb519105fa148c750c0f771fce2404043ed",
+  "tech": "C++ / C",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Give each worker a two-ended ready queue and make a job complete only after its own body and all its child subtrees finish.",
+  "needs": "Threads, thread-local worker IDs, a mutex and condition variable for the minimal port, stable job records, and callbacks that can submit children; an atomic variant additionally needs ordered loads, stores, read-modify-write operations, and compare-and-swap (CAS).",
+  "mechanism": "Observed: the deque's initial bottom load in push and both index loads in getCount are relaxed. Push publishes the new bottom sequentially consistently; pop and steal use sequentially consistent index operations except for relaxed CAS failure. After a local miss, scheduler steal first checks the signed ready tally with a relaxed load and returns without decrementing if it is nonpositive. Only after a positive check does it attempt an acquire decrement. If the decrement sees a nonpositive previous value, or the subsequent search finds nothing, it restores one with a sequentially consistent increment and checks for sleepers. A successful steal keeps the decrement.\n\nThe ring starts with signed 64-bit top and bottom at zero; logical index i maps to slot i & (capacity − 1). The owner writes an item before publishing bottom + 1. On pop it tentatively lowers bottom by one, then reads top. If top is below the new bottom, the owner takes the item at bottom. If equal, it must win a CAS advancing top to take the last item. In the last-item or empty case it restores bottom to the resulting top. A thief reads top before bottom, returns empty if top ≥ bottom, otherwise reads the top item and claims it by advancing top with CAS; failure discards the candidate and retries. This makes the last item a single-winner race. The diagnostic getCount is not a synchronized snapshot or a capacity check.\n\nSubmission replaces the owner's one-entry cache and pushes any displaced entry into the ring. Local take checks cache then ring without consulting the tally; a peer tries ring then cache. Publication increments the tally after queueing, and a successful local take subtracts one. One steal call follows a local miss. Its peer-probe budget uses the thread-slot high-water mark N, not a count of currently occupied slots. Victims are drawn with replacement from indices floor(random × N / 2^31), rejecting self; no victim is selected below two slots. The probe budget does not bound random redraws or deque CAS retries.",
+  "contract": "Observed: at most 32 thread slots and a pool of 16,384 job records. Each ring holds 16,384 16-bit entries. A ready entry is a one-based pool index, with zero meaning empty; a parent link is a zero-based pool index, with 0x7FFF meaning no parent. These are index spaces, not byte offsets. The submitting thread owns push and local pop; peers can steal. A job starts with one lifetime reference and one completion unit. The low 24 bits of its completion word count its unfinished body and unfinished direct child subtrees; the high eight bits count registered waiters. Successful child creation adds one unit to a still-incomplete parent before publication. Submission consumes the caller's handle unless retained; an unpublished job can be canceled instead. A record stays alive until its references are released. Completion exposes callback results in caller-owned storage; exit can end a wait without completion.",
+  "steps": [
+    "1. Proposed minimal port: start with one caller slot and one worker, or just the caller for deterministic single-thread mode. Allocate stable records and a power-of-two ring plus a zero-initialized cache per slot. Start with the observed capacities, then tune thread count and capacity against measured load.",
+    "2. Guard scheduler state with one mutex. Create a record with one body unit and an optional explicit parent; increment the parent's count only after successful allocation. Roll back on submission failure or let the caller cancel the unpublished record. Reject duplicate submission and cancellation after publication.",
+    "3. Publish cache-first and spill its old entry to the ring. Under the mutex, take from cache then the local ring's newest end; after a miss, take from a peer ring's oldest end then its cache. Start the exact ready count at zero, add one per publication and subtract one per successful take. Use a rotating scan of other slots instead of random retries; no speculative reservation is needed under this lock.",
+    "4. Unlock before invoking callbacks. On return, lock and subtract one body unit. If a count goes from one to zero, subtract one unit from its parent and repeat upward until a nonzero count or no parent. Keep a separate retained handle for each waiter and recycle only after completion and final release.",
+    "5. Let a waiting caller help run ready jobs. If none are available, sleep on a condition variable with a predicate that checks ready work, target completion, or exit under the mutex. For the baseline, notify on publication, completion, and exit. Drain before normal shutdown, then wake and join workers."
+  ],
+  "integration": "Observed: callback execution precedes finish; even a null callback consumes its body unit. Finish uses acquire-release subtraction and propagates only on the one-to-zero transition; completion checks use acquire. The atomic scheduler announces sleep before rechecking readiness, both sequentially consistently; publication and steal refunds increment readiness before checking sleepers in the same order. Workers loop on no ready work; target waiters perform one condition-variable wait before returning to their outer checks, because target completion can wake them with zero ready work. New work wakes a worker preferentially; completion broadcasts if a finishing job in the chain had registered waiters. The mutex baseline intentionally replaces that handshake and reservation scheme. Connect engine consumers to a successful retained-root wait, not callback return or queue emptiness; use a distinct shutdown result in the port.",
+  "cost": "At 32 slots, ring entries alone cost 32 × 16,384 × 2 bytes = 1 MiB. At 64 bytes per job, the pool adds 1 MiB before alignment slack, metadata, and stacks. Local dispatch has constant queue work; a full baseline scan visits at most N − 1 peers, and a completion can traverse one ancestor per tree level. Profile local hits, peer probes, completion-chain depth, mutex wait time, and wake-to-dispatch latency across tiny jobs and coarse batches.",
+  "risks": "A wait that returns before descendant results are written suggests premature propagation: trace each count transition. A hang with a positive ready count suggests a missed wake or bad queue bookkeeping: log publication and sleep transitions. Duplicate execution at depth one points to broken last-item arbitration. If replacing the mutex with atomics, audit slot reuse as well as index ordering; the observed ring stores plain items, so the port can use atomic scalar slots to avoid races on stale reads. Reject overflow explicitly; the observed push has no full branch.",
+  "fixture": "Use caller slot 0 and peer slot 1; assign root R pool index 0 and children A and B indices 1 and 2. Run R first. Its body creates and publishes A then B, holding the peer back until R returns. R's count goes 1 → 3 → 2. A's token 2 spills to ring slot 0, B's token 3 stays cached, and readiness is 2. Let the peer claim A but hold its callback; let the owner take and finish B. Readiness is now 0 and R's count is 1, so its wait must not report completion. Release A: its completion reduces R to 0. With A and B writing 7 and 11 to separate cells, the retained-root waiter must read both values, summing to 18.",
+  "test": "Replay the fixture with barriers and assert each state and exactly one callback per child. In one-slot mode verify empty takes and cancel an unpublished child, then run its parent and require completion without invoking the child. Race owner and thief for a single ring entry with the cache empty; require exactly one winner and an empty ring afterward. For the atomic variant, instrument the steal path: a nonpositive initial tally must cause zero decrement attempts; a forced positive check followed by a decrement that sees zero must refund exactly once. Pause a waiter at sleep registration, then publish work or finish its target with readiness still zero; each case must return or make progress before a harness timeout.",
+  "evidence": [
+    {
+      "path": "libs/utils/include/utils/WorkStealingDequeue.h",
+      "start": 47,
+      "end": 101,
+      "symbol": "getCount"
+    },
+    {
+      "path": "libs/utils/include/utils/WorkStealingDequeue.h",
+      "start": 109,
+      "end": 166,
+      "symbol": "pop"
+    },
+    {
+      "path": "libs/utils/include/utils/WorkStealingDequeue.h",
+      "start": 177,
+      "end": 211,
+      "symbol": "steal"
+    },
+    {
+      "path": "libs/utils/include/utils/JobSystem.h",
+      "start": 54,
+      "end": 113,
+      "symbol": "runningJobCount"
+    },
+    {
+      "path": "libs/utils/include/utils/JobSystem.h",
+      "start": 438,
+      "end": 472,
+      "symbol": "nextJob"
+    },
+    {
+      "path": "libs/utils/include/utils/JobSystem.h",
+      "start": 506,
+      "end": 538,
+      "symbol": "mActiveJobs"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 279,
+      "end": 327,
+      "symbol": "decRef"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 395,
+      "end": 427,
+      "symbol": "wakeOne"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 433,
+      "end": 483,
+      "symbol": "put"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 485,
+      "end": 524,
+      "symbol": "getStateToStealFrom"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 526,
+      "end": 585,
+      "symbol": "prevActiveJobs"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 587,
+      "end": 638,
+      "symbol": "execute"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 641,
+      "end": 679,
+      "symbol": "finish"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 685,
+      "end": 728,
+      "symbol": "create"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 730,
+      "end": 768,
+      "symbol": "runAndRetain"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 770,
+      "end": 825,
+      "symbol": "waitAndRelease"
+    },
+    {
+      "path": "libs/utils/src/JobSystem.cpp",
+      "start": 837,
+      "end": 875,
+      "symbol": "mActiveThreadCount"
+    }
+  ],
+  "files": [
+    "libs/utils/include/utils/WorkStealingDequeue.h#L47-L101",
+    "libs/utils/include/utils/WorkStealingDequeue.h#L109-L166",
+    "libs/utils/include/utils/WorkStealingDequeue.h#L177-L211",
+    "libs/utils/include/utils/JobSystem.h#L54-L113",
+    "libs/utils/include/utils/JobSystem.h#L438-L472",
+    "libs/utils/include/utils/JobSystem.h#L506-L538",
+    "libs/utils/src/JobSystem.cpp#L279-L327",
+    "libs/utils/src/JobSystem.cpp#L395-L427",
+    "libs/utils/src/JobSystem.cpp#L433-L483",
+    "libs/utils/src/JobSystem.cpp#L485-L524",
+    "libs/utils/src/JobSystem.cpp#L526-L585",
+    "libs/utils/src/JobSystem.cpp#L587-L638",
+    "libs/utils/src/JobSystem.cpp#L641-L679",
+    "libs/utils/src/JobSystem.cpp#L685-L728",
+    "libs/utils/src/JobSystem.cpp#L730-L768",
+    "libs/utils/src/JobSystem.cpp#L770-L825",
+    "libs/utils/src/JobSystem.cpp#L837-L875"
+  ],
+  "blobs": {
+    "libs/utils/include/utils/WorkStealingDequeue.h": "d077e5a3b3fff17b295bbe247667594703323a20",
+    "libs/utils/include/utils/JobSystem.h": "5288288cbf7e546a65da22081976562d17500fe2",
+    "libs/utils/src/JobSystem.cpp": "1b085cd716bb0fd6d5cd398b29aeb86335d92791"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:26:31.751Z"
+  }
+}

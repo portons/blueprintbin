@@ -1,0 +1,199 @@
+{
+  "id": "matchmaking-relay--heroiclabs-nakama",
+  "technique": "matchmaking-relay",
+  "variant": "Indexed ticket matching",
+  "repo": "heroiclabs/nakama",
+  "sha": "92235fb5a80d197714b8fe3f770417df5ed7f00e",
+  "tech": "Go",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Index one document per ticket, search from active tickets on a timer, and commit groups of whole tickets that satisfy player-count constraints.",
+  "needs": "A clock, unique ticket and session IDs, an in-memory property index, a serialized queue owner, and a match-ready event sink. The supplied files show the Bluge calls and grouping logic, but not the query grammar, property walker, scoring formula, or configuration defaults. The offline design below substitutes a small predicate language and does not require Nakama or Bluge.",
+  "mechanism": "The default path distinguishes active search roots from the full candidate pool. Each unselected root increments its interval counter before searching, even while paused. Its last interval is counter ≥ MaxIntervals or min = max; after that pass it stops initiating searches but remains a candidate. With no active roots, no search runs. For root A, the index requires A's predicate, candidate min ≥ A.min, and candidate max ≤ A.max. These inclusive inequalities are the literal implementation, not a generic range-overlap test. It excludes A's nonempty party ID and requests up to the snapshot's ticket count, sorted by descending score then ascending creation time. It removes self and previously selected hits and ignores hits absent from the snapshot. A subsequent filter rejects a hit with a larger preferred max while its counter is ≤ MaxIntervals, although the indexed max bound already excludes that case in a consistent snapshot.\n\nThe ranked hits enter the first partial group with enough headroom and no session collision; if none fits, the hit starts a new group. With reverse precision enabled, the hit's predicate must accept the root, and both predicate directions must pass against tickets already in the partial group. Reverse checks cache a Boolean by ordered ticket pair; a cache miss searches for exactly the target document satisfying the source predicate. A configured threshold of IntervalSec × RevThreshold seconds disables reverse checks for the remainder of the pass once observed at a root boundary. Forward predicates and session checks still apply.\n\nThe default path evaluates the current group at the root's max, or at the final hit position on the root's last interval if the group is within bounds. This is greedy, not exhaustive: a skipped final hit does not trigger a sweep of earlier groups. If size L is not divisible by the root's multiple M, the matcher tries to remove exactly L mod M players using only whole non-root tickets. The subset calculation tracks player count and ticket count, keeping the greatest timestamp sum for each pair. Snapshotting states before each ticket prevents reuse. Among exact-size subsets, it chooses the newest mean per ticket by cross-multiplication, using wide integers. It then checks retained hit tickets' bounds and multiples. The shown path rechecks the root's multiple but not its minimum after trimming. The optional override instead enumerates nonempty hit subsets for a callback to choose from; a custom processor bypasses the index and receives flattened entries. Neither hook is needed for the minimal default build.",
+  "contract": "A ticket holds a unique ID, ordered member presences, an owner session or party ID, a session-ID set, typed properties, a parsed predicate, min/max/multiple in players, a counter in passes, and creation time in Unix nanoseconds. Counts are members, not tickets. Add rejects repeated session IDs within the ticket; group assembly rejects overlapping sessions across tickets. Numeric properties overwrite same-name strings in the indexed map, while the original typed maps remain on the output entries. The index stores ticket and party keywords, numeric bounds, numeric creation time, and properties under a properties namespace; the observed numeric timestamp is float64. No spatial coordinates apply. The queue owns tickets from admission until cancellation or commit. Losing active status does not end that lifetime. Output is a group of per-member entries retaining their ticket IDs.",
+  "steps": [
+    "1. Implement admission and cancellation. Validate a nonempty roster, positive multiple, and 1 ≤ min ≤ max with roster size ≤ max. Reject duplicate sessions, enforce session and party quotas, and insert the ticket into both live and active maps with counter zero.",
+    "2. Build equality postings keyed by property name, type, and value, plus sorted numeric field/value lists for inclusive range lookup. Support conjunction, string equality, numeric ranges, and match-all; intersect postings and resolve IDs back to live tickets.",
+    "3. On each tick, take a stable view of live and active IDs. Apply the root search and candidate filters, then pack hits in ranked order. Store whole ticket references in partial groups and use session sets for collision checks.",
+    "4. At the evaluation gate, perform the exact-removal calculation. Start from zero players, zero tickets and zero timestamp sum. Visit eligible non-root tickets in ID order, extend only prior states, and keep predecessor links. Retain the first equal-score state. If no exact removal exists, reject that attempt.",
+    "5. Validate the retained roster and reserve its tickets for the rest of the pass. Recheck live membership at commit, remove accepted tickets from every queue map and index, and emit one roster event per committed group."
+  ],
+  "integration": "Observed order: snapshot → search and select → delete selected documents during default selection → lock, retire roots and discard groups with any missing ticket → remove committed queue state → notify. Delivery can use a runtime-provided match ID; otherwise Nakama issues an HS256 token expiring in 30 seconds. Proposed offline choices: start unpaused with a 1-second tick, MaxIntervals = 3, a quota of 3 tickets per session and party, and reverse precision enabled with no timeout. Use constant scores, integer creation timestamps and an ID tie-break; visit roots oldest-first for reproducibility. Keep index deletion and live-state removal in the same serialized commit, and recheck min ≤ L ≤ max and L mod multiple = 0 for every retained ticket, including the root. These last two choices deliberately harden the observed path. Query failures skip the root; a failed commit emits nothing. Route committed rosters to a local match allocator, then send each member its match ID and own ticket ID; relay transport is outside this build.",
+  "cost": "For A roots, at most H hits per root and partial groups capped at P players, a loose greedy budget is O(A × H² × P) membership or cached predicate checks, plus posting lookups and O(A × H log H) sorting. For n removal candidates and remainder R, there are at most (R+1)(min(n,R)+1) current DP states; multiply by n for a transition bound. Retained predecessor versions can exceed the current-state count. Profile sparse and all-compatible workloads separately; record hit counts, reverse-cache misses, DP transitions, peak allocations and pass latency relative to the tick.",
+  "risks": "Unexpectedly empty queues: inspect the literal indexed inequalities and log candidates lost at the final-hit gate. Growing pools with no search work: compare active and live counts; fixed-size roots retire after one attempt, and pause still ages default roots. Asymmetric groups: log whether the reverse-check threshold fired. Live tickets that never appear in results: compare live IDs with indexed IDs; early document deletion followed by a rejected commit can separate the two views in the observed ordering.",
+  "fixture": "Seed a pass with only A active at counter 0. A has one player, bounds [4,5], and multiple 2. Four candidate tickets B, C, D and E each have one player, bounds [4,5], multiple 1 and creation times 100, 200, 300 and 400 ns respectively. All predicates accept, all scores tie, and all sessions and nonempty party IDs are distinct. The ranked hits are B, C, D, E; totals including A are 2, 3, 4 and 5. At 5, the remainder is 5 mod 2 = 1. Each singleton is an exact removal, and E has the newest mean, 400 ns. The exact result is one four-player group containing A, B, C and D; E stays queued.",
+  "test": "Run the fixture and assert the exact ticket set, one event and E's continued presence. Replace the candidates with two two-player parties, retaining A's settings: total 5, remainder 1, no exact subset; assert no match and no split. With root bounds [2,4], assert a [3,4] candidate passes the indexed count filter but [2,5] does not, even though those ranges overlap. Give two otherwise compatible tickets a shared session and assert rejection. Run a fixed-size root with no hits for one tick and assert it loses active status but stays searchable. Cancel one proposed member ticket before commit and assert no event and no loss of the surviving tickets in the proposed implementation. For removal, compare against exhaustive subsets of small rosters, including equal means and timestamps whose sum exceeds signed 64-bit range.",
+  "evidence": [
+    {
+      "path": "server/matchmaker.go",
+      "start": 97,
+      "end": 117,
+      "symbol": "MatchmakerIndex"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 153,
+      "end": 211,
+      "symbol": "selectIndexesToRemove"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 213,
+      "end": 242,
+      "symbol": "hasNewerAverageCreatedAt"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 344,
+      "end": 403,
+      "symbol": "IntervalSec"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 425,
+      "end": 439,
+      "symbol": "indexesCopy"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 466,
+      "end": 521,
+      "symbol": "expiredActiveIndexes"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 523,
+      "end": 542,
+      "symbol": "sessionTickets"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 554,
+      "end": 571,
+      "symbol": "MatchmakerMatched"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 574,
+      "end": 611,
+      "symbol": "SendToPresenceIDs"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 624,
+      "end": 678,
+      "symbol": "Add"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 689,
+      "end": 718,
+      "symbol": "MaxTickets"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 720,
+      "end": 754,
+      "symbol": "activeIndexes"
+    },
+    {
+      "path": "server/matchmaker.go",
+      "start": 1299,
+      "end": 1341,
+      "symbol": "validateMatch"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 26,
+      "end": 62,
+      "symbol": "lastInterval"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 64,
+      "end": 109,
+      "symbol": "searchRequest"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 111,
+      "end": 164,
+      "symbol": "selectedTickets"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 166,
+      "end": 215,
+      "symbol": "entryCombos"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 217,
+      "end": 275,
+      "symbol": "selectIndexesToRemove"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 277,
+      "end": 328,
+      "symbol": "conditionFailed"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 545,
+      "end": 589,
+      "symbol": "matchmakerOverrideFunction"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 592,
+      "end": 622,
+      "symbol": "matchmakerProcessorFunction"
+    },
+    {
+      "path": "server/matchmaker_process.go",
+      "start": 625,
+      "end": 659,
+      "symbol": "combineIndexes"
+    }
+  ],
+  "files": [
+    "server/matchmaker.go#L97-L117",
+    "server/matchmaker.go#L153-L211",
+    "server/matchmaker.go#L213-L242",
+    "server/matchmaker.go#L344-L403",
+    "server/matchmaker.go#L425-L439",
+    "server/matchmaker.go#L466-L521",
+    "server/matchmaker.go#L523-L542",
+    "server/matchmaker.go#L554-L571",
+    "server/matchmaker.go#L574-L611",
+    "server/matchmaker.go#L624-L678",
+    "server/matchmaker.go#L689-L718",
+    "server/matchmaker.go#L720-L754",
+    "server/matchmaker.go#L1299-L1341",
+    "server/matchmaker_process.go#L26-L62",
+    "server/matchmaker_process.go#L64-L109",
+    "server/matchmaker_process.go#L111-L164",
+    "server/matchmaker_process.go#L166-L215",
+    "server/matchmaker_process.go#L217-L275",
+    "server/matchmaker_process.go#L277-L328",
+    "server/matchmaker_process.go#L545-L589",
+    "server/matchmaker_process.go#L592-L622",
+    "server/matchmaker_process.go#L625-L659"
+  ],
+  "blobs": {
+    "server/matchmaker.go": "4535a7c2e24d405ac569a10a752c77f775e62888",
+    "server/matchmaker_process.go": "2aa449a8dc679efa36e251d4d3f8d49d1093f143"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:35:33.746Z"
+  }
+}

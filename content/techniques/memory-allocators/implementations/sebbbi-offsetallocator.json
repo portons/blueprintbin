@@ -1,0 +1,122 @@
+{
+  "id": "memory-allocators--sebbbi-offsetallocator",
+  "technique": "memory-allocators",
+  "variant": "Float-binned offset suballocator",
+  "repo": "sebbbi/OffsetAllocator",
+  "sha": "3610a7377088b1e8c8f1525f458c96038a4e6fc0",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Suballocate offsets from a caller-owned range using 256 size classes, bitmap lookup, and out-of-band records that let adjacent free ranges merge without a scan.",
+  "needs": "Fixed-width unsigned integers, leading- and trailing-zero counts for nonzero words, and two preallocated arrays: one for range records and one for a stack of spare record indices. No access to the contents of the managed resource is needed.",
+  "mechanism": "Observed: a class code is an integer with a three-bit mantissa, not a hardware float. For a size x below 8, the code is x. Otherwise let s = floor(log2(x)) − 3. The round-down code is 8(s + 1) + ((x >> s) & 7); the round-up code adds one if any of the low s bits are set, allowing a carry into the next group. To decode code c, let e = c >> 3 and m = c & 7. The class lower bound is m for e = 0 and (8 + m) × 2^(e − 1) otherwise. Store free lengths by round-down code and search from the request's round-up code. This makes every record in a selected class large enough without checking individual lengths, but can skip an adequate range in the immediately lower class. Each group of eight classes has a leaf occupancy byte; a single 32-bit word marks nonempty groups. Bin lists are ordered by most recent insertion, not by exact length. Physical neighbors are linked separately in offset order, so freeing a range requires checking only its immediate left and right neighbors.",
+  "contract": "The allocator owns its metadata arrays; the caller owns the managed resource and chooses the unit, such as bytes or elements. An offset and a length describe a half-open interval relative to resource origin 0; allocation returns an offset plus a metadata index, not a pointer or an alignment guarantee. Records store offset, length, two bin links, two physical links, and a used flag. The default index is 32 bits; 0xffffffff is the failure offset and absent-index sentinel in that mode. Free and size lookup use the metadata index, not the returned offset. Treat a handle as valid only for its originating allocator until free, reset, or destruction; recycled indices do not encode freshness. Reset replaces both arrays and starts with one free record covering the entire range. In the default index mode, allocation failure returns the sentinel in both fields.",
+  "steps": [
+    "1. Initialize 32 zero leaf masks, a zero top mask, 256 absent bin heads, and zero free units. For capacity C, set the spare-stack cursor to C − 1 and arrange indices so that record 0 pops first. Insert the initial range at offset 0.",
+    "2. On insertion, round the length down to a class. If its head is absent, set the leaf bit and then the top bit before popping a spare record or linking it. Initialize the record as free with absent physical neighbors, point its bin-next link to the old head, repair the old head's back link if present, publish the new head, and then add the length to the free-unit counter.",
+    "3. Allocate by checking the metadata guard first, then searching from the rounded-up class. Within its group, select the lowest occupied leaf at or above the starting leaf. If none exists, select the lowest occupied group strictly above the starting group, then its lowest occupied leaf. If no group qualifies, return failure without mutation.",
+    "4. Take the selected head, save its original length, set its length to the exact request, and mark it used. Advance the bin head, repair the successor's back link, and subtract the original length from the free counter. If the bin became empty, clear its leaf bit and clear the group bit only if no leaf bits remain. Insert any positive tail at original offset plus request length, then splice it between the allocated record and its former right neighbor.",
+    "5. To free, take the offset and length from the handle's record. Absorb a free left neighbor first, adopting its offset, then absorb a free right neighbor if present. Unlink each absorbed record from its bin, repairing its links or head and clearing occupancy on empty transitions; return its index to the spare stack and subtract its length. Save the surviving outside neighbors, push the freed record's index, insert the combined range, and reconnect both outside neighbors."
+  ],
+  "integration": "Observed: C defaults to 131072. The cursor names the next spare slot, not the spare count; allocation refuses at cursor 0 even for an exact fit. A pop uses the current slot before decrementing; a push increments before storing. The compact report returns two zeros at cursor 0. Otherwise it reports the free-unit counter and the decoded lower bound of the highest occupied class, or zero if none is occupied. The full report walks every list and emits the decoded class size and record count regardless of that guard. Size lookup returns the record length for a valid live handle. Proposed port choices: serialize calls, use 32-bit indices only, require C ≥ 2, and accept positive arena sizes and requests no greater than 15 × 2^28 so the rounded threshold stays representable. Reject invalid input before state changes. For bitmap searches, return no bit if the start is at or beyond the word width, and never scan a zero word. After successful allocation, add the offset to the caller's resource origin in the chosen units. On failure, leave existing allocations alone and let the caller fail the request or try a different arena; do not silently add a lower-bin scan if matching selection behavior matters.",
+  "cost": "With fixed-width bit scans, allocation performs at most two occupancy searches and a final leaf selection, removes one head, and inserts at most one tail. Free checks two neighbors, removes at most two free records, and inserts one. Reset costs O(C + 256); full reporting costs O(256 + F) for F free records. Assuming 32-bit indices, 24 bytes per record including padding, and 4 bytes per stack entry, metadata uses 28C + 1060 bytes for the arrays, heads, and masks, excluding other scalars and allocation overhead: about 3.50 MiB at default capacity. Verify record stride in the target engine and profile lookup branches, metadata exhaustion, and report traversal separately under fragmented workloads.",
+  "risks": "Failure despite unused space can come from the cursor guard or rounding, not just external fragmentation; log the cursor, starting class, and highest occupied class. An understated largest region can be normal because the compact report gives a class lower bound. Overlap or lost free units points to a bad tail offset, an incorrect neighbor splice, or stale handles; walk intervals in physical order and compare their lengths and free sums with bin membership and the counter. Insertion temporarily updates occupancy before the head, so check invariants after completed operations, not halfway through them.",
+  "fixture": "With C = 8 and arena length 65, the initial free range maps down to class 32, whose lower bound is 64. Request 17: s = 1, the truncated code is 16, and the discarded low bit raises the search threshold to 17. Select class 32 and return offset 0, metadata 0, with length 17. The tail is [17, 65), length 48, class 28. Request 16 next: return offset 17, metadata 1, leaving [33, 65), length 32. Free the first handle: total free is 49 and the largest reported region is 32. Free the second: merge 17 + 16 + 32 into [0, 65). The compact report is (65, 64); the full report has exactly one region in class 32.",
+  "test": "Run the worked fixture and compare each handle, tail, and report. In a fresh length-65 arena with C = 8, request 65: its threshold is class 33 but the only free range is class 32, so both result fields must be sentinels and state must remain unchanged. With C = 3 and length 64, allocate 16: the 48-unit tail remains in class 28, but the cursor reaches 0, so the compact report is (0, 0), the full report still counts the tail, and a request for 1 fails. Free the 16-unit handle and expect (64, 64). For the insertion-order regression, trace an empty-bin insertion and require both occupancy writes before the spare pop and head publication, with the free-counter increase last. After every completed mutation, verify reciprocal physical and bin links, matching bitmap occupancy, and conservation of arena length.",
+  "evidence": [
+    {
+      "path": "offsetAllocator.hpp",
+      "start": 14,
+      "end": 64,
+      "symbol": "NUM_LEAF_BINS"
+    },
+    {
+      "path": "offsetAllocator.hpp",
+      "start": 70,
+      "end": 93,
+      "symbol": "Node"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 26,
+      "end": 84,
+      "symbol": "uintToFloatRoundUp"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 86,
+      "end": 134,
+      "symbol": "floatToUint"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 169,
+      "end": 202,
+      "symbol": "reset"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 204,
+      "end": 244,
+      "symbol": "allocate"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 246,
+      "end": 288,
+      "symbol": "reminderSize"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 290,
+      "end": 349,
+      "symbol": "combinedNodeIndex"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 350,
+      "end": 389,
+      "symbol": "insertNodeIntoBin"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 391,
+      "end": 439,
+      "symbol": "removeNodeFromBin"
+    },
+    {
+      "path": "offsetAllocator.cpp",
+      "start": 441,
+      "end": 485,
+      "symbol": "storageReportFull"
+    }
+  ],
+  "files": [
+    "offsetAllocator.hpp#L14-L64",
+    "offsetAllocator.hpp#L70-L93",
+    "offsetAllocator.cpp#L26-L84",
+    "offsetAllocator.cpp#L86-L134",
+    "offsetAllocator.cpp#L169-L202",
+    "offsetAllocator.cpp#L204-L244",
+    "offsetAllocator.cpp#L246-L288",
+    "offsetAllocator.cpp#L290-L349",
+    "offsetAllocator.cpp#L350-L389",
+    "offsetAllocator.cpp#L391-L439",
+    "offsetAllocator.cpp#L441-L485"
+  ],
+  "blobs": {
+    "offsetAllocator.hpp": "155e21dd95f927a58b194d284498b1f5a82daed9",
+    "offsetAllocator.cpp": "a51f9dbf6df1a1e7edb42d55675d7b96b542de3b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:07:23.883Z"
+  }
+}

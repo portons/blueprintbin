@@ -1,0 +1,160 @@
+{
+  "id": "behavior-trees--behaviortree-behaviortree-cpp",
+  "technique": "behavior-trees",
+  "variant": "Reactive ticks with cancellation",
+  "repo": "BehaviorTree/BehaviorTree.CPP",
+  "sha": "1cdc824e832d9499d34d46442c9207c026ac23e3",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rescan children in priority order on every tick, cancel work that loses selection, and let the selected action retain its progress between ticks.",
+  "needs": "An ordered tree, a status enum, a single scheduler for traversal and cancellation, and leaf callbacks; worker tasks and resumable continuations are optional. The minimal port needs no parser, scripting runtime, or external library.",
+  "mechanism": "Observed: A reactive sequence marks itself RUNNING and visits children from index 0 on every tick. SUCCESS advances; FAILURE resets all children and returns FAILURE. SKIPPED halts that child and advances; IDLE is an error. The first RUNNING result halts every other child, including already visited predecessors, then returns RUNNING. On exhaustion it resets all children and returns SKIPPED if all were skipped, including for zero children, otherwise SUCCESS. Reactive fallback uses the same scan but advances on FAILURE, stops and resets on SUCCESS, and returns FAILURE on exhaustion unless all were skipped. The rescan lets an earlier guard revoke a later action without ticking that action again. Each control type has its own diagnostic flag, false by default. The first RUNNING index is remembered until entry from IDLE or explicit halt, using -1 as the unset value; with the flag enabled, a different RUNNING index throws after sibling halts. The remembered index is not a traversal cursor. By contrast, the supplied memory sequence advances a cursor on SUCCESS or SKIPPED, retains it on RUNNING and FAILURE, halts the suffix on FAILURE, and resets the cursor on exhaustion, not in its explicit halt method. On SUCCESS it can signal and yield RUNNING when wake-ups are required, the child's prior status was IDLE, and a successor exists.\nObserved leaves: A synchronous action rejects RUNNING. A stateful action calls start from IDLE and update from RUNNING, rejects IDLE from either callback, and otherwise returns its stored status. Halt sets an atomic request, calls cleanup only if RUNNING, and resets status. A coroutine is created lazily with a minicoro descriptor argument of 0 (the effective stack size is not shown), resumes on each tick, publishes RUNNING before yielding, and is destroyed on completion or halt; halt also resets status. A threaded action checks preconditions before launch and leaves stored status untouched on a precondition SKIPPED. It marks RUNNING and clears cancellation before launching asynchronous work from IDLE. The worker publishes its result only if it has not observed cancellation, signals wake-up, and hands standard exceptions back for rethrow during traversal. Traversal checks postconditions for completed statuses, including completed precondition results. Halt requests cancellation and waits for a valid task before resetting; traversal can therefore block during cancellation. Limits: the supplied files call the common child halt/reset and condition helpers but do not define them; their detailed hook semantics are not established here.",
+  "contract": "Port contract (proposed): The tree owns distinct node instances and stable, ordered child lists for the lifetime of traversal. Each parent exchanges a status with its children and requests halt/reset; IDLE is stored lifecycle state, not a valid child result. Indices are zero-based and unitless; no spatial coordinates apply. The scheduler owns status commits and branch selection. Each action owns its progress, and each worker owns its job data until exit. A halt invalidates the current run, releases or cancels its resources, and leaves the node IDLE. Make repeated halt safe. Return the root result to the caller separately from any reset of its stored status. An empty composite is SKIPPED; a missing root is an error.",
+  "steps": [
+    "1. Define statuses and a node interface for tick and halt. Implement a reset-child helper that cancels live work and normalizes stored state to IDLE, and a reset-all helper that visits every child.",
+    "2. Implement the reactive scan with a local all-skipped flag and a separate remembered RUNNING index. Add the fallback by swapping the roles of SUCCESS and FAILURE, not by changing child order.",
+    "3. Build a stateful leaf with start, update, and cancel callbacks. Put progress in node-owned state, reinitialize it on start, and do bounded work per callback. For a coroutine-style leaf without coroutine support, store the next continuation step and its local data explicitly; discard both on halt.",
+    "4. If workers are needed, give each run a cancellation token and generation number. Send completions and exceptions through a synchronized mailbox. Reject stale generations, wake the scheduler on completion, and wait for cooperative exit on halt if matching the observed threaded behavior.",
+    "5. Wire a root driver and a trace of child ticks, reset calls, cancellation callbacks, and returned versus stored statuses. Keep guard inputs current even while an action is RUNNING."
+  ],
+  "integration": "Observed root driver: It shares a wake signal among nodes. Exactly-once mode bypasses immediate wake-driven reticks; ordinary once mode drains available wake-ups while RUNNING; while-running mode additionally repeats and can wait for the caller-supplied interval in milliseconds. The once variants pass 0 ms. Completed root status is reset after capture. Whole-tree halt invokes root halt, adds a recursive halt pass, resets the root, and signals the waiter. If the last result was RUNNING but the root is now IDLE, the loop returns IDLE rather than restarting. Proposed host integration: On each scheduler turn process a queued stop first, snapshot guard inputs, accept only current-generation worker messages, then tick root and forward its result. Start with all nodes IDLE, remembered index -1, and the diagnostic off; turn it on for transition tests. Use one pass per frame initially; for an event-only host, start with a 16 ms polling fallback plus wake notifications, then tune against measured guard-to-cancel latency. Do not let wake notifications invoke traversal concurrently.",
+  "cost": "For a reactive composite with n children, k visited children, and s skipped before a RUNNING result, budget k tick calls and n−1+s child-halt helper calls, assuming each helper call is counted even when it is a no-op. Failure or exhaustion uses a full reset, costing up to n child visits in the proposed helper, plus prior skip resets. Composite scratch state is constant; child references cost O(n), and recursive traversal uses O(depth) stack. Worker wait time is additional and has no bound unless the job supplies one. Profile tick and halt counts separately, time callbacks and worker waits, and measure guard-change-to-cleanup latency with an active late child.",
+  "risks": "If work survives a guard failure, trace the reset-all path and verify cancellation reaches active descendants. If canceled work later reports success, inspect generation checks at completion and before applying side effects. A frame stall on halt points to an unresponsive worker or an unbounded coroutine step; time cancellation checkpoints and individual resumes. A diagnostic exception after a priority switch can occur with only one RUNNING child per pass: compare the remembered and current indices before changing the policy.",
+  "fixture": "Proposed deterministic sequence: child 0 is a Boolean guard; child 1 needs two update callbacks after start; child 2 counts ticks and returns SUCCESS. Start with guard=true and all nodes IDLE. Tick 1 visits indices 0 and 1; child 1 sets remaining=2 and returns RUNNING. The parent remembers 1 and requests 3−1=2 sibling halts, at indices 0 and 2. Tick 2 revisits 0 and 1; the update changes remaining from 2 to 1, and root returns RUNNING. Set guard=false before tick 3. Only index 0 is ticked, the reset reaches child 1, and root returns FAILURE. Exact totals: guard ticks 3, action starts 1, action updates 1, action cancellation callbacks 1, child 2 ticks 0; all children end IDLE.",
+  "test": "Run the fixture with a manually advanced scheduler and assert the exact trace and totals. With the guard always true, assert RUNNING, RUNNING, SUCCESS and exactly one tick of child 2. Check empty and all-skipped composites return SKIPPED, and an IDLE child is rejected. In a fallback, run a lower-priority action after a higher-priority FAILURE; change the higher-priority result to SUCCESS and assert the lower action is canceled without another tick. Separately change the higher result to RUNNING: assert a normal switch with the diagnostic off and an error after sibling cancellation with it on. Use a barrier-controlled worker to release a canceled result and assert it is never committed; halt a yielded continuation and assert its next selection starts fresh. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/controls/reactive_sequence.cpp",
+      "start": 18,
+      "end": 65,
+      "symbol": "running_child_"
+    },
+    {
+      "path": "src/controls/reactive_sequence.cpp",
+      "start": 67,
+      "end": 97,
+      "symbol": "all_skipped"
+    },
+    {
+      "path": "src/controls/reactive_fallback.cpp",
+      "start": 18,
+      "end": 65,
+      "symbol": "throw_if_multiple_running"
+    },
+    {
+      "path": "src/controls/reactive_fallback.cpp",
+      "start": 67,
+      "end": 97,
+      "symbol": "resetChildren"
+    },
+    {
+      "path": "src/controls/sequence_with_memory_node.cpp",
+      "start": 18,
+      "end": 77,
+      "symbol": "current_child_idx_"
+    },
+    {
+      "path": "src/controls/sequence_with_memory_node.cpp",
+      "start": 81,
+      "end": 98,
+      "symbol": "SequenceWithMemory::halt"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 63,
+      "end": 75,
+      "symbol": "SyncActionNode::executeTick"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 87,
+      "end": 143,
+      "symbol": "mco_resume"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 145,
+      "end": 167,
+      "symbol": "destroyCoroutine"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 169,
+      "end": 208,
+      "symbol": "onHalted"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 210,
+      "end": 258,
+      "symbol": "checkPreConditions"
+    },
+    {
+      "path": "src/action_node.cpp",
+      "start": 261,
+      "end": 291,
+      "symbol": "ThreadedAction::halt"
+    },
+    {
+      "path": "src/bt_factory.cpp",
+      "start": 659,
+      "end": 709,
+      "symbol": "Tree::haltTree"
+    },
+    {
+      "path": "src/bt_factory.cpp",
+      "start": 739,
+      "end": 752,
+      "symbol": "Tree::tickExactlyOnce"
+    },
+    {
+      "path": "src/bt_factory.cpp",
+      "start": 787,
+      "end": 836,
+      "symbol": "Tree::tickRoot"
+    }
+  ],
+  "files": [
+    "src/controls/reactive_sequence.cpp#L18-L65",
+    "src/controls/reactive_sequence.cpp#L67-L97",
+    "src/controls/reactive_fallback.cpp#L18-L65",
+    "src/controls/reactive_fallback.cpp#L67-L97",
+    "src/controls/sequence_with_memory_node.cpp#L18-L77",
+    "src/controls/sequence_with_memory_node.cpp#L81-L98",
+    "src/action_node.cpp#L63-L75",
+    "src/action_node.cpp#L87-L143",
+    "src/action_node.cpp#L145-L167",
+    "src/action_node.cpp#L169-L208",
+    "src/action_node.cpp#L210-L258",
+    "src/action_node.cpp#L261-L291",
+    "src/bt_factory.cpp#L659-L709",
+    "src/bt_factory.cpp#L739-L752",
+    "src/bt_factory.cpp#L787-L836"
+  ],
+  "blobs": {
+    "src/controls/reactive_sequence.cpp": "0a6f7ae6c954d0ae1162d218e5bb5e423e64e6aa",
+    "src/controls/reactive_fallback.cpp": "54399f0a6fa96d396a90aceda619e3f76bfff761",
+    "src/controls/sequence_with_memory_node.cpp": "1a5253476c5bf0a53bcb3e4bd1dbeeee053b4cf8",
+    "src/action_node.cpp": "bda304ee40b0c0bc79cd79f7a2335caa0f7863d8",
+    "src/bt_factory.cpp": "2d7d67d273fd1ba3223dc193f10f8345adbc7442"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "In the proposed trace, the guard failure invokes the running action's cancellation callback exactly once and leaves all children IDLE.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show the resetChildren call but not its dispatch and reset behavior, so neither the exact callback count nor the final status of every child is established."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:27:57.135Z"
+  }
+}

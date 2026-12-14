@@ -1,0 +1,229 @@
+{
+  "id": "job-system--dougbinks-enkits",
+  "technique": "job-system",
+  "variant": "Range-splitting work stealing",
+  "repo": "dougbinks/enkiTS",
+  "sha": "c947c2c4acfc1af535a28ab0bc9af0081242305c",
+  "tech": "C++ / C",
+  "license": "Zlib",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Publish coarse index ranges to bounded per-thread deques, refine them as workers acquire them, and keep thread-affine callbacks out of the steal path.",
+  "needs": "Stable scheduler thread IDs, worker threads, bounded deque storage, a blocking wake primitive, and callbacks safe to run concurrently on disjoint index ranges. The minimal port below uses a mutex and condition variables; it needs no upstream headers.",
+  "mechanism": "Observed: each priority/thread pair has a 256-slot range pipe and a separate pinned list. The owner pushes and pops the newest end; thieves probe the oldest end. The pipe masks unsigned 32-bit indices by 255. Index differences are availability hints, not ownership: readers claim a readable slot with an acquire-release CAS before copying. Publication writes the payload, release-marks the slot readable, then advances the write index. A thief increments the read count and release-marks the copied slot writable; owner pop rewinds the write index. Push fails if its target slot is not writable, including when a reader still holds it. This is not a lock-free progress guarantee. The pinned list uses an intrusive sentinel and producer head exchange followed by predecessor-link publication; only the destination removes nodes, and its last-node removal can wait for an in-flight link.\n\nSplitting takes a prefix capped by the remaining length and advances the remainder. Coarse initial chunks make work available without creating one record per execution grain. A worker that acquires an oversized chunk redistributes the remainder before executing its first grain; redistribution may itself execute callbacks when a push fails. Completion accounting starts at 2, reserves 2 + floor(remainder length / publish grain) before a publish batch, and subtracts the reservation minus successful pushes afterward. The submitter releases one count after publishing; each consumed record releases one after execution. The decrement reaching 1 owns finalization, which release-publishes 0; completion readers acquire-load it. For dependencies, finalization then counts arrivals on outgoing edges. The last arrival resets the dependent's arrival counter and dispatches it through its range or pinned submission path.",
+  "differs": "Filament stages items in a one-entry cache plus an index-CAS ring and gates peer searches with a signed ready tally. Here, per-slot claims govern a bounded pipe, and a hint followed by a hashed sweep replaces random probes with replacement; there is no ready-tally gate on this dispatch path. More importantly, stolen records can become new publishable ranges, and pinned callbacks never enter the steal path. Choose this design when large index ranges need progressive redistribution and some callbacks must stay on a particular scheduler thread; budget for per-priority storage and queue-full work on the submitting thread.",
+  "contract": "A range record borrows a task pointer and carries unsigned 32-bit half-open item coordinates [start,end), with 0 ≤ start < end ≤ set size for execution. Thread IDs identify scheduler slots, not item coordinates or CPU numbers. Range callbacks receive the interval and executing ID; pinned callbacks receive no interval and execute only on their designated slot, default 0. Output is callback-written data plus completion, not a returned result array. Keep task fields and backing data stable until completion; keep dependency records and targets alive through completion propagation, since zero is published before outgoing edges are processed. Validate positive minimum grain and a live, serviced pin destination in the port. With positive grain, an empty set completes without a range callback; the final interval may be shorter than grain.",
+  "steps": [
+    "1. Assign the calling thread slot 0, reserve external slots if needed, and create worker slots. Before launching workers, allocate one 256-record deque and one pinned FIFO per priority and slot.",
+    "2. Proposed queue implementation: protect queue metadata with one scheduler mutex. Store each range deque in a circular array with a head and length. Append at the newest end, pop newest locally, and pop oldest remotely; reject append at capacity. Use caller-owned linked nodes for pinned FIFOs. Release the mutex before invoking any callback.",
+    "3. Compute the two grains below. Submit by shaving consecutive prefixes into the caller's deque, protecting each publishing batch with a completion reservation. On failed push execute the allowed prefix inline and put any unexecuted suffix back into the splitter.",
+    "4. Implement the priority dispatch pass and oversized-range redistribution. Keep the acquired record counted until both redistribution and its own callback finish. Signal work after publish batches and before inline fallback when the batch has newly published work.",
+    "5. Add helping waits and shutdown. Proposed: guard wake predicates and waiter registration with the scheduler mutex; recheck eligible work, completion, and stop before blocking. Notify general helpers for range work and the destination for pinned work. Stop accepting new submissions, drain with pin owners still servicing their queues, then wake, join, and free storage."
+  ],
+  "integration": "Observed sizing: T = created workers + reserved external slots + 1; default priority count is 3, highest first. With T = 1 both divisors are 1. Otherwise let q = min(T, reported hardware threads): for q ≥ 1 use execution divisor max(1,q(q−1)) and initial divisor min(8,max(1,q−1)). Compute execution grain G and initial grain A by integer-dividing set size by the respective divisor and clamping each to minimum grain, default 1. Proposed: clamp unknown hardware count to 1 before sizing and use checked arithmetic.\n\nObserved dispatch: at each priority drain own pins, try own newest range, then probe the saved hint modulo T at the oldest end. Hint starts at self+1; after a hint miss, increment the per-thread seed (initially its ID), hash the seed times the ID with 32-bit wrapping, and sweep up to T consecutive offsets modulo T. The scan skips self and is gated by the raw hash offset differing from the normalized hint start. The hash adds 374761393 to its input, then applies right-shift XOR by 15, multiply by 2246822519, right-shift XOR by 13, multiply by 3266489917, and right-shift XOR by 16. On range success save the selected index. A local pop leaves that index at the normalized hint, so the split branch tests index versus self, not actual provenance. For length > G, keep a G prefix and publish remainder R using G, or max(G,floor(R/256)) when that index differs from self. On failed publish run at most G items and retry the suffix. For a new port, explicitly tracking provenance and skipping the already-probed victim per candidate are proposed corrections, not observed parity.\n\nWorkers spin for ten misses with backoff argument 100 times the miss count (timestamp-counter ticks on x86, decrement iterations in the fallback), then recheck work before parking. Pinned-only waits recheck their own lists after announcing the wait; submission signals their dedicated semaphore in that state, otherwise it wakes general helpers. Completion waits help through at least the target's priority. Pump slot 0 from the engine loop or a helping wait; merge per-thread output after completion.",
+  "cost": "Assuming 16-byte records and 4-byte atomics, range payloads, flags, and three counters total 5,132 bytes per upstream pipe before padding, or 123,168 bytes for eight slots and three priorities, excluding pins, thread state, and stacks. A miss across L priorities makes at most L(T+2) range calls, not counting internal CAS retries or pinned draining. Profile queue attempts, scan lengths, inline items, callback grain durations, lock or CAS contention, and park-to-run latency on uniform and skewed workloads. No timings are assumed.",
+  "risks": "Missing or duplicate items suggest incorrect slot ownership or lost suffixes after a failed enqueue; log interval boundaries and verify per-item visit counts. Early completion suggests reservation after publication; pause a producer mid-batch while thieves drain. A stalled pin usually warrants checking destination registration, pumping, and the park/recheck transition. Unexpected local redistribution grain can come from the saved-hint classification; log actual source and selected index separately. Continuous high-priority work can delay lower priorities; measure queue age by priority.",
+  "fixture": "With four slots and four hardware threads, set size 120 and minimum grain 5 give divisors 12 and 3, so G=10 and A=40. Slot 0 publishes [0,40), [40,80), [80,120). Force slot 1 to steal the oldest from slot 0 with space in its own deque. It reserves [0,10) for execution and publishes [10,20), [20,30), [30,40) in order, since max(10,floor(30/256))=10. Its first callback is [0,10), executing ID 1. After draining, all 120 items must have exactly one visit and the running count must be 0.",
+  "test": "Use controlled worker gates to replay the fixture. With one slot, run N=0 and N=3 at minimum grain 5: expect zero callbacks and exactly [0,3), respectively. Force one failed push of a length-40 prefix with G=10; require inline [0,10) and exact eventual coverage of [10,40). Race owner and thief on one record and require exactly one winner. Park a pinned-only destination, enqueue one pin, and require exactly one invocation on that destination within a test timeout. For a two-parent dependency, finish one parent and verify the child has not run; finish the second and require one child dispatch. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 62,
+      "end": 111,
+      "symbol": "gc_PipeSizeLog2"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 151,
+      "end": 181,
+      "symbol": "SplitTask"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 282,
+      "end": 318,
+      "symbol": "TaskingThreadFunction"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 328,
+      "end": 387,
+      "symbol": "m_pPipesPerThread"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 377,
+      "end": 393,
+      "symbol": "m_NumInitialPartitions"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 515,
+      "end": 550,
+      "symbol": "Hash32"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 552,
+      "end": 590,
+      "symbol": "hintPipeToCheck_io_"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 591,
+      "end": 625,
+      "symbol": "gc_MaxStolenPartitions"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 628,
+      "end": 666,
+      "symbol": "TaskComplete"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 668,
+      "end": 718,
+      "symbol": "WaitForNewTasks"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 812,
+      "end": 855,
+      "symbol": "SplitAndAddTask"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 862,
+      "end": 898,
+      "symbol": "AddTaskSetToPipeInt"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 900,
+      "end": 940,
+      "symbol": "AddPinnedTaskInt"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 957,
+      "end": 1006,
+      "symbol": "WaitforTask"
+    },
+    {
+      "path": "src/TaskScheduler.cpp",
+      "start": 1142,
+      "end": 1189,
+      "symbol": "WaitForNewPinnedTasks"
+    },
+    {
+      "path": "src/LockLessMultiReadPipe.h",
+      "start": 57,
+      "end": 97,
+      "symbol": "m_Flags"
+    },
+    {
+      "path": "src/LockLessMultiReadPipe.h",
+      "start": 99,
+      "end": 152,
+      "symbol": "ReaderTryReadBack"
+    },
+    {
+      "path": "src/LockLessMultiReadPipe.h",
+      "start": 154,
+      "end": 194,
+      "symbol": "WriterTryReadFront"
+    },
+    {
+      "path": "src/LockLessMultiReadPipe.h",
+      "start": 197,
+      "end": 222,
+      "symbol": "WriterTryWriteFront"
+    },
+    {
+      "path": "src/LockLessMultiReadPipe.h",
+      "start": 225,
+      "end": 281,
+      "symbol": "LocklessMultiWriteIntrusiveList"
+    },
+    {
+      "path": "src/TaskScheduler.h",
+      "start": 27,
+      "end": 31,
+      "symbol": "ENKITS_TASK_PRIORITIES_NUM"
+    },
+    {
+      "path": "src/TaskScheduler.h",
+      "start": 69,
+      "end": 114,
+      "symbol": "TaskSetPartition"
+    },
+    {
+      "path": "src/TaskScheduler.h",
+      "start": 146,
+      "end": 203,
+      "symbol": "m_MinRange"
+    },
+    {
+      "path": "src/TaskScheduler.h",
+      "start": 334,
+      "end": 354,
+      "symbol": "RunPinnedTasks"
+    },
+    {
+      "path": "src/TaskScheduler.h",
+      "start": 496,
+      "end": 524,
+      "symbol": "OnDependenciesComplete"
+    }
+  ],
+  "files": [
+    "src/TaskScheduler.cpp#L62-L111",
+    "src/TaskScheduler.cpp#L151-L181",
+    "src/TaskScheduler.cpp#L282-L318",
+    "src/TaskScheduler.cpp#L328-L387",
+    "src/TaskScheduler.cpp#L377-L393",
+    "src/TaskScheduler.cpp#L515-L550",
+    "src/TaskScheduler.cpp#L552-L590",
+    "src/TaskScheduler.cpp#L591-L625",
+    "src/TaskScheduler.cpp#L628-L666",
+    "src/TaskScheduler.cpp#L668-L718",
+    "src/TaskScheduler.cpp#L812-L855",
+    "src/TaskScheduler.cpp#L862-L898",
+    "src/TaskScheduler.cpp#L900-L940",
+    "src/TaskScheduler.cpp#L957-L1006",
+    "src/TaskScheduler.cpp#L1142-L1189",
+    "src/LockLessMultiReadPipe.h#L57-L97",
+    "src/LockLessMultiReadPipe.h#L99-L152",
+    "src/LockLessMultiReadPipe.h#L154-L194",
+    "src/LockLessMultiReadPipe.h#L197-L222",
+    "src/LockLessMultiReadPipe.h#L225-L281",
+    "src/TaskScheduler.h#L27-L31",
+    "src/TaskScheduler.h#L69-L114",
+    "src/TaskScheduler.h#L146-L203",
+    "src/TaskScheduler.h#L334-L354",
+    "src/TaskScheduler.h#L496-L524"
+  ],
+  "blobs": {
+    "src/TaskScheduler.cpp": "a500a9b201c294048ee34c5fa4c939f3f697289f",
+    "src/LockLessMultiReadPipe.h": "339c8bdd486c1113f763cb2ef013aa5406f56f6f",
+    "src/TaskScheduler.h": "9d1d962ff7f5506b65e259aea64fbe6572de01a0"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Filament uses a one-entry cache and an index-CAS ring, and gates random peer probes with replacement using a signed ready tally.",
+        "verdict": "unsupported",
+        "note": "The supplied files do not show Filament's queues, victim selection, or ready accounting."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:27:38.399Z"
+  }
+}

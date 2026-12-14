@@ -1,0 +1,229 @@
+{
+  "id": "ai-planners--ptrefall-fluid-hierarchical-task-network",
+  "technique": "ai-planners",
+  "variant": "Resumable total-order HTN",
+  "repo": "ptrefall/fluid-hierarchical-task-network",
+  "sha": "c2b9fb718021404b48f91aa4c6a53e8746627f9e",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Decompose an ordered task hierarchy into executable action segments, roll back failed predictions, and use recorded selector choices to screen replacement plans.",
+  "needs": "An ordered task tree, indexed world facts, condition predicates, tagged effect writers, and action operators with start, update, stop, and abort hooks. No engine-specific services or spatial data are required.",
+  "mechanism": "Selectors try children in index order, moving on after Failed but returning immediately on Succeeded, Partial, or Rejected. Sequences require children in order. At sequence entry, snapshot every fact stack's depth; on invalid children or failed or rejected compound children, clear the sequence's output and pop back to those depths. This restores the state before the sequence, not just before the last child. Primitive decomposition calls the effect writer before enqueueing the action, so later predicates can see its predictions. Selectors take no equivalent snapshot between alternatives. The supplied files show calls to primitive effect application, not its implementation or the root's concrete decomposition policy.\nA sequence pause emits no action. It returns its accumulated prefix and enqueues a continuation at the next zero-based child index. An enclosing sequence whose child pauses also enqueues its own next index if siblings remain. The domain consumes these frames FIFO, appends successful segments, and stops on another pause. It continues the current method traversal record (MTR) when paused and the incumbent record is empty; otherwise it starts at root index 0. If the final resume status fails or is rejected, it retries from the root. The shown resume loop does not stop on an intermediate failure unless a pause is set.\nSelectors append the selected index before descending; mandatory sequence children do not add indices themselves. At position k, if the incumbent has an entry and the proposed index is larger, reject unless the first differing earlier entry favors the candidate (smaller index). Pruning appends a diagnostic −1 and propagates Rejected. The final domain check is not literal equality: for records of equal length it rejects if no candidate entry is smaller, including when both records are empty. It does not perform a full lexicographic comparison across unequal lengths.",
+  "differs": "The GOAP catalog entry follows producer links backward from unmet conditions and ranks a frontier by G + H without simulating effects. This HTN follows authored child order forward, lets predicted writes affect later guards, and uses selector indices rather than path cost to screen replacements. Pick it when behavior has a natural hierarchy, priorities should follow authoring order, and execution needs explicit points to plan the next segment. The trade-off is maintaining that hierarchy instead of discovering action chains through producer links.",
+  "contract": "The context owns a fixed-length byte array (values 0–255, meanings defined by the game), one stack of tagged byte writes per fact, current and incumbent integer MTRs, pause flag, and a FIFO of compound-reference/index pairs. The planner state owns the execution FIFO and active action. Indices are dimensionless and local to a child list or fact array; there are no coordinates or time units. Facts and continuation frames survive ticks; speculative writes are finalized at each planning call. Success and Partial commit the newest Permanent write per fact, if any, then clear predictions; Failed and Rejected clear without committing. Partial can carry an empty queue; exhausting a sequence without actions normally returns Failed. The supplied compounds reuse their scratch queues, so consume results before reusing those nodes, or return owned buffers in the new engine.",
+  "steps": [
+    "1. Define and validate a finite task tree with selectors, sequences, primitives, and sequence pause markers. Give each fact an index and initialize its actual value, prediction stack, and empty planner records.",
+    "2. Implement planning reads as stack top or actual value when empty. Push tagged writes during planning; during execution read and write actual facts, marking dirty only on changed values when requested.",
+    "3. Decompose left to right. Apply primitive predictions before appending actions. Checkpoint sequence stack depths and discard its actions and predictions on failure. In selectors, record choices and apply the incumbent cutoff before evaluating the child.",
+    "4. Emit continuation frames at pauses, preserve the traversal prefix, and run only the emitted segment. On normal segment exhaustion, use the remaining frames to plan against actual facts.",
+    "5. Connect accepted queues to the action runner. Keep the incumbent and its continuation state until a dirty-state replacement is accepted; expose action, fact-write, and MTR traces for debugging."
+  ],
+  "integration": "Observed: initialize the context in Executing mode with empty records and no pause. Each tick plans first if dirty or if both action slots are empty. Dirty planning clears dirty, saves paused frames, and uses the current MTR as the incumbent for that root search; on failure it restores the frames and traversal record. Acceptance transfers the new queue, stops any old active primitive, and snapshots the accepted MTR. Dequeue only when no action is active; check entry predicates before Start, then check executing predicates before Update, potentially on that same tick. Success from Start or Update applies only PlanAndExecute effects, clears the active action, and when the queue is empty clears the incumbent record and dirty flag. Operator failure or executing-condition failure aborts and clears plan and continuation state. Immediate follow-up defaults to true and permits one nested tick with the option disabled on operator failure, executing-condition failure, or successful queue exhaustion; entry-condition failure clears the plan and returns. No timing or score tuning is shown.\nProposed: use a root selector, context-owned output buffers, pure predicates, and explicit effect callbacks that write through the context. Treat each candidate and resume attempt as a transaction over actions, writes, traversal, and frames. Roll back before root fallback and place newly paused inner frames before pending outer frames; these safeguards are not guarantees of the shown FIFO loop. Disable immediate follow-up for deterministic first integration.",
+  "cost": "With W facts and D simultaneously active sequences, depth checkpoints consume 4WD bytes assuming 32-bit counters: 2 KiB for W=64 and D=8, excluding buffers and metadata. Each sequence entry scans W counters, rollback scans W and pops each discarded write once, and finalization scans W facts. An emitted action can be transferred once per compound ancestor. A cutoff that needs to compare a prefix scans up to its current MTR length. Profile visited children, predicate time, checkpoint scans, writes popped, queue transfers, peak allocations, and separate clean/resume/dirty tick durations.",
+  "risks": "A fallback seeing a failed branch's value suggests incomplete rollback; compare fact-stack depths before and after failure. An outer step running before an inner suffix after a second pause suggests FIFO ordering trouble; trace frame IDs and indices. A viable replacement being rejected may reflect MTR screening rather than invalid predicates; log both records and the first difference. Repeated replans can come from empty segments or changed execution effects; log dirty transitions, pause progress, and operator results.",
+  "fixture": "Proposed root selector: child 0 is [SetBad, Require8], child 1 is [Load, Pause, Use]. Start with actual x=0 and empty records. SetBad predicts Permanent x=9; Require8 reads 9 rather than 8 and fails. Rollback restores stack depth from 1 to 0, so Load's x=0 guard passes. Load predicts PlanAndExecute x=3. The exact first result is Partial, queue [Load], MTR [1], continuation (child 1's sequence, index 2), actual x=0. With immediate follow-up disabled, successful Load sets actual x=3. The next tick resumes at Use, whose x=3 predicate passes: decomposition returns Succeeded with [Use], no remaining frame, and MTR [1]. Use has no effects, so actual x stays 3.",
+  "test": "Run the fixture and assert both queues, traversal records, frame indices, stack depths, and actual values. For a commit boundary, predict Permanent x=4 and then PlanOnly x=7 on one fact: require a planning read of 7, actual x=4 after acceptance, and an empty stack. For replacement regression, compare candidate [0,0,1] with incumbent [0,1,0]: the later larger index must not prune; an identical record must be rejected. For the proposed repeated-pause safeguard, use inner [A, Pause, B, Pause, C] followed by outer D; assert segments [A], [B], [C,D], with each action executed once. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Fluid-HTN/Contexts/BaseContext.cs",
+      "start": 13,
+      "end": 43,
+      "symbol": "WorldStateChangeStack"
+    },
+    {
+      "path": "Fluid-HTN/Contexts/BaseContext.cs",
+      "start": 72,
+      "end": 111,
+      "symbol": "SetState"
+    },
+    {
+      "path": "Fluid-HTN/Contexts/BaseContext.cs",
+      "start": 116,
+      "end": 160,
+      "symbol": "TrimForExecution"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Selector.cs",
+      "start": 47,
+      "end": 77,
+      "symbol": "BeatsLastMTR"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Selector.cs",
+      "start": 87,
+      "end": 144,
+      "symbol": "OnDecompose"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Selector.cs",
+      "start": 186,
+      "end": 241,
+      "symbol": "MethodTraversalRecord"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs",
+      "start": 55,
+      "end": 107,
+      "symbol": "GetWorldStateChangeDepth"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs",
+      "start": 114,
+      "end": 166,
+      "symbol": "PausePlanTask"
+    },
+    {
+      "path": "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs",
+      "start": 169,
+      "end": 228,
+      "symbol": "TrimToStackDepth"
+    },
+    {
+      "path": "Fluid-HTN/Domain.cs",
+      "start": 59,
+      "end": 116,
+      "symbol": "FindPlan"
+    },
+    {
+      "path": "Fluid-HTN/Domain.cs",
+      "start": 134,
+      "end": 174,
+      "symbol": "CacheLastPartialPlan"
+    },
+    {
+      "path": "Fluid-HTN/Domain.cs",
+      "start": 184,
+      "end": 233,
+      "symbol": "RestoreLastPartialPlan"
+    },
+    {
+      "path": "Fluid-HTN/Domain.cs",
+      "start": 246,
+      "end": 295,
+      "symbol": "OnPausedPartialPlan"
+    },
+    {
+      "path": "Fluid-HTN/Domain.cs",
+      "start": 305,
+      "end": 358,
+      "symbol": "HasFoundSamePlan"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 27,
+      "end": 75,
+      "symbol": "Tick"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 84,
+      "end": 135,
+      "symbol": "PrepareDirtyWorldStateForReplan"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 157,
+      "end": 203,
+      "symbol": "OnFoundNewPlan"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 237,
+      "end": 259,
+      "symbol": "RestoreLastMethodTraversalRecord"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 277,
+      "end": 323,
+      "symbol": "TryStartPrimitiveTaskOperator"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 341,
+      "end": 397,
+      "symbol": "TryTickPrimitiveTaskOperator"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 408,
+      "end": 440,
+      "symbol": "IsExecutingConditionsValid"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 450,
+      "end": 481,
+      "symbol": "PlanAndExecute"
+    },
+    {
+      "path": "Fluid-HTN/Planners/Planner.cs",
+      "start": 488,
+      "end": 520,
+      "symbol": "ClearPlanForReplan"
+    }
+  ],
+  "files": [
+    "Fluid-HTN/Contexts/BaseContext.cs#L13-L43",
+    "Fluid-HTN/Contexts/BaseContext.cs#L72-L111",
+    "Fluid-HTN/Contexts/BaseContext.cs#L116-L160",
+    "Fluid-HTN/Tasks/CompoundTasks/Selector.cs#L47-L77",
+    "Fluid-HTN/Tasks/CompoundTasks/Selector.cs#L87-L144",
+    "Fluid-HTN/Tasks/CompoundTasks/Selector.cs#L186-L241",
+    "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs#L55-L107",
+    "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs#L114-L166",
+    "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs#L169-L228",
+    "Fluid-HTN/Domain.cs#L59-L116",
+    "Fluid-HTN/Domain.cs#L134-L174",
+    "Fluid-HTN/Domain.cs#L184-L233",
+    "Fluid-HTN/Domain.cs#L246-L295",
+    "Fluid-HTN/Domain.cs#L305-L358",
+    "Fluid-HTN/Planners/Planner.cs#L27-L75",
+    "Fluid-HTN/Planners/Planner.cs#L84-L135",
+    "Fluid-HTN/Planners/Planner.cs#L157-L203",
+    "Fluid-HTN/Planners/Planner.cs#L237-L259",
+    "Fluid-HTN/Planners/Planner.cs#L277-L323",
+    "Fluid-HTN/Planners/Planner.cs#L341-L397",
+    "Fluid-HTN/Planners/Planner.cs#L408-L440",
+    "Fluid-HTN/Planners/Planner.cs#L450-L481",
+    "Fluid-HTN/Planners/Planner.cs#L488-L520"
+  ],
+  "blobs": {
+    "Fluid-HTN/Contexts/BaseContext.cs": "cc93d0cb12c6bea160aca11b9f5d4181b38fbf39",
+    "Fluid-HTN/Tasks/CompoundTasks/Selector.cs": "93bf7c0d76223e7811a2e9c5d87a425e61ad3fe9",
+    "Fluid-HTN/Tasks/CompoundTasks/Sequence.cs": "9801675d9a3326f051059fd92e4b4a5b1f363828",
+    "Fluid-HTN/Domain.cs": "7197c858095616e47edf8288d2fd31fa37e1c231",
+    "Fluid-HTN/Planners/Planner.cs": "6cf5b72bd084dd8d9b8e2c9389ce5128075bfdda"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The GOAP catalog entry follows producer links backward from unmet conditions and ranks a frontier by G + H without simulating effects.",
+        "verdict": "unsupported",
+        "note": "No GOAP catalog entry or implementation is supplied."
+      },
+      {
+        "section": "contract",
+        "claim": "The shown planner requires no engine-specific services or spatial data, and fact-byte meanings are defined by the game.",
+        "verdict": "unsupported",
+        "note": "The supplied files do not establish the dependencies or fact semantics of concrete contexts, predicates, effects, and operators."
+      },
+      {
+        "section": "fixture",
+        "claim": "The fixture's exact first result is Partial with queue [Load], MTR [1], a continuation for child 1's sequence at index 2, and actual x=0; successful Load then sets actual x=3, and the next tick yields Succeeded with [Use], no remaining fram",
+        "verdict": "unsupported",
+        "note": "The generic pause, rollback, and resume logic is consistent with the trace, but the proposed root wiring, concrete primitive effect application, and invalid-child status behavior needed to establish the exact results are not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:27:38.186Z"
+  }
+}

@@ -1,0 +1,202 @@
+{
+  "id": "multi-engine-physics-worker--lo-th-phy",
+  "technique": "multi-engine-physics-worker",
+  "variant": "Shared packed state protocol",
+  "repo": "lo-th/phy",
+  "sha": "7fe6ca802f581bfdeb3835147bb1923f372cc622",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Use a common command envelope and a segmented numeric snapshot so the same renderer can consume physics results from either a worker or an in-process adapter.",
+  "needs": "A monotonic clock, contiguous float32 storage, a local message queue or worker transport, and a physics adapter that can create, remove, change, advance, and query bodies; a deterministic toy adapter is enough for the offline fixture.",
+  "mechanism": "Observed: the motor computes and sends ArPos and selects the body layout with full. Segment bases are prefix sums in float elements, not bytes. In order, the capacity × stride pairs are body 4000×8 (or ×14 in full mode), joint 1000×16, ray 100×11, contact 4000×1, and character 100×16. PHYSX and AMMO append vehicle 50×72; PHYSX then appends solver 20×128. Each shown backend takes the supplied map or computes its own and allocates a Float32Array of total elements when starting a new world. Backend item handlers run after simulation; the motor passes the received array and each type's base to its corresponding reader. A shared layout lets the renderer locate each category without knowing the solver API. The supplied files show layout and handler calls, not record field meanings, slot allocation or reuse, or an occupancy flag or idle value. They cover Jolt, Ammo, and Rapier adapters, not eight verified implementations.",
+  "contract": "Observed: commands use a method tag m and optional payload o. A step reply carries Ar and reflow; poststep carries flow and returns Ar only in transfer mode. The worker transfer path hands off an ordinary ArrayBuffer, not a concurrently writable SharedArrayBuffer; the motor's noBuffer default is true, and the shown direct adapters use a callback with transfers disabled. Proposed offline contract, not upstream binary compatibility: use world-space XYZ in meters, a dimensionless XYZW unit quaternion, and seconds for simulation. The compact body record is XYZ, XYZW, then one reserved float; full mode appends linear XYZ in m/s and angular XYZ in rad/s. The adapter owns physics objects and writes the snapshot; the motor owns render objects and copies poses before acknowledging. A separate per-snapshot name-to-slot map identifies which records to read; unlisted records have no meaning. Accept slot indices 0 through capacity−1. Keep the layout fixed for a world lifetime and rebuild it on reset or mode change.",
+  "steps": [
+    "1. Generate a layout from the ordered capacity table. Store each segment's starting element before adding its capacity times stride; allocate exactly total floats and verify the selected layout at both endpoints.",
+    "2. Build a name-keyed adapter for add, remove, and change. For the offline version, allocate the lowest free slot, reject duplicate names or exhausted capacity, and ignore remove or change for an unknown name. Batch commands and apply removals, additions, then changes, preserving order within each list.",
+    "3. Advance the adapter, then pack each mapped body's pose at bodyBase + slot × stride. Publish the map, packed buffer, sequence number, and measured timing together. Omit unsupported handlers in the minimal build and reject commands for those categories explicitly.",
+    "4. Consume one complete reply, decode poses into render-owned values, then acknowledge with the next command batch. When using transfer, return the same buffer with the acknowledgement and do not touch it until it returns. Otherwise use worker copies or synchronous read-only consumption in direct mode.",
+    "5. On reset, drop pending work, clear physics and render registries, and invalidate old replies with a new world generation before accepting another snapshot."
+  ],
+  "integration": "Observed: motor settings are initially 60 Hz, fixed, compact, gravity (0,−9.81,0), and two substeps; set defaults to one substep unless supplied, sends ArPos, and selects outside stepping for direct mode. The motor installs Ar and reflow before invoking the step consumer, reads items before the post-update callback, processes queued changes locally, sends poststep, then resets flow. In worker batching, ordinary add/remove go into flow; direct posting bypasses batching. The backends dispatch flow in remove/add/change order. Ammo and Rapier dispatch on poststep after setting tmpStep to 1; Jolt sets 1 on poststep but dispatches at the next accepted step. All three start at 0 and reject steps at tmpStep ≥ 2. Jolt sets 2 after dispatch and before duration calculation and the solver, not at publication. For T = 1/fps and n substeps, Jolt calls its solver with (D,n) and Ammo with (D,n,D/n), where D is T in fixed mode and measured delta otherwise. Rapier makes n calls at T/n even when fixe is false. Outside-step stamps are milliseconds; Jolt's internal loop passes T in seconds and caps accumulated time at the initial 10/60 seconds. Reported delta is not necessarily solver duration. Proposed: begin at 60 Hz with one substep; try two and compare trajectories before adopting it. Use one in-flight snapshot, copy if transfer is unavailable, and keep the last rendered pose while awaiting a reply.",
+  "cost": "Derived: compact Jolt or Rapier reserves 54,700 floats, or 218,800 bytes; full mode adds 96,000 bytes. Compact Ammo and PHYSX reserve 233,200 and 243,440 bytes respectively. At 60 replies/s, one full compact base-array copy per reply moves 13,128,000 bytes/s of payload, excluding metadata, allocations, and solver work. A proposed body-only compact pack writes eight floats per mapped body. Profile solver, packing, transport queue time, and render application separately; compare copy and transfer with the same body count and record bytes, allocations, and latency percentiles.",
+  "risks": "If later categories decode garbage, compare segment bases, full mode, and element-versus-byte indexing. If stepping stalls, trace reply and acknowledgement sequence numbers and check who owns the buffer. If a deleted body reappears, compare the snapshot map and world generation rather than inspecting spare floats. If motion speed differs by backend, log actual solver arguments alongside reported delta and check stamp units and substep count.",
+  "fixture": "Use the proposed compact base layout at 8 Hz with two substeps, gravity (0,−8,0), and one body allocated at slot 0. Start at (1,0,0), velocity (2,0,0), identity quaternion. In a toy semi-implicit integrator, each h = 1/16 s updates velocity by gravity × h, then position by updated velocity × h. Vertical velocity is −0.5 then −1; vertical position is −0.03125 then −0.09375. Horizontal position advances by 0.125 twice. Expect Ar[0..7] = [1.25,−0.09375,0,0,0,0,1,0], with the reserved field written as zero by this fixture. The joint base is 32,000 and total length is 54,700. The renderer's copied pose must match exactly.",
+  "test": "Run the fixture in direct and worker-copy modes and, if available, transfer mode; require identical decoded poses and exactly one acknowledgement per reply. Check that compact slot 3999 ends at element 31,999 and that slot 4000 is rejected; assert total lengths 54,700, 58,300, and 60,860 for the compact base, AMMO, and PHYSX layouts. Remove and re-add the same name in one batch, then change it; require the change to target the replacement and a late reply from an old world to be ignored. With an instrumented solver, require Jolt's tmpStep to be 2 before duration calculation and at solver entry, verify that Ammo and Rapier dispatch on acknowledgement, and verify Jolt dispatches on the next accepted step. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/core/Config.js",
+      "start": 4,
+      "end": 39,
+      "symbol": "initArray"
+    },
+    {
+      "path": "src/core/Config.js",
+      "start": 44,
+      "end": 81,
+      "symbol": "getArray"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 70,
+      "end": 86,
+      "symbol": "noBuffer"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 174,
+      "end": 207,
+      "symbol": "settings"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 277,
+      "end": 318,
+      "symbol": "outsideStep"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 370,
+      "end": 384,
+      "symbol": "reflow"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 416,
+      "end": 444,
+      "symbol": "addToFlow"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 609,
+      "end": 631,
+      "symbol": "isBuffer"
+    },
+    {
+      "path": "src/motor/Engine.js",
+      "start": 1135,
+      "end": 1149,
+      "symbol": "stepItems"
+    },
+    {
+      "path": "src/_jolt/engine.js",
+      "start": 69,
+      "end": 106,
+      "symbol": "returnMessage"
+    },
+    {
+      "path": "src/_jolt/engine.js",
+      "start": 114,
+      "end": 168,
+      "symbol": "ArPos"
+    },
+    {
+      "path": "src/_jolt/engine.js",
+      "start": 25,
+      "end": 43,
+      "symbol": "maxAccumulator"
+    },
+    {
+      "path": "src/_jolt/engine.js",
+      "start": 309,
+      "end": 366,
+      "symbol": "tmpStep"
+    },
+    {
+      "path": "src/_jolt/engine.js",
+      "start": 373,
+      "end": 429,
+      "symbol": "deltaTime"
+    },
+    {
+      "path": "src/_ammo/engine.js",
+      "start": 65,
+      "end": 104,
+      "symbol": "returnMessage"
+    },
+    {
+      "path": "src/_ammo/engine.js",
+      "start": 110,
+      "end": 169,
+      "symbol": "ArPos"
+    },
+    {
+      "path": "src/_ammo/engine.js",
+      "start": 226,
+      "end": 279,
+      "symbol": "dispatch"
+    },
+    {
+      "path": "src/_ammo/engine.js",
+      "start": 304,
+      "end": 328,
+      "symbol": "stepSimulation"
+    },
+    {
+      "path": "src/_rapier/engine.js",
+      "start": 58,
+      "end": 99,
+      "symbol": "returnMessage"
+    },
+    {
+      "path": "src/_rapier/engine.js",
+      "start": 108,
+      "end": 165,
+      "symbol": "ArPos"
+    },
+    {
+      "path": "src/_rapier/engine.js",
+      "start": 203,
+      "end": 246,
+      "symbol": "dispatch"
+    },
+    {
+      "path": "src/_rapier/engine.js",
+      "start": 248,
+      "end": 271,
+      "symbol": "timestep"
+    }
+  ],
+  "files": [
+    "src/core/Config.js#L4-L39",
+    "src/core/Config.js#L44-L81",
+    "src/motor/Engine.js#L70-L86",
+    "src/motor/Engine.js#L174-L207",
+    "src/motor/Engine.js#L277-L318",
+    "src/motor/Engine.js#L370-L384",
+    "src/motor/Engine.js#L416-L444",
+    "src/motor/Engine.js#L609-L631",
+    "src/motor/Engine.js#L1135-L1149",
+    "src/_jolt/engine.js#L69-L106",
+    "src/_jolt/engine.js#L114-L168",
+    "src/_jolt/engine.js#L25-L43",
+    "src/_jolt/engine.js#L309-L366",
+    "src/_jolt/engine.js#L373-L429",
+    "src/_ammo/engine.js#L65-L104",
+    "src/_ammo/engine.js#L110-L169",
+    "src/_ammo/engine.js#L226-L279",
+    "src/_ammo/engine.js#L304-L328",
+    "src/_rapier/engine.js#L58-L99",
+    "src/_rapier/engine.js#L108-L165",
+    "src/_rapier/engine.js#L203-L246",
+    "src/_rapier/engine.js#L248-L271"
+  ],
+  "blobs": {
+    "src/core/Config.js": "eb49590798b3a8446303500079cdc7eba4d3e7a4",
+    "src/motor/Engine.js": "230ebed4e51f2cbdb14422d02afc58257288167b",
+    "src/_jolt/engine.js": "53191ddd0ae1c7358bfcc976089454d50983371b",
+    "src/_ammo/engine.js": "64da21f792bacfdf0430fd8fcc3a81f9cf5a058e",
+    "src/_rapier/engine.js": "ba5d7fa8c6c378798566ed1b380d6ccd29cdfbb1"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 31,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:08:34.519Z"
+  }
+}

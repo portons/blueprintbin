@@ -1,0 +1,171 @@
+{
+  "id": "gpu-radix-sort--arthurbrussee-brush",
+  "technique": "gpu-radix-sort",
+  "variant": "Portable GPU Radix Argsort",
+  "repo": "ArthurBrussee/brush",
+  "sha": "d43bd1e6b232c4d85112bdf7ad1c317b3973915e",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Sort 32-bit key–value pairs stably on the GPU with four-bit digit passes, a hierarchical exclusive scan, and a scatter that carries renderer indices alongside keys.",
+  "needs": "A compute backend with 32-bit storage buffers, workgroup shared memory and barriers, shared integer atomics, and ordered dispatches. Workgroup sums and scans can be built with shared memory; subgroup operations are optional for the port.",
+  "mechanism": "For each shift 0, 4, …, histogram the current array in contiguous blocks of B records. With T = ceil(N/B), store the count C[d,t] at d*T+t. Reduce each digit row in B-entry chunks, then exclusively scan the chunk totals as one digit-major sequence, without resetting at digit boundaries. One workgroup scans that sequence in successive B-entry chunks, starting with zero carry and adding each chunk total to the carry. Scan each original count chunk with its scanned chunk total as the seed. This replaces C[d,t] with A[d,t], the number of records in lower digits plus the number in digit d from earlier blocks. These bases reserve disjoint output ranges. Within a block, scatter processes W-record stripes in order. Each stripe is stably sorted by its nibble with two two-bit rounds, low pair first. Each round packs one count into one of four byte fields of a u32; a workgroup-exclusive sum supplies the same-bucket rank, and shifted copies of the total supply the lower-bucket count. After shared-memory key–value exchange, the lane's position minus the inclusive histogram through the preceding digit gives its same-digit rank. Add that rank to the cached base and advance each cached base by its stripe count. Thus each pass preserves the input order of equal digits, which makes least-significant-digit sorting correct. The sort imports B, W, elements per thread, scan primitives, and shared-memory indexing from brush_scan; their definitions and numeric sizes are not supplied.",
+  "differs": "Unlike the cataloged OneSweep implementation, Brush rebuilds a 16-bin block histogram each pass and resolves global offsets with separate reduction and scan dispatches, not upfront all-digit counts and scatter-time look-back. It takes eight passes for full-width keys instead of four, and ranks stripes through two packed two-bit exchanges rather than ballot-based peer grouping. Pick this approach when explicit dispatch dependencies and a subgroup-independent fallback are more useful than minimizing full-array passes or dispatch boundaries.",
+  "contract": "Use two contiguous device arrays of N 32-bit words, one key and one payload per record. The observed wrapper checks matching first dimensions, contiguity, and sorting_bits <= 32; the kernels interpret storage as unsigned words. Supply original indices as payloads to obtain an argsort, or supply existing IDs to reorder them. Offsets and histogram entries count records, not bytes; block IDs, lane IDs, global record indices, renderer splat IDs, and tile IDs are distinct spaces. The result holds unchanged key words and their paired payloads in stable order by the lowest 4*ceil(sorting_bits/4) bits, not by an exact non-nibble-aligned mask. Zero bits returns the input pair. The wrapper allocates new output arrays each pass with the current input dtypes, and owns pass-local count and reduction buffers; the backend must retain all referenced storage until dispatch completion. Empty-input dispatch behavior is not established by the supplied sort files.",
+  "steps": [
+    "1. Validate lengths and buffer formats, compute T = ceil(N/B) and R = 16*ceil(T/B), and allocate 16*T count words and B*max(1,ceil(R/B)) reduction words. For the port, return early when N or the pass count is zero.",
+    "2. Dispatch one workgroup per input block. Clear its 16 shared counters, synchronize, and accumulate digit counts at shift 4*p from in-range records only. Synchronize and write the counters in digit-major order.",
+    "3. Dispatch one reduction group per digit-row chunk. Then dispatch one group to exclusively scan all R totals in flattened order, zero-filling invalid lanes in its final chunk and carrying the sum between chunks. Dispatch one group per digit-row chunk again to exclusively scan the original counts with the corresponding scanned total as seed.",
+    "4. In each scatter group, cache the 16 bases and process stripes in increasing input order. Stably group each stripe by digit, compute within-digit ranks, write each key and payload to base plus rank, then advance the cached bases by the stripe histogram. Initialize missing lanes with key 0xFFFFFFFF and payload zero, and suppress writes outside N.",
+    "5. Publish the newly written pair as the input to the next pass; return the final pair. Keep distinct input and output storage within a pass."
+  ],
+  "integration": "Observed update order is count → reduce → scan → scan-add → scatter, with a device-wide memory dependency between dispatches. Scatter uses a subgroup inclusive sum for the 16 histogram entries when subgroup width is at least 16 and otherwise scans them serially on lane zero. Proposed offline starting values: W = 128, eight records per lane, B = 1024. Use shared-memory scans if subgroup scans are unavailable; if W exceeds 255, use separate counters rather than packed bytes to avoid carry between fields. For multidimensional grids, flatten group IDs into a contiguous sequence and guard excess groups. In the renderer, projection precedes count readback; the visible depth slice is sorted with 32 bits and splat IDs as payloads. The resulting compact-to-global map drives intersection-count gather, prefix sum, and visible projection. After intersection mapping, sort tile IDs with compact splat IDs as payloads, using the bit length of the tile count. Feed sorted tile keys to tile-offset construction and sorted compact IDs to rasterization. The caller passes float depth storage directly; no signed-float ordering transform or depth encoding guarantee is established here. For a new engine, explicitly encode depths into unsigned-sortable words.",
+  "cost": "With four-byte keys and payloads, the logical payload traffic per pass is 20N bytes: one key read for counting, then one pair read and one pair written for scatter. Count-table traffic is about 16 bytes per entry across count, reduce, scan-add read/write, and another four bytes per entry for scatter base loads; reduction traffic adds about 16R bytes. A two-pair reusable port needs 16N bytes plus four bytes per scratch word and a count scalar, excluding allocator padding and any retained input copy. Profile GPU timestamps per dispatch, scratch high-water mark, and uniform versus single-digit histograms at block and scan-chunk boundaries. These are estimates, not measurements.",
+  "risks": "Corruption starting just above a reduction-scan chunk boundary suggests missing carry or undersized scratch; compare every scanned chunk base with a CPU prefix. Reordered ties suggest unstable stripe exchange or incorrect stripe-base updates; use distinct original-index payloads. Tail-only corruption suggests counting or writing padding incorrectly: stable digit-15 padding trails all real digit-15 records in the final stripe. Check base, rank, and destination separately. Reject sizes that overflow index arithmetic or exceed device buffer limits before dispatch.",
+  "fixture": "For a logical fixture with B = 4, keys [18,1,2,17,1] and payloads [0,1,2,3,4], the low-nibble count rows for digits 1 and 2 are [2,1] and [2,0]. Their scanned bases are [0,2] and [3,5]. Pass one yields keys [1,17,1,18,2] and payloads [1,3,4,0,2]. The next digit is zero for three records, so digit one starts at 3. With sorting_bits = 8, the exact result is keys [1,1,2,17,18] and payloads [1,4,2,3,0].",
+  "test": "Compare both output arrays with a stable unsigned CPU sort on the rounded-width projection, using original indices as payloads. Run the fixture and test zero bits, bits = 5 with keys [32,0] (expect [0,32]), all-equal keys, and lengths 0, 1, B−1, B, and B+1. Force a 2D launch with padded groups and require identical results. For scan regression, feed synthetic chunk totals of one with R > B and require output entry i = i across the chunk boundary. The supplied 70-million-record test checks every key and inverse-permutation payload; its 30-million-record test instead checks sortedness and sampled payloads. No tests were run for this guide.",
+  "evidence": [
+    {
+      "path": "crates/brush-sort/src/lib.rs",
+      "start": 14,
+      "end": 62,
+      "symbol": "radix_argsort"
+    },
+    {
+      "path": "crates/brush-sort/src/lib.rs",
+      "start": 64,
+      "end": 107,
+      "symbol": "reduced_buf_size"
+    },
+    {
+      "path": "crates/brush-sort/src/lib.rs",
+      "start": 109,
+      "end": 129,
+      "symbol": "cur_vals"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 7,
+      "end": 58,
+      "symbol": "sort_count_kernel"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 60,
+      "end": 93,
+      "symbol": "sort_reduce_kernel"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 95,
+      "end": 133,
+      "symbol": "sort_scan_kernel"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 135,
+      "end": 180,
+      "symbol": "sort_scan_add_kernel"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 195,
+      "end": 247,
+      "symbol": "cube_exclusive_sum"
+    },
+    {
+      "path": "crates/brush-sort/src/kernels.rs",
+      "start": 249,
+      "end": 289,
+      "symbol": "bin_offset_cache"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 168,
+      "end": 209,
+      "symbol": "global_from_compact_gid"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 210,
+      "end": 258,
+      "symbol": "compact_gid_from_isect"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 259,
+      "end": 279,
+      "symbol": "get_tile_offsets"
+    },
+    {
+      "path": "crates/brush-render/src/render.rs",
+      "start": 300,
+      "end": 332,
+      "symbol": "rasterize_kernel"
+    },
+    {
+      "path": "crates/brush-sort/src/lib.rs",
+      "start": 248,
+      "end": 293,
+      "symbol": "test_sorting_large"
+    },
+    {
+      "path": "crates/brush-sort/src/lib.rs",
+      "start": 295,
+      "end": 344,
+      "symbol": "test_sorting_above_scan_block_size"
+    }
+  ],
+  "files": [
+    "crates/brush-sort/src/lib.rs#L14-L62",
+    "crates/brush-sort/src/lib.rs#L64-L107",
+    "crates/brush-sort/src/lib.rs#L109-L129",
+    "crates/brush-sort/src/kernels.rs#L7-L58",
+    "crates/brush-sort/src/kernels.rs#L60-L93",
+    "crates/brush-sort/src/kernels.rs#L95-L133",
+    "crates/brush-sort/src/kernels.rs#L135-L180",
+    "crates/brush-sort/src/kernels.rs#L195-L247",
+    "crates/brush-sort/src/kernels.rs#L249-L289",
+    "crates/brush-render/src/render.rs#L168-L209",
+    "crates/brush-render/src/render.rs#L210-L258",
+    "crates/brush-render/src/render.rs#L259-L279",
+    "crates/brush-render/src/render.rs#L300-L332",
+    "crates/brush-sort/src/lib.rs#L248-L293",
+    "crates/brush-sort/src/lib.rs#L295-L344"
+  ],
+  "blobs": {
+    "crates/brush-sort/src/lib.rs": "61d7dd72d53d7672b3ecc77aa7007fc9ca96c521",
+    "crates/brush-sort/src/kernels.rs": "ad43a9e8cf83df3d012123c20f40dc628b863f32",
+    "crates/brush-render/src/render.rs": "89d9105a96ad0e9ff5143b82f68d530ea54c3488"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Both block_scan calls are exclusive, so the resulting base A[d,t] equals the number of records in lower digits plus the number of records in digit d from earlier blocks.",
+        "verdict": "unsupported",
+        "note": "The call sites show a seed and a false flag, but the supplied lines do not define the flag or the scan helper's exact semantics."
+      },
+      {
+        "section": "integration",
+        "claim": "The launch sequence has a device-wide memory dependency between dispatches, and the backend retains all referenced storage until dispatch completion.",
+        "verdict": "unsupported",
+        "note": "The supplied call sites show launch order and tensor argument ownership but not backend synchronization or retention guarantees."
+      },
+      {
+        "section": "differs",
+        "claim": "The cataloged OneSweep uses four full-width passes, upfront all-digit counts, scatter-time look-back, and ballot-based peer grouping.",
+        "verdict": "unsupported",
+        "note": "No numbered lines for OneSweep are supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:19:35.550Z"
+  }
+}

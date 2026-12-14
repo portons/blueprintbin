@@ -1,0 +1,130 @@
+{
+  "id": "shadow-maps--therealmjp-shadows",
+  "technique": "shadow-maps",
+  "variant": "Four moment shadow filtering",
+  "repo": "TheRealMJP/Shadows",
+  "sha": "a83ce99377c7b46f2faecfbd7769726004f4db81",
+  "tech": "HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Convert light-space depths to four filterable moments, then reconstruct a visibility bound at the receiver using the Hamburger or Hausdorff method.",
+  "needs": "A light-space depth raster, access to individual samples if multisampled, a filterable four-channel texture, scratch storage for separable blur, and a lighting pass that can project receivers into the same shadow coordinates.",
+  "mechanism": "Average powers of depth, not depths before taking powers: the resulting four channels describe a weighted depth distribution over the filter footprint. The conversion shader loads each of S samples at the integer destination texel and gives it weight 1/S. For the 16-bit format mode it applies an affine encoding to each sample's moments; otherwise it stores the raw moments. Normalized linear filters commute with affine encoding in exact arithmetic, so lighting can decode once after sampling. Reconstruction solves Hc = (1,t,t²)ᵀ, where H is the 3×3 Hankel matrix with entry H[i,j] = b_(i+j) for indices 0 through 2, and b_0 = 1. The roots of the resulting quadratic and their positions relative to t determine the shadow bound. Hamburger uses the three-node result without imposing bounded support; Hausdorff switches to a four-node result when either root leaves [0,1]. The shader returns one minus the clamped shadow intensity. The lighting file calls a separate light-bleeding reduction helper; its definition, host resource formats, sampler state, and UI defaults are not in the supplied files.",
+  "contract": "Use dimensionless forward light depth d in [0,1], with smaller depths nearer the light. Raw channel k stores E[d^k] for k=1…4; the constant moment is implicit. Conversion and blur address integer texels; lighting samples normalized UV and an integer cascade layer, with UV gradients per screen pixel. Receiver depth must use the same light projection and normalization as the caster depth. Proposed ownership: the shadow renderer owns depth and moment layers; conversion writes an intermediate, blur uses nonaliasing scratch, and lighting reads the completed layers until the next update. Clamp blur reads to valid texel indices in the port. The observed shader clamps to the supplied ShadowMapDimensions component inclusively; the host convention for that value is not shown. Output is dimensionless visibility in [0,1], with 1 lit.",
+  "steps": [
+    "1. Rasterize caster depths for each layer. Convert each sample to (d,d²,d³,d⁴), then average componentwise. Start with raw float32 channels and one depth sample; add multisampling without changing the resolve order.",
+    "2. Optionally reproduce optimized storage. For output channels 0 through 3, dot the raw vector with these respective coefficient tuples: (-2.07224649,32.23703778,-68.571074599,39.3703274134); (13.7948857237,-59.4683975703,82.0359750338,-35.364903257); (0.105877704,-1.9077466311,9.3496555107,-6.6543490743); (9.7924062118,-33.7652110555,47.9456096605,-23.9728048165). Add 0.035955884801 to channel 0. For decoding, subtract the offset and invert the transform; the observed shader uses a fixed, rounded inverse, while computing the inverse offline is a port choice.",
+    "3. Blur horizontally then vertically in the port. For each axis let s be the absolute current cascade scale and s0 the absolute first-cascade scale. Width K = clamp(min(FilterSize, MaxKernelSize/s0) × s, 1, MaxKernelSize), in texels. Sum integer offsets i with weights clamp(K/2 + 0.5 − |i|, 0, 1), and divide by K. The observed dynamic variant bypasses K=1 and otherwise traverses ±round(K/2); its static variant traverses ±SampleRadius_, default 0, so choose a radius covering all nonzero taps.",
+    "4. Sample the filtered map, decode if needed, and set b_k = (1−a)m_k + a/2. Let t be receiver depth less depth bias. Solve the Hankel system by LDLᵀ: the diagonal pivots are 1, v = b₂−b₁², and b₄−b₂²−e²/v with e = b₃−b₁b₂; the lower-triangular entries below the diagonal are b₁, b₂, and e/v. Find ordered roots l,h using the quadratic center −c₁/(2c₂) and half-width sqrt(center²−c₀/c₂).",
+    "5. For the three-node result, if h<t use x=l, y=t, and base intensity 1; else if l<t use x=t, y=l, and base 0; otherwise intensity is 0. When a quotient is needed, add (xh−b₁(x+h)+b₂)/[(h−y)(t−l)] to the base. For Hausdorff with l<0 or h>1, instead set f = [(b₃−b₂)t+b₃−b₄]/[(b₂−b₁)t+b₂−b₃], j=1 if t>f and 0 otherwise, A=b₂−b₁, and B=b₃−b₁−(f+1)A. Intensity is 1−b₁ + [A+B(f−j−t)/(t(t−f))]/(f−j). Clamp and complement."
+  ],
+  "integration": "Observed: lighting applies cascade offset then componentwise scale; the derivatives get only the scale. It samples the selected layer with explicit UV gradients, decodes in 16-bit mode, and passes MSMDepthBias × 0.001 and MSMMomentBias × 0.001 as depth bias and a. Reduced visibility multiplies direct lighting, not ambient. Proposed bootstrap: one cascade, unit scales, K=1, raw float32, bilinear base-level sampling, depth bias 0 and a=0.001; use K=3 as the first filtered comparison, not as an upstream default. Publish results only after depth → conversion → blur completes. Disable bleeding reduction initially. For nonfinite values, unusable pivots or denominators, or a negative discriminant, use a nearest retained-depth comparison (lit if t≤d); return lit outside the single layer's coverage. These are port guards, not observed solver behavior.",
+  "cost": "For P texels across all layers and S samples, resolve reads PS depths. Blur issues P(2Rx+2Ry+2) four-channel reads with traversal radii Rx,Ry. At K=3 on both axes this is up to 10 reads per texel with radius 2, including zero-weight taps. Two reusable RGBA32F surfaces at 1024² cost 32 MiB, excluding depth and mips. Lighting issues one logical filtered lookup and a constant-size solve per cascade evaluation. Time resolve, each blur axis, and lighting separately with GPU timestamps; vary S, resolution, K, and format, and count solver fallbacks.",
+  "risks": "Speckles or NaNs suggest nearly singular moments or coincident roots: log pivots, discriminant, and fallback rate before raising moment bias. A large raw-versus-encoded mismatch suggests matrix orientation, offset, or quantization error: decode a constant-depth patch before testing blur. Edge seams suggest invalid tap coordinates or incorrect layer binding: inspect the final row and column and verify unit weight on constant input. Detached shadows suggest excessive depth bias or a caster/receiver depth mismatch.",
+  "fixture": "Resolve three equally weighted depths 1/4, 1/2, 3/4 in raw mode with K=1 and both biases zero. Moments are (1/2,7/24,3/16,49/384); at t=1/2 the last two pivots are 1/24 and 1/1152. The polynomial is −9+48x−48x², with roots 1/4 and 3/4. The middle branch gives intensity (1/24)/(1/8)=1/3, so both methods return exactly 2/3 in exact arithmetic before any bleeding reduction.",
+  "test": "Run the fixture in float32 and accept visibility within 0.0001 of 2/3. For the Hausdorff alternate branch, use equal masses at 0, 1/2, and 1 with t=1/4 and zero biases: require l<0, f=1/2 and visibility within 0.0001 of 2/3. With a 1×1 map at d=1/2 and K=3, require every blur read to address the sole texel and all raw moments to remain unchanged within 0.000001. On that map with zero moment bias, test the proposed singular fallback at t=1/2 and t=3/4: expect 1 and 0. In unquantized encoding, round-trip depths 0, 1/2, and 1 to within 0.00001 per moment channel.",
+  "evidence": [
+    {
+      "path": "Shadows/MSM.hlsl",
+      "start": 11,
+      "end": 36,
+      "symbol": "GetOptimizedMoments"
+    },
+    {
+      "path": "Shadows/MSM.hlsl",
+      "start": 38,
+      "end": 85,
+      "symbol": "ComputeMSMHamburger"
+    },
+    {
+      "path": "Shadows/MSM.hlsl",
+      "start": 87,
+      "end": 126,
+      "symbol": "ComputeMSMHausdorff"
+    },
+    {
+      "path": "Shadows/MSM.hlsl",
+      "start": 127,
+      "end": 147,
+      "symbol": "zFree"
+    },
+    {
+      "path": "Shadows/VSMConvert.hlsl",
+      "start": 22,
+      "end": 43,
+      "symbol": "SampleRadius_"
+    },
+    {
+      "path": "Shadows/VSMConvert.hlsl",
+      "start": 81,
+      "end": 126,
+      "symbol": "ConvertToVSM"
+    },
+    {
+      "path": "Shadows/VSMConvert.hlsl",
+      "start": 128,
+      "end": 153,
+      "symbol": "BlurSample"
+    },
+    {
+      "path": "Shadows/VSMConvert.hlsl",
+      "start": 154,
+      "end": 193,
+      "symbol": "KernelSize"
+    },
+    {
+      "path": "Shadows/Mesh.hlsl",
+      "start": 487,
+      "end": 503,
+      "symbol": "SampleShadowMapMSM"
+    },
+    {
+      "path": "Shadows/Mesh.hlsl",
+      "start": 670,
+      "end": 711,
+      "symbol": "SampleShadowCascade"
+    },
+    {
+      "path": "Shadows/Mesh.hlsl",
+      "start": 808,
+      "end": 830,
+      "symbol": "shadowVisibility"
+    }
+  ],
+  "files": [
+    "Shadows/MSM.hlsl#L11-L36",
+    "Shadows/MSM.hlsl#L38-L85",
+    "Shadows/MSM.hlsl#L87-L126",
+    "Shadows/MSM.hlsl#L127-L147",
+    "Shadows/VSMConvert.hlsl#L22-L43",
+    "Shadows/VSMConvert.hlsl#L81-L126",
+    "Shadows/VSMConvert.hlsl#L128-L153",
+    "Shadows/VSMConvert.hlsl#L154-L193",
+    "Shadows/Mesh.hlsl#L487-L503",
+    "Shadows/Mesh.hlsl#L670-L711",
+    "Shadows/Mesh.hlsl#L808-L830"
+  ],
+  "blobs": {
+    "Shadows/MSM.hlsl": "0365c21a1967c2af2867957c1865ac632902031b",
+    "Shadows/VSMConvert.hlsl": "026f73c071734b98ca9b939b01b8027080cd6a06",
+    "Shadows/Mesh.hlsl": "be38c8d682a29df7fb7dacec43a227e4bbd2ef82"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The upstream caster raster supplies dimensionless forward light depth in [0,1], with smaller depths nearer the light, using the same projection and normalization as receivers.",
+        "verdict": "unsupported",
+        "note": "The supplied shaders show how depth is consumed and how receivers are projected, but not how the caster raster's depth is produced."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:09:58.854Z"
+  }
+}

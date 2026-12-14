@@ -1,0 +1,170 @@
+{
+  "id": "lag-compensation--valvesoftware-source-sdk-2013",
+  "technique": "lag-compensation",
+  "variant": "Interpolated player history rewind",
+  "repo": "ValveSoftware/source-sdk-2013",
+  "sha": "80092f45d567dd680e798f1f9245e719f5fe2155",
+  "tech": "C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Record server-side player state, temporarily reconstruct eligible players at a command’s effective time, and restore live state after the collision query.",
+  "needs": "An authoritative server tick clock, per-player simulation timestamps, command ticks, an outgoing-latency estimate, a client interpolation delay, player transform and hull setters, animation inputs, and collision overlap and sweep queries.",
+  "mechanism": "The manager reconstructs collision state from recorded server samples rather than resimulating old commands. After entity updates, it prunes each slot’s oldest records and inserts a snapshot only when that player’s simulation timestamp advances. The pruning cutoff is an integer conversion of current time minus the history setting, truncated toward zero; records equal to the cutoff survive. Thus the default 1-second setting is not an exact 1-second storage window. For a command, a latency estimate checks the interpolation-adjusted command tick. Each eligible target is scanned newest to oldest, starting with a displacement check from its live origin to the head record. Any traversed dead record or horizontal jump greater than the teleport threshold cancels that target’s rewind. The first sample at or before the target and its immediately newer neighbor bracket the lookup; exact or out-of-range times use one sample without extrapolation. The rewind writes transforms, bounds and animation inputs, not historical bones or a historical simulation timestamp, and can invalidate cached bones before the query. This file implements the manager; it does not define the concrete command call site, target-filter policy, tick-conversion macros, angle interpolation helper, or hitbox evaluation.",
+  "contract": "Server-owned history is keyed by player slot and ordered newest first. Each record contains a simulation timestamp in seconds, alive flag, local origin in engine distance units, local orientation, pre-scaled local hull minima and maxima, master sequence ID and cycle, pose values, and indexed overlays with sequence, order, cycle and weight. Cycles are normalized phase; pose and weight values use the animation system’s conventions. Keep history and collision poses in compatible coordinate spaces; the source reads local transforms, so a port with parenting must resolve them consistently. The manager purges on shutdown or level teardown, clears history when disabled or configured for one client, and empties vacant slots during capture. Per-session scratch stores the original values, values applied by rewind, and changed-field flags. Output is temporary queryable entity state, followed by conditional restoration, not a returned array of hitboxes.",
+  "steps": [
+    "1. Build a deque per player slot and a separate command-session scratch area. After simulation, remove tails strictly older than the integer cutoff, then snapshot each present player whose timestamp exceeds the remaining head timestamp.",
+    "2. Add paired begin/end operations. Gate begin on requester opt-in, multiplayer configuration, server enablement, and a requester who is neither a bot nor an observer. Skip self and missing targets; pass the command and transmit information to a target policy hook.",
+    "3. Compute target time, walk each eligible history with alive and horizontal-discontinuity checks, and interpolate the bracketing transforms and hull. Save live values before writing; apply angles, then hull, then origin so spatial relinking sees the updated hull.",
+    "4. Apply the sampled animation sequence, cycle, poses and overlays. Refresh cached hitbox inputs as needed and execute the authoritative collision query while the rewind is active.",
+    "5. End the session on every exit, including a gated or empty begin. Restore flagged fields using the rules below, clear the session sentinel, and capture history only from live state."
+  ],
+  "integration": "Observed defaults: enabled, history setting W=1 s clamped to [0,1], teleport threshold D=64 units, bone-cache flush enabled, stuck correction disabled. Let S be server tick, C command tick, L interpolation delay converted to ticks, and T convert ticks to seconds. Compute q=clamp(outgoing latency+T(L),0,W), with missing latency treated as zero. Set k=C−L; if |q−T(S−k)|>0.2 s, replace k with S minus q converted to ticks. For t=T(k) strictly between older t0 and newer t1, use f=(t−t0)/(t1−t0) and blend origin, angles and both hull corners; otherwise use the selected sample. Skip empty histories. Change origin or angles only when squared difference exceeds 0.01; compare hull corners exactly. Always apply animation: blend master phase only when f>0 and master IDs match; overlay phase and weight additionally require matching overlay sequence and order. For a decreasing phase, add 1 to the newer endpoint before blending and subtract 1 from a result at least 1. Otherwise use the selected record for noninterpolable fields. Poses always come from the selected record, even when the newer sample is closer. Optional stuck correction checks the destination before hull replacement; if blocked it may recursively rewind a blocking non-requester player outside the normal filter, guarded by slot bits, then sweeps toward the destination. A valid sweep uses 0.95 times its fraction; a solid sweep leaves the original rewind destination unchanged. On finish, restore hull and angle only if still equal to their applied values; restore animation and saved simulation time. For origin, compute command-time displacement from the applied origin. If its horizontal magnitude is strictly below D, add that displacement to the saved origin and test that destination. Use a clear destination directly, otherwise sweep from current position and move by 0.95 times the sweep fraction if the start is valid; if solid, stay put. At or above D leave current origin alone. Proposed port choices: fixed tick duration, nearest-tick rounding for nonnegative time, componentwise angle blending for the minimal fixture, no parenting, and a scope guard plus cache refresh after restoration if the target engine requires it.",
+  "cost": "With P players, H retained records per slot, A overlays and Q poses, capture copies O(P(A+Q)) values plus amortized deque pruning. With optional stuck correction off, a command scans at most P×H records and applies/restores O(P(A+Q)) animation fields; origin restoration can require two traces per changed target. Assuming 32-bit fields and packed vectors, one record uses 64+16A+4Q bytes before container overhead. At A=8, Q=24, P=32 and H=128, history payload is 1,179,648 bytes, plus two scratch records per slot. Profile records scanned, actual history depth, trace counts and time, cache invalidation and pose evaluation separately.",
+  "risks": "Excess retention near second boundaries points to the integer cutoff; log timestamps and the converted cutoff. Unexpected endpoint hits can come from a rejected command tick, a dead sample, or a teleport discontinuity; log the effective tick and scan exit reason. Incorrect limbs despite a correct hull suggest stale bone data, mismatched overlay identities, or an incorrect phase-wrap rule; log reconstructed animation inputs and inspect evaluated hitboxes. A player left near the rewind location may be a blocked restore rather than a missing finish; log the requested restore origin, trace fraction and solid flags. A port should tag snapshots and scratch with entity generation to prevent reuse across slot replacement.",
+  "fixture": "At 64 Hz, S=656, C=646, interpolation delay 2 ticks, and outgoing latency 10 ticks, q=12/64 s. The adjusted tick is 644, its age is exactly 12 ticks, and t=10.0625 s. Alive records at 10 and 10.125 s have x origins 0 and 8, yaw 0 and 16, hull max-z 48 and 64, the same sequence, phases 0.875 and 0.125, and pose values 0.25 and 0.75. Other transform and hull components are unchanged. A matching overlay with those phases has weights 0.25 and 0.75. From live x=12, yaw=24 and max-z=72, the rewind at f=0.5 yields x=4, yaw=8, max-z=56, master and overlay phase 0 (unwrapped midpoint 1), pose 0.25 and overlay weight 0.5. If the command moves the target to x=5 and the restore destination is clear, finish yields x=13, yaw=24, max-z=72 and the pre-command animation and simulation timestamp.",
+  "test": "Run the fixture and assert all listed outputs before and after finish. Request the exact older time and times beyond both ends: expect exact or nearest endpoint samples. Insert a traversed dead sample or a 65-unit horizontal jump: expect no mutation; repeat with exactly 64 units and expect rewind to remain eligible. Verify a 64-unit horizontal displacement during the command is not carried back to the saved origin. At current time 10.75 s with W=1, verify a 9.0 s record survives pruning and an 8.99 s record does not; repeated capture at the same simulation timestamp must not duplicate the head. Change an overlay order between bracket records and assert all fields for that overlay come from the older endpoint. Stub a blocked restore destination and a valid sweep fraction of 0.5; assert movement is 47.5% of the way to the requested destination.",
+  "evidence": [
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 20,
+      "end": 50,
+      "symbol": "sv_maxunlag"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 110,
+      "end": 126,
+      "symbol": "m_flPoseParameters"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 137,
+      "end": 176,
+      "symbol": "RestorePlayerTo"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 185,
+      "end": 235,
+      "symbol": "ClearHistory"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 245,
+      "end": 302,
+      "symbol": "flDeadtime"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 304,
+      "end": 341,
+      "symbol": "GetSimulationTime"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 345,
+      "end": 377,
+      "symbol": "StartLagCompensation"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 379,
+      "end": 437,
+      "symbol": "WantsLagCompensationOnEntity"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 440,
+      "end": 494,
+      "symbol": "BacktrackPlayer"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 508,
+      "end": 538,
+      "symbol": "prevRecord"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 540,
+      "end": 597,
+      "symbol": "sv_unlag_fixstuck"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 599,
+      "end": 646,
+      "symbol": "LC_ANIMATION_CHANGED"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 648,
+      "end": 692,
+      "symbol": "interpolationAllowed"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 695,
+      "end": 750,
+      "symbol": "InvalidateBoneCache"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 756,
+      "end": 800,
+      "symbol": "FinishLagCompensation"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 802,
+      "end": 839,
+      "symbol": "LC_ORIGIN_CHANGED"
+    },
+    {
+      "path": "src/game/server/player_lagcompensation.cpp",
+      "start": 840,
+      "end": 873,
+      "symbol": "restoreSimulationTime"
+    }
+  ],
+  "files": [
+    "src/game/server/player_lagcompensation.cpp#L20-L50",
+    "src/game/server/player_lagcompensation.cpp#L110-L126",
+    "src/game/server/player_lagcompensation.cpp#L137-L176",
+    "src/game/server/player_lagcompensation.cpp#L185-L235",
+    "src/game/server/player_lagcompensation.cpp#L245-L302",
+    "src/game/server/player_lagcompensation.cpp#L304-L341",
+    "src/game/server/player_lagcompensation.cpp#L345-L377",
+    "src/game/server/player_lagcompensation.cpp#L379-L437",
+    "src/game/server/player_lagcompensation.cpp#L440-L494",
+    "src/game/server/player_lagcompensation.cpp#L508-L538",
+    "src/game/server/player_lagcompensation.cpp#L540-L597",
+    "src/game/server/player_lagcompensation.cpp#L599-L646",
+    "src/game/server/player_lagcompensation.cpp#L648-L692",
+    "src/game/server/player_lagcompensation.cpp#L695-L750",
+    "src/game/server/player_lagcompensation.cpp#L756-L800",
+    "src/game/server/player_lagcompensation.cpp#L802-L839",
+    "src/game/server/player_lagcompensation.cpp#L840-L873"
+  ],
+  "blobs": {
+    "src/game/server/player_lagcompensation.cpp": "020af6fccb54479cb57f883d55d645bbfe5063ea"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The upstream angle interpolation yields exactly yaw 8 for the fixture's yaw endpoints 0 and 16.",
+        "verdict": "unsupported",
+        "note": "The supplied lines call Lerp for QAngle without defining it, and componentwise angle blending is identified as a proposed port choice."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:33:59.773Z"
+  }
+}

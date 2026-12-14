@@ -1,0 +1,153 @@
+{
+  "id": "procedural-planets--seblague-solar-system",
+  "technique": "procedural-planets",
+  "variant": "Compute displaced sphere meshes",
+  "repo": "SebLague/Solar-System",
+  "sha": "0c60882be69b8e96d6660c28405b9d19caee76d5",
+  "tech": "C# / HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Subdivide a shared octahedron into a unit sphere, evaluate one radial multiplier per vertex, and attach independently computed terrain attributes to the displaced mesh.",
+  "needs": "Indexed triangle meshes, float vector math, and either a compute backend with structured buffers and readback or a CPU loop. Exact upstream terrain cannot be reproduced from these files alone: the noise and crater includes, parameter packers, base dispatch code, perturbation kernel, and shading host setup are not supplied.",
+  "mechanism": "Observed topology: the six signed axis directions form an octahedron. For resolution r, let n=max(0,r)+1. Split its 12 edges into n equal angular segments with spherical interpolation; reuse boundary indices across faces. Each face has rows 0 through n from pole to equator, with i+1 vertices in row i. Interior sample j of row i is the spherical interpolation of its side endpoints at j/i. The last row uses the shared equatorial edge. Between rows i and i+1, emit i+1 triangles with one upper vertex and i with two; reverse the lower hemisphere winding relative to the upper. This gives N=4n²+2 vertices and F=8n² triangles.\nObserved Moon height kernel: for input p, return h=1+craterDepth(p)+0.01·(simpleShape(p)+smoothedRidge1(p)+smoothedRidge2(p)). The crater term is not scaled by 0.01. The three noise parameter blocks each contain three float4s; their field layout is not shown. The host starts a PRNG from the body seed and configures craters, shape, then ridges. Randomized crater branches request count ranges 100–700, 800–1800, or 50–150, with radius ranges 0.01–0.1, 0.01–0.08, or 0.01–0.2 and final arguments 0.57, 0.74, or 0.4. The calls use Chance thresholds 70/15/15; actual branch probabilities are not established here. Randomized shape noise starts with four layers, lacunarity 2 and persistence 0.5. The randomized second ridge slot is populated by a simple-noise settings object but evaluated by the ridge function; do not assume interchangeable packing. The bound testParams vector is unused by the shown kernel.\nObserved Moon shading kernel: for mesh sample p, compute biome warp from simple noise at p, p+100, and p−100, with scalar offsets broadcast to all axes. The biome channel is the minimum of |p+0.1·warp−center|/radius over biome points, initialized to positive infinity. Detail is simple noise sampled at p plus a broadcast offset of 0.1 times scalar detail-warp noise at p; the separately calculated vector detail warp is not consumed. Ejecta starts at (1,1); select the first crater with smallest normalized distance |c−p|/radius strictly below 999. For that crater, let a=normalize(c×Y), b=normalize(p×c); the angle is acos(a·b)·sign(c·(b×a)). Pack (angle, normalized distance, detail, biome) into UV channel 0.",
+  "contract": "Use zero-based triangle indices and aligned arrays: float3 samples and mesh positions, float heights, and float4 shading and tangent attributes. Samples are body-local, unit-radius directions before perturbation; heights are unitless radial multipliers, not world elevations. Shading centers and radii must use the same local coordinates as samples, with positive radii; angles are radians. Mesh positions are transformed by the body, whose X scale is passed as radius to the material. The topology cache owns the immutable base data by resolution; each generation edits a private copy. The generator owns transient sample buffers, delegates provider buffer release, and retains the output meshes. Collision output is positions and indices only.",
+  "steps": [
+    "1. Build the upper pole and lower pole with an equator ordered −X, −Z, +X, +Z. Cache each undirected edge's samples once, reversing traversal when needed. For unit endpoints, use angular interpolation with sine weights; fill face rows and stitch adjacent rows with outward winding.",
+    "2. Upload the unit samples and evaluate the selected height provider. Both supplied Moon kernels have 512 threads per group and guard index >= N; for an equivalent GPU launch use ceil(N/512) groups when N is nonzero. Preserve index order through readback.",
+    "3. If both perturbation settings and a kernel are present, mutate the sample buffer using a maximum strength of perturbStrength times half the first triangle's first edge length, measured before displacement. Read back those samples; otherwise keep the original ones. Multiply each by its previously evaluated h and reduce min/max over h, starting at +infinity/−infinity.",
+    "4. Rebuild render normals from displaced triangles. Generate shading from the still-undisplaced sample buffer, not the final mesh positions, and attach the four channels. The observed tangent is (−normal.z,0,normal.x,1), without normalization.",
+    "5. Build collision separately from unperturbed samples times h, then hand it to the physics mesh builder. Release transient buffers after generation and keep render meshes and collider alive independently."
+  ],
+  "integration": "Observed defaults are LOD resolutions 300/100/50 and collision 100, capped above at 500 by validation; the sphere builder itself maps negatives to zero. Runtime generates every LOD before collision, gives an instanced material LOD0's height extrema and body scale, then swaps the render mesh when a different LOD is requested; distance thresholds are not shown. The observed C# index cutoff evaluates to 32768 vertices, not the value suggested by its comment. Preview shape changes rebuild everything; shading-only changes instead upload displaced preview positions and replace UV0, so fresh and refreshed shading can differ. The source also runs a one-zero-sample height warm-up and can retry preview shading once; neither establishes the cause of invalid data. Proposed offline fallback: run identical array stages on the CPU, disable perturbation, and use injected deterministic feature functions. For a nonflat demo, use simpleShape(p)=2p.y with zero crater/ridge terms, zero shading noise, one biome point at the origin of radius 2, and no ejecta craters. This is not upstream noise. Validate LOD indices and retain the last valid mesh if generation fails.",
+  "cost": "With 32-bit indices and tightly packed float attributes, a render mesh costs 56N+12F bytes before engine overhead and staging. At r=300 that is 362,406 vertices, 724,808 triangles and 28,992,432 bytes. Shading performs N(B+E) distance evaluations for B biome points and E ejecta craters, plus noise and frame math. Profile topology cache misses, dispatch completion, readback stalls, normal building, and collision cooking separately; record vertex and feature counts with each timing.",
+  "risks": "Cracks suggest duplicated or inconsistently directed edge samples; check that each undirected mesh edge has exactly two incident faces. Inside-out patches indicate winding errors; check face cross products against the outward radial direction. UV jumps after preview refresh suggest different sample spaces; capture the shading input on both paths. NaNs near ejecta poles or centers can come from zero cross products; proposed hardening is to use a deterministic alternate reference axis, return angle zero for an undefined sample direction, and clamp the acos argument. Empty biome data produces infinity upstream; if the material needs finite data, define a sentinel explicitly.",
+  "fixture": "Use r=0, no perturbation, constant crater depth −0.02, shape 3, ridges 1 and −2. Every h is 1−0.02+0.01·2=1, so min=max=1, N=6 and F=8. At p=(1,0,0), the output position is unchanged. Use zero warps, constant detail 0.25, one biome point at the origin of radius 2, and one ejecta crater at (0,0,1) of radius 1. The biome value is 1/2, the normalized crater distance is √2, and a=−X, b=−Y give negative sign. Expected UV0 is (−π/2, √2, 0.25, 0.5).",
+  "test": "Run the fixture with absolute float tolerance 1e−6. At r=2 require 38 vertices, 72 triangles, outward winding and two incident faces per edge. Compare r=−1 to r=0 for identical topology. At r=11, N=577: on the GPU verify every output is written and guard storage beyond N stays unchanged. Rebuild at the same resolution with different heights and verify cached base directions remain unit length and indices stay unchanged. Use detail(p)=p.x with zero warp and h=2 to distinguish fresh shading from the observed preview refresh: at +X the detail channel must change from 1 to 2. With no ejecta entries require the first two channels to be (1,1).",
+  "evidence": [
+    {
+      "path": "Assets/Scripts/Celestial/SphereMesh.cs",
+      "start": 17,
+      "end": 65,
+      "symbol": "SphereMesh"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/SphereMesh.cs",
+      "start": 67,
+      "end": 124,
+      "symbol": "CreateFace"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 66,
+      "end": 106,
+      "symbol": "HandleGameModeGeneration"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 110,
+      "end": 167,
+      "symbol": "HandleEditModeGeneration"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 195,
+      "end": 203,
+      "symbol": "Dummy"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 208,
+      "end": 264,
+      "symbol": "GenerateTerrainMesh"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 266,
+      "end": 291,
+      "symbol": "CreateMesh"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 359,
+      "end": 402,
+      "symbol": "ReleaseAllBuffers"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/CelestialBodyGenerator.cs",
+      "start": 428,
+      "end": 455,
+      "symbol": "ResolutionSettings"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/Shape/MoonShape.cs",
+      "start": 13,
+      "end": 59,
+      "symbol": "SetShapeData"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/Shape/MoonShape.cs",
+      "start": 62,
+      "end": 95,
+      "symbol": "SetRidgeNoiseSettings"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/Shaders/Compute/Height/MoonHeight.compute",
+      "start": 1,
+      "end": 36,
+      "symbol": "CSMain"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/Shaders/Compute/Shading/MoonShading.compute",
+      "start": 1,
+      "end": 57,
+      "symbol": "calcSphereNoise"
+    },
+    {
+      "path": "Assets/Scripts/Celestial/Shaders/Compute/Shading/MoonShading.compute",
+      "start": 59,
+      "end": 87,
+      "symbol": "ejectaUV"
+    }
+  ],
+  "files": [
+    "Assets/Scripts/Celestial/SphereMesh.cs#L17-L65",
+    "Assets/Scripts/Celestial/SphereMesh.cs#L67-L124",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L66-L106",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L110-L167",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L195-L203",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L208-L264",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L266-L291",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L359-L402",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs#L428-L455",
+    "Assets/Scripts/Celestial/Shape/MoonShape.cs#L13-L59",
+    "Assets/Scripts/Celestial/Shape/MoonShape.cs#L62-L95",
+    "Assets/Scripts/Celestial/Shaders/Compute/Height/MoonHeight.compute#L1-L36",
+    "Assets/Scripts/Celestial/Shaders/Compute/Shading/MoonShading.compute#L1-L57",
+    "Assets/Scripts/Celestial/Shaders/Compute/Shading/MoonShading.compute#L59-L87"
+  ],
+  "blobs": {
+    "Assets/Scripts/Celestial/SphereMesh.cs": "5c0cc7d0c719c7846d26c28e80f3d5d51a9e81a9",
+    "Assets/Scripts/Celestial/CelestialBodyGenerator.cs": "017b5b62a9a90cfd91af3c20084fd44a153b2a05",
+    "Assets/Scripts/Celestial/Shape/MoonShape.cs": "3ea1e73abe4d8e70a2371929270d7b88cada48bc",
+    "Assets/Scripts/Celestial/Shaders/Compute/Height/MoonHeight.compute": "aa1b131db7e82db4c10569919fffa6d2496bad12",
+    "Assets/Scripts/Celestial/Shaders/Compute/Shading/MoonShading.compute": "e866850306b97acfd341a0a7a30c878ccf169dc3"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The shading host binds the body's X scale to the material as its radius.",
+        "verdict": "unsupported",
+        "note": "The generator passes BodyScale to SetTerrainProperties, but the supplied lines do not show which material property receives it."
+      }
+    ],
+    "overlap": 12,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:37:18.275Z"
+  }
+}
