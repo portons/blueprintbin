@@ -1,0 +1,189 @@
+{
+  "id": "llm-npcs--mindcraft-bots-mindcraft",
+  "technique": "llm-npcs",
+  "variant": "Interruptible LLM skill execution",
+  "repo": "mindcraft-bots/mindcraft",
+  "sha": "e1c1fc3ffa481506c2445fc639e16dba504b5920",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Dispatch model-selected game commands through an action runner while a separate, priority-ordered mode loop can stop the current skill and take over without another model response.",
+  "needs": "An asynchronous scheduler, an injectable millisecond clock, a command registry, world-space position and block queries, cancellable movement and digging adapters, and a model interface that can be replaced by canned replies offline. The proposed script variant needs only a bounded interpreter over registered skills.",
+  "mechanism": "The supplied agent checks for interruption before prompting and again before dispatching a recognized command. It records the response truncated through the command, feeds unknown-command errors and nonempty execution results back into history, and ends the turn on plain dialogue, blank output, or an empty execution result. The prompter makes up to three conversation attempts and checks a latest-request timestamp before the request and after generation; a stale result becomes empty rather than cancelling the request itself. Separately, eligible modes run in priority order, with self-preservation ahead of unstuck. A mode can submit a replacement action without awaiting that action in its update callback. The runner asks the old action to stop and waits for it to exit before starting the replacement: cancellation is cooperative, not instantaneous.\nThe supplied coder pauses unstuck during generation, checks cancellation around the coding-model wait, and allows five total attempts. It permits three ordinary missing-fence retries before failing on the next such reply; a fence-free reply containing !newAction instead consumes a total attempt without incrementing the missing-fence count. Fenced text is sanitized and wrapped, logged to disk, and evaluated in a compartment before the caller lints the separate lint copy and invokes the resulting entry point with the bot. The code injects interruption checks at semicolon–newline boundaries; these are not a general preemption guarantee. The command-to-coder binding, script enablement setting, wrapper templates, compartment internals and skill bodies are not supplied. The files show the call boundaries, not an isolation guarantee or the full dispatch wiring.",
+  "differs": "Use this design when the NPC must give up control of movement, digging or another ongoing game action in response to world state. The supplied Mindcraft files show a concrete stop-and-handoff path with distance, damage and elapsed-time thresholds. The catalog’s AI Town entry is useful as a separate reference for dialogue and memory behavior; no AI Town source is supplied here for a code-level comparison. The key trade-off in this design is that a mode can decide locally, but takeover still depends on the displaced skill yielding.",
+  "contract": "Inputs are source-tagged text and role/content history, model output text, current world position in three-dimensional block coordinates, an optional dig-target reference, and a clock in milliseconds. The action manager owns the executing flag, action label, callback and optional resume callback; the bot holds a shared cancellation flag and output buffer. Unstuck stores a cloned position, target reference, last sample timestamp and elapsed seconds across updates. The supplied mode table and agent pointer are module-scoped; use per-NPC state in the port. The runner returns success, message, interrupted and timedout; a callback that returns normally after cancellation can report both success and interrupted. Idle means no action is executing. Use the world's block scale for distances, and preserve absent-target comparison without treating separately allocated block objects as equal by coordinates.",
+  "steps": [
+    "1. Build a local fixture engine with a fake clock, mutable world position, stable dig-target references, a scripted model and observable movement, dig, collection and combat cancellation hooks.",
+    "2. Register typed commands and route parsed model output into them. Record command results for subsequent prompts; never pass arbitrary reply text to the engine console. Proposed: cap each turn at two model replies and reject unregistered commands before calling an adapter.",
+    "3. Implement action handoff: record the active job, request cancellation, wait for it to finish, then clear the prior output and start the replacement. Proposed: serialize competing starts through one arbiter and give each job its own cancellation context.",
+    "4. Implement the ordered mode scan and exact unstuck state transitions below. Feed mode narration into a behavior log and expose that log on the next model turn.",
+    "5. If scripts are needed, add a proposed bounded sequence of typed skill calls behind an explicit opt-in command. Validate the entire sequence before starting, check cancellation between calls and within long-running adapters, and return diagnostics to the model. Leave the registered-command path usable when scripts are disabled or invalid."
+  ],
+  "integration": "Observed: the serialized loop targets a 300 ms start-to-start interval; after an overrun it starts the next update without extra sleep. It runs modes, advances self-prompting with elapsed milliseconds, then checks task completion. Scan enabled, unpaused, inactive modes if idle or if their allowlist matches the action label or all; stop scanning at an active mode. Self-preservation and unstuck are initially enabled and allow all labels, subject to profile overrides. Self-preservation samples feet and one block above, treating missing samples as air. Water above takes precedence and sets jump only without a path goal, without replacing the action. Falling-block name matches request retreat by 2 blocks. Fire or lava requests water placement if possible, otherwise a search for water within 20 blocks with approach tolerance 0.2, or retreat by 5 if no water is found. Damage less than 3000 ms ago with health below 5 or last damage at least current health requests retreat by 20.\nUnstuck initializes with a null anchor and target, zero accumulated seconds, and the current timestamp. An idle update clears only anchor and accumulator and returns without refreshing the timestamp. Unpausing a paused unstuck mode also clears the target. In a busy update, adopt a present target first if the stored target is absent. Then, if an anchor exists, its distance to current position is strictly below 2, and the targets compare equal, add (now − last sample) / 1000. Otherwise clone current position into the anchor, zero the accumulator and clear the stored target. Trigger only above 20 seconds, or above 40 for an obsidian target; zero the accumulator and request a 5-block retreat with a 10-second termination watchdog. Refresh the timestamp at the end of the busy update.\nStopping sets the flag and stops digging, collection, pathfinding and combat, retrying every 300 ms and terminating after 10 seconds if execution persists. The ordinary execution deadline defaults to 10 minutes; a nonpositive value disables it, and mode launches default to −1. On uninterrupted completion, idle clears controls and pathfinding, unpauses modes and checks for resume after 1000 ms. A finished mode can request a fresh model turn if it displaced a labeled action, has no resume callback, self-prompting is inactive and the mode itself was not interrupted.",
+  "cost": "At nominal cadence, ten listed modes give at most about 33 eligibility checks per second per NPC, excluding world queries and action work. The two featured modes use constant-size state; unstuck performs at most one distance calculation and copies a position only on reset. Model calls, world searches and cancellation latency need separate measurements. Profile tick duration, mode-query duration, cancel-to-exit time and exit-to-replacement time with a fake model and then a real adapter.",
+  "risks": "If recovery never starts, trace mode enablement, pauses, earlier active modes, target identity and the strict inequalities. If cancellation hangs, trace each adapter's stop acknowledgment and look for non-yielding script work. If later actions incorrectly report timeout, inspect the manager-level timedout flag: it is initialized and set on timeout but not reset in the supplied action path. In the proposed port, make timeout state job-local. Do not use linting or the observed compartment call as a security guarantee.",
+  "fixture": "Seed a busy NPC at time 1000 ms with anchor (0, 0, 0), no stored target and 0 accumulated seconds. At 21000 ms sample position (1, 0, 0) with a new stone target T. T is adopted before comparison, distance is 1, and the accumulator becomes 20.0 seconds; no recovery starts. At 21300 ms sample the same position and same T: the accumulator reaches 20.3, so recovery is requested once, the accumulator returns to 0, and the replacement requests a 5-block retreat after the old job exits.",
+  "test": "Use a fake clock and log adapter calls. Normal: hold a movement command open, introduce fire with no bucket or water, and require cancellation before exactly one 5-block retreat with no additional model call needed to start it. Boundary: at exactly 2 blocks require a new anchor, zero accumulator and cleared target; for obsidian require no recovery at exactly 40 seconds and one recovery on the next eligible sample above 40. Regression: replay the fixture to catch reset-on-first-target logic; then replace T with a different present target under 2 blocks and require a reset. Verify an idle update preserves target and timestamp, and separately verify unpausing a paused mode clears the target. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/agent/agent.js",
+      "start": 233,
+      "end": 244,
+      "symbol": "requestInterrupt"
+    },
+    {
+      "path": "src/agent/agent.js",
+      "start": 254,
+      "end": 289,
+      "symbol": "handleMessage"
+    },
+    {
+      "path": "src/agent/agent.js",
+      "start": 299,
+      "end": 343,
+      "symbol": "checkInterrupt"
+    },
+    {
+      "path": "src/agent/agent.js",
+      "start": 362,
+      "end": 382,
+      "symbol": "executeCommand"
+    },
+    {
+      "path": "src/agent/agent.js",
+      "start": 444,
+      "end": 453,
+      "symbol": "lastDamageTime"
+    },
+    {
+      "path": "src/agent/agent.js",
+      "start": 488,
+      "end": 528,
+      "symbol": "resumeAction"
+    },
+    {
+      "path": "src/models/prompter.js",
+      "start": 206,
+      "end": 262,
+      "symbol": "promptConvo"
+    },
+    {
+      "path": "src/agent/coder.js",
+      "start": 31,
+      "end": 85,
+      "symbol": "generateCode"
+    },
+    {
+      "path": "src/agent/coder.js",
+      "start": 87,
+      "end": 114,
+      "symbol": "executionModule"
+    },
+    {
+      "path": "src/agent/coder.js",
+      "start": 116,
+      "end": 156,
+      "symbol": "_lintCode"
+    },
+    {
+      "path": "src/agent/coder.js",
+      "start": 159,
+      "end": 214,
+      "symbol": "_stageCode"
+    },
+    {
+      "path": "src/agent/modes.js",
+      "start": 24,
+      "end": 83,
+      "symbol": "self_preservation"
+    },
+    {
+      "path": "src/agent/modes.js",
+      "start": 90,
+      "end": 139,
+      "symbol": "prev_dig_block"
+    },
+    {
+      "path": "src/agent/modes.js",
+      "start": 306,
+      "end": 347,
+      "symbol": "should_reprompt"
+    },
+    {
+      "path": "src/agent/modes.js",
+      "start": 361,
+      "end": 379,
+      "symbol": "unPauseAll"
+    },
+    {
+      "path": "src/agent/modes.js",
+      "start": 399,
+      "end": 445,
+      "symbol": "loadJson"
+    },
+    {
+      "path": "src/agent/action_manager.js",
+      "start": 1,
+      "end": 59,
+      "symbol": "_executeResume"
+    },
+    {
+      "path": "src/agent/action_manager.js",
+      "start": 85,
+      "end": 125,
+      "symbol": "currentActionLabel"
+    },
+    {
+      "path": "src/agent/action_manager.js",
+      "start": 126,
+      "end": 175,
+      "symbol": "_startTimeout"
+    }
+  ],
+  "files": [
+    "src/agent/agent.js#L233-L244",
+    "src/agent/agent.js#L254-L289",
+    "src/agent/agent.js#L299-L343",
+    "src/agent/agent.js#L362-L382",
+    "src/agent/agent.js#L444-L453",
+    "src/agent/agent.js#L488-L528",
+    "src/models/prompter.js#L206-L262",
+    "src/agent/coder.js#L31-L85",
+    "src/agent/coder.js#L87-L114",
+    "src/agent/coder.js#L116-L156",
+    "src/agent/coder.js#L159-L214",
+    "src/agent/modes.js#L24-L83",
+    "src/agent/modes.js#L90-L139",
+    "src/agent/modes.js#L306-L347",
+    "src/agent/modes.js#L361-L379",
+    "src/agent/modes.js#L399-L445",
+    "src/agent/action_manager.js#L1-L59",
+    "src/agent/action_manager.js#L85-L125",
+    "src/agent/action_manager.js#L126-L175"
+  ],
+  "blobs": {
+    "src/agent/agent.js": "5f5bf31c0062a24f647f0640c651548eb4ab8e78",
+    "src/models/prompter.js": "d24b88b94bc88c0a1f2d337e45333692a6a44d56",
+    "src/agent/coder.js": "f3ed726d933100ad9cb4c306c82f921671fcc4e0",
+    "src/agent/modes.js": "fd7993e3cdeff35a144e69c3e8f3f2ee66340024",
+    "src/agent/action_manager.js": "9b9d0d27973e1e1abd1b3d76af39949a88b1324d"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Model-selected commands are dispatched through the action runner, including a command-to-coder binding for script generation.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show the executeCommand call and the Coder entry point separately but do not show the command implementations that would connect them."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:30:20.255Z"
+  }
+}

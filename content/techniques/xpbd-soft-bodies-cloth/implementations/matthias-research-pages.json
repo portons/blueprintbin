@@ -1,0 +1,121 @@
+{
+  "id": "xpbd-soft-bodies-cloth--matthias-research-pages",
+  "technique": "xpbd-soft-bodies-cloth",
+  "variant": "GPU cloth constraint passes",
+  "repo": "matthias-research/pages",
+  "sha": "bfc4b63667c7e3ef683a7d6491c26f13c7e0d831",
+  "tech": "Python",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Predict particle positions, project distance constraints through ordered GPU passes, then reconstruct velocities from the corrected positions.",
+  "needs": "An ordered compute queue, vector math, and either component-wise atomic accumulation or a separate gather reduction; a serial CPU implementation is enough for the reference and tests. The supplied file contains the actual Warp/CUDA solver, not just a caller; NumPy and OpenGL support the demo but are not needed for the port.",
+  "mechanism": "Each substep snapshots the current position x into xPrev. For nonzero inverse mass, semi-implicit Euler advances velocity by h·g and position by h·v. The predictor then handles sphere contact and floor contact, in that order. When a prediction is strictly inside the sphere's expanded radius R+0.001, blend 99% predicted position with 1% previous position and project radially from the center to R+0.001. If the resulting position has y<0.001, blend again and keep the blended x and z while setting y=0.001. This is a positional blend, not a Coulomb friction solve. Zero-inverse-mass particles still snapshot their position but skip prediction and contact. Each distance constraint computes d=x1−x0, length L=|d|, and q=(d/L)(L−L0)/(w0+w1), skipping pairs whose inverse masses sum to zero. Endpoint shifts are +w0·q and −w1·q. In isolation this removes the length error in one full projection: the shifts close a stretched gap or open a compressed one, with the larger inverse mass moving farther. Hybrid mode writes directly to positions in four successive endpoint-disjoint stretch passes; later passes see earlier updates. Its remaining constraints all read the same positions and atomically accumulate shifts in a cleared scratch buffer. Full Jacobi mode instead accumulates all constraints against the same predicted positions. Both accumulation paths apply 0.2 times the raw sum per particle, without dividing by incident constraint count. Finally every velocity becomes (x−xPrev)/h. This is position-based distance projection, not XPBD: there is no compliance parameter or persistent multiplier.",
+  "contract": "The simulation owns world-space, Y-up particle vectors for current, previous and rest positions, velocity and scratch correction, plus a nonnegative inverse mass per particle. Constraint records are two zero-based 32-bit particle indices and one scalar rest length, fixed after initialization and grouped into contiguous pass ranges. With seconds as time and U as the engine's length unit, coordinates, rest lengths and corrections use U, velocity uses U/s, gravity U/s², and inverse masses use reciprocal mass units. The file does not assign a physical length unit. Previous positions are valid for one substep's velocity reconstruction; scratch is cleared before each Jacobi pass and is not carried forward. Cloth edges are free by default; a zero inverse mass fixes a particle during the solve, even if it lies inside a collider. The output is corrected world-space positions and velocities; triangle indices are separate rendering topology. The file implements neither cloth self-collision nor soft-body volume or joint constraints.",
+  "steps": [
+    "1. Build a grid with positive cell counts Nx and Ny, rounding each odd count up by one. Allocate (Nx+1)(Ny+1) vertices. Index grid coordinate (i,j) as i(Ny+1)+j and place it at ((i−Nx/2)s, y0, (j−Ny/2)s). Initialize inverse masses to one and velocities and scratch to zero; retain the starting positions for reset.",
+    "2. Generate four stretch ranges in order: nearest neighbors along j with even then odd starting j, then nearest neighbors along i with even then odd starting i. Add a fifth range containing both diagonals of every cell and all in-bounds pairs two grid steps apart along either axis. Store each pair's initial Euclidean distance as its rest length. Verify that no vertex occurs twice within any of the first four ranges.",
+    "3. Dispatch one predictor invocation per particle. Complete all position snapshots, prediction and collider projection before allowing constraints to read the new positions.",
+    "4. Dispatch one invocation per constraint using the current range's base index. In hybrid mode finish each direct-write range before dispatching the next. For a Jacobi range, finish clearing scratch before accumulating, then finish all accumulation before the per-particle apply pass.",
+    "5. Reconstruct velocities only after all position writes, and repeat from prediction for the next substep. Publish positions after the final substep. Reset by restoring rest positions and zeroing velocity; the next substep refreshes previous positions and clears scratch before using it."
+  ],
+  "integration": "Observed defaults: 500×500 cells, spacing 0.01 U, initial y=2.2 U, g=(0,−10,0) U/s², sphere center (0,1.5,0) U and radius 0.5 U. Each simulation call advances a fixed 1/60 s using 30 substeps of h=1/1800 s, independent of measured frame time. Hybrid mode is initially selected; the demo can switch to full Jacobi without rebuilding state. Neither mode reprojects contacts after solving distances. The demo copies positions to the CPU after simulation; for rendering it separately sums unnormalized triangle cross products into vertex normals, normalizes them and copies them back. Proposed port choices: keep positions on the GPU if rendering can consume the same buffer; where float atomics are unavailable, emit two shifts per constraint and gather them per vertex in a fixed order. Reject nonpositive h. For a separation below a configurable length epsilon, skip the distance projection; if a sphere projection has no usable radial direction, use world +Y. These degeneracy policies are not specified by the file.",
+  "cost": "At the default grid size there are 251,001 particles and 1,500,998 constraints, of which 999,998 are in the mixed fifth range. Both modes visit every constraint once per substep and scan particles for prediction, scratch clear, correction apply and velocity reconstruction. Hybrid has eight solver dispatches plus the clear operation per substep; full Jacobi has four plus the clear. Assuming tightly packed float32 triples and 32-bit indices, five particle vector buffers plus inverse masses and constraint data cost 64·251,001 + 12·1,500,998 = 34,076,040 bytes, excluding mesh, staging and allocator overhead. Time prediction, each constraint batch, clear/apply, velocity reconstruction and readback separately using GPU timestamps; record residual length errors alongside timings when comparing modes.",
+  "risks": "NaNs near coincident particles or the sphere center suggest a degenerate direction: log the first failing index and the relevant length before normalization. Large changes between repeated runs suggest missing pass barriers or overlapping endpoints in a direct-write range; validate the range invariant and compare against a serial reference, allowing small roundoff differences from atomic summation. Penetration that appears only after the distance pass is consistent with contact being handled only in prediction; measure penetration before and after constraints before changing pass order. If Jacobi oscillates, inspect per-particle constraint counts and correction magnitudes: the observed 0.2 factor scales a sum, not an average.",
+  "fixture": "Use one isolated pair with initial positions (0,3,0) and (2,3,0), zero velocities, inverse masses 1 and 3, and stored rest length 1 U. For this test use h=0.5 s, g=(0,−2,0) U/s² and put the sphere far away. Prediction gives both particles y=2.5 and leaves x unchanged. Then L=2 and q=(0.25,0,0). The direct pass yields x positions 0.25 and 1.25, with velocities (0.5,−1,0) and (−1.5,−1,0). From the same initial state the Jacobi pass applies 0.2 times shifts +0.25 and −0.75, yielding x positions 0.05 and 1.85 and velocities (0.1,−1,0) and (−0.3,−1,0).",
+  "test": "Run the fixture in both modes and compare every component within 10⁻⁶ in the stated units. With both inverse masses zero, require unchanged positions and zero reconstructed velocities even if the previous velocities were nonzero. For floor contact alone, use h=1, zero gravity, old position (0,1,0) and velocity (1,−2,0); require corrected position (0.99,0.001,0). For a Jacobi regression use three equal-mass points at x=0,2,4 with adjacent rest lengths 1 and no forces or contact; require x=0.1,2,3.9 within 10⁻⁶ after one pass, even when scratch was prefilled before the clear. On a 2×2-cell grid require pass sizes 3,3,3,3,14 and verify disjoint endpoints in the first four passes. These are proposed checks, not reported test results.",
+  "evidence": [
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 34,
+      "end": 64,
+      "symbol": "numSubsteps"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 70,
+      "end": 120,
+      "symbol": "computeRestLengths"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 128,
+      "end": 160,
+      "symbol": "passIndependent"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 162,
+      "end": 192,
+      "symbol": "distConstIds"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 194,
+      "end": 217,
+      "symbol": "triIds"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 228,
+      "end": 254,
+      "symbol": "updateMesh"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 258,
+      "end": 292,
+      "symbol": "integrate"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 295,
+      "end": 344,
+      "symbol": "solveDistanceConstraints"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 347,
+      "end": 395,
+      "symbol": "simulate"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 770,
+      "end": 784,
+      "symbol": "handleKeyDown"
+    },
+    {
+      "path": "tenMinutePhysics/16-GPUCloth.py",
+      "start": 794,
+      "end": 816,
+      "symbol": "timerCallback"
+    }
+  ],
+  "files": [
+    "tenMinutePhysics/16-GPUCloth.py#L34-L64",
+    "tenMinutePhysics/16-GPUCloth.py#L70-L120",
+    "tenMinutePhysics/16-GPUCloth.py#L128-L160",
+    "tenMinutePhysics/16-GPUCloth.py#L162-L192",
+    "tenMinutePhysics/16-GPUCloth.py#L194-L217",
+    "tenMinutePhysics/16-GPUCloth.py#L228-L254",
+    "tenMinutePhysics/16-GPUCloth.py#L258-L292",
+    "tenMinutePhysics/16-GPUCloth.py#L295-L344",
+    "tenMinutePhysics/16-GPUCloth.py#L347-L395",
+    "tenMinutePhysics/16-GPUCloth.py#L770-L784",
+    "tenMinutePhysics/16-GPUCloth.py#L794-L816"
+  ],
+  "blobs": {
+    "tenMinutePhysics/16-GPUCloth.py": "686dde82745b62fc281e7bd0cea92b7efdf3ee1c"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:42:14.404Z"
+  }
+}

@@ -47,7 +47,17 @@ test('Every seed has pinned evidence, valid pack membership and a research hando
     ])
       assert.ok(s[field] && full.includes(s[field]), s.id + ' ' + field)
     for (const ref of s.evidence)
-      assert.ok(full.includes(ref.path + '#L' + ref.start + '-L' + ref.end))
+      // Links carry the path as a URL does: a folder name may hold a space.
+      assert.ok(
+        full.includes(
+          ref.path.split('/').map(encodeURIComponent).join('/') +
+            '#L' +
+            ref.start +
+            '-L' +
+            ref.end,
+        ),
+        s.id + ' ' + ref.path,
+      )
     assert.ok(markdown(s, seed).includes(s.repo + '/blob/' + s.sha + '/'))
   }
   for (const pack of seed.packs) {

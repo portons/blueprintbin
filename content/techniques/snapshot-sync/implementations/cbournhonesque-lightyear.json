@@ -1,0 +1,230 @@
+{
+  "id": "snapshot-sync--cbournhonesque-lightyear",
+  "technique": "snapshot-sync",
+  "variant": "Tick brackets with Hermite",
+  "repo": "cBournhonesque/lightyear",
+  "sha": "95ab999b288f4285a7ae53c7da85e67081534891",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Reconstruct authoritative component history from out-of-order delta ranges, then sample it on a delayed presentation clock using velocity-scaled Hermite pose interpolation.",
+  "needs": "A remote tick estimate, positive fixed simulation tick duration, advertised replication interval, completed-checkpoint signal, component snapshots and ordered patches, and vector and unit-quaternion math.",
+  "mechanism": "The receiver keeps tick history separate from diff cursors: the tick locates a historical value, while the cursor identifies which patches that value already incorporates. A range starting at index i with n patches needs cursor i−1 and produces i+n−1; index arithmetic wraps at 16 bits. An end-index message derives i by subtracting n−1, which must fit in 16 bits. Empty, retired, known-final-cursor, and duplicate queued ranges are ignored. A range overlapping the retained base is trimmed to its unapplied suffix. The first ready range clones the value at its base tick and applies patches in order. A base later than the target, absent value, or removal in (base tick, target tick] blocks materialization. Recording a newer cursor discards pending ranges ending at or before it. Recording a cursorless snapshot at or after the floor resets the cursor map and queue; readiness looks up a numeric predecessor, not the cursorless sentinel.\n\nConfirmed history is tick-sorted and replaces equal-tick entries. Unchanged markers resolve to the closest preceding explicit value or removal, so late inserts can change their resolution. A completed checkpoint can extend a present history with an unchanged anchor, but not over a pending diff at or before that checkpoint. Any pending range blocks history pruning. Otherwise, while at least three entries remain and the second tick has been reached, drop the front and materialize its successor if it was an unchanged marker. Cursor cleanup uses the resulting oldest tick as the floor, promoting the cursor mapped to the latest tick at or before that floor if a value survives there.\n\nSampling selects the last resolved entry at or before the integer render tick and its immediate successor. The normalized fraction includes the fractional tick overstep. Context tests distinguish bracket duration from elapsed time since the left endpoint. Avian's position tuple evaluates cubic Hermite in its position scalar precision; its Transform tuple delegates translation to a vector Hermite helper. Both pass interval-scaled angular velocities and the flag true to an imported quaternion Hermite helper. Tests specify a full-turn midpoint, but do not reveal that helper's algorithm. Transform scale and returned velocities are linear blends, not pose derivatives. Without interval seconds, translation is linear and rotation uses slerp. The supplied files do not establish the sender codec, full sampler and bundle rules, or clock-steering recurrence.",
+  "differs": "Mirror's supplied mechanism steers a shared playback clock using delivery-interval variability and drift, then blends scaled-time payloads. Lightyear's supplied clock instead targets a remote tick estimate minus an interval-based delay and a ping-derived margin. Its sampler consumes confirmed component states, tracks removal boundaries, and can use velocity tangents for pose sampling. Pick this approach when rendering depends on reconstructing reordered, delta-backed physics state and you already have a tick and checkpoint protocol. It adds cursor bookkeeping and can retain substantially more history while a base is missing.",
+  "contract": "Replication owns confirmed states and a cursor receiver per remote entity/component; presentation owns live output, never its authoritative inputs. History starts empty and lasts for the stream; retain bases while dependent ranges wait. States are present, removed, or unchanged references; ticks and overstep are in simulation ticks, cursors are dimensionless, and bracket duration is in seconds. For the port, express positions and both velocities in one world frame, in world units, units/s, and rad/s; use normalized body-to-world quaternions and dimensionless scale. Convert parent-relative transforms at the boundary. Output is a sampled pose and optional blended velocities, or absence before insertion and from the removal tick until reinsertion.",
+  "steps": [
+    "Build an ordered history with same-tick replacement, predecessor lookup, removal markers, and dynamic unchanged resolution.",
+    "Add per-component cursor mappings and an arrival-ordered pending queue. Insert snapshots before recording their cursors; drain ready ranges, inserting each result before attempting the next.",
+    "Process completed checkpoints and prune values first, then align cursor retention with the new floor. Resolve and flush presentation insertion and removal before writing interpolated values.",
+    "Bracket on the integer presentation tick and pass the fraction and optional interval seconds to the pose sampler. For a minimal port, store pose and velocities as one atomic sample so no endpoint mixes timestamps.",
+    "Write the sample to a render proxy rather than feeding it into authoritative simulation or future delta bases."
+  ],
+  "integration": "Observed clock objective in ticks: remote estimate − [max(5 ms, 1.2 × advertised interval) + jitter margin]/tick duration, using default base settings. The margin comes from the ping jitter and sync configuration; its numeric defaults are not shown. Reset sets speed to 1 and clears sync readiness; resync can snap to the objective. PreUpdate advances by virtual frame delta divided by virtual speed and multiplied by presentation speed, skipping rollback and zero virtual speed. Remote sync runs in PostUpdate. History preparation precedes apply, with presence changes flushed between them.\n\nProposed offline port: with an externally estimated remote clock, start at the first valid objective, use zero extra margin for deterministic testing, and initially use the defaults above; at a 40 ms send interval this gives 48 ms of base delay. Increase delay if replay shows frequent missing right endpoints. For render tick r and overstep f, use u=(r−a+f)/(b−a) and D=(b−a)×tick seconds. Hold the left value if the right endpoint is missing or removed; never blend across absence. With two valid endpoints, the translation basis weights for p0, p1, Dv0, Dv1 are 1−3u²+2u³, 3u²−2u³, u(1−u)², and −u²(1−u). For an original rotation substitute, let R be a world-axis rotation vector for q1 times inverse(q0); choose the equivalent winding nearest D(ω0+ω1)/2, using that average's axis for coincident orientations, or zero if the average vanishes. Let B and C be the last two basis weights. Left-multiply the baseline rotation Rot(uR)q0 by Rot(B(Dω0−R)+C(Dω1−R)), where Rot converts an axis-angle vector to a unit quaternion. This matches endpoint angular velocities and the documented full-turn case, not necessarily the imported curve at other interior points. With no usable D, use linear translation and shortest-arc slerp.",
+  "cost": "At 1,000 atomic pose streams with eight 64-byte slots each, history payload is 512,000 bytes before queue, allocator, and index overhead. A linear bracket walk checks at most 8,000 ticks per frame under those assumptions. For H history entries, K cursor mappings and P pending ranges, one observed readiness scan can do O(P(K+H²)) work in the worst case: each removal scan may resolve a run of unchanged entries repeatedly. Patch application is extra. Profile receive/drain and render separately on deterministic reorder and loss traces; record pending age, history high-water marks, right-endpoint misses, allocations, and frame-time percentiles.",
+  "risks": "If completed ticks render stale values, inspect the earliest unresolved range and its required cursor before creating anchors. If queues grow, check removal boundaries and floor promotion; a port may request a fresh snapshot after a bounded wait rather than silently deleting bases. If motion overshoots, inspect whether velocity units, coordinate frames, or bracket seconds are wrong before adding a tangent limiter. If a spinning object appears stationary, replay identical endpoint orientations with nonzero angular velocities and inspect winding selection.",
+  "fixture": "Use ticks 10 and 20 at 100 ms/tick. Both positions are zero and both orientations are identity; v0=(4,0,0), v1=0, and both angular velocities are (0,0,2π) rad/s. At tick 15 with zero overstep, u=0.5 and D=1 s. The left tangent weight is 1/8, so position is exactly (0.5,0,0); the rotation maps +X to −X. Returned linear velocity is (2,0,0), and angular velocity remains (0,0,2π).",
+  "test": "Run the fixture with vector error at most 1e−5 and verify endpoint orientations by absolute quaternion dot product ≥1−1e−5. Remove D and expect zero midpoint translation and identity orientation. Replace the tick-20 value with removal: hold the tick-10 pose through tick 19, then require absence at 20. For reorder regression, seed cursor 0 at tick 0, queue patches 4–5 at tick 5, and confirm tick 6: require no tick-6 anchor. Queue patches 1–3 at tick 3, with each patch assigning its index as the value. Require drain outputs (3,3) then (5,5), and then an unchanged tick-6 anchor resolving to 5. Also send ten patches ending at cursor 3 against base 65529 and require the first patch index to be 65530. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 21,
+      "end": 40,
+      "symbol": "base_cursor"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 136,
+      "end": 193,
+      "symbol": "record_cursor"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 195,
+      "end": 207,
+      "symbol": "cursor_at_or_before"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 229,
+      "end": 276,
+      "symbol": "clear_before_tick"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 304,
+      "end": 363,
+      "symbol": "queue_diffs"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 364,
+      "end": 420,
+      "symbol": "take_ready_update"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 428,
+      "end": 443,
+      "symbol": "prune_history_diff_receiver"
+    },
+    {
+      "path": "crates/replication/replication/src/diff_history.rs",
+      "start": 686,
+      "end": 704,
+      "symbol": "queue_diff_handles_wrapped_diff_indexes"
+    },
+    {
+      "path": "crates/core/core/src/confirmed_history.rs",
+      "start": 146,
+      "end": 189,
+      "symbol": "resolve_state_at_index"
+    },
+    {
+      "path": "crates/core/core/src/confirmed_history.rs",
+      "start": 294,
+      "end": 353,
+      "symbol": "push_unchanged"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 29,
+      "end": 83,
+      "symbol": "interpolation_fraction"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 86,
+      "end": 119,
+      "symbol": "apply_interpolation"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 205,
+      "end": 238,
+      "symbol": "has_pending_diff_at_or_before"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 273,
+      "end": 307,
+      "symbol": "queue_history_presence"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 1155,
+      "end": 1181,
+      "symbol": "bundle_contextual_interpolation_receives_sample_delta"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 1493,
+      "end": 1544,
+      "symbol": "take_ready_update"
+    },
+    {
+      "path": "crates/replication/interpolation/src/interpolate.rs",
+      "start": 1649,
+      "end": 1685,
+      "symbol": "component_removal_waits_until_interpolation_tick_reaches_remove_tick"
+    },
+    {
+      "path": "crates/replication/interpolation/src/timeline.rs",
+      "start": 49,
+      "end": 75,
+      "symbol": "to_duration"
+    },
+    {
+      "path": "crates/replication/interpolation/src/timeline.rs",
+      "start": 189,
+      "end": 246,
+      "symbol": "sync_objective"
+    },
+    {
+      "path": "crates/replication/interpolation/src/timeline.rs",
+      "start": 287,
+      "end": 316,
+      "symbol": "receive_sender_metadata"
+    },
+    {
+      "path": "crates/replication/interpolation/src/timeline.rs",
+      "start": 423,
+      "end": 464,
+      "symbol": "advance_timeline"
+    },
+    {
+      "path": "crates/integration/avian/src/types_3d.rs",
+      "start": 83,
+      "end": 134,
+      "symbol": "hermite"
+    },
+    {
+      "path": "crates/integration/avian/src/types_3d.rs",
+      "start": 164,
+      "end": 209,
+      "symbol": "hermite_quat"
+    },
+    {
+      "path": "crates/integration/avian/src/types_3d.rs",
+      "start": 306,
+      "end": 362,
+      "symbol": "position_rotation_hermite_uses_velocity_tangents"
+    }
+  ],
+  "files": [
+    "crates/replication/replication/src/diff_history.rs#L21-L40",
+    "crates/replication/replication/src/diff_history.rs#L136-L193",
+    "crates/replication/replication/src/diff_history.rs#L195-L207",
+    "crates/replication/replication/src/diff_history.rs#L229-L276",
+    "crates/replication/replication/src/diff_history.rs#L304-L363",
+    "crates/replication/replication/src/diff_history.rs#L364-L420",
+    "crates/replication/replication/src/diff_history.rs#L428-L443",
+    "crates/replication/replication/src/diff_history.rs#L686-L704",
+    "crates/core/core/src/confirmed_history.rs#L146-L189",
+    "crates/core/core/src/confirmed_history.rs#L294-L353",
+    "crates/replication/interpolation/src/interpolate.rs#L29-L83",
+    "crates/replication/interpolation/src/interpolate.rs#L86-L119",
+    "crates/replication/interpolation/src/interpolate.rs#L205-L238",
+    "crates/replication/interpolation/src/interpolate.rs#L273-L307",
+    "crates/replication/interpolation/src/interpolate.rs#L1155-L1181",
+    "crates/replication/interpolation/src/interpolate.rs#L1493-L1544",
+    "crates/replication/interpolation/src/interpolate.rs#L1649-L1685",
+    "crates/replication/interpolation/src/timeline.rs#L49-L75",
+    "crates/replication/interpolation/src/timeline.rs#L189-L246",
+    "crates/replication/interpolation/src/timeline.rs#L287-L316",
+    "crates/replication/interpolation/src/timeline.rs#L423-L464",
+    "crates/integration/avian/src/types_3d.rs#L83-L134",
+    "crates/integration/avian/src/types_3d.rs#L164-L209",
+    "crates/integration/avian/src/types_3d.rs#L306-L362"
+  ],
+  "blobs": {
+    "crates/replication/replication/src/diff_history.rs": "9c99bec81d7356bf0255c5d9b7c9b4688b639f86",
+    "crates/core/core/src/confirmed_history.rs": "e3456d554a09ebbbdc7853486e6bb08a40f6209e",
+    "crates/replication/interpolation/src/interpolate.rs": "1b0756ebdc46c32d5de26beada2d0365e0b1f870",
+    "crates/replication/interpolation/src/timeline.rs": "227a6b734b77d466ffec0da748d0a80cf40c2c16",
+    "crates/integration/avian/src/types_3d.rs": "dbe02cdec515ee6ab4b37502b073dee65f103e4a"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Mirror steers a shared playback clock using delivery-interval variability and drift, then blends scaled-time payloads.",
+        "verdict": "unsupported",
+        "note": "No Mirror implementation is included in the supplied lines."
+      },
+      {
+        "section": "contract",
+        "claim": "Confirmed history lasts for the lifetime of the stream.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not establish how the lifetime of a history component relates to the lifetime of its replication stream."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:15:11.615Z"
+  }
+}

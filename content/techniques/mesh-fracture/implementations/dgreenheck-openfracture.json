@@ -1,0 +1,208 @@
+{
+  "id": "mesh-fracture--dgreenheck-openfracture",
+  "technique": "mesh-fracture",
+  "variant": "Repeated planar mesh splitting",
+  "repo": "dgreenheck/OpenFracture",
+  "sha": "6d0ddff64173193f024638c2de2dbeb8a2525965",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Split fragments in FIFO order through their local bounds centers, interpolate attributes on clipped faces, and place new caps in a separate material slot.",
+  "needs": "Indexed triangle meshes with local positions, normals, and UVs; vector math, an AABB, a FIFO queue, and two material slots. For the minimal port, use closed, consistently wound input and support cuts whose contours are simple, non-nested loops.",
+  "mechanism": "The driver dequeues the oldest fragment, recomputes its local AABB, and cuts at its center. Each enabled axis supplies a random normal component in [-1, 1]; each disabled axis supplies zero. The driver passes that vector without normalizing it and queues the top child before the bottom child, without checking whether either child has faces. Each iteration therefore adds one queue entry, not necessarily one renderable object. The coroutine performs the same cut but yields before enqueuing its children and calls completion after creating the objects. The synchronous and coroutine paths can both invoke disconnected-mesh detection at creation; that helper's algorithm is not shown.\n\nThe slicer classifies both vertex buffers and processes both material slots, so an earlier cap is clipped by later planes and retains its interior slot. Same-side triangles go to one child unchanged except for remapping. For mixed-side triangles, a cyclic rotation places the lone vertex last without changing winding. Both intersections from the paired vertices to the lone vertex must succeed: the paired side gets two triangles and the lone side gets one. If either call fails, that triangle emits nothing. Thus for T input triangles, C mixed-side triangles, and S mixed-side triangles with two successful intersections, the pre-cap total is T − C + 3S; it is T + 2C only when S = C. The intersection parameters blend UVs and normals, with the latter normalized after blending. Each hit also supplies a separate cap record, and the hit pair supplies oppositely directed constraints for the two children.\n\nThe slicer welds coincident top cap records and remaps their constraint endpoints. With fewer than three welded records it skips capping. Otherwise the constrained triangulator normalizes its planar coordinates, builds a triangulation, recovers constraints by flipping intersecting diagonals, filters regions using directed boundary edges, and discards super-triangle faces. Both children reuse the returned cap topology with opposite winding and opposite normals. For normalized triangulator coordinate q and normalization factor k, cap UV is (kq) multiplied componentwise by texture scale, then shifted by texture offset. The projection basis and origin, exact on-plane classification, and intersection tolerances are not established by the supplied helpers or call sites.",
+  "contract": "Positions, plane origins, bounds, and weld tolerances use mesh-local length units. Normals, edge fractions, and UVs are dimensionless; proposed planar UV scale is UV units per local length unit. Import slot 0 as exterior and slot 1, if present, as interior; the observed importer ignores higher slots and expects a normal and UV per position. The combined index space places ordinary records before current cap records. Each child owns its buffers; side flags and parent-to-child maps are slice-local scratch. Keep coincident surface and cap records separate so their normals and UVs can differ. Return two independent meshes per committed cut and retain the source until output validation succeeds. The minimal port rejects coplanar, open-contour, and nested-contour cases rather than assigning them undocumented upstream behavior.",
+  "steps": [
+    "1. Validate the attribute counts, index bounds, winding convention, and triangle groups. Seed the FIFO with one mesh snapshot.",
+    "2. For the head fragment, find componentwise position minima and maxima and average them for the cut origin. Sample the enabled normal components and compute one signed plane value per input vertex.",
+    "3. Remap same-side triangles. For each mixed triangle, compute both hits before emitting geometry; clip the triangle's cyclic boundary to each side and fan-triangulate the resulting convex polygons. Preserve the source material slot and record the cut segment and separate cap vertices.",
+    "4. Weld only cap endpoints, then walk the segment graph into loops. In the proposed port, require degree two at every welded endpoint and reject self-intersecting or nested loops. Project each loop to 2D and ear-clip it: remove a strictly convex corner only if no other remaining vertex lies inside or on its ear triangle. Reject a stalled loop or a zero-area final triangle.",
+    "5. Orient the caps outward, assign planar UVs, and append their triangles to slot 1 on both children. After validation, replace the queue head with top then bottom. At completion, upload both index groups and bind exterior and interior materials."
+  ],
+  "integration": "Observed defaults: target 10, all axes enabled, synchronous execution, disconnected detection off, inside material unset, UV scale (1,1), and offset (0,0). The inspector advertises 1–1024; the loop itself compares queue length directly against the target. The observed object creation guard checks the number of triangle slots, not the number of indices in them, so it is not a reliable empty-mesh filter. Proposed port: start testing at target 2 with a fixed axis normal, then tune up to the desired count. Normalize a nonzero n and compute d(p) = n·(p−o). Start with ε = 10⁻⁶ times the parent AABB diagonal for plane-distance and endpoint-weld checks; tune against the smallest features to preserve. For a strict sign change, use t = d(a)/(d(a)−d(b)) and p = a+t(b−a), with the same t for attributes. For cap UVs, choose orthonormal tangent axes u,v and project p−o onto them before applying scale and offset; this is a port convention. Orient the top cap toward −n and the bottom cap toward +n. Reject a zero normal, any |d| ≤ ε on a referenced vertex, invalid cap, or empty child; on rejection, keep the parent, stop, and report the achieved count. Publish render meshes before building optional convex colliders; use a parent transform that preserves the source's local frame.",
+  "cost": "For V input records, T triangles, and S successful mixed triangles, budget V classifications, T triangle visits, up to two intersection calls per mixed triangle, and up to 8S new vertex records before welding across both children. A linear-search weld of the 2S top cap records makes at most (2S)(2S−1)/2 position comparisons. With eight float32 values per record and uint32 indices, packed output payload is 32 bytes per record plus 12 bytes per triangle, excluding scratch, capacity slack, and engine allocations. Profile classification and clipping, welding, triangulation, upload, and collider creation separately; log peak queued bytes and contour size on repeated cuts.",
+  "risks": "Missing faces can result from a failed hit or an invalid contour: log both intersection statuses and the welded endpoint degrees. A cap facing inward suggests reversed winding; compare the geometric cross product with the expected outward normal on each child. A visible UV seam on the exterior suggests incorrect interpolation or accidental welding across attribute seams; compare the hit fraction and the surface and cap records independently. A queue count that does not match the object count calls for checking actual index counts and whether disconnected components were separated.",
+  "fixture": "Use a closed tetrahedron with outward winding, A=(1,0,0), B=(1,2,0), C=(−1,0,2), D=(−1,0,−2), and all four faces in slot 0. Supply unit face normals, splitting render vertices at face boundaries if necessary. Set UV(A)=(0,0), UV(C)=(1,1), and the other UVs to zero. Cut at the local bounds center o=(0,1,0) with n=(1,0,0). The distances are +1,+1,−1,−1. On AC, t=1/2, giving position (0,0,1) and surface UV (0.5,0.5). The four welded cap points have (y,z) pairs (0,1), (0,−1), (1,1), (1,−1). All four faces cross successfully: the pre-cap total is 4−4+3×4=12, six exterior triangles per child. Each child gets two interior triangles, for eight triangles per child. Cap normals are (−1,0,0) on top and (1,0,0) on bottom. No numerical upstream cap UV is asserted.",
+  "test": "Normal: run the tetrahedron fixture and check exact triangle counts, hit coordinates, surface UV, cap normals, and opposite cap winding; do not require a specific rectangle diagonal. Check watertightness geometrically, merging coincident attribute records only for edge-incidence testing. Boundary: target 1 must cause zero cuts; the proposed port must preserve the parent and report a rejected split for a zero normal or a referenced vertex on the plane. Regression: inject an intersection failure on the second edge of one isolated mixed triangle and verify the upstream-style clipping stage emits zero triangles and zero cut segments for it; the proposed transaction must not commit that failed cut. For a two-cut FIFO check, use target 3 and supply +X twice on the tetrahedron: the second plane must be centered at x=0.5 on the first top child, and at least one clipped earlier cap triangle must remain in slot 1. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Runtime/Scripts/Fragment/Fragmenter.cs",
+      "start": 24,
+      "end": 76,
+      "symbol": "Fracture"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/Fragmenter.cs",
+      "start": 88,
+      "end": 145,
+      "symbol": "FractureAsync"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/Fragmenter.cs",
+      "start": 151,
+      "end": 177,
+      "symbol": "sliceOrigin"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/Fragmenter.cs",
+      "start": 207,
+      "end": 259,
+      "symbol": "CreateFragment"
+    },
+    {
+      "path": "Runtime/Scripts/Options/FractureOptions.cs",
+      "start": 8,
+      "end": 49,
+      "symbol": "FractureOptions"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/MeshSlicer.cs",
+      "start": 19,
+      "end": 59,
+      "symbol": "Slice"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/MeshSlicer.cs",
+      "start": 70,
+      "end": 114,
+      "symbol": "FillCutFaces"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/MeshSlicer.cs",
+      "start": 116,
+      "end": 132,
+      "symbol": "offsetTop"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/MeshSlicer.cs",
+      "start": 145,
+      "end": 204,
+      "symbol": "SplitTriangles"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/MeshSlicer.cs",
+      "start": 260,
+      "end": 317,
+      "symbol": "LinePlaneIntersection"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 5,
+      "end": 39,
+      "symbol": "SlicedMeshSubmesh"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 100,
+      "end": 131,
+      "symbol": "FragmentData"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 140,
+      "end": 190,
+      "symbol": "AddCutFaceVertex"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 195,
+      "end": 245,
+      "symbol": "WeldCutFaceVertices"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 260,
+      "end": 279,
+      "symbol": "CalculateBounds"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/FragmentData.cs",
+      "start": 285,
+      "end": 314,
+      "symbol": "ToMesh"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs",
+      "start": 65,
+      "end": 108,
+      "symbol": "Triangulate"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs",
+      "start": 113,
+      "end": 136,
+      "symbol": "ApplyConstraints"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs",
+      "start": 301,
+      "end": 357,
+      "symbol": "RemoveIntersectingEdges"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs",
+      "start": 414,
+      "end": 473,
+      "symbol": "DiscardTrianglesViolatingConstraints"
+    },
+    {
+      "path": "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs",
+      "start": 476,
+      "end": 510,
+      "symbol": "boundaries"
+    }
+  ],
+  "files": [
+    "Runtime/Scripts/Fragment/Fragmenter.cs#L24-L76",
+    "Runtime/Scripts/Fragment/Fragmenter.cs#L88-L145",
+    "Runtime/Scripts/Fragment/Fragmenter.cs#L151-L177",
+    "Runtime/Scripts/Fragment/Fragmenter.cs#L207-L259",
+    "Runtime/Scripts/Options/FractureOptions.cs#L8-L49",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs#L19-L59",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs#L70-L114",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs#L116-L132",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs#L145-L204",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs#L260-L317",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L5-L39",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L100-L131",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L140-L190",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L195-L245",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L260-L279",
+    "Runtime/Scripts/Fragment/FragmentData.cs#L285-L314",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs#L65-L108",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs#L113-L136",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs#L301-L357",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs#L414-L473",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs#L476-L510"
+  ],
+  "blobs": {
+    "Runtime/Scripts/Fragment/Fragmenter.cs": "f7c0484171463a7a6e80b9f1cefe5bd91b52707a",
+    "Runtime/Scripts/Options/FractureOptions.cs": "fec7b7da4df6b0e8e9fbd464c8f0eb36714d474a",
+    "Runtime/Scripts/Fragment/MeshSlicer.cs": "e7284270fb5eb83b4ab370c6d2ba63e53cb85e4a",
+    "Runtime/Scripts/Fragment/FragmentData.cs": "fccd201a5dcdbe165335ecd207692da7be63ab30",
+    "Runtime/Scripts/Fragment/ConstrainedTriangulator.cs": "1e76426c1a7b7bdc92839215a4ec6a4bc607432b"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The upstream intersection helper returns t = 1/2 on AC, producing position (0, 0, 1) and surface UV (0.5, 0.5), and the cap weld yields the four listed (y, z) pairs.",
+        "verdict": "unsupported",
+        "note": "The UV follows if the helper supplies the stated fraction, but the supplied lines do not implement the intersection helper needed to establish the actual hits."
+      },
+      {
+        "section": "fixture",
+        "claim": "All four fixture faces cross successfully, yielding 12 pre-cap triangles, six exterior triangles per child, and two interior triangles per child for eight total each.",
+        "verdict": "unsupported",
+        "note": "The exterior counts follow conditionally from four successful splits, but the supplied lines do not establish those helper results or the exact cap triangulation for this input."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:44:11.037Z"
+  }
+}

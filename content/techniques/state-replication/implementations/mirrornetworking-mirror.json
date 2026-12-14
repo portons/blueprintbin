@@ -1,0 +1,234 @@
+{
+  "id": "state-replication--mirrornetworking-mirror",
+  "technique": "state-replication",
+  "variant": "IL woven dirty masks",
+  "repo": "MirrorNetworking/Mirror",
+  "sha": "ff17fbdad17dd9229a9fb1e1ffd7ee58ce33e1f8",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Intercept annotated field writes at build time, then use generated codecs to send full state on spawn and current values for marked fields on updates.",
+  "needs": "A build-time field metadata and instruction pass (or generated accessors with enforced private backing storage), paired binary codecs, stable entity and component IDs, a monotonic clock in seconds, and an ordered reliable queue for the minimal port.",
+  "mechanism": "Observed: Mirror assigns annotated instance fields one bit each in metadata order, starting after inherited fields; the total limit is 64. It rejects static fields and bare generic-parameter fields, and does not allocate SyncVar slots to SyncObjects. The access pass replaces eligible field stores with calls to generated setters, leaves constructors untouched, and handles an adjacent address-load/default-initialization pair by passing a default temporary to the setter. It does not track arbitrary writes through aliases. Cross-module annotated stores are diagnosed; writing through a method in the declaring module is the supported workaround. The ordinary setter compares old and new values before delegating to the write helper. The dirty-bit API ORs masks; repeated writes therefore need only one bit and serialization writes the latest value, not a history or a numerical difference. The generic write helper body is omitted from the supplied excerpt.\nGenerated codecs call the parent codec first. Full mode writes every local field without a field mask; delta mode writes the entire shared unsigned 64-bit mask through the registered codec, then writes only the local fields with matching bits. Thus each generated layer in an inheritance chain emits its own copy of the mask. Receive mirrors this order and ordinary values are assigned directly, not through the woven setter. Existing codec methods are left in place; a class with no local fields needs no generated layer. Hooks reuse constructor-initialized delegates. The ordinary setter invokes a hook only on an active host where the entity is visible to the host client and that field's hook guard is clear. Ordinary receive invokes on change or flagged host initial spawn, and queues captured arguments on a pure client while spawning is unfinished. Special reference paths persist a network ID, plus a component index for behaviour references; client-side lookup can return null without discarding the key.",
+  "differs": "Bevy Replicon discovers changes by comparing ECS ticks against per-client baselines and can carry client-specific diff cursors; Mirror's shown path marks fields at the write site and selects current field values from component-local masks. Mirror gates updates with elapsed seconds rather than Bevy's priority-weighted tick distance, and splits owner and observer selection. Choose the woven approach when both peers share stable schemas, writes can be instrumented, and a 64-field ceiling is acceptable. Prefer the ECS approach when replication must build on existing change ticks or adapt scheduling and diff state per client.",
+  "contract": "The entity owns an ordered component array with at most 64 entries; each component instance owns its field mask and has a separate SyncObject mask. Component indices address the entity array; field indices address a base-to-derived schema. IDs, indices and masks have no spatial coordinate system; values retain their declared units. The caller supplies full versus delta mode out of band. An entity payload starts with a compressed component selection mask when nonempty, followed by selected component chunks in index order. Spawn includes all components for the owner and only Observers-mode components for non-owner observers, regardless of direction; spawning does not clear dirty bits. Runtime network IDs identify entities within the session, and component positions must match across peers. Output is a byte payload on send and updated component values plus optional hook notifications on receive.",
+  "steps": [
+    "1. Generate a shared manifest with stable component indices, field indices, declaring layers and paired codecs. Reject unsupported fields or a 65th slot before shifting. Compare manifest versions at connection setup.",
+    "2. Generate setters and rewrite ordinary stores after resolving field identity, preserving receiver and value evaluation exactly once. Preserve raw constructor initialization. Lower whole-field default assignment through the setter; reject untracked mutable aliases. If no instruction pass is available, require explicit generated setters.",
+    "3. Generate base-first full and delta codecs. On send, emit only selected entity chunks and serialize once when owner and observer streams share a chunk. On receive, read the same layers in order into temporary values before committing them without outbound dirty tracking.",
+    "4. Wire simulation, send eligibility, queue ownership and receive dispatch. Enqueue a full snapshot before any updates for a newly visible replica. Route updates by entity ID and component index, and publish change notifications after state is committed."
+  ],
+  "integration": "Observed: defaults are Reliable, ServerToClient, Observers, and a 0-second component interval (inspector range 0–2 seconds). Eligibility is a nonzero OR of the two dirty masks and elapsed local time greater than or equal to the interval. Reliable broadcast selects eligible ServerToClient components for the owner and eligible Observers-mode components for non-owner observers. Hybrid delta selection uses the same interval check; baseline selection checks bits only. The clear helper zeros both masks, clears collection changes, and by default records current local time. The supplied broadcast body and receive path are incomplete: exact flush/clear ordering, Hybrid recovery, and the encoding behind the registered field-mask codec are not established.\nProposed port: implement only reliable server-to-client replication with scalar fields first. Start with zero masks, last-send time equal to creation time, and interval 0 seconds; try 0.125 seconds when measured update volume warrants coalescing. Use unsigned LEB128 for masks and chunk lengths, and little-endian signed 32-bit integers for the first field codec. Supply entity ID and mode from the envelope. In one non-reentrant replication phase after simulation, serialize eligible components and clear only once all intended queues accept ownership of the bytes. If admission fails, retain dirty state and retry with current values; disconnect or resnapshot a persistently stalled replica. Never clear on spawn. Reject truncated or incompatible chunks before applying them; request a new full snapshot if the replica cannot be recovered on the existing stream.",
+  "cost": "For C entity components and S fields across the selected components, a broadcast pass scans C entries and performs S field-bit tests plus K codec calls for K marked fields. Field dirty storage is 8 bytes per component, or 16 bytes including the separate collection mask, before alignment. With the proposed codec a mask uses 1–10 bytes per generated layer and K integer values add 4K bytes. Profile setter and serialization time, allocations, bytes by mask and value, and time spent queueing or copying. Sweep field counts 1, 32 and 64 with zero, one and all fields dirty; repeat with one and many observers.",
+  "risks": "Stale values despite local writes suggest a bypassed setter or premature clear: inspect rewritten call sites and trace mask changes through queue admission. Wrong fields or leftover bytes suggest a manifest, mode, or inheritance-layer mismatch: compare both manifests and log chunk offsets. A reference that is null only while its target is absent should be diagnosed by inspecting the retained ID and the spawn registry, not by clearing the reference key. An unguarded recursive hook can cause repeated callbacks; trace the field's guard and callback order.",
+  "fixture": "Proposed wire format, one component at index 0. Base declares health at bit 0; derived declares ammo at bit 1 and charge at bit 2. Spawn starts at (10, 4, 6): the exact payload is hex `01 0C 0A 00 00 00 04 00 00 00 06 00 00 00` (entity mask 1, chunk length 12). Assign ammo=4, health=9 then 8, and charge=7. Mask progression is 0, 1, 1, 5. The delta is `01 0A 05 08 00 00 00 05 07 00 00 00`: each layer emits mask 5 and one integer, so chunk length is 10. Applying it yields (8, 4, 7) with the cursor exactly at the end.",
+  "test": "Run the fixture in a two-replica loopback and require exact bytes and final values. Repeat with only equal assignments: require no update. At interval 0.125 and last-send time 1 second, require no eligibility at 1.0625 and eligibility at 1.125. Test slot 63 in an inherited schema and reject slot 64; bit 63 must round-trip without changing bit 0. Spawn a late observer while a delta is pending: require full current values for the new observer and unchanged dirty bits for the existing replica's update. Reject a frame truncated by one byte with no state changes. For a weaving port, also verify constructor initialization leaves the mask at zero and a non-constructor default assignment marks the field when it changes. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs",
+      "start": 10,
+      "end": 20,
+      "symbol": "SyncVarLimit"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs",
+      "start": 445,
+      "end": 493,
+      "symbol": "ProcessSyncVars"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs",
+      "start": 495,
+      "end": 512,
+      "symbol": "SetNumSyncVars"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs",
+      "start": 390,
+      "end": 443,
+      "symbol": "ProcessSyncVar"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeAccessReplacer.cs",
+      "start": 142,
+      "end": 176,
+      "symbol": "ProcessSetInstruction"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeAccessReplacer.cs",
+      "start": 178,
+      "end": 212,
+      "symbol": "ProcessLoadAddressInstruction"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs",
+      "start": 340,
+      "end": 364,
+      "symbol": "GenerateSyncVarHookDelegateInitializer"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs",
+      "start": 406,
+      "end": 465,
+      "symbol": "GenerateSerialization"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs",
+      "start": 493,
+      "end": 538,
+      "symbol": "NetworkBehaviourDirtyBitsReference"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs",
+      "start": 652,
+      "end": 710,
+      "symbol": "GenerateDeSerialization"
+    },
+    {
+      "path": "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs",
+      "start": 712,
+      "end": 750,
+      "symbol": "DeserializeField"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 32,
+      "end": 55,
+      "symbol": "syncInterval"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 151,
+      "end": 169,
+      "symbol": "syncVarDirtyBits"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 226,
+      "end": 275,
+      "symbol": "ClearAllDirtyBits"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 567,
+      "end": 591,
+      "symbol": "GeneratedSyncVarSetter"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 732,
+      "end": 747,
+      "symbol": "GetSyncVarGameObject"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 813,
+      "end": 844,
+      "symbol": "GeneratedSyncVarDeserialize"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkBehaviour.cs",
+      "start": 1143,
+      "end": 1200,
+      "symbol": "GetSyncVarNetworkBehaviour"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 213,
+      "end": 219,
+      "symbol": "MaxNetworkBehaviours"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 897,
+      "end": 926,
+      "symbol": "ServerDirtyMasks_Spawn"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 932,
+      "end": 974,
+      "symbol": "ServerDirtyMasks_Broadcast"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 976,
+      "end": 1029,
+      "symbol": "IsDirty_BitsOnly"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 1093,
+      "end": 1148,
+      "symbol": "SerializeServer_Spawn"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 1135,
+      "end": 1158,
+      "symbol": "ClearAllDirtyBits"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkIdentity.cs",
+      "start": 1165,
+      "end": 1199,
+      "symbol": "CompressVarUInt"
+    }
+  ],
+  "files": [
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs#L10-L20",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs#L445-L493",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs#L495-L512",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs#L390-L443",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeAccessReplacer.cs#L142-L176",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeAccessReplacer.cs#L178-L212",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs#L340-L364",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs#L406-L465",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs#L493-L538",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs#L652-L710",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs#L712-L750",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L32-L55",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L151-L169",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L226-L275",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L567-L591",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L732-L747",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L813-L844",
+    "Assets/Mirror/Core/NetworkBehaviour.cs#L1143-L1200",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L213-L219",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L897-L926",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L932-L974",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L976-L1029",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L1093-L1148",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L1135-L1158",
+    "Assets/Mirror/Core/NetworkIdentity.cs#L1165-L1199"
+  ],
+  "excerpted": [
+    "Assets/Mirror/Core/NetworkBehaviour.cs",
+    "Assets/Mirror/Core/NetworkIdentity.cs"
+  ],
+  "blobs": {
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeProcessor.cs": "76e3ac7ed5c3bc5f1770e7dda435135a6f7e61f4",
+    "Assets/Mirror/Editor/Weaver/Processors/SyncVarAttributeAccessReplacer.cs": "b785233a5f3bdbe8fb0d2b511752b7dd98e9eb49",
+    "Assets/Mirror/Editor/Weaver/Processors/NetworkBehaviourProcessor.cs": "47f1b940487844396585c6b8c343f0d05c9e4387",
+    "Assets/Mirror/Core/NetworkBehaviour.cs": "1f885f0176b68ace3580231cd7dff9593d6a6610",
+    "Assets/Mirror/Core/NetworkIdentity.cs": "9360e1c81a8f457eb6972b1839954b5da3d86d58"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Bevy Replicon compares ECS ticks against per-client baselines, can carry client-specific diff cursors, and schedules using priority-weighted tick distance.",
+        "verdict": "unsupported",
+        "note": "No supplied lines show the Bevy Replicon implementation."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:16:47.846Z"
+  }
+}

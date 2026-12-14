@@ -1,0 +1,152 @@
+{
+  "id": "gpu-radix-sort--b0nes164-gpusorting",
+  "technique": "gpu-radix-sort",
+  "variant": "OneSweep with decoupled lookback",
+  "repo": "b0nes164/GPUSorting",
+  "sha": "09a6081d964b682bbb58838b83ab75aebe7f4e05",
+  "tech": "HLSL / CU",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Count all four byte positions up front, then use one scatter dispatch per byte with decoupled look-back to compute stable destinations.",
+  "needs": "A compute backend with workgroup barriers, shared memory, device-scope atomic operations, and barriers between dispatches; two nonaliasing key buffers; optional matching payload buffers; and a documented workgroup forward-progress guarantee for the spinning path.",
+  "mechanism": "For a 32-bit unsigned key x, pass p uses digit d = (x >> (8p)) & 255. The upfront histogram counts all four digits of every key. Earlier passes only permute records, so the global count H[p,d] remains valid. Its exclusive scan B[p,d] gives the first output position for digit d. In tile t, let C[t,d] count records of digit d, L[t,d] = sum of C[t,e] for e < d, and r count earlier records of digit d in that tile. A stable local scatter places a record at shared slot s = L[t,d] + r. Look-back obtains A[t,d] = B[p,d] + sum of C[u,d] for u < t. The final destination is A[t,d] − L[t,d] + s = A[t,d] + r. Digit ranges are disjoint, and within each range the tile and local ranks preserve input order. That stability makes four least-significant-digit passes sufficient.\nObserved GPU ranking groups equal-digit lanes with eight bit ballots. The lowest matching lane adds the peer count to its wave histogram; each peer adds its lower-lane count to the returned old value. Scanning preceding wave counts and lower digit totals completes the shared slot. D3D12 waves below 16 lanes instead pack two counts into each 32-bit word and serialize waves that share a histogram. CUDA uses 16 warps, 15 keys per thread, and 7,680 keys per binning tile. Its histogram uses 65,536-key tiles and vector loads before the final tile; D3D12 uses 128 threads and 32,768-key histogram tiles.",
+  "contract": "The port below sorts ascending uint32 keys, optionally carrying an opaque 32-bit payload per key. All offsets and counts are in records, not bytes. Tile t owns input positions [tP, min((t+1)P,N)); s is local to that workgroup, and the final destination is an absolute output index. The host owns and resets scratch for each sort; a workgroup owns its tile-local arrays until it exits. Each pass has its own zero-initialized ticket counter and tile-by-digit state table. Workgroups claim logical tiles by ticket rather than physical dispatch ID, and each tile is the sole publisher of its successor row. Input and output roles swap only after writes are visible to the next pass. Return the buffer holding the fourth pass result; for N=0 return the input without dispatching. Observed D3D12 also supports descending output by reflecting final-pass destinations, which reverses equal-key order; signed and floating-point ordering are outside this port.",
+  "steps": [
+    "1. Allocate four 256-bin global histogram rows and clear them, the pass-state tables, and the ticket counters. On the original input, count all four bytes per key, then exclusively scan each row into B.",
+    "2. Seed row 0 of each pass with B tagged as a complete prefix. Launch one workgroup per binning tile. One lane claims the next tile by atomic fetch-add and shares the ticket with the group.",
+    "3. Count the tile's digits and assign same-digit ranks in input order. For a minimal port, one lane can walk the valid records using 256 counters. Publish each digit's tile count to the successor row, if present, then scan the counts into L and stage keys at L+r.",
+    "4. For each digit, start at the tile's own row. Retry an empty entry without moving; on a reduction, accumulate its count and step back one row; on a complete prefix, add it and stop. Add the resolved A to the previously published successor reduction to complete that entry.",
+    "5. Synchronize the workgroup, then write staged records at A−L+s. Move payloads through the same slots or scatter them alongside keys. Barrier, swap buffers, and repeat for the next byte."
+  ],
+  "integration": "Observed packed entries use two low tag bits: 0 empty, 1 reduction, 2 complete prefix. Row t+1 first receives the encoded C[t,d], then an atomic increment containing A[t,d] and tag increment 1; the resulting payload is A[t,d]+C[t,d]. Use coherent device-scope atomic reads and updates in the port; no group barrier substitutes for intergroup visibility. Treat row 0 as a permanent stopping point. D3D12 skips successor writes for the last tile; CUDA writes that extra row, so a literal CUDA layout would need storage for it. The supplied files do not show CUDA host allocation or dispatch synchronization. D3D12's histogram uses a dispatch-specific tile count to recognize its last group, distinct from the count needed by binning. Proposed baseline: P=256, no dummy records, checked buffer arithmetic, and N ≤ 2^30−1 for packed counts. If targeting the observed 7,680-key tuning, first verify workgroup and shared-memory limits. The shown D3D12 OneSweep entry uses plain look-back, not the separate recomputation helper. On a backend without a suitable progress guarantee, select a separate count, per-digit tile-prefix scan, and scatter sequence before launching the pass; do not attempt to recover by waiting for a hung dispatch.",
+  "cost": "For N keys and T=ceil(N/P) tiles, the proposed packed tables use 4,096T bytes across four passes, plus 4,096 bytes for global histograms and 16 bytes for counters. Minimum key traffic is 36N bytes: one upfront read and four read/write passes. Four-byte payloads add 32N bytes, excluding scratch traffic. Publication uses up to 2×256×(T−1) atomic additions per pass; completed look-backs may traverse up to O(256T²) entries in aggregate, excluding empty retries. Profile dispatch time, empty retries, reduction hops, occupancy, and memory traffic on uniform, skewed, and all-equal inputs.",
+  "risks": "A hang at row 0 points to missing initialization or visibility; inspect its tag and the dispatch barrier. A hang above row 0 can indicate an unscheduled predecessor; use the nonspinning path if forward progress is not guaranteed. Duplicate or missing outputs suggest a bad exclusive prefix, an incomplete publication, or a tile-range error; log states and count writes per destination. Equal-key payload reordering points to ranking by execution order rather than input order. If a packed correction is negative, use A+r or explicit unsigned modular arithmetic, not a checked unsigned subtraction.",
+  "fixture": "Use P=2 and records [257/A, 2/B, 1/C, 257/D, 0/E]. For byte 0, digit counts for 0,1,2 are 1,3,1, so B is 0,1,4. For tile 2 looking back on digit 1, row 2 may contain reduction 2 and row 1 the complete prefix 2, yielding A=4. In tile 0, 2/B has L=1, r=0, s=1, and lands at 4−1+1=4. The byte-0 result is [0/E, 257/A, 1/C, 257/D, 2/B]. Byte 1 produces [0/E, 1/C, 2/B, 257/A, 257/D]; bytes 2 and 3 leave it unchanged.",
+  "test": "Check the fixture after every pass. Compare seeded random keys with original-index payloads against a stable CPU sort; require exact key and payload equality. Test N=0, 1, P−1, P, and P+1, including all-equal keys and a tail containing 0xffffffff; require exactly one write per output slot and unchanged buffer canaries. In a state-machine test, delay publication to produce an empty retry, then force a reduction followed by a complete prefix; require the same destinations as an immediately completed prefix. Run the nonspinning path against the same reference.",
+  "evidence": [
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 18,
+      "end": 63,
+      "symbol": "InitSweep"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 69,
+      "end": 117,
+      "symbol": "GlobalHistogram"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 122,
+      "end": 143,
+      "symbol": "GlobalHistExclusiveScanWGE16"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 200,
+      "end": 244,
+      "symbol": "AssignPartitionTile"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 268,
+      "end": 295,
+      "symbol": "Lookback"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SweepCommon.hlsl",
+      "start": 317,
+      "end": 368,
+      "symbol": "LookbackWithFallback"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/OneSweep.hlsl",
+      "start": 77,
+      "end": 130,
+      "symbol": "ScatterDevicePartial"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SortCommon.hlsl",
+      "start": 337,
+      "end": 375,
+      "symbol": "WarpLevelMultiSplitWGE16"
+    },
+    {
+      "path": "GPUSortingD3D12/Shaders/SortCommon.hlsl",
+      "start": 400,
+      "end": 457,
+      "symbol": "RankKeysWLT16"
+    },
+    {
+      "path": "GPUSortingCUDA/Sort/OneSweep.cu",
+      "start": 17,
+      "end": 42,
+      "symbol": "BIN_PART_SIZE"
+    },
+    {
+      "path": "GPUSortingCUDA/Sort/OneSweep.cu",
+      "start": 64,
+      "end": 110,
+      "symbol": "G_HIST_VEC_SIZE"
+    },
+    {
+      "path": "GPUSortingCUDA/Sort/OneSweep.cu",
+      "start": 256,
+      "end": 304,
+      "symbol": "s_localHistogram"
+    },
+    {
+      "path": "GPUSortingCUDA/Sort/OneSweep.cu",
+      "start": 305,
+      "end": 344,
+      "symbol": "passHistogram"
+    },
+    {
+      "path": "GPUSortingCUDA/Sort/OneSweep.cu",
+      "start": 522,
+      "end": 556,
+      "symbol": "altPayload"
+    }
+  ],
+  "files": [
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L18-L63",
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L69-L117",
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L122-L143",
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L200-L244",
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L268-L295",
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl#L317-L368",
+    "GPUSortingD3D12/Shaders/OneSweep.hlsl#L77-L130",
+    "GPUSortingD3D12/Shaders/SortCommon.hlsl#L337-L375",
+    "GPUSortingD3D12/Shaders/SortCommon.hlsl#L400-L457",
+    "GPUSortingCUDA/Sort/OneSweep.cu#L17-L42",
+    "GPUSortingCUDA/Sort/OneSweep.cu#L64-L110",
+    "GPUSortingCUDA/Sort/OneSweep.cu#L256-L304",
+    "GPUSortingCUDA/Sort/OneSweep.cu#L305-L344",
+    "GPUSortingCUDA/Sort/OneSweep.cu#L522-L556"
+  ],
+  "blobs": {
+    "GPUSortingD3D12/Shaders/SweepCommon.hlsl": "d18f0c892320595c9c5067972aab994289f147c5",
+    "GPUSortingD3D12/Shaders/OneSweep.hlsl": "24765197b2300b6e95959f7737701b0cbcd94c5b",
+    "GPUSortingD3D12/Shaders/SortCommon.hlsl": "958322b29690b39298077dfa4456be770c1f0857",
+    "GPUSortingCUDA/Sort/OneSweep.cu": "132da36a2a947f27532bd39545f677b2084844d8"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "After the upfront count and scan, the upstream host launches exactly one scatter dispatch for each of the four byte positions.",
+        "verdict": "unsupported",
+        "note": "The supplied kernels process a selected byte, but no host launch loop establishes dispatch count or order."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:26:35.547Z"
+  }
+}

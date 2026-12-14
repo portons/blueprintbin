@@ -1,0 +1,191 @@
+{
+  "id": "motion-matching--orangeduck-motion-matching",
+  "technique": "motion-matching",
+  "variant": "Projection stepping and decompression",
+  "repo": "orangeduck/Motion-Matching",
+  "sha": "57b7250e0d34a4e456a34d47e24c2f05fdcc711e",
+  "tech": "C / C++ / Python",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Turn a motion query into a candidate feature–latent state, gate the replacement, advance the active state, and decode it into a pose with integrated root motion.",
+  "needs": "A fixed-step animation update, a root-first skeleton, vector and quaternion math, and three evaluators with a shared feature layout and latent representation. Use deterministic evaluators for an offline bring-up; learned playback additionally requires compatible weights and normalization statistics.",
+  "mechanism": "The projector first converts the raw query q to database feature coordinates using (q − offset) / scale. Its network returns a candidate feature vector p followed by a latent vector z. Training uses nearest database features and their paired latents as targets for perturbed features; runtime projection is a prediction, not a guaranteed nearest-row lookup. The gate accepts only when the squared distance from current features c to p exceeds T². On acceptance, reported cost is ||q − p||₂ + T. Otherwise the output feature vector becomes c, the cost is recomputed as ||q − c||₂, and the candidate latent output is left untouched. Both cost expressions use the original q, not the normalized network input; neither cost decides acceptance. The stepper reads the entire active [features, latent] state s, predicts its rate r(s), and performs one explicit Euler step, s ← s + dt·r(s). The decoder reads the stepped state and reconstructs non-root joints directly. It predicts root velocities rather than absolute root transforms, so the supplied root anchors each decode. Rotate both predicted root-frame velocities by the incoming root orientation R, then use P′ = P + dt·v_world and R′ = axisAngle(dt·ω_world) · R, where the scaled-axis vector encodes axis times angle. The supplied runtime delegates network evaluation and two-axis conversion to helpers whose implementations are absent. The offline training scripts establish the affine/ReLU models and normalization, but not the runtime binary format or helper edge-case behavior.",
+  "contract": "For F features, L latents, and B ≥ 1 bones, the projector consumes F values and returns F+L; the stepper consumes and returns F+L; the decoder consumes F+L and returns 15(B−1)+8. Decoder blocks are all non-root positions, all non-root rotations, all non-root linear velocities, all non-root angular velocities, root linear and angular velocity triples, then two contact scores. Each rotation stores two interleaved columns: the first uses indices 0,2,4 and the second 1,3,5. Non-root transforms are parent-relative; the decoded root is in the supplied animation-root frame of reference, which the controller can subsequently remap to display world space. Use seconds, consistent length units, length units per second, and radians per second. Active state and raw pose persist per character; candidate pose/state and evaluator buffers are reusable scratch. Keep the candidate separate from the active state until acceptance. Require equal feature widths, finite nonzero query scales, and a valid unit root orientation. A contact destination is optional, but the decoder output always reserves both scores. A score of exactly 0.5 is false.",
+  "steps": [
+    "1. Allocate current and candidate state, current and transition pose, and separate scratch for each evaluator. Validate model widths, joint order, feature order, and statistics before ticking.",
+    "2. Define a portable evaluator using per-channel input standardization, affine layers with ReLU on hidden layers, and an affine output with channelwise scale and mean restored. The observed projector, stepper, and decoder have four, two, and one hidden layers respectively, each of width 512. Keep the projector's database query conversion separate from its model input standardization.",
+    "3. Implement projection and the strict feature-distance gate. Commit features and latents together on acceptance; never use the returned candidate latent after rejection.",
+    "4. Compute all stepper rates from the pre-step snapshot. Decode the advanced state, unpack the output blocks, and integrate from a snapshot of the previous raw root. Proposed two-axis conversion: normalize the first column, remove its component from the second and normalize the remainder, then cross them for the third axis. On degenerate axes, retain the last valid joint rotation.",
+    "5. Run the numeric fixture with constant-output evaluators before loading assets. For a learned port, bundle compatible weights and statistics or fit on local clips: obtain paired features and latents with an encoder/decoder, supervise projection with nearest feature rows and their latents, and train the stepper on repeated Euler rollouts. The supplied stepper training uses 20-frame windows."
+  ],
+  "integration": "Observed: the controller starts with learned mode disabled, the first range's starting pose and feature row, 32 zero latents, dt = 1/60 s, and a 0.1 s inertial blending half-life. On the shown accepted-transition path it decodes the candidate from the current raw root into a separate transition pose, initializes the inertializer against that pose, and then commits the candidate state. After the search branch it decrements the timer; each learned tick steps and decodes the active state, including on transition ticks. The candidate decode does not advance the persistent root. Next, remap and smooth the decoded pose, apply optional contact processing, and run forward kinematics before skinning. The visible non-learned branch searches the database and advances by one frame per tick. The controller's exact search trigger, interval, and projector threshold are not visible; the projector helper defaults to T = 0. Proposed minimal port: query every 6 ticks, start with T = 0, and tune nonnegative T against accepted-transition frequency. Without an inertializer, render the raw pose directly and expect cuts; without valid models, keep the last valid pose or use a local clip player.",
+  "cost": "With S = F+L, D = 15(B−1)+8, and H = 512, dense inference costs approximately H(F+S)+3H² multiply-accumulates per projection, 2HS+H² per step, and H(S+D) per decode, excluding biases, activations, and scaling. A transition tick can add one extra decode. Gate and pose work scale as O(F+B). Float32 weight storage is four bytes per dense multiply-accumulate coefficient. Profile ordinary, rejected-query, and accepted-query ticks separately after warm-up; record per-stage timings, allocations, and transition frequency.",
+  "risks": "Strange costs or unexpected switches: log raw query, normalized input, reported cost, and gate distance independently to detect accidental coordinate changes. Pose jumps after rejected queries: check for candidate-latent leakage. Root drift or wrong turning: trace incoming orientation, rotated velocities, multiplication order, and persistent root writes; ensure candidate decoding and display smoothing do not feed back into raw integration. Twisted joints: check column interleaving and basis degeneracy.",
+  "fixture": "Use F=2, L=1, B=2, dt=1/60, q=(3,4), offset=(1,0), and scale=(2,2). The projector receives (1,2) before model standardization; stub its output as p=(1,2), z=7, and start at c=(1,0), latent=9. With T=1 the squared gate distance is 4, so accept with cost 2√2+1. Stub stepper rates as (60,−60,120): the stepped state is (2,1,9). Return child position (0,1,0), rotation entries (1,0,0,1,0,0), zero child velocities, root-frame velocity (60,0,0), zero root angular velocity, and contacts (0.5,0.75). From root (10,0,0) and identity orientation the output is root (11,0,0), identity root and child rotations, child position unchanged from the decoded block, and contacts (false,true).",
+  "test": "Check the fixture exactly for flags and within 10⁻⁶ for numeric values. Repeat with T=2: reject at equality, return feature (1,0) and cost √20, leave the candidate latent at 7, and verify the stepper receives active latent 9. Test a null contact destination with the same decoder width and pose result. For multiplication order, start with a +90° Z rotation and supply root-frame angular velocity producing +90° about local X in one tick; world angular velocity must point along +Y, and the final orientation must map local +Y to world +Z. On accepted ticks, assert two decoder calls but only one persistent root advance. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "lmm.h",
+      "start": 14,
+      "end": 69,
+      "symbol": "decompressor_evaluate"
+    },
+    {
+      "path": "lmm.h",
+      "start": 71,
+      "end": 123,
+      "symbol": "root_angular_velocity"
+    },
+    {
+      "path": "lmm.h",
+      "start": 127,
+      "end": 164,
+      "symbol": "stepper_evaluate"
+    },
+    {
+      "path": "lmm.h",
+      "start": 173,
+      "end": 220,
+      "symbol": "projector_evaluate"
+    },
+    {
+      "path": "lmm.h",
+      "start": 221,
+      "end": 257,
+      "symbol": "trns_dist_squared"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 1279,
+      "end": 1297,
+      "symbol": "frame_index"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 1472,
+      "end": 1495,
+      "symbol": "lmm_enabled"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 1656,
+      "end": 1709,
+      "symbol": "inertialize_pose_transition"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 442,
+      "end": 480,
+      "symbol": "world_space_position"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 1978,
+      "end": 1997,
+      "symbol": "curr_bone_contacts"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 2084,
+      "end": 2093,
+      "symbol": "forward_kinematics_full"
+    },
+    {
+      "path": "controller.cpp",
+      "start": 2164,
+      "end": 2177,
+      "symbol": "deform_character_mesh"
+    },
+    {
+      "path": "resources/train_projector.py",
+      "start": 23,
+      "end": 39,
+      "symbol": "Projector"
+    },
+    {
+      "path": "resources/train_projector.py",
+      "start": 185,
+      "end": 220,
+      "symbol": "nearest"
+    },
+    {
+      "path": "resources/train_stepper.py",
+      "start": 21,
+      "end": 60,
+      "symbol": "Stepper"
+    },
+    {
+      "path": "resources/train_stepper.py",
+      "start": 205,
+      "end": 236,
+      "symbol": "stepper_std_out"
+    },
+    {
+      "path": "resources/train_decompressor.py",
+      "start": 41,
+      "end": 54,
+      "symbol": "Decompressor"
+    },
+    {
+      "path": "resources/train_decompressor.py",
+      "start": 95,
+      "end": 123,
+      "symbol": "Yrvel"
+    },
+    {
+      "path": "resources/train_decompressor.py",
+      "start": 429,
+      "end": 470,
+      "symbol": "Ytil"
+    }
+  ],
+  "files": [
+    "lmm.h#L14-L69",
+    "lmm.h#L71-L123",
+    "lmm.h#L127-L164",
+    "lmm.h#L173-L220",
+    "lmm.h#L221-L257",
+    "controller.cpp#L1279-L1297",
+    "controller.cpp#L1472-L1495",
+    "controller.cpp#L1656-L1709",
+    "controller.cpp#L442-L480",
+    "controller.cpp#L1978-L1997",
+    "controller.cpp#L2084-L2093",
+    "controller.cpp#L2164-L2177",
+    "resources/train_projector.py#L23-L39",
+    "resources/train_projector.py#L185-L220",
+    "resources/train_stepper.py#L21-L60",
+    "resources/train_stepper.py#L205-L236",
+    "resources/train_decompressor.py#L41-L54",
+    "resources/train_decompressor.py#L95-L123",
+    "resources/train_decompressor.py#L429-L470"
+  ],
+  "excerpted": [
+    "controller.cpp"
+  ],
+  "blobs": {
+    "lmm.h": "4edcf5a93ead68ab6c3daf3a6e6b88771be1034e",
+    "controller.cpp": "16a3a2e3acfe3ddae676bfd09cb7c8778668f0e3",
+    "resources/train_projector.py": "1e41f2ff9d5b7f488f9cbe55cde402bf941fd5fd",
+    "resources/train_stepper.py": "8d9129364dcd3395850994bd475f105741c8a860",
+    "resources/train_decompressor.py": "fc699764dc242220dace88f34a1b0c57f99eb325"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The fixture produces identity root and child rotations from zero angular displacement and the given two-column rotation block.",
+        "verdict": "unsupported",
+        "note": "The call sites show the inputs but not the helper behavior for zero scaled angle or for the supplied two-axis basis."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:46:21.330Z"
+  }
+}

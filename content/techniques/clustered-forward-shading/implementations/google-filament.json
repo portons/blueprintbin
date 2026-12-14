@@ -1,0 +1,214 @@
+{
+  "id": "clustered-forward-shading--google-filament",
+  "technique": "clustered-forward-shading",
+  "variant": "CPU froxel light binning",
+  "repo": "google/filament",
+  "sha": "e0f90eb519105fa148c750c0f771fce2404043ed",
+  "tech": "C++ / C / FS",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Bin punctual lights into a pixel-tiled, logarithmic depth grid on the CPU and upload shared byte-index lists for forward shading.",
+  "needs": "A viewport and camera projection, a rigid world-to-view transform, punctual light positions and ranges, normalized spot axes and outer half-angles, a GPU light table, and two shader-readable buffers. A serial CPU implementation is enough to start.",
+  "mechanism": "The observed path scatters lights into cells rather than querying a hierarchy. It projects eight corners of each light's range box after limiting its near face to the camera near plane; the XY maximum starts at zero, so bounds entirely on the negative side can extend to screen center. Within the resulting index box, it reduces the range sphere against the Z boundary facing its center, projects the reduced center to choose the reference row and column, reduces again against the facing Y boundary, and scans facing X boundaries. At each axis it skips the plane test for the reference index and otherwise requires positive squared section radius. It fills the interval between the first and last accepted columns. Points set membership directly; spots also test the cell's bounding sphere against the cone. That sphere is centered at the mean of the eight plane-intersection corners and reaches the farthest corner. The supplied files call but do not define the intersection helpers; the staged tests should not be treated as a proven exact sphere–cell overlap test. A separate routine constructs a padded binary min/max tree over a supplied record's screen-space depth intervals; neither binning nor the supplied fragment loop calls it.",
+  "differs": "The catalog's GPU version Morton-sorts lights, builds a 32-way spatial BVH, and gathers separate point and spot lists for unique clusters. This version instead scatters on the CPU into a fixed 16-slice grid, adds a spot-cone filter, and packs shared mixed-type spans under a uniform-buffer budget. Its separate depth tree is not part of the observed assignment path. Pick this approach when CPU jobs and compact uploads fit the workload and you want to avoid a GPU sort/build pipeline; verify that broad lights and overflow do not make fragment lists too expensive.",
+  "contract": "Use viewport-local XY in pixels and view-space Z negative in front of the camera; ranges and positive depth distances use scene units (defaults are expressed in meters). Cells are X-major: x + Nx·y + Nx·Ny·z. One 32-bit cell word stores a 16-bit byte offset in bits 16–31 and one combined 8-bit count in bits 0–7; an empty cell is zero. Each record byte indexes the same punctual-light table used by the shader, excluding the scene's directional prefix. At most 255 distinct assigned lights can appear in the fallback list. The view owns cached geometry and GPU buffers; jobs own disjoint scratch shards, and upload staging must survive until the driver consumes it. The shader clamps depth to the first or last slice and expects viewport-normalized XY inside the renderable viewport.",
+  "steps": [
+    "1. Size the buffers. Round the GPU uniform-buffer limit down to 16 bytes; cap the cell buffer at 8192 four-byte entries and round the usable entry count down to a multiple of 16. Cap the record buffer at 65536 bytes. For 16 slices, divide cell capacity by 16 to get the XY budget. Estimate X and Y counts by taking floor square roots of the budget times width/height and height/width, respectively, using integer quotients and dimensions at least 16 for layout. Ceiling-divide each dimension by its estimated count, round the larger tile size up to a multiple of eight, and recompute both counts by ceiling division. As a portability guard, reject zero viewports and clamp zero count estimates to one, increasing the tile size if needed to fit.",
+    "2. Build the boundaries. For tile size T, boundary i lies at NDC coordinate 2iT/extent − 1. Pull clip planes back with the projection transpose and normalize their spatial normals. The observed side planes discard the constant term; for a portable orthographic implementation, retain it and normalize it along with the normal. Solve triples of boundary planes for cell corners and cache each cell's enclosing sphere.",
+    "3. Clear membership and process lights. Transform positions and spot axes into view space. Skip a light if center.z + radius < −lightFar. Use the projected candidate box and staged scan described above. A proposed section helper for a unit-normal plane uses signed distance h, moves the sphere center by −h times the normal, and subtracts h² from its squared radius. The observed point sentinel is infinite inverse sine; spots cap inverse sine at 114.59301 and cosine squared at 0.99992385, equivalent to a minimum half-angle of 0.5°. As a portable cone test, reject a froxel sphere of radius R if its center's axial distance t < −R or if ρ cos θ − t sin θ > R, where ρ is its radial distance from the axis; otherwise retain it.",
+    "4. Join jobs and pack. The observed shards use 32-bit masks with group i mod G and lane floor(i/G) for punctual ID i, where G is the ceiling of configured light capacity divided by 32. Combine masks, reserve byte offset zero for the union of all assigned IDs, and emit one byte per set bit with IDs mapped back from shard order. Reuse an identical preceding record in linear scan order, or try the entry Nx positions back when it differs. If the next new span would reach or exceed record capacity, point all remaining nonempty cells to the union and leave empty cells zero.",
+    "5. Upload the cell and record buffers before drawing with the matching light table. Read four cell words or sixteen light IDs per unsigned four-word vector; in each record word, the earlier byte occupies the lower bits. Decode the span and evaluate only its punctual IDs, retaining per-light range, cone and channel checks for false positives and overflow fallback."
+  ],
+  "integration": "Observed update order: apply options, viewport and projection changes; rebuild affected geometry and lookup uniforms; allocate frame staging and scratch; bin, join and compress; upload. Defaults are lightNear = 5 and lightFar = 100. Equal user endpoints reset to camera bounds; reversed endpoints swap; out-of-domain endpoints revert independently to camera bounds. With N = 16 and L = log₂(lightFar/lightNear)/(N−1), set D₀ = 0 and Dᵢ = lightFar·2^((i−N)L) for i ≥ 1. For positive view depth d, truncate and clamp N + log₂(d/lightFar)/L to [0,15]; nonpositive d maps to zero on CPU. The observed shader instead computes N + C·log₂(A·screenZ+B), using (A,B,C) = (lightFar/Pw, 0, −1/L) for reversed perspective and (−1/(Pz·lightFar), Pw/(Pz·lightFar), 1/L) for reversed orthographic; Pz and Pw are the view-Z and constant coefficients of clip Z. Fragment XY truncates normalized physical viewport coordinates times viewport extent divided by T. For a new engine, reconstruct positive view depth directly and use the same mapping on both processors if its depth convention differs; reject nonfinite or nonpositive camera settings before building.",
+  "cost": "Assuming 256 configured light slots, eight 32-bit shards of 8192 cells use 256 KiB; merged masks at 4096 entries use 128 KiB before allocator overhead. A 16 KiB uniform limit gives 16 KiB per uploaded buffer. Rebuilding costs eight corner solves per active cell. A light spanning Bx by By by Bz candidates scans at most Bx·By·Bz columns and can test that many spot cones; packing also sweeps allocated mask capacity. Profile geometry rebuild, assignment, packing and upload separately; log candidate cells, reused spans, fallback cells and fragment list lengths.",
+  "risks": "Tile seams or disappearing lights suggest mismatched XY origins, depth conversion, or aggressive section pruning; compare CPU and shader cell IDs and check point membership against a closest-point-to-cell oracle. For a no-miss variant, use that exact overlap test on candidate cells instead of rejecting via staged sections, with a small documented boundary tolerance. A fragment-cost spike with intact lighting suggests record overflow; check fallback-cell and list-length counters. Invalid IDs suggest byte order or light-table mismatch; decode a captured upload before debugging shading.",
+  "fixture": "Use a 128×128 viewport, 4096 cell entries, camera near 1, culling far 200, light endpoints 5 and 160, and a perspective projection with NDC XY = view XY/−Z. A single point light, ID 0, sits at (0.6875, 0.6875, −11) with radius 0.125. Tiles are 8 pixels; projected bounds on both axes are [9/178, 13/174], entirely in tile 8. L = 1/3 and the light's depth interval [10.875,11.125] lies between D₄ = 10 and D₅ = 10·2^(1/3). Only cell 1160 is nonempty. With adequate record capacity its word is 0x00010001, record bytes 0 and 1 are both zero, and a fragment at normalized XY (0.53125,0.53125) and view depth 11 visits ID 0 once.",
+  "test": "Run the fixture with a serial job configuration, then compare active cell words and referenced bytes with the parallel version. With no lights, require all active words to be zero. Check that D₁ maps nominally to slice 1 and test just below and above it with positive depth offsets larger than lookup rounding error; D₁₆ must clamp to 15. Move the fixture light wholly beyond lightFar and require no assignment. In an isolated packer test with two record bytes and the fixture's membership, require exact-fill fallback: cell 1160 becomes 0x00000001 and every empty cell remains zero. For reuse, feed two consecutive identical nonempty masks and require identical words and a single dedicated span. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 81,
+      "end": 112,
+      "symbol": "FROXEL_SLICE_COUNT"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 128,
+      "end": 169,
+      "symbol": "getFroxelRecordBufferByteCount"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 176,
+      "end": 227,
+      "symbol": "ensureBuffersCreated"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 229,
+      "end": 283,
+      "symbol": "prepare"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 286,
+      "end": 325,
+      "symbol": "computeFroxelLayout"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 328,
+      "end": 385,
+      "symbol": "updateBoundingSpheres"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 387,
+      "end": 436,
+      "symbol": "update"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 445,
+      "end": 488,
+      "symbol": "mDistancesZ"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 490,
+      "end": 549,
+      "symbol": "mParamsZ"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 599,
+      "end": 625,
+      "symbol": "findSliceZ"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 628,
+      "end": 674,
+      "symbol": "commit"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 686,
+      "end": 738,
+      "symbol": "froxelizePointAndSpotLight"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 746,
+      "end": 798,
+      "symbol": "froxelizeAssignRecordsCompress"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 803,
+      "end": 860,
+      "symbol": "allLightsCount"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 877,
+      "end": 935,
+      "symbol": "clipToIndices"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 939,
+      "end": 992,
+      "symbol": "spherePlaneIntersection"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 994,
+      "end": 1021,
+      "symbol": "sphereConeIntersectionFast"
+    },
+    {
+      "path": "filament/src/Froxelizer.cpp",
+      "start": 1031,
+      "end": 1074,
+      "symbol": "computeLightTree"
+    },
+    {
+      "path": "filament/src/Froxelizer.h",
+      "start": 138,
+      "end": 174,
+      "symbol": "FroxelEntry"
+    },
+    {
+      "path": "shaders/src/surface_light_punctual.fs",
+      "start": 23,
+      "end": 56,
+      "symbol": "getFroxelCoords"
+    },
+    {
+      "path": "shaders/src/surface_light_punctual.fs",
+      "start": 69,
+      "end": 115,
+      "symbol": "getLightIndex"
+    },
+    {
+      "path": "shaders/src/surface_light_punctual.fs",
+      "start": 157,
+      "end": 211,
+      "symbol": "evaluatePunctualLights"
+    }
+  ],
+  "files": [
+    "filament/src/Froxelizer.cpp#L81-L112",
+    "filament/src/Froxelizer.cpp#L128-L169",
+    "filament/src/Froxelizer.cpp#L176-L227",
+    "filament/src/Froxelizer.cpp#L229-L283",
+    "filament/src/Froxelizer.cpp#L286-L325",
+    "filament/src/Froxelizer.cpp#L328-L385",
+    "filament/src/Froxelizer.cpp#L387-L436",
+    "filament/src/Froxelizer.cpp#L445-L488",
+    "filament/src/Froxelizer.cpp#L490-L549",
+    "filament/src/Froxelizer.cpp#L599-L625",
+    "filament/src/Froxelizer.cpp#L628-L674",
+    "filament/src/Froxelizer.cpp#L686-L738",
+    "filament/src/Froxelizer.cpp#L746-L798",
+    "filament/src/Froxelizer.cpp#L803-L860",
+    "filament/src/Froxelizer.cpp#L877-L935",
+    "filament/src/Froxelizer.cpp#L939-L992",
+    "filament/src/Froxelizer.cpp#L994-L1021",
+    "filament/src/Froxelizer.cpp#L1031-L1074",
+    "filament/src/Froxelizer.h#L138-L174",
+    "shaders/src/surface_light_punctual.fs#L23-L56",
+    "shaders/src/surface_light_punctual.fs#L69-L115",
+    "shaders/src/surface_light_punctual.fs#L157-L211"
+  ],
+  "blobs": {
+    "filament/src/Froxelizer.cpp": "061835a80a8cdbcaf495f0f8fd9f80f394e5183d",
+    "filament/src/Froxelizer.h": "028dac2b740b4d91aa56e761b7ff89eb61da9f3c",
+    "shaders/src/surface_light_punctual.fs": "d5a8d62f35247e1d600cd454fdeb62ddc7355038"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The catalog's GPU version Morton-sorts lights, builds a 32-way spatial BVH, and gathers separate point and spot lists for unique clusters.",
+        "verdict": "unsupported",
+        "note": "The supplied files do not contain the catalog's GPU implementation."
+      },
+      {
+        "section": "contract",
+        "claim": "The view owns the cached froxel geometry and GPU buffers.",
+        "verdict": "unsupported",
+        "note": "The supplied header shows that Froxelizer holds the geometry and buffer handles but does not show whether the view owns the Froxelizer."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:16:09.754Z"
+  }
+}

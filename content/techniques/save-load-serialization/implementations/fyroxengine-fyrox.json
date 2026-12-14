@@ -1,0 +1,201 @@
+{
+  "id": "save-load-serialization--fyroxengine-fyrox",
+  "technique": "save-load-serialization",
+  "variant": "Bidirectional visitor serialization",
+  "repo": "FyroxEngine/Fyrox",
+  "sha": "ab0bc08d4fbd22c6463242f66fc60c6b2481582c",
+  "tech": "Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Use one named traversal per type to write values into a tree or restore them from that same tree, independently of the storage format.",
+  "needs": "An owned tree or node arena, scoped cleanup, tagged scalar values, UTF-8 and little-endian byte I/O, and a way to construct a staging scene without publishing it.",
+  "mechanism": "Observed: a fresh visitor starts in write mode at the parentless `__ROOT__`, with version 0, no flags, and a shared-reference ID counter starting at 1. A composite visit enters a named child: writing appends a new child and rejects a sibling with that name; reading selects an existing child by exact name or reports a missing region. A scope guard restores the parent on exit, including error returns. Field lookup scans only the current node. A field name and child name may coincide because they occupy separate namespaces. The same traversal therefore defines the schema in both directions without making object reconstruction depend on file field order. Observed blob visits copy bytes into a tagged field on write and replace the destination on read; missing fields, duplicate writes, and mismatched tags are errors in that implementation.\n\nBinary starts with `FBAF` and a little-endian u32 version. Each node contains a u32 byte length and UTF-8 name, u32 field count, field records, and u32 child count followed by complete child subtrees. Each field starts with a length-prefixed UTF-8 name and a u8 tag. Relevant tags are 5 for u32, 9 for f32, and 15 for bool; bool writes 0 or 1 and reads any nonzero byte as true. The writer pushes children in stored order onto a LIFO stack, emitting siblings in reverse stored order. The reader stores siblings in encounter order, restores parent links, and returns a read-mode visitor at the decoded root. It records the version without a supported-version check in the shown routine.\n\nText starts with `FTAX`, a colon, decimal version, semicolon, and LF. The writer emits a node name, bracketed adjacent named fields with angle-bracketed type and payload, and brace-delimited children in stored order, indented by one tab per depth. It emits an empty child block inline. The text reader is called but not supplied, so its full grammar and tolerance are unknown. The supplied tests compare reconstructed values, including upgraded weak referents, not pointer identity. The full field adapters, reference visit protocol, and scene lifecycle are not shown.",
+  "contract": "The visitor owns names, field payloads, nodes, and its active cursor for one save or load session. A visit borrows a mutable object slot; in the proposed scalar subset it copies the slot on write and replaces it only after an exact name and tag match on read. Parent handles are session-local and reconstructed, not persisted. Lengths count bytes; counts count records. The visitor applies no unit or coordinate conversion: a scene schema must declare, for example, whether a position is parent-local and measured in meters. Output is a complete encoded tree or a populated staging object; a missing required entry is an error, not an implicit zero.",
+  "steps": [
+    "1. Create an arena with root index 0 and an unset root parent. Store ordered lists of fields and child indices. Give each visitor a fixed read or write mode and a cursor initially at the root.",
+    "2. Implement scoped child entry: search only current children, select an existing match on read or append a new child on write, and restore the previous cursor on every exit. Never move the cursor on failed entry.",
+    "3. Implement u32, finite f32, and bool adapters with exact tag matching. Give a scene record one visit method that enters its region and visits each persisted member under a fixed key.",
+    "4. Implement the binary layout above with exact reads, checked lengths, and explicit little-endian conversion. Rebuild parent links while decoding; reject unknown tags rather than guessing their payload widths.",
+    "5. Implement a narrow text codec for ASCII identifiers matching `[A-Za-z_][A-Za-z0-9_]*` and the `u32`, `f32`, and `bool` tags. Use decimal integers, round-trip decimal f32 values, and lowercase `true` or `false`. Parse brackets and braces structurally; use indentation only for presentation. This is a proposed subset, not a claim about the full upstream parser.",
+    "6. Connect both codecs to the same scene traversal. On load, visit into a staging scene, validate it, and only then replace the live scene."
+  ],
+  "integration": "Observed dispatch inspects four bytes and selects binary, text, or unsupported; stream detection consumes those bytes, while slice dispatch decodes from the original slice. Proposed order: snapshot at an engine-defined synchronization point, build the tree, encode to a temporary file, and replace the old save only after successful writing. On load, detect and decode, visit staging objects, resolve any engine-owned references by stable IDs, validate, then publish. Start with version 0, a maximum depth of 64 edges, and a 64 MiB input cap; these are proposed initial limits, not measured tuning values. Bound record counts and allocations against the remaining input and a separate allocation budget. Reject duplicates on decode, unsupported versions, and trailing bytes in this port. Default an explicitly optional member only when absent; do not suppress a type error. Preserve the live scene on failure. Use explicit IDs for references rather than assuming the upstream shared-pointer format.",
+  "cost": "For 1,000 sibling entities with eight fields each written using linear duplicate scans, expect 499,500 sibling-name comparisons plus 28,000 field-name comparisons, excluding root setup and the byte cost of comparing names. Encoding is linear in output size. Tree storage scales with node and field counts plus owned name and payload bytes; buffering the whole file adds another input- or output-sized buffer. Profile tree construction, codec work, and staging separately. Sweep sibling width and depth independently, record peak allocations and bytes emitted, and add per-node name indexes if lookup dominates while retaining ordered lists for output.",
+  "risks": "If sibling order changes after a binary round trip, inspect LIFO emission and compare by name; persist an explicit ordinal if scene order is semantic. If a failed load alters the live scene, check whether visits target staging slots and whether publication happens only after validation. If text fails on punctuation or backslashes, check the supported subset before expanding it: the shown writer escapes quotes and newlines but passes other string bytes through. If matrices are added and appear transposed, test an asymmetric fixture: the binary writer iterates matrix elements, whereas the reader constructs from a row slice. Do not infer iterator order from the supplied files.",
+  "fixture": "Start at `__ROOT__` with no fields and create one child, `Scene`, with u32 `X = 300` and no children. The payload is 300 = 0x012C, encoded `2C 01 00 00` after tag `05`. Binary size is 8 header bytes + 20 root bytes + 17 child framing bytes + 10 field bytes = 55. Exact text with LF and one tab before Scene is `FTAX:0;\\n__ROOT__[]\\n{\\n\\tScene[X<u32:300>]{}\\n}\\n` (escapes denote whitespace). Reading either output into a slot initialized to 0 must leave X equal to 300 and the cursor back at `__ROOT__`.",
+  "test": "Run the fixture through both codecs and verify the exact text, binary size and payload, restored value, and final cursor. Round-trip an empty root, u32 values 0 and 4294967295, both booleans, and finite f32 values 0.5 and -1.25; require exact typed values. Add two differently named siblings and verify binary emits the later-added one first while text emits the earlier one first; then read the regions by name in either order. Require duplicate writes and wrong-tag reads to fail, a failed region entry to leave the cursor unchanged, and an error inside a region to restore the parent. Truncate the binary fixture at every byte boundary before byte 55 and require failure without publication. Accept depth 64 and reject depth 65 under the proposed limit. These checks are specified, not reported as executed.",
+  "evidence": [
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 85,
+      "end": 106,
+      "symbol": "CURRENT_VERSION"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 124,
+      "end": 174,
+      "symbol": "BinaryBlob"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 212,
+      "end": 269,
+      "symbol": "RegionGuard"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 413,
+      "end": 452,
+      "symbol": "Visit"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 587,
+      "end": 609,
+      "symbol": "find_field"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 621,
+      "end": 673,
+      "symbol": "enter_region"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 701,
+      "end": 716,
+      "symbol": "leave_region"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 755,
+      "end": 775,
+      "symbol": "AsciiReader"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 810,
+      "end": 830,
+      "symbol": "load_from_memory"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 894,
+      "end": 907,
+      "symbol": "Weaks"
+    },
+    {
+      "path": "fyrox-core/src/visitor/mod.rs",
+      "start": 1079,
+      "end": 1136,
+      "symbol": "expected_objects"
+    },
+    {
+      "path": "fyrox-core/src/visitor/reader/binary.rs",
+      "start": 63,
+      "end": 115,
+      "symbol": "read_field"
+    },
+    {
+      "path": "fyrox-core/src/visitor/reader/binary.rs",
+      "start": 205,
+      "end": 240,
+      "symbol": "read_node"
+    },
+    {
+      "path": "fyrox-core/src/visitor/reader/binary.rs",
+      "start": 242,
+      "end": 270,
+      "symbol": "read"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/binary.rs",
+      "start": 48,
+      "end": 93,
+      "symbol": "write_field"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/binary.rs",
+      "start": 104,
+      "end": 123,
+      "symbol": "FieldKind"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/binary.rs",
+      "start": 255,
+      "end": 285,
+      "symbol": "write_node"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/ascii.rs",
+      "start": 33,
+      "end": 63,
+      "symbol": "write_field"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/ascii.rs",
+      "start": 188,
+      "end": 204,
+      "symbol": "FieldKind"
+    },
+    {
+      "path": "fyrox-core/src/visitor/writer/ascii.rs",
+      "start": 210,
+      "end": 260,
+      "symbol": "write_node"
+    }
+  ],
+  "files": [
+    "fyrox-core/src/visitor/mod.rs#L85-L106",
+    "fyrox-core/src/visitor/mod.rs#L124-L174",
+    "fyrox-core/src/visitor/mod.rs#L212-L269",
+    "fyrox-core/src/visitor/mod.rs#L413-L452",
+    "fyrox-core/src/visitor/mod.rs#L587-L609",
+    "fyrox-core/src/visitor/mod.rs#L621-L673",
+    "fyrox-core/src/visitor/mod.rs#L701-L716",
+    "fyrox-core/src/visitor/mod.rs#L755-L775",
+    "fyrox-core/src/visitor/mod.rs#L810-L830",
+    "fyrox-core/src/visitor/mod.rs#L894-L907",
+    "fyrox-core/src/visitor/mod.rs#L1079-L1136",
+    "fyrox-core/src/visitor/reader/binary.rs#L63-L115",
+    "fyrox-core/src/visitor/reader/binary.rs#L205-L240",
+    "fyrox-core/src/visitor/reader/binary.rs#L242-L270",
+    "fyrox-core/src/visitor/writer/binary.rs#L48-L93",
+    "fyrox-core/src/visitor/writer/binary.rs#L104-L123",
+    "fyrox-core/src/visitor/writer/binary.rs#L255-L285",
+    "fyrox-core/src/visitor/writer/ascii.rs#L33-L63",
+    "fyrox-core/src/visitor/writer/ascii.rs#L188-L204",
+    "fyrox-core/src/visitor/writer/ascii.rs#L210-L260"
+  ],
+  "blobs": {
+    "fyrox-core/src/visitor/mod.rs": "5809ec8b7e2a6a10b4bfdc57eb3f6933367a75ab",
+    "fyrox-core/src/visitor/reader/binary.rs": "07dbb457e88746b898dc75705ef277527ad7601b",
+    "fyrox-core/src/visitor/writer/binary.rs": "6bb7fa5ef36e846db47eec0fb265e34060c52590",
+    "fyrox-core/src/visitor/writer/ascii.rs": "1bb9d5c244f74dd8cad251e32de1000117655b44"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The visitor applies no unit or coordinate conversion.",
+        "verdict": "unsupported",
+        "note": "The shown codecs do not establish what all omitted Visit adapters or scene-specific traversals do."
+      },
+      {
+        "section": "fixture",
+        "claim": "Reading either fixture into a slot initialized to 0 restores X to 300 and leaves the cursor at __ROOT__.",
+        "verdict": "unsupported",
+        "note": "The binary field decoder and scope guard are shown, but neither the text parser nor the u32 Visit adapter is supplied to establish both end-to-end reads."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:09:56.297Z"
+  }
+}

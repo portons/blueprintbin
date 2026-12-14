@@ -1,0 +1,208 @@
+{
+  "id": "mesh-lod-virtual-geometry--bevyengine-bevy",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Border-locked meshlet hierarchy",
+  "repo": "bevyengine/bevy",
+  "sha": "68a10d402d5b0c3a16ca110e34e5dcd54a14f484",
+  "tech": "Rust / WESL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build progressively coarser meshlets using shared-position locks, then select and rasterize visible clusters into a buffer that identifies the winning triangle.",
+  "needs": "An indexed triangle list with local-space positions in meters, normals and UVs; a CPU asset builder; instance and camera transforms; and hardware rasterization plus compute or a CPU reference rasterizer.",
+  "mechanism": "The observed validator checks triangle-list topology, compares the attribute ID/format sequence against position, normal and UV0, and accepts U32 indices or widens U16. It does not check index bounds or divisibility by three. The builder creates a position-only remap for connectivity while retaining original vertex IDs for attributes. Triangle graph weights count shared-position incidences. Recursive METIS uses seed 17, UFactor 1 and ceil(triangle count/126) partitions; meshopt then builds clusters with limits of 256 vertices and 128 triangles and cone weight 0.0. Cluster adjacency counts distinct shared positions; recursive METIS uses seed 17, UFactor 200 and ceil(active clusters/8) partitions. Each position starts unclaimed (-1), takes its first group ID, and becomes permanently marked shared (-2) for that round after a different group touches it. The mask is projected back onto all original vertex IDs. This shows which locks are passed, not that the external simplifier preserves boundary-edge incidence. The supplied shaders also call index accessors without exposing the stored triangle-index element type.",
+  "contract": "The offline asset owns meshlet descriptors, local triangle indices, vertex attributes, local AABBs, LOD spheres and errors. Local indices refer to vertices within a meshlet; index offsets count logical entries, not necessarily bytes. Leaves start with zero error. The observed asset reorders descriptors and cull records so each BVH group addresses a contiguous span. Each view owns transient raster slots mapping to (instance ID, meshlet offset); keep these and their backing asset data valid through resolve. Raster XY is in viewport pixels and depth is normalized. Packed output reserves seven bits for triangle ID and 25 for the raster slot. Proposed: use nonnegative finite reverse-Z depth, a separate coverage flag or reserved clear value, and explicit capacity checks before either queue writes.",
+  "steps": [
+    "1. Validate and cluster. In the standalone port, reject out-of-range indices and incomplete triangles explicitly, and return an empty asset for empty input. Weld only connectivity keys by exact position; keep UV and normal splits. Without METIS or meshopt, deterministically grow clusters from the lowest unused triangle ID, preferring the most shared positions and enforcing both cluster caps; use the same greedy rule on the cluster graph with groups capped at eight. These are substitutes, not matching partitions.",
+    "2. Simplify each round. Rebuild the position-owner mask before edits and skip singleton groups. The observed call gathers original indices, passes three normal weights of 0.5 with the vertex stride, requests floor(index count/2), starts error at zero, sets the limit to f32::MAX, and requests Sparse and ErrorAbsolute. Reject retained fractions above 0.60. Proposed substitute: collapse an edge onto an unlocked existing endpoint, ranking legal candidates by squared displacement plus 0.5 times squared normal difference. Reject flips, invalid incidence and edits that change the multiset of shared boundary edges; if no legal reduction reaches the acceptance threshold, retain the original group. Include carried groups when computing interfaces in the port.",
+    "3. Record replacements and bounds. The observed builder clamps result error upward to the maximum input error, passes the merged input LOD sphere and clamped error to each replacement meshlet, and queues replacements. Failed groups are held aside; it drains the held groups back into the queue when new triangle count exceeds floor(current-round failed triangle count/3). Leftovers become a final BVH level. For a minimal port, omit retries and record complete frontiers, carrying failures forward unchanged; stop on a round without a replacement. Use an uncompressed vertex layout initially.",
+    "4. Select, rasterize and resolve. Implement both raster queues, or send everything to hardware initially. For a simple software reference, project local vertices through world and clip space, divide by W, and scan a viewport-clamped triangle box at pixel centers. Use the observed reversed fetch order and positive signed area, keep samples with all three edge values nonnegative, and interpolate depth as the edge-weighted sum divided by double area. Resolve packed winners back through the frame slot and its three local indices."
+  ],
+  "integration": "The supplied cluster shader shows the final cluster filter, not BVH traversal or the projected-error formula. It rejects perceptible error or a failed frustum test. First-pass occluded clusters are queued for recheck; the second pass can discard them. Successful AABB projection with both dimensions at most 64 pixels selects compute; projection failure or a larger dimension selects hardware. Software slots grow from the left and hardware slots from the right, using prior pass counts as offsets. The compute path uses 128 lanes, up to 256 shared projected vertices and one lane per triangle; a subgroup uses scanline bounds if any lane's clamped X span exceeds 4 pixels. Both paths atomically maximize depth bits alone unless MESHLET_VISIBILITY_BUFFER_RASTER_PASS_OUTPUT is active. With it, depth occupies the upper 32 bits and (slot shifted by 7) OR triangle occupies the lower 32. Resolve decodes those IDs and interpolates attributes with perspective-correct weights. Proposed frame order: choose a complete frontier, frustum-filter, classify, publish queue writes, rasterize, then barrier before resolve. Start with occlusion disabled and a 1-pixel LOD threshold. For a standard perspective camera, use f × e × s / (z − r) as a selection heuristic: f is vertical focal length in pixels, e is local error in meters, s bounds instance stretch, and z and r are positive view-space center depth and scaled sphere radius in meters. Choose the coarsest frontier passing for every visible bound; refine when z − r reaches the near plane. For the endpoint-collapse port, accumulate the maximum input error plus the sum of accepted endpoint displacements as a simple error estimate, not a certified surface bound.",
+  "cost": "A position referenced by k graph entries emits k(k−1)/2 pair updates; record the largest fan and total updates before tuning partitioning. A full 256-vertex compute workgroup stages 3,072 bytes of float components before backend padding. At 1920×1080, a single-sample 64-bit visibility image uses 16,588,800 bytes before alignment. Profile offline adjacency, grouping and simplification separately; on GPU record queue occupancy, candidate pixels, atomic writes and pass timestamps.",
+  "risks": "Mixed-LOD cracks can come from changed edge incidence despite a correct lock mask; compare welded interface edge multisets before and after each replacement. Missing geometry near the camera can start with an invalid perspective divide; inspect clip W and route uncertain projections to hardware. Wrong materials can indicate slot reuse, queue overlap or resolving depth-only output as packed data; capture the winning word and its lookup record before buffer reuse.",
+  "fixture": "Let group 0 reference original vertices 0, 1, 2 and group 1 reference 3, 4, 5, with position keys [A,B,C,A,B,D]. A and B transition from unclaimed to owner 0 to -2; C stays owned by 0 and D by 1. The mask is [true,true,false,true,true,false]. Independently, a covered pixel at depth 0.5 from slot 9, triangle 3, has depth bits 0x3F000000 and ID 9×128+3 = 1155. Its packed candidate is exactly 0x3F00000000000483; its depth-only candidate is 0x3F000000.",
+  "test": "Run the fixture and compare the mask and words bit for bit. Stub simplifier outputs of 6 and 7 triangles from 10: accept 6 and reject 7; confirm a singleton never calls the simplifier. Feed an incomplete and an out-of-range index list: the proposed preflight rejects both, without attributing these checks to upstream. Stub projected sizes (64,64), (65,64), and failed projection: expect compute, hardware, hardware. Rasterize overlapping interior samples at depths 0.25 and 0.5 in both orders; the 0.5 candidate must win in either mode. Verify group ranges cover all descriptors, enclosing LOD spheres contain member spheres within 0.0001 local units, and parent errors never decrease toward coarser levels.",
+  "evidence": [
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 23,
+      "end": 34,
+      "symbol": "SIMPLIFICATION_FAILURE_PERCENTAGE"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 71,
+      "end": 120,
+      "symbol": "generate_position_remap"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 122,
+      "end": 161,
+      "symbol": "group_error"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 164,
+      "end": 204,
+      "symbol": "stuck_tris"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 246,
+      "end": 276,
+      "symbol": "validate_input_mesh"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 284,
+      "end": 339,
+      "symbol": "triangle_pair_to_shared_vertex_count"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 341,
+      "end": 393,
+      "symbol": "build_meshlets"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 396,
+      "end": 442,
+      "symbol": "find_connected_meshlets"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 445,
+      "end": 489,
+      "symbol": "group_meshlets"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 491,
+      "end": 524,
+      "symbol": "lock_group_borders"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 526,
+      "end": 570,
+      "symbol": "simplify_with_attributes_and_locks"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 921,
+      "end": 945,
+      "symbol": "remapped_cull_data"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 978,
+      "end": 983,
+      "symbol": "verify_bvh"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/from_mesh.rs",
+      "start": 996,
+      "end": 1040,
+      "symbol": "verify_bvh"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/cull_clusters.wesl",
+      "start": 27,
+      "end": 60,
+      "symbol": "cull_clusters"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/cull_clusters.wesl",
+      "start": 62,
+      "end": 92,
+      "symbol": "sw_raster"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl",
+      "start": 28,
+      "end": 78,
+      "symbol": "viewport_vertices"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl",
+      "start": 80,
+      "end": 135,
+      "symbol": "triangle_double_area"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl",
+      "start": 146,
+      "end": 181,
+      "symbol": "write_visibility_buffer_pixel"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_hardware_raster.wesl",
+      "start": 28,
+      "end": 66,
+      "symbol": "fragment"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl",
+      "start": 39,
+      "end": 81,
+      "symbol": "compute_partial_derivatives"
+    },
+    {
+      "path": "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl",
+      "start": 102,
+      "end": 148,
+      "symbol": "resolve_vertex_output"
+    }
+  ],
+  "files": [
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L23-L34",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L71-L120",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L122-L161",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L164-L204",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L246-L276",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L284-L339",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L341-L393",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L396-L442",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L445-L489",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L491-L524",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L526-L570",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L921-L945",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L978-L983",
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs#L996-L1040",
+    "crates/bevy_pbr/src/meshlet/cull_clusters.wesl#L27-L60",
+    "crates/bevy_pbr/src/meshlet/cull_clusters.wesl#L62-L92",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl#L28-L78",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl#L80-L135",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl#L146-L181",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_hardware_raster.wesl#L28-L66",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl#L39-L81",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl#L102-L148"
+  ],
+  "blobs": {
+    "crates/bevy_pbr/src/meshlet/from_mesh.rs": "da26695a9d0ef1a90ed96f2819f18bb4787344ed",
+    "crates/bevy_pbr/src/meshlet/cull_clusters.wesl": "759843e3efd39103d05b2ea2dd8ad2c8d59588f9",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl": "7905d2862f9b81ab639b6927e1892e97e19408d9",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_hardware_raster.wesl": "d4fca772f9d1920561cb58ca31653c7b0cae2710",
+    "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl": "51032b20fc064257eda00a2199286972e65a3eda"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Each view owns its own transient raster slots.",
+        "verdict": "unsupported",
+        "note": "The shaders show how slots are accessed but not how their buffers are allocated, owned, or reused across views."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:26:26.441Z"
+  }
+}
