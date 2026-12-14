@@ -878,7 +878,8 @@ async function docsPage(id) {
 }
 // The changelog is its own script and file too.
 let changes,
-  logArea = ''
+  logArea = '',
+  logPage = 0
 async function changelogPage() {
   tab = 'changelog'
   chrome()
@@ -898,6 +899,7 @@ async function changelogPage() {
   main.innerHTML = page.view(
     log,
     logArea,
+    logPage,
     { e, ic, button },
     { has: (id) => !!item(id), repo: site.repo, hosted: site.hosted },
   )
@@ -1642,8 +1644,34 @@ document.addEventListener('click', async (ev) => {
         break
       case 'logarea':
         logArea = id
+        logPage = 0
         changelogPage()
         break
+      case 'logdays':
+        logPage = Math.max(0, logPage + Number(id))
+        await changelogPage()
+        scrollTo(0, 0)
+        break
+      case 'lognames': {
+        // One long list turns its own pages where it stands.
+        const box = b.closest('.batch'),
+          items = [...box.querySelectorAll('.names li')],
+          size = Number(box.dataset.size),
+          at = Number(box.dataset.page || 0) + Number(id),
+          [prev, next] = box.querySelectorAll('.pager button')
+        box.dataset.page = at
+        items.forEach((li, i) => (li.hidden = Math.floor(i / size) !== at))
+        box.querySelector('.pager span').textContent =
+          at * size +
+          1 +
+          '–' +
+          Math.min(items.length, (at + 1) * size) +
+          ' of ' +
+          items.length
+        prev.disabled = !at
+        next.disabled = (at + 1) * size >= items.length
+        break
+      }
       case 'copycmd':
         await copy(b.closest('.cmd').querySelector('.code').textContent)
         break

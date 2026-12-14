@@ -166,7 +166,7 @@ test('The whole list is newest first and reads as Markdown', () => {
     'Pack added: Wet',
   )
 })
-test('The page groups a day, links what is still there and never folds a removal', () => {
+test('The page divides by day and part, links what is still there, never folds a removal, and pages', () => {
   const e = (v) => String(v).replace(/</g, '&lt;')
   const h = {
     e,
@@ -174,7 +174,7 @@ test('The page groups a day, links what is still there and never folds a removal
     button: (a, text, icon, id, cls) =>
       `<button class="${cls}" data-a="${a}" data-id="${id}">${text}</button>`,
   }
-  const guides = Array.from({ length: 14 }, (_, i) => ({
+  const guides = Array.from({ length: 24 }, (_, i) => ({
     date: '2026-01-05',
     kind: 'added',
     area: 'Catalog',
@@ -205,6 +205,7 @@ test('The page groups a day, links what is still there and never folds a removal
         id: 'fog',
         title: 'Fog',
       },
+      { date: '2026-01-05', kind: 'fixed', area: 'MCP', text: 'A fix.' },
       {
         date: '2026-01-05',
         kind: 'added',
@@ -223,42 +224,71 @@ test('The page groups a day, links what is still there and never folds a removal
     ],
   }
   const ctx = { has: (id) => id !== 'water--g3', repo: 'o/r', hosted: true }
-  const page = view(log, '', h, ctx)
+  const page = view(log, '', 0, h, ctx)
   assert.match(
     page,
-    /6 January 2026<\/h2><span class="count">−1 guide · −1 technique</,
+    /Tuesday,? 6 January 2026<\/h2><span class="count">−1 guide · −1 technique</,
   )
   assert.match(
     page,
-    /5 January 2026<\/h2><span class="count">\+14 guides · \+1 technique</,
+    /Monday,? 5 January 2026<\/h2><span class="count">\+24 guides · \+1 technique</,
   )
   // The removal is open and is not a link. Its technique went with it, so
   // the guide's line tells both.
   assert.match(
     page,
-    /<details class="batch" open><summary><span class="kind removed">Removed<\/span>.*?<strong>1 guide<\/strong>/,
+    /<details class="batch" data-size="20" open><summary><span class="kind removed">Removed<\/span><strong>1 guide<\/strong>/,
   )
-  assert.match(page, /<li><span>Fog<\/span><small>c\/d<\/small><\/li>/)
+  assert.match(
+    page,
+    /<li ><span title="Fog">Fog<\/span><small>c\/d<\/small><\/li>/,
+  )
   assert.doesNotMatch(page, /1 technique<\/strong>/)
-  // Fourteen guides fold. One of them has since been removed.
+  // Twenty-four guides fold and come twenty at a time. One has been removed
+  // since.
   assert.match(
     page,
-    /<details class="batch" ><summary>.*?<strong>14 guides<\/strong>/,
+    /<details class="batch" data-size="20" ><summary>.*?<strong>24 guides<\/strong>/,
   )
   assert.match(
     page,
-    /<a href="#water--g0">Water · G0<\/a><small>o\/g0<\/small><span class="tag">New technique<\/span>/,
+    /<li ><a href="#water--g0" title="Water · G0">Water · G0<\/a><small>o\/g0</,
   )
-  assert.match(page, /<li><span>Water · G3<\/span>/)
+  assert.match(page, /<li ><span title="Water · G3">Water · G3<\/span>/)
+  assert.match(page, /<li hidden><a href="#water--g20" /)
+  assert.match(page, /data-a="lognames" data-id="-1" disabled>/)
+  assert.match(page, /<span>1–20 of 24<\/span>/)
+  // One block per part, and within it added comes before fixed.
+  assert.equal(page.match(/<div class="part">/g).length, 3)
+  assert.ok(page.indexOf('A tool named') < page.indexOf('A fix.'))
   assert.match(page, /A tool named <code>list_&lt;things><\/code>\./)
   assert.match(page, /href="\/changelog\.md"/)
+  // Two days fit one page, so nothing turns.
+  assert.doesNotMatch(page, /data-a="logdays"/)
   // One part at a time.
-  const mcp = view(log, 'MCP', h, ctx)
+  const mcp = view(log, 'MCP', 0, h, ctx)
   assert.doesNotMatch(mcp, /6 January/)
   assert.doesNotMatch(mcp, /class="batch"/)
   assert.match(mcp, /class="on" data-a="logarea" data-id="MCP"/)
   assert.match(
-    view({ complete: false, entries: log.entries.slice(2, 3) }, '', h, ctx),
+    view({ complete: false, entries: log.entries.slice(2, 3) }, '', 0, h, ctx),
     /no repository history/,
   )
+  // Days come seven to a page. A page past the end shows the last one.
+  const long = {
+    complete: true,
+    entries: Array.from({ length: 9 }, (_, i) => ({
+      date: '2026-02-0' + (9 - i),
+      kind: 'added',
+      area: 'Site',
+      text: 'Day ' + (9 - i) + '.',
+    })),
+  }
+  const first = view(long, '', 0, h, ctx)
+  assert.equal(first.match(/class="day"/g).length, 7)
+  assert.match(first, /<span>1–7 of 9 days<\/span>/)
+  const last = view(long, '', 5, h, ctx)
+  assert.equal(last.match(/class="day"/g).length, 2)
+  assert.match(last, /<span>8–9 of 9 days<\/span>/)
+  assert.match(last, /data-a="logdays" data-id="1" disabled>/)
 })

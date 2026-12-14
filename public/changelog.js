@@ -1,12 +1,21 @@
 // The Changelog page: everything added to or removed from Blueprint Bin, by
 // day, newest first. The list itself is built by lib/changelog.mjs.
 //
+// A day is a divider with its date, then one block per part (Catalog, Site,
+// MCP…), each with its lines in the same order: added, changed, fixed,
+// removed. Days come a few to a page, and a long list of guides comes a
+// page at a time too.
+//
 //   log    { complete, entries } from /changelog.json
 //   area   the part being shown, or '' for all of them
+//   page   which page of days, from 0
 //   h      { e, ic, button } from the interface: escape, icon, button
 //   ctx    { has(id): is it in the catalog now, repo, hosted }
+export const DAYS = 7
+export const NAMES = 20
 const day = (date) =>
   new Date(date + 'T00:00:00Z').toLocaleDateString('en-GB', {
+    weekday: 'long',
     day: 'numeric',
     month: 'long',
     year: 'numeric',
@@ -14,10 +23,11 @@ const day = (date) =>
   })
 const words = {
   added: 'Added',
-  removed: 'Removed',
   changed: 'Changed',
   fixed: 'Fixed',
+  removed: 'Removed',
 }
+const order = Object.keys(words)
 const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
 const kind = (k) => `<span class="kind ${k}">${words[k]}</span>`
 // A written line may name a command or a tool in backticks.
@@ -31,26 +41,40 @@ const icons = {
   Pipeline: 'workflow',
   Docs: 'book-open',
 }
+// Previous and next around a line that says where the reader is.
+const pager = (
+  action,
+  at,
+  size,
+  total,
+  noun,
+  h,
+  names = ['Previous', 'Next'],
+) =>
+  total <= size
+    ? ''
+    : `<div class="pager"><button type="button" data-a="${action}" data-id="-1" ${at ? '' : 'disabled'}>${h.ic('chevron-left')}${names[0]}</button><span>${at * size + 1}–${Math.min(total, (at + 1) * size)} of ${total}${noun}</span><button type="button" data-a="${action}" data-id="1" ${(at + 1) * size < total ? '' : 'disabled'}>${names[1]}${h.ic('chevron-right')}</button></div>`
 // One kind of thing that entered or left the catalog on one day, as a list
-// that folds away when it is long.
-function batch(list, what, k, born, h, ctx) {
+// that folds away when it is long and turns its own pages.
+function batch(list, what, k, h, ctx) {
   if (!list.length) return ''
   const names = list
-    .map((x) => {
+    .map((x, i) => {
       // Only what is still in the catalog has a page to open.
       const name =
         k === 'added' && ctx.has(x.id)
-          ? `<a href="#${h.e(x.id)}">${h.e(x.title)}</a>`
-          : `<span>${h.e(x.title)}</span>`
-      return `<li>${name}${x.repo ? `<small>${h.e(x.repo)}</small>` : ''}${born.has(x.technique) ? '<span class="tag">New technique</span>' : ''}</li>`
+          ? `<a href="#${h.e(x.id)}" title="${h.e(x.title)}">${h.e(x.title)}</a>`
+          : `<span title="${h.e(x.title)}">${h.e(x.title)}</span>`
+      return `<li ${i < NAMES ? '' : 'hidden'}>${name}${x.repo ? `<small>${h.e(x.repo)}</small>` : ''}</li>`
     })
     .join('')
   // A removal is what a reader comes here to find, so it is never folded.
-  return `<details class="batch" ${k === 'removed' || list.length <= 12 ? 'open' : ''}><summary>${kind(k)}<span class="tag">Catalog</span><strong>${plural(list.length, what)}</strong>${h.ic('chevron-down')}</summary><ul class="names">${names}</ul></details>`
+  return `<details class="batch" data-size="${NAMES}" ${k === 'removed' || list.length <= 12 ? 'open' : ''}><summary>${kind(k)}<strong>${plural(list.length, what)}</strong>${h.ic('chevron-down')}</summary><ul class="names">${names}</ul>${pager('lognames', 0, NAMES, list.length, '', h)}</details>`
 }
-export function view(log, area, h, ctx) {
+export function view(log, area, page, h, ctx) {
   const shown = log.entries.filter((x) => !area || x.area === area)
   const days = [...new Set(shown.map((x) => x.date))]
+  const at = Math.min(page, Math.max(0, Math.ceil(days.length / DAYS) - 1))
   const chips = [
     '',
     ...areas.filter((a) => log.entries.some((x) => x.area === a)),
@@ -66,6 +90,7 @@ export function view(log, area, h, ctx) {
     )
     .join('')
   const body = days
+    .slice(at * DAYS, (at + 1) * DAYS)
     .map((d) => {
       const today = shown.filter((x) => x.date === d)
       const of = (what, k) =>
@@ -81,22 +106,33 @@ export function view(log, area, h, ctx) {
         ])
         .filter(Boolean)
         .join(' · ')
-      // A technique that arrives or leaves with a guide is told on the guide.
-      const born = new Set(of('technique', 'added').map((x) => x.id))
+      // A technique that arrives or leaves with a guide is counted above and
+      // told by its guide.
       const alone = (k) => {
         const with_ = new Set(of('guide', k).map((x) => x.technique))
         return of('technique', k).filter((x) => !with_.has(x.id))
       }
-      const none = new Set()
-      return `<section class="day"><div class="dayhead"><h2>${day(d)}</h2>${sum ? `<span class="count">${sum}</span>` : ''}</div>
- <ul class="logrows">${today
-   .filter((x) => !x.what)
-   .map(
-     (x) =>
-       `<li>${kind(x.kind)}<span class="tag">${h.e(x.area)}</span><p>${inline(x.text, h)}</p></li>`,
-   )
-   .join('')}</ul>
- ${batch(of('guide', 'removed'), 'guide', 'removed', none, h, ctx)}${batch(alone('removed'), 'technique', 'removed', none, h, ctx)}${batch(of('pack', 'removed'), 'pack', 'removed', none, h, ctx)}${batch(of('pack', 'added'), 'pack', 'added', none, h, ctx)}${batch(alone('added'), 'technique', 'added', none, h, ctx)}${batch(of('guide', 'added'), 'guide', 'added', born, h, ctx)}</section>`
+      const parts = areas
+        .filter((a) => today.some((x) => x.area === a))
+        .map((a) => {
+          const rows = today
+            .filter((x) => x.area === a && !x.what)
+            .sort((x, y) => order.indexOf(x.kind) - order.indexOf(y.kind))
+            .map((x) => `<li>${kind(x.kind)}<p>${inline(x.text, h)}</p></li>`)
+            .join('')
+          const lists =
+            a === 'Catalog'
+              ? batch(of('guide', 'removed'), 'guide', 'removed', h, ctx) +
+                batch(alone('removed'), 'technique', 'removed', h, ctx) +
+                batch(of('pack', 'removed'), 'pack', 'removed', h, ctx) +
+                batch(of('guide', 'added'), 'guide', 'added', h, ctx) +
+                batch(alone('added'), 'technique', 'added', h, ctx) +
+                batch(of('pack', 'added'), 'pack', 'added', h, ctx)
+              : ''
+          return `<div class="part"><h3>${h.ic(icons[a])}${a}</h3><div>${lists}${rows ? `<ul class="logrows">${rows}</ul>` : ''}</div></div>`
+        })
+        .join('')
+      return `<section class="day"><div class="dayhead"><h2>${day(d)}</h2>${sum ? `<span class="count">${sum}</span>` : ''}</div>${parts}</section>`
     })
     .join('')
   const more = [
@@ -113,5 +149,6 @@ export function view(log, area, h, ctx) {
  <div class="tools"><div class="filters">${chips}</div></div>
  ${log.complete ? '' : `<p class="note">${h.ic('info')}<span>This copy has no repository history to read, so guides, techniques and packs are not listed here.</span></p>`}
  ${body}
+ ${pager('logdays', at, DAYS, days.length, ' days', h, ['Newer', 'Older'])}
  ${more ? `<p class="fine foot">${more}</p>` : ''}</div>`
 }

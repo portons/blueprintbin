@@ -270,7 +270,7 @@ try {
   await click(act('logarea') + '[data-id="MCP"]')
   await check('.filters .on:text("MCP")')
   assert.deepEqual(
-    [...new Set(await p.locator('.logrows .tag').allInnerTexts())],
+    [...new Set(await p.locator('.part h3').allInnerTexts())],
     ['MCP'],
   )
   await shot('changelog')
