@@ -500,7 +500,17 @@ function card(x) {
         '</div>'
       : art(x)
   }<span class="badge">${ic(icons[x.category] || 'layers')}${e(x.ids ? 'Pack' : x.local ? s.status : x.category)}</span>${heart(x)}
- <div class="body"><h3><a href="#${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3><div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
+ <div class="body"><h3><a href="#${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}${
+   s
+     ? `<div class="tags">${s.tech
+         .split(' / ')
+         .slice(0, 2)
+         .map((k) => '<span>' + e(k) + '</span>')
+         .join(
+           '',
+         )}<span class="${s.license ? '' : 'warn'}">${e(s.license || 'No license')}</span></div>`
+     : ''
+ }<div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
 }
 const empty = (title, body, btn = '') =>
   `<div class="empty"><h3>${e(title)}</h3>${e(body)}<div>${btn}</div></div>`
@@ -570,6 +580,11 @@ function grid() {
         lead(a).verified_at || lead(a).created || '',
       ),
     )
+  if ($('#count'))
+    $('#count').textContent =
+      list.length === shelf().length
+        ? list.length + ' techniques'
+        : list.length + ' of ' + shelf().length + ' techniques'
   $('#grid').innerHTML =
     list.map(card).join('') ||
     (tab === 'saved'
@@ -774,7 +789,7 @@ function render() {
       tab === 'explore'
         ? '<div class="gap-top"></div>'
         : browse
-          ? `<div class="subhead slim"><div><h1>All techniques</h1></div></div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
+          ? `<div class="subhead slim"><div><h1>All techniques</h1></div><span class="count" id="count"></span></div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
               'license',
               'Filter by upstream license',
               'scale',
@@ -883,15 +898,39 @@ function choice(x) {
 }
 // Two or three sentences per paragraph keep dense guide prose readable.
 // A guide's own paragraph breaks are kept.
-function prose(text) {
+// lead: the opening sentence stands out, so a section can be skimmed.
+function prose(text, lead = false) {
   const out = []
   for (const block of String(text).split(/\n\s*\n/)) {
     const parts = block.trim().split(/(?<=[.!?])\s+(?=[A-Z(“"])/)
-    for (let i = 0; i < parts.length; i += 3)
-      out.push('<p>' + e(parts.slice(i, i + 3).join(' ')) + '</p>')
+    for (let i = 0; i < parts.length; i += 3) {
+      const first =
+        lead && !out.length && parts.length > 1 && parts[0].length < 200
+      out.push(
+        '<p>' +
+          (first ? '<span class="key">' + e(parts[i]) + '</span> ' : '') +
+          e(parts.slice(i + (first ? 1 : 0), i + 3).join(' ')) +
+          '</p>',
+      )
+    }
   }
   return out.join('')
 }
+const words = (s) =>
+  [
+    s.needs,
+    s.mechanism,
+    s.differs,
+    s.contract,
+    ...s.steps,
+    s.integration,
+    s.cost,
+    s.risks,
+    s.fixture,
+    s.test,
+  ]
+    .join(' ')
+    .split(/\s+/).length
 const fileUrl = (s, f) =>
   `https://github.com/${e(s.repo)}/blob/${s.sha}/${e(f.split('#')[0].split('/').map(encodeURIComponent).join('/') + (f.includes('#') ? '#' + f.split('#')[1] : ''))}`
 function facts(s) {
@@ -900,27 +939,41 @@ function facts(s) {
     pipeline: ['bot', 'Pipeline draft, verified'],
     community: ['users', 'Community guide'],
   }[s.origin] || ['file-search', s.status]
-  return `<div class="facts"><span class="fact">${ic(icons[s.category] || 'layers')}${e(s.category)}</span><span class="fact">${ic('cpu')}${e(s.tech)}</span><span class="fact ${s.license ? '' : 'warn'}" title="Upstream license. It is shown as information, not as permission to copy.">${ic('scale')}${e(s.license || (s.local ? 'License not checked' : 'No upstream license'))}</span><span class="fact">${ic(origin[0])}${e(origin[1])}${s.verify?.score != null ? ' · ' + Math.round(s.verify.score * 100) + '% of claims supported' : ''}</span>${s.verified_at ? `<span class="fact">${ic('calendar-check')}Checked ${e(s.verified_at)}</span>` : ''}${s.upstream ? `<span class="fact warn">${ic('triangle-alert')}Upstream ${e(s.upstream)}</span>` : ''}</div>`
+  return `<div class="facts"><span class="fact">${ic(icons[s.category] || 'layers')}${e(s.category)}</span><span class="fact">${ic('cpu')}${e(s.tech)}</span><span class="fact ${s.license ? '' : 'warn'}" title="Upstream license. It is shown as information, not as permission to copy.">${ic('scale')}${e(s.license || (s.local ? 'License not checked' : 'No upstream license'))}</span><span class="fact">${ic(origin[0])}${e(origin[1])}${s.verify?.score != null ? ' · ' + Math.round(s.verify.score * 100) + '% of claims supported' : ''}</span>${s.verified_at ? `<span class="fact">${ic('calendar-check')}Checked ${e(s.verified_at)}</span>` : ''}${s.steps ? `<span class="fact">${ic('clock')}${Math.max(1, Math.round(words(s) / 220))} min read</span>` : ''}${s.upstream ? `<span class="fact warn">${ic('triangle-alert')}Upstream ${e(s.upstream)}</span>` : ''}</div>`
 }
 function sections(s) {
-  const out = [['Inputs and assumptions', prose(s.needs)]]
-  if (s.mechanism) out.push(['Reference mechanism', prose(s.mechanism)])
-  if (s.differs) out.push(['How this one differs', prose(s.differs)])
-  if (s.contract) out.push(['Data contract', prose(s.contract)])
+  const out = [['Inputs and assumptions', prose(s.needs, true)]],
+    numbered = s.steps.every((x) => /^\d+[.)]\s/.test(x)),
+    claims = s.verify
+      ? s.verify.supported + s.verify.unsupported + s.verify.contradicted
+      : 0
+  if (s.mechanism) out.push(['Reference mechanism', prose(s.mechanism, true)])
+  if (s.differs) out.push(['How this one differs', prose(s.differs, true)])
+  if (s.contract) out.push(['Data contract', prose(s.contract, true)])
   out.push([
     s.mechanism ? 'Implementation sequence' : 'Preliminary source map',
-    '<ol>' + s.steps.map((x) => '<li>' + e(x) + '</li>').join('') + '</ol>',
+    '<ol class="seq">' +
+      s.steps
+        .map(
+          (x) =>
+            '<li>' +
+            // Many guides number their own steps; the list already does.
+            e(numbered ? x.replace(/^\d+[.)]\s+/, '') : x) +
+            '</li>',
+        )
+        .join('') +
+      '</ol>',
   ])
   if (s.integration)
-    out.push(['Integration and parameters', prose(s.integration)])
-  if (s.cost) out.push(['Cost and scaling', prose(s.cost)])
-  out.push(['Tradeoffs', prose(s.risks)])
-  if (s.fixture) out.push(['Worked acceptance case', prose(s.fixture)])
-  out.push(['Validation plan', prose(s.test)])
+    out.push(['Integration and parameters', prose(s.integration, true)])
+  if (s.cost) out.push(['Cost and scaling', prose(s.cost, true)])
+  out.push(['Tradeoffs', prose(s.risks, true)])
+  if (s.fixture) out.push(['Worked acceptance case', prose(s.fixture, true)])
+  out.push(['Validation plan', prose(s.test, true)])
   if (s.verify)
     out.push([
       'Audit',
-      `<p>A second model checked this guide's factual claims against the cited lines before a person reviewed it. ${s.verify.supported} of ${s.verify.supported + s.verify.unsupported + s.verify.contradicted} claims were supported${s.verify.contradicted ? ', ' + s.verify.contradicted + ' contradicted' : ''}. The longest run of text shared with the upstream source is ${s.verify.overlap} tokens.</p>${
+      `<div class="meter" role="img" aria-label="${s.verify.supported} of ${claims} claims supported"><i style="width:${claims ? (100 * s.verify.supported) / claims : 0}%"></i></div><p>A second model checked this guide's factual claims against the cited lines before a person reviewed it. ${s.verify.supported} of ${claims} claims were supported${s.verify.contradicted ? ', ' + s.verify.contradicted + ' contradicted' : ''}. The longest run of text shared with the upstream source is ${s.verify.overlap} tokens.</p>${
         s.verify.flagged?.length
           ? '<p>Claims it could not confirm:</p><ul class="flagged">' +
             s.verify.flagged
@@ -996,7 +1049,7 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
+ <div class="entry-head" id="overview">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
  <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
  ${
    many
@@ -1008,7 +1061,7 @@ function entry(id) {
          .join('')}</div>`
      : ''
  }
- <div class="entry-body"><nav class="toc" aria-label="Sections">${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}</nav>
+ <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
  <article class="guide">${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
  ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
  ${
@@ -1024,7 +1077,7 @@ function entry(id) {
  }</article></div></div>`
   iconize()
   scrollTo(0, 0)
-  const links = [...document.querySelectorAll('.toc button')]
+  const links = [...document.querySelectorAll('.toc [data-a="jump"]')]
   spy = new IntersectionObserver(
     (rows) => {
       for (const r of rows)
@@ -1042,7 +1095,9 @@ function entry(id) {
     },
     { rootMargin: '-10% 0px -75% 0px' },
   )
-  document.querySelectorAll('.guide section[id]').forEach((x) => spy.observe(x))
+  document
+    .querySelectorAll('#overview, .guide section[id]')
+    .forEach((x) => spy.observe(x))
   if (permissive(s.license) && s.evidence?.length) cites(s)
   if (social()) {
     talk(s.id)
@@ -1240,9 +1295,20 @@ async function cites(s) {
                 '<span class="ln">' + n + '</span>' + e(line) + '\n',
             )
             .join('') +
-          '</pre>',
+          '</pre>' +
+          (r.lines.length > 14
+            ? button(
+                'unfold',
+                'Show all ' + r.lines.length + ' lines',
+                'chevrons-up-down',
+                '',
+                'unfold',
+              )
+            : ''),
       )
+      if (r.lines.length > 14) box.classList.add('clip')
     })
+    iconize()
   } catch {
     // The links above still lead to the source.
   }
@@ -1610,6 +1676,10 @@ document.addEventListener('click', async (ev) => {
           await remote('/removal', { repo: id })
           notify('Removal requested. A maintainer will merge it shortly.')
         }
+        break
+      case 'unfold':
+        b.closest('.cite').classList.remove('clip')
+        b.remove()
         break
       case 'jump':
         document
