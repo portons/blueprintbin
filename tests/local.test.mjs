@@ -102,6 +102,7 @@ test('Every technique serves a goal, and every goal is in the taxonomy', () => {
   // Two approaches from one repository to one technique keep separate names.
   const clouds = seed.techniques.find((t) => t.id === 'volumetric-clouds')
   assert.deepEqual([...clouds.implementations].sort(), [
+    'volumetric-clouds--corporateshark-lightweightvk-ai',
     'volumetric-clouds--lovisdotio-cloud-lab',
     'volumetric-clouds--samg-coder-solstice',
     'volumetric-clouds--samg-coder-solstice--moving-cloud-shadows',

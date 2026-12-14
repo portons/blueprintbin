@@ -1,0 +1,77 @@
+{
+  "id": "grass-rendering--corporateshark-lightweightvk-ai",
+  "technique": "grass-rendering",
+  "variant": "Mesh-shader tile grass",
+  "repo": "corporateshark/lightweightvk_ai",
+  "sha": "e077457f78351d70b6c51c20d8af9a565775c576",
+  "tech": "C++ / Vulkan / GLSL",
+  "license": "MIT",
+  "origin": "curated",
+  "verified_at": "2026-12-14",
+  "summary": "Grow every grass blade on the GPU from a hash of its ground tile, so no blade data is stored, and thin the field with distance so that roughly one blade lands on each pixel.",
+  "needs": "A renderer with task and mesh shader stages (or a compute pass that can stand in for them), a terrain height function that can be sampled in those stages, a 2D wind field, the camera position and view-projection matrix, and the angle one pixel covers in radians. Positions are in meters and are sent to the rasterizer relative to the camera. Optional maps for slope, forest cover and wetness shape where grass grows.",
+  "mechanism": "The ground around the camera is a square grid of 4 m tiles. The grid has 2·ceil(range / tile) + 1 tiles per side and its origin is the camera tile minus half the grid, so tiles are fixed in the world and the window slides over them. One task-shader thread handles one tile, 32 tiles per workgroup. It samples terrain height and a grass cover value at the four corners and the center, builds a box from the lowest height minus 0.3 m to the highest plus 1.3 m, and drops the tile when cover is zero, the nearest point of the box is beyond the range, or the box is outside the frustum. For a surviving tile it computes how many blade candidates to process and how many segments each blade gets: 3 inside the LOD distance, 2 inside three times that distance, 1 beyond. The surviving tiles are compacted into a shared payload with an atomic counter, each records the index of its first mesh workgroup, and one mesh workgroup is launched per 32 candidates. The thinning rule is the core. A pixel at distance d covers a ground area of (d · pixelAngle)² / max(cosView, 0.15), where cosView is the cosine between the view ray and vertical. The kept fraction is min(bladesPerPixel / (density · area), 1). With density in blades per square meter, the candidate budget of a tile is density · tile² · keep · cover. In the mesh shader one thread is one candidate. Its index within the tile and the tile coordinate seed a PCG hash, and five pairs of random numbers come from that state: position inside the tile, size class, width and stiffness, curvature and lean, facing angle and color. Candidate i exists only while i is below the budget, so as the camera retreats the highest indices vanish first and every remaining blade stays exactly where it was. A fade factor, clamp((budget − i) / max(0.25 · budget, 1), 0, 1), scales height so blades shrink away over the last quarter of the budget and never pop. Width is multiplied by min(1 / sqrt(keep), maxWidening) so fewer blades still cover the ground, and is never thinner than 0.75 of a pixel. Height also fades to zero between 75% and 100% of the range. Visible blades claim an output slot with a second atomic counter, so the emitted vertex and triangle counts are exact. A blade is a strip of 2S + 1 vertices and 2S − 1 triangles for S segments, turned to face the camera around the vertical axis. It bends as a circular arc: resting curvature, wind (weighted by the cube of the height fraction and divided by stiffness), lean, a small flutter and a view-dependent lean are summed into one horizontal offset; its length divided by blade height, clamped to 1.3 radians and scaled by the height fraction, gives the arc angle. Blades at right angles to the wind bend fully; blades aligned with it bend 40% as much. Beyond 3 m and up to 20 m, blades viewed from above lean away from the camera so their sides show.",
+  "contract": "Nothing per blade is stored between frames. Inputs each frame are the tile origin (integer tile coordinates), grid size, tile size in meters, density in blades per square meter, target blades per pixel, range in meters, two LOD distances, the maximum widening factor and the pixel angle in radians. The task stage outputs a payload of up to 32 tiles, each with its integer coordinate, candidate count, segment count and first workgroup. The mesh stage outputs at most 224 vertices and 160 triangles per workgroup (32 blades at 7 vertices and 5 triangles), with color, height fraction, normal, bend amount, shadow coordinates and world position per vertex. World positions are meters; clip positions are computed from camera-relative coordinates. The same two stages are reused for a depth prepass and a shadow pass with their own view matrices; the shadow pass uses 0.3 of the blades-per-pixel target and a shorter range. A small counter buffer receives drawn-blade totals for statistics only.",
+  "steps": [
+    "Compute the tile grid on the CPU each frame: grid size from range and tile size, origin from the floored camera tile, pixel angle as 2 / (projection Y scale × viewport height). Dispatch one task workgroup per 32 tiles.",
+    "In the task stage, bound each tile from five terrain samples, reject it by cover, range and frustum, then set its candidate count to ceil(density · tile² · keep(nearest distance, steepest view cosine) · min(1.25 · max cover, 1)). Using the nearest point and the most favorable cover keeps the count an upper bound for every blade in the tile.",
+    "Compact surviving tiles with an atomic counter, compute each tile’s first workgroup by a prefix sum over the per-tile group counts, and emit the total number of mesh workgroups.",
+    "In the mesh stage, find the tile by scanning the payload for the last tile whose first workgroup is not above the current one. Hash the tile coordinate and candidate index, derive the blade attributes, evaluate cover and keep at the blade’s own position, and apply the fade, widening and minimum-width rules.",
+    "Count visible blades atomically, declare exact output sizes, then write each blade’s strip: bottom to top pairs of vertices, one tip vertex, triangles with alternating winding.",
+    "Shade with the height fraction as a measure of how deep the vertex sits in the canopy, and blend blade normals toward straight up between 8 m and 40 m so distant grass lights like the ground."
+  ],
+  "integration": "Observed starting values: tile 4 m, density 400 blades per square meter, 1 blade per pixel, range 400 m, shadow range 40 m, LOD distances 12 m and 36 m, maximum widening 4. Three size classes are mixed by a noise-driven patch value: short blades 0.16 to 0.34 m, medium 0.28 to 0.65 m, tall 0.55 to 1.10 m, with squared random numbers so most blades are short. Cover falls to zero on steep or rocky slopes, above an altitude band, near a snow line and under dense forest; blade height is scaled by wetness and forest shade. Draw order in the source is shadow pass, depth prepass, then the lit pass, all with the same shaders. Proposed choices for a port: without mesh shaders, run the same two stages as compute passes that append blades to a buffer and draw it indirectly; keep the hash and the index-below-budget rule unchanged, since that is what makes the field stable. Start with cover fixed at 1 and wind at zero, and add the terrain rules once the thinning looks right.",
+  "cost": "At the starting values the grid is 201 × 201 = 40,401 tiles, or 1,263 task workgroups, and each task thread takes five terrain and cover samples. A full tile holds 400 × 16 = 6,400 candidates, which is 200 mesh workgroups. Thinning caps the drawn count near the number of pixels the grass covers, times the blades-per-pixel target, plus the fully dense area close to the camera where keep is 1. A three-segment blade costs 7 vertices and 5 triangles, a one-segment blade 3 and 1. Each mesh thread evaluates terrain height, cover and several noise samples even for blades it then rejects, so the wasted work is the gap between a tile’s conservative count and what its blades individually keep. Profile by reading the blade counters per pass and timing the three passes separately while sweeping blades per pixel and range.",
+  "risks": "Blades swimming or reshuffling as the camera moves means the hash depends on something camera-relative; it must use only the world tile coordinate and the candidate index. Blades popping at tile borders or at distance means the tile count is not an upper bound: compare it with the per-blade budget and check that the nearest distance and largest cover are used. Holes in whole tiles point to a payload race; every thread must pass the barrier before the payload is read. Shimmer in the distance means blades are thinner than a pixel or the blades-per-pixel target is too high. A visible ring where grass ends means the range fade is missing. Missing tiles on hills come from a tile box that is too short for the terrain inside it.",
+  "fixture": "Take pixelAngle 0.001 rad, density 400 per m², tile 4 m, blades per pixel 1, range 400 m, LOD distances 12 m and 36 m, widening limit 4. For a blade 50 m away seen at cosView 0.5: the pixel is 0.05 m wide, the ground area per pixel is 0.0025 / 0.5 = 0.005 m², and keep = min(1 / (400 × 0.005), 1) = 0.5. With cover 1 the tile budget is 6,400 × 0.5 = 3,200 candidates. Candidate 3,000 has fade (3,200 − 3,000) / 800 = 0.25, so it stands at a quarter of its height; candidate 3,200 and above are not drawn. Widening is 1 / sqrt(0.5) = 1.414, and the minimum width is 0.75 × 50 × 0.001 = 0.0375 m, which is larger than any widened base width, so the blade is 0.0375 m wide. The tile center is beyond 36 m, so the blade has one segment: 3 vertices and 1 triangle. At 10 m with the same angle, area is 0.0002 m² and keep clamps to 1.",
+  "test": "Feed the fixture numbers to the keep, fade and width functions and require 0.5, 0.25 and 0.0375 m within 1e-5. Render a tile from two camera positions and check that every blade drawn in the farther view has the same root position in the nearer one. Check that a tile at 13 m emits 5 vertices per blade and one at 40 m emits 3. Move the camera across a tile boundary and confirm the grid origin changes by exactly one tile while blade positions do not. Set cover to zero and require that no mesh workgroups are launched. Sweep distance continuously and assert the drawn count per tile never increases by more than the fade band allows between frames.",
+  "evidence": [
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3151,
+      "end": 3204,
+      "symbol": "grassKeep"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3243,
+      "end": 3299,
+      "symbol": "EmitMeshTasksEXT"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3346,
+      "end": 3398,
+      "symbol": "maxWidening"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3464,
+      "end": 3514,
+      "symbol": "arcAngle"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 7601,
+      "end": 7607,
+      "symbol": "grassDensity"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 8436,
+      "end": 8457,
+      "symbol": "cmdDrawMeshTasks"
+    }
+  ],
+  "files": [
+    "samples/001_GrassField.cpp#L3151-L3204",
+    "samples/001_GrassField.cpp#L3243-L3299",
+    "samples/001_GrassField.cpp#L3346-L3398",
+    "samples/001_GrassField.cpp#L3464-L3514",
+    "samples/001_GrassField.cpp#L7601-L7607",
+    "samples/001_GrassField.cpp#L8436-L8457"
+  ],
+  "blobs": {
+    "samples/001_GrassField.cpp": "5fdd92c32a2a2901f4ec96507300ce2d54a37a6d"
+  }
+}
