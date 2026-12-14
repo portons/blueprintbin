@@ -1,0 +1,180 @@
+{
+  "id": "interest-management--space-wizards-robusttoolbox",
+  "technique": "interest-management",
+  "variant": "Chunked PVS with acknowledgments",
+  "repo": "space-wizards/RobustToolbox",
+  "sha": "e534d8db0371f99f299939c67f198d15ed957d9e",
+  "tech": "C#",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build a per-session set of potentially visible entities, generate updates against acknowledged ticks, and reliably notify the client when entities leave that set.",
+  "needs": "An authoritative tick loop; map and grid transforms and bounds; stable entity and component IDs; component modification, creation, and removal ticks; a per-session visibility mask; and a transport that supports client ACKs and reliable leave messages.",
+  "mechanism": "Observed: chunks are keyed by map or grid root and signed indices computed by flooring local coordinates divided by chunk size S. Membership changes dirty the cache; dirty visible chunks rebuild contents, while both clean and successfully rebuilt chunks refresh their transformed centers. In-game sessions union the chunks of their attached viewer and subscriptions, putting the attached viewer first without duplicating it. A viewer without a map contributes nothing. The map lookup uses the view position and range; the grid broad phase uses a map-space square of half-width range, excludes the map itself, and enumerates around the inverse-transformed view center using the same numeric range. Chunk refresh is queued once across sessions. Send traversal admits the map, then any distinct grid, abandoning the chunk if either fails. At Chebyshev center distance at most (view size + S)/2 it scans all contents; beyond that it scans only the prefix of length LodCounts[0]. The session mask must contain all bits required by a scanned entity. These files call, but do not define, the range calculation, chunk enumerator, content/LOD construction, distance-list construction, or global override cache. They do not supply numeric chunk size, view size, or budget defaults.",
+  "contract": "Use one length unit for positions, view distances, and chunk size; indices and masks are dimensionless, and ticks are simulation ticks with zero reserved for no baseline. The server owns the root-local chunk index and caches, including an optional attached chunk entity per chunk. An empty chunk is removed only when it has neither direct children nor an attached chunk entity. Per session, retain last-seen, entity-last-ACKed and last-left ticks, and exact tick-keyed snapshots of admitted entity IDs, including unchanged entities. Proposed: keep IDs generation-stable until no retained history or message can refer to them. Output tick-tagged entity states with component changes and optional authoritative component-ID inventories, plus a separate reliable leave message with ordinary and chunk-entity ID lists. Leaving interest is not authoritative deletion.",
+  "steps": [
+    "1. Index direct members by root and floored local chunk coordinates. On movement across keys, remove from the old chunk and add to the new one. Track attachments separately. Remove a root's entries on teardown; on grid reparenting update the map association, or remove the entries if there is no valid map.",
+    "2. Gather each session's viewer union, query existing map and grid chunks, and refresh each selected chunk once. Rebuild dirty contents before consuming them; refresh positions of clean chunks too so moving grids do not leave stale priority coordinates.",
+    "3. Traverse prioritized chunks, admit their root dependencies first, apply the LOD prefix and mask, and skip terminating or already-admitted entities. Mark every admission seen at the current tick and record its ID even if it emits no component data.",
+    "4. On explicit full request, emit all permitted component state and the full permitted inventory. Otherwise use the entity's own ACK tick for entry or re-entry; for a continuing entity use the session baseline and omit unchanged or empty deltas. Include only changes strictly newer than the baseline. If a component was removed after it, include the current permitted inventory; if a delta lacks a valid creation baseline, ask the state provider for full component data. Apply owner and session permissions before sending.",
+    "5. Queue only increasing ACK ticks for known sessions and process the newest pending ACK. Stamp only IDs in the exact matching send snapshot; a missing match does not clear a full request. Observed overflow behavior: if the overflow tick is at most the ACK, consume the overflow slot; if its tick differs, discard it and end processing without looking up normal history. A successful exact match clears the full request.",
+    "6. After send selection, the observed leave pass scans the list in LastSent and compares each entity's last-seen tick to the tick stored with that list. Mismatches get that tick as last-left and are classified into ordinary or chunk-entity exits. No leave is sent for disabled culling, non-game sessions, missing LastSent, or empty exit lists. The producer of LastSent and client application code are not supplied."
+  ],
+  "integration": "Observed admission rule: let T be the current tick and B the session baseline, with B < T. A fresh admission is B=0, lastSeen=0, or lastSeen unequal to T−1. Treat it as entering also if entityACK=0, entityACK<B, or lastLeft≥B. Only fresh admissions charge budget: reject when either new or enter counter has reached its limit, otherwise increment enter and increment new only for entityACK=0. Proposed offline defaults: S=8 units, view size=8, range=4, new/enter limits=16/32, history=32 ticks, zero-initialized markers and counters reset per tick. Enumerate both floored square endpoints inclusively; sort by minimum same-map Chebyshev center distance with stable key ties; use all contents as the far prefix until LOD priorities exist. Run single-threaded: process ACKs, freeze transforms, refresh chunks, select states, then retain the admitted snapshot and emit exits from previous admitted IDs minus current IDs, tagged T. Advance B only on a validated exact ACK in this port; if a baseline can no longer be reconstructed, rebootstrap with a full state. Have the client ACK applied states, use the inventory to remove absent components, and ignore leaves older than a later admission. These baseline, snapshot, endpoint and client rules are port choices, not claims about omitted code.",
+  "cost": "With V candidate key probes, D members visited in dirty rebuilds, K selected chunks per session, E scanned entries, C components inspected, and A/P IDs in the ACK/previous snapshot, expected hash-based work is O(V + D + K log K + E + C + A + P), assuming constant-time lookups and excluding grid broad-phase and serialization costs. At 32 snapshots of 1,000 IDs with 8-byte IDs, raw history is 256,000 bytes per session before container overhead. Profile those counts, phase times, bytes and allocations under dense views, moving grids and artificial packet loss.",
+  "risks": "Negative-coordinate seams suggest truncation instead of floor; log root-local keys. Moving-grid pop-in suggests stale centers or incorrect inverse transforms; compare local and map-space points. Missing roots or bursts of exits can come from budget rejection rather than movement; log admission decisions. Stale re-entry state suggests a wrong entity baseline or a late leave; trace exact ACK membership and message ticks.",
+  "fixture": "With the proposed defaults and one map M, put E at (−1,1): floor((−1,1)/8)=(−1,0), center=(−4,4). At tick 10 the eye is (−2,2); distance is max(2,2)=2≤8. Both masks are 1; full admission emits M then E and charges two new and two enter slots. ACK 10 stamps both. Tick 11 is unchanged: admitted IDs are M,E and there are no state records. Move the eye to (18,2) for tick 12, with no other chunks present: the x probes are 1 and 2, so admission is empty and the reliable ordinary exit set is {M,E} at tick 12. Change E's sole component to value 9 at tick 12. Restore the eye at tick 13 without newer ACKs: both enter from entity baseline 10, charge two enter and zero new slots, and emit M's empty entry envelope then E's change to 9.",
+  "test": "Reproduce the fixture and compare ordered state records, exit sets, and counters. Test distance equal to the LOD threshold and just above it: expect all entries then only the configured prefix. Probe just below zero and at zero: expect indices −1 and 0. At either exhausted budget reject a fresh admission; a consecutive unacknowledged admission may still emit entry state without charging again. ACK a newer tick while an older overflow slot exists: expect no stamps or full-request reset on that pass, even if the newer tick is in normal history. Remove a permitted component after the baseline: expect an inventory omitting it. Deliver a leave after a newer admission in the port: the client must retain the entity. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 89,
+      "end": 109,
+      "symbol": "GetVisibleChunks"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 114,
+      "end": 164,
+      "symbol": "ChunkIndicesEnumerator"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 170,
+      "end": 217,
+      "symbol": "GetSessionViewers"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 219,
+      "end": 241,
+      "symbol": "CacheGlobalOverrides"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 247,
+      "end": 292,
+      "symbol": "LastPvsLocation"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 319,
+      "end": 373,
+      "symbol": "AttachedChunkEntity"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 406,
+      "end": 461,
+      "symbol": "GridParentChanged"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
+      "start": 18,
+      "end": 64,
+      "symbol": "LodCounts"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
+      "start": 71,
+      "end": 117,
+      "symbol": "EntityLastAcked"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
+      "start": 205,
+      "end": 235,
+      "symbol": "IsEnteringPvsRange"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.GetStates.cs",
+      "start": 24,
+      "end": 82,
+      "symbol": "GetEntityState"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.GetStates.cs",
+      "start": 102,
+      "end": 129,
+      "symbol": "GetFullEntityState"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Ack.cs",
+      "start": 23,
+      "end": 68,
+      "symbol": "PendingAcks"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Ack.cs",
+      "start": 112,
+      "end": 145,
+      "symbol": "PreviouslySent"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Leave.cs",
+      "start": 20,
+      "end": 35,
+      "symbol": "CullingEnabled"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Leave.cs",
+      "start": 37,
+      "end": 83,
+      "symbol": "MsgStateLeavePvs"
+    }
+  ],
+  "files": [
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L89-L109",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L114-L164",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L170-L217",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L219-L241",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L247-L292",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L319-L373",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L406-L461",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L18-L64",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L71-L117",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L205-L235",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L24-L82",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L102-L129",
+    "Robust.Server/GameStates/PvsSystem.Ack.cs#L23-L68",
+    "Robust.Server/GameStates/PvsSystem.Ack.cs#L112-L145",
+    "Robust.Server/GameStates/PvsSystem.Leave.cs#L20-L35",
+    "Robust.Server/GameStates/PvsSystem.Leave.cs#L37-L83"
+  ],
+  "blobs": {
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs": "989c1761872f8429f91441769eaca81a7140eb1b",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs": "00aaa7185bc79e8fd2f7b8084b19c3c5bff55ee7",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs": "cf7a3e5fad345516802331ce81f7fa2351938ada",
+    "Robust.Server/GameStates/PvsSystem.Ack.cs": "94cebf6c9eb03cca2606097264575e0051482280",
+    "Robust.Server/GameStates/PvsSystem.Leave.cs": "abef2f7ff1eda265f95b6d1d2e0a0031e9bf3908"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "Movement across chunk keys removes the entity from its old chunk and adds it to the new chunk.",
+        "verdict": "unsupported",
+        "note": "The supplied helpers show addition and removal separately but do not show the movement handler or its ordering."
+      },
+      {
+        "section": "contract",
+        "claim": "The retained tick-keyed ACK snapshots contain every admitted entity, including unchanged entities.",
+        "verdict": "unsupported",
+        "note": "Admission records unchanged entities and ACK processing reads exact-tick lists, but the excerpts do not show which admissions are copied into those retained lists."
+      },
+      {
+        "section": "fixture",
+        "claim": "The upstream code produces the fixture's exact end-to-end trace: the stated center and tick-12 x probes, an ACK that stamps both entities, a reliable exit for both at tick 12, and the stated ordered re-entry payloads at tick 13.",
+        "verdict": "unsupported",
+        "note": "The excerpts omit center construction, enumerator endpoints, snapshot and LastSent production, and the fixture component's state provider, so they cannot establish the exact trace."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:30:56.301Z"
+  }
+}

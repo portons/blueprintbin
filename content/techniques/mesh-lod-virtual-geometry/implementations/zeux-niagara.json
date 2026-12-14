@@ -1,0 +1,118 @@
+{
+  "id": "mesh-lod-virtual-geometry--zeux-niagara",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Packed discrete meshlet LODs",
+  "repo": "zeux/niagara",
+  "sha": "4a6e611ffe68ecdead6ca86b665dd9cf0093b472",
+  "tech": "C++ / C / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Cook whole-mesh detail levels into compact meshlet streams, then select one level per visible instance and decode only its geometry.",
+  "needs": "Indexed triangle lists with finite positions and normals, a perspective camera, positive uniform instance scales, and either mesh-shader support or an indexed draw path. A CPU packer and reference decoder are enough to build and validate the format offline.",
+  "mechanism": "Observed: Cooking filters indices using packed positions, deduplicates full vertex records, and optimizes index and vertex order. It dequantizes positions and normals for simplification and computes a mesh sphere from the mean position and maximum distance to that mean. It saves LOD 0 with zero error, then simplifies the last accepted index list using meshoptimizer with three normal weights of 1, no explicit vertex locks, Sparse and ErrorClamped options, and an error limit of 0.1. The target is 3 × floor(0.6 × current index count / 3). Stop after eight saved levels or reject a candidate that is empty, unchanged, or at least floor(0.85 × current count). For each accepted candidate, update normalized error e to max(1.5 × e, reported error), then store e times the simplifier's mesh scale. This recurrence is a heuristic, not a proved error bound. Each saved level is clustered independently and locally reordered at optimizer level 1. Regular clustering passes a cone weight; the optional ray-tracing cluster path uses spatial clustering with a minimum triangle count of one quarter of the maximum and a fill weight. The supplied files show those calls, not the library algorithms or the numeric configuration constants. Packing subtracts the minimum reference so nearby shared vertex IDs often fit in 16 bits without duplicating vertex attributes.",
+  "differs": "Niagara simplifies a whole mesh before clustering each accepted level; the supplied path does not build Bevy's METIS triangle and cluster groups or project shared-position group locks back onto vertex IDs. Niagara exposes a concrete byte-corner and variable-width reference encoding and selects one level per instance, with a matching indexed fallback. Pick this layout when whole-object LOD transitions are acceptable and you want one shared vertex pool and straightforward draw-level selection; it does not provide Bevy's observed group-boundary lock construction.",
+  "contract": "The cooked asset owns one shared vertex pool, per-level mesh-local U32 index spans, meshlet descriptors, and a U32 payload stream. Offsets count elements of their respective arrays, not bytes. Each meshlet has a pool-relative base vertex, byte-sized counts and a short-reference flag, half-float object-space sphere fields, and signed-byte cone fields. A reference span below 65,536 uses paired U16 deltas, low half first; otherwise it uses one U32 delta per vertex. Triangle corners are meshlet-local U8 IDs, three per triangle, padded to a whole word at the end. Positions and UVs use half floats; normals use three 10-bit components, with packed tangent and handedness fields. Mesh error is in object-space length units; transforms and camera distances must use consistent units. Keep cooked buffers alive through GPU consumption. Per-pass commands carry the instance ID and the selected index or meshlet range; raster output is clip-space geometry with per-vertex attributes.",
+  "steps": [
+    "1. Validate nonempty triangle lists and index bounds. Quantize attributes, filter and deduplicate, then compute the object-space mesh sphere from the decoded positions. Preserve attribute seams when deduplicating.",
+    "2. Save the base indices and generate coarser candidates using the observed count and error rules. Proposed offline substitute: collapse an edge onto an existing endpoint, prioritizing low displacement plus normal difference; forbid collapses across protected seams and reject surviving face flips. Track each representative's maximum original-vertex displacement using the old bound plus endpoint travel. Normalize by the largest object-space AABB extent and stop before exceeding 0.1; keep only LOD 0 for zero extent. This substitutes a displacement proxy, not meshoptimizer's error metric.",
+    "3. Proposed clusterer: walk each LOD's triangles in order, assign local IDs on first use, and flush before adding a triangle would exceed 64 vertices or 96 triangles. Compute a sphere from referenced positions. Omit cone culling in the minimal build. Write deltas and corner bytes explicitly with zero padding rather than reading past the last corner.",
+    "4. Upload the asset, generate commands after visibility and LOD selection, and dispatch one mesh workgroup per selected meshlet. Use the same level's index span for indexed rendering when mesh shaders are unavailable."
+  ],
+  "integration": "Observed: Rotate and uniformly scale the mesh center, translate it, then transform it to view space; scale its radius. After pass and visibility checks, compute d = max(length(view center) − scaled radius, 0) and threshold = d × lodTarget / instance scale. Start at level 0 and, if enabled, scan upward for the highest level whose error is strictly below threshold. Thus equality does not qualify. Task commands split the selected span into groups of at most TASK_WGSIZE; an overflowing reservation writes no commands. The mesh shader resolves the command and meshlet, adds deltas to the base vertex, then reads corners from byte offset 4 × (dataOffset + reference word count). Rotate attributes as appropriate, and transform positions object → world → view → clip. Optional ray-tracing cooking picks the last level with error × maximum scale < 0.003, defaults to level 0, and, when enabled, adds half4 positions for that level's meshlets. Proposed minimal integration: use one frustum-only pass, reset command counters before culling, synchronize writes before consuming commands, and start with lodTarget = 2p/(H × |P11|), where p = 1 pixel and H is viewport height in pixels. The host's actual lodTarget tuning is not supplied.",
+  "cost": "With 24-byte descriptors, a meshlet with V vertices and T triangles uses 24 + 4 × (ceil(V/2) or V) + 4 × ceil(3T/4) bytes, excluding shared vertices and retained indices. At the proposed 64/96 limits this is 440 bytes with short references or 568 with long references. Retained indices cost 4 bytes per corner; the optional ray-tracing positions add 8 bytes per reference. Selection takes at most seven error comparisons per emitted draw. Record bytes and short-reference frequency per level, and time cooking, culling, and geometry dispatch separately with fixed camera and instance sets.",
+  "risks": "Scrambled triangles point to byte order, odd-reference padding, or word-versus-byte offsets; compare decoded corners against the source before rendering. Missing meshlets can indicate command overflow or rounded bounds; inspect reservation counts and test whether decoded spheres contain their vertices before enabling cluster culling. Visible popping near a cutoff is consistent with discrete selection without hysteresis; log level, threshold, and scale along a fixed camera path.",
+  "fixture": "For a visible draw with view center (0,0,10), scaled radius 2, scale 2 and lodTarget 1/64, d = 8 and threshold = 1/16. Errors [0, 1/32, 1/16] select level 1 exactly. Suppose its meshlet uses mesh-local references [100,105,102], mesh vertex offset 1000, and corners [0,2,1]. The base is 1100 and the deltas are [0,5,2]. With zero padding the words are [0x00050000, 0x00000002, 0x00010200]. The emitted triangle resolves to shared vertex IDs [1100,1102,1105].",
+  "test": "Require exact fixture words, level and decoded IDs. Repeat packing with reference spans 65,535 and 65,536: require short and long modes respectively, with identical input/output IDs in each round trip. With LOD disabled or d = 0 require level 0. Mock a simplifier returning 255 of 300 indices and require rejection. For a multi-level asset, expand each level's meshlets and compare its oriented triangle multiset against that level's indexed span, allowing cyclic corner rotations but not reversed winding. These checks are proposed, not reported as executed.",
+  "evidence": [
+    {
+      "path": "src/scene.cpp",
+      "start": 20,
+      "end": 50,
+      "symbol": "appendMeshlet"
+    },
+    {
+      "path": "src/scene.cpp",
+      "start": 170,
+      "end": 220,
+      "symbol": "appendMesh"
+    },
+    {
+      "path": "src/scene.cpp",
+      "start": 222,
+      "end": 278,
+      "symbol": "lodError"
+    },
+    {
+      "path": "src/scene.h",
+      "start": 10,
+      "end": 23,
+      "symbol": "Meshlet"
+    },
+    {
+      "path": "src/scene.h",
+      "start": 60,
+      "end": 103,
+      "symbol": "Geometry"
+    },
+    {
+      "path": "src/shaders/mesh.h",
+      "start": 3,
+      "end": 43,
+      "symbol": "lodTarget"
+    },
+    {
+      "path": "src/shaders/drawcull.comp.glsl",
+      "start": 54,
+      "end": 99,
+      "symbol": "drawData"
+    },
+    {
+      "path": "src/shaders/drawcull.comp.glsl",
+      "start": 101,
+      "end": 155,
+      "symbol": "lodIndex"
+    },
+    {
+      "path": "src/shaders/meshlet.mesh.glsl",
+      "start": 94,
+      "end": 147,
+      "symbol": "shortRefs"
+    },
+    {
+      "path": "src/shaders/meshlet.mesh.glsl",
+      "start": 168,
+      "end": 174,
+      "symbol": "meshletData8"
+    }
+  ],
+  "files": [
+    "src/scene.cpp#L20-L50",
+    "src/scene.cpp#L170-L220",
+    "src/scene.cpp#L222-L278",
+    "src/scene.h#L10-L23",
+    "src/scene.h#L60-L103",
+    "src/shaders/mesh.h#L3-L43",
+    "src/shaders/drawcull.comp.glsl#L54-L99",
+    "src/shaders/drawcull.comp.glsl#L101-L155",
+    "src/shaders/meshlet.mesh.glsl#L94-L147",
+    "src/shaders/meshlet.mesh.glsl#L168-L174"
+  ],
+  "blobs": {
+    "src/scene.cpp": "b8feca0c023c77357c9b4eebcd1903e23d50db1b",
+    "src/scene.h": "00ce5cc957dcc0f5ceded1f2ca491814a0489ac2",
+    "src/shaders/mesh.h": "7c30e6493b80475b037bd758c5d73af419be109b",
+    "src/shaders/drawcull.comp.glsl": "ce583d705f6d3947dc20a97f1ef38088b503805f",
+    "src/shaders/meshlet.mesh.glsl": "7bdf2b09dbda1791d0edb9c5f5469b2d234671b9"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:16:25.360Z"
+  }
+}

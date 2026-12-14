@@ -1,0 +1,274 @@
+{
+  "id": "client-prediction--cbournhonesque-lightyear",
+  "technique": "client-prediction",
+  "variant": "Tick replay with smoothing",
+  "repo": "cBournhonesque/lightyear",
+  "sha": "95ab999b288f4285a7ae53c7da85e67081534891",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Reconcile client prediction at a completed server checkpoint, replay fixed ticks, and smooth the rendered jump without letting visual offsets enter simulation.",
+  "needs": "A synchronized integer tick timeline, fixed-step simulation, tick-indexed inputs, stable entity IDs, authoritative samples with checkpoint completion metadata, and per-type comparison and interpolation rules. An offline test harness can supply decoded samples and completion events directly.",
+  "mechanism": "Upstream writes the interpolated and corrected visual value into the same live component used by simulation. The documented frame-interpolation schedule isolates simulation by restoring the fixed value from FrameInterpolationHistory before normal fixed systems run. Rollback first saves the live visual value, then restores simulation state. Normal frame-history capture is disabled during replay; the post-rollback repair takes the current sample from the replayed live component and the previous sample from prediction history at T−1. In PostUpdate, interpolation writes the visual base before correction measures and applies the offset. Measuring against the interpolated base rather than the raw fixed value avoids counting the interpolation gap as part of the correction.\nFor state checks, upstream chooses the latest globally completed checkpoint at or before local tick T. If a relevant unresolved diff exists at or before that candidate, it instead chooses the latest globally completed checkpoint strictly before the earliest such diff. In Check mode a newly advanced checkpoint is compared across eligible components, including unchanged components on entities that received updates. Completion permits their last confirmed sample to carry forward. The scan may stop at the first mismatch, but preparation restores all eligible histories. The comparison is delegated to registered callbacks; the supplied excerpts do not establish a universal tolerance. Replay setup rewinds the timeline by T−C and reconstructs fixed time using the current timestep. The replay loop body and frame-interpolation implementation are not supplied; the tick boundaries and interpolation scheduling are documented by callers and comments, and the shown unit tests exercise individual operations, not the complete pipeline.",
+  "contract": "Tick k labels state after fixed step k. The receive layer owns authoritative samples and checkpoint completion; the predictor owns local samples and saved inputs. A history lookup distinguishes unknown, explicit removal, and present value. Retain an anchor at the oldest usable tick plus newer records. Frame history owns optional previous/current fixed values. A saved visual value lasts until consumed by correction creation or discarded if there is no live value and no switch waiting for it. The correction owns an offset and a virtual-clock timestamp in seconds; it is dropped on convergence or live-component removal. For the minimal port, use a scalar world-space position and offset in metres. The renderer reads the live component after correction, while simulation reads restored or replayed fixed state.",
+  "steps": [
+    "1. Create sorted predicted and authoritative histories per entity/component. At startup seed both at the same completed tick; maintain separate floor and exact lookups. Record fixed changes and removals under their end tick.",
+    "2. Ingest authoritative samples before checking completion. Compare predicted and authoritative floor values at the selected checkpoint C. On mismatch save the last displayed value and prepare every participating component, not just the first mismatch.",
+    "3. Restore authoritative floor state at C for state rollback, or predicted floor state for input rollback and local-only components. Discard only predictions newer than C and anchor the restored state there. Apply removals explicitly. When state is unknown, upstream leaves live state unchanged and, if present, seeds history from the oldest present confirmed value or else from live state.",
+    "4. Run fixed steps C+1 through T with their saved inputs. Before step k, apply any exact authoritative record at k−1 to snap-enabled components; do not use a floor lookup here or apply k's end state early. Commit inserts and removals before stepping, then record the fixed result at k.",
+    "5. Repair the frame-history pair before returning to the normal fixed loop. Restore its current fixed value before normal fixed work. After interpolation, consume the saved visual value, create the offset against the fresh base, decay and apply it, then render."
+  ],
+  "integration": "Proposed minimal port: start synchronized at tick 0, use a 1/60 s fixed step, a 32-tick horizon H, and a mismatch predicate of absolute position difference greater than 0.01 m or differing known presence. Supply full values rather than diffs and defer comparison until both sides have a baseline. Reject replay when T−C is negative or exceeds H, as upstream does with its effective policy horizon; in the port, request a fresh baseline if required inputs or history have expired. At T=C restore and repair without stepping. Do not emit duplicate external effects during replay. Retain the normal accumulator across replay; use alpha = clamp(accumulator / fixed step, 0, 1) and base = previous + alpha × (current−previous). This interpolation formula is a port choice; with no previous sample use current, and with no current sample render nothing. Recompute the base even on frames without a fixed step. For a linear scalar correction, initialize e = last displayed − base, test the old |e| against the mismatch threshold, and if significant write base + r×e to live and store r×e. The observed default keep ratio is r = 0.5^(frame delta seconds / 0.2), including on the creation frame; the policy's 0.5 s duration field does not limit this exponential. Upstream allows an entity policy override and takes the larger keep ratio when a live switch curve also supplies one; switches are not needed in the port.",
+  "cost": "For N component histories, binary searches over H+1 records give O(N log(H+1)) for checkpoint comparison or restore; R replay ticks add R fixed-step costs plus O(RN log(H+1)) for snaps and history work, assuming bounded indexed storage and no per-insert shifting. For 100 scalar components, 33 records per stream and 12 bytes per record, two streams cost 79,200 bytes before inputs and container overhead; this assumes authority lead and lag are bounded to fit that capacity. Profile receive/check, prepare, replay, and presentation separately; record replay depth, history high-water marks and frame-time percentiles under matching, delayed and bursty updates.",
+  "risks": "Persistent divergence: log C, each replay tick, its input and the selected snap key; a snap at k instead of k−1 injects future state. A constant pull toward stale authority suggests floor lookup was used for replay snaps. Render drift or altered physics on the next frame suggests the corrected live value was reused; trace live before restoration, before simulation, and after rendering. A pop can come from measuring against the fixed pose instead of the interpolated base; log both values and the offset before and after decay. With physics, restore persistent caches and pending queues as well as poses; the Avian integration captures broad-phase data after stepping and reinstates it before replay without rewinding scratch buffers.",
+  "fixture": "Constructed presentation-only fixture, not an upstream end-to-end trace: supply repaired fixed samples 4 m and 10 m, alpha 0.5, saved visual 15 m, and virtual frame delta 0.2 s. The fresh base is 7 m, the old offset is +8 m, and the keep ratio is 0.5, yielding +4 m stored and exactly 11 m in the live component for rendering. The next normal fixed read must see 10 m after restoration, not 11 m. No scalar movement or upstream replay execution is assumed.",
+  "test": "Run the fixture and assert all four values: base 7, offset before decay 8, output 11 and next fixed read 10. For the checkpoint scan, give one entity two components: at C the first has an exact matching update and the second has predicted 3 but carries confirmed 2 from C−1; require rollback to C. For the snap boundary, replay step 11 with live 8 and only an authoritative sample of 9 at tick 11; the pre-step live value must remain 8. Add an exact tick-10 removal and require absence before the step. For deeper rollback regression, seed prediction ticks 8, 10, 12 and 15 with their tick numbers as values; prepare an input rollback at 12 and then at 8 without replay between preparations. Require live 12 then 8, and require no tick-15 record after the first preparation. These are proposed checks, not reported executions.",
+  "evidence": [
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 141,
+      "end": 180,
+      "symbol": "RollbackSystems"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 336,
+      "end": 372,
+      "symbol": "candidate_confirmed_tick"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 405,
+      "end": 428,
+      "symbol": "max_rollback_ticks"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 505,
+      "end": 542,
+      "symbol": "earliest_pending_tick"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 565,
+      "end": 614,
+      "symbol": "check_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 614,
+      "end": 648,
+      "symbol": "do_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 889,
+      "end": 921,
+      "symbol": "prepare_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 961,
+      "end": 1002,
+      "symbol": "ConfirmedHistory"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 1017,
+      "end": 1070,
+      "symbol": "restore_state"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 1085,
+      "end": 1144,
+      "symbol": "PreviousVisual"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 1148,
+      "end": 1184,
+      "symbol": "rollback_fixed_time"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 1186,
+      "end": 1229,
+      "symbol": "run_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/rollback.rs",
+      "start": 1519,
+      "end": 1573,
+      "symbol": "test_rollback_preserves_pre_target_history_for_deeper_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 47,
+      "end": 96,
+      "symbol": "PredictionHistory"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 102,
+      "end": 145,
+      "symbol": "update_prediction_history"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 308,
+      "end": 329,
+      "symbol": "apply_component_removal_predicted"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 482,
+      "end": 526,
+      "symbol": "snap_to_confirmed_during_rollback"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 567,
+      "end": 618,
+      "symbol": "get_state_at"
+    },
+    {
+      "path": "crates/replication/prediction/src/predicted_history.rs",
+      "start": 619,
+      "end": 645,
+      "symbol": "Removed"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 53,
+      "end": 78,
+      "symbol": "FrameInterpolationHistory"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 367,
+      "end": 425,
+      "symbol": "remove_correction_state_on_live_removed"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 470,
+      "end": 519,
+      "symbol": "update_frame_interpolation_post_rollback_component"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 606,
+      "end": 659,
+      "symbol": "create_visual_correction_erased"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 729,
+      "end": 749,
+      "symbol": "create_visual_corrections"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 781,
+      "end": 840,
+      "symbol": "update_correction"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 901,
+      "end": 919,
+      "symbol": "CorrectionEase"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 952,
+      "end": 994,
+      "symbol": "keep"
+    },
+    {
+      "path": "crates/replication/prediction/src/correction.rs",
+      "start": 1033,
+      "end": 1060,
+      "symbol": "CorrectionPolicy"
+    },
+    {
+      "path": "crates/integration/avian/src/rollback.rs",
+      "start": 212,
+      "end": 248,
+      "symbol": "restore_contact_status_changes"
+    },
+    {
+      "path": "crates/integration/avian/src/rollback.rs",
+      "start": 250,
+      "end": 278,
+      "symbol": "restore_collider_broad_phase"
+    }
+  ],
+  "files": [
+    "crates/replication/prediction/src/rollback.rs#L141-L180",
+    "crates/replication/prediction/src/rollback.rs#L336-L372",
+    "crates/replication/prediction/src/rollback.rs#L405-L428",
+    "crates/replication/prediction/src/rollback.rs#L505-L542",
+    "crates/replication/prediction/src/rollback.rs#L565-L614",
+    "crates/replication/prediction/src/rollback.rs#L614-L648",
+    "crates/replication/prediction/src/rollback.rs#L889-L921",
+    "crates/replication/prediction/src/rollback.rs#L961-L1002",
+    "crates/replication/prediction/src/rollback.rs#L1017-L1070",
+    "crates/replication/prediction/src/rollback.rs#L1085-L1144",
+    "crates/replication/prediction/src/rollback.rs#L1148-L1184",
+    "crates/replication/prediction/src/rollback.rs#L1186-L1229",
+    "crates/replication/prediction/src/rollback.rs#L1519-L1573",
+    "crates/replication/prediction/src/predicted_history.rs#L47-L96",
+    "crates/replication/prediction/src/predicted_history.rs#L102-L145",
+    "crates/replication/prediction/src/predicted_history.rs#L308-L329",
+    "crates/replication/prediction/src/predicted_history.rs#L482-L526",
+    "crates/replication/prediction/src/predicted_history.rs#L567-L618",
+    "crates/replication/prediction/src/predicted_history.rs#L619-L645",
+    "crates/replication/prediction/src/correction.rs#L53-L78",
+    "crates/replication/prediction/src/correction.rs#L367-L425",
+    "crates/replication/prediction/src/correction.rs#L470-L519",
+    "crates/replication/prediction/src/correction.rs#L606-L659",
+    "crates/replication/prediction/src/correction.rs#L729-L749",
+    "crates/replication/prediction/src/correction.rs#L781-L840",
+    "crates/replication/prediction/src/correction.rs#L901-L919",
+    "crates/replication/prediction/src/correction.rs#L952-L994",
+    "crates/replication/prediction/src/correction.rs#L1033-L1060",
+    "crates/integration/avian/src/rollback.rs#L212-L248",
+    "crates/integration/avian/src/rollback.rs#L250-L278"
+  ],
+  "excerpted": [
+    "crates/replication/prediction/src/rollback.rs",
+    "crates/replication/prediction/src/correction.rs"
+  ],
+  "blobs": {
+    "crates/replication/prediction/src/rollback.rs": "828af7b49af826b09ba2f486e904e5495ae403ed",
+    "crates/replication/prediction/src/predicted_history.rs": "4fd77e9232e2da0ba337d66d863e30ccf1d9b29b",
+    "crates/replication/prediction/src/correction.rs": "4692bfcdb12c39b67eec664715b78e1268028ca8",
+    "crates/integration/avian/src/rollback.rs": "17218cd9ef25a0709f6e1b77d6b56c37c9241b73"
+  },
+  "verify": {
+    "score": 0.935,
+    "supported": 29,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The checkpoint mismatch callback uses floor lookups for both predicted and authoritative histories at C.",
+        "verdict": "unsupported",
+        "note": "The supplied scan passes C into an omitted callback, so its exact lookup calls are not visible."
+      },
+      {
+        "section": "steps",
+        "claim": "The replay loop feeds each replayed step its saved input.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show input-based rollback detection but omit the replay loop and the systems that would retrieve saved input."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:34:05.353Z"
+  }
+}

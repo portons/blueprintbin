@@ -1,0 +1,140 @@
+{
+  "id": "lag-compensation--cbournhonesque-lightyear",
+  "technique": "lag-compensation",
+  "variant": "History envelope ray queries",
+  "repo": "cBournhonesque/lightyear",
+  "sha": "95ab999b288f4285a7ae53c7da85e67081534891",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Index a box enclosing each tracked collider’s recent bounds, then test ray candidates at their sampled historical poses without moving live bodies.",
+  "needs": "A fixed server tick, a caller-supplied view tick and interpolation fraction (or a delay adapter), world-space collider AABBs, stable local collider geometry, entity filters, and a ray intersection routine. An offline prototype can use 2D rectangles and a flat proxy list.",
+  "mechanism": "In the supplied implementation, adding history creates a marked child with a unit rectangle or cuboid and default pose. The child copies the parent’s collision layers if present; a change system propagates subsequent layer changes. After the physics solver, the history system records the parent’s position, rotation and available AABB at the local server tick, requests pruning at current tick minus 35 by default, and unions retained AABBs componentwise. It replaces the child shape with an axis-aligned box of the union’s size and positions it at the union center. A ray can therefore find a candidate even when the live collider is elsewhere. The query passes the caller’s filter to the spatial index, accepts only marked children, and explicitly retests the associated parent against that filter. It requires an exact history tick match and the next iterated record, then linearly interpolates position and spherically interpolates rotation. It ray-tests the parent’s current geometry at that pose and applies the caller predicate to the parent after an exact hit. It returns the exact hit saved by the spatial-query callback, not the proxy hit; the supplied code does not establish nearest-exact-hit ordering among several accepted proxies. The separate pose sampler does not require a ray hit.",
+  "differs": "Source SDK 2013 scans player records, checks death and teleport discontinuities, and writes reconstructed transforms, bounds and animation inputs before querying. This implementation keeps live bodies unchanged and spends per-tick work maintaining envelopes so rays can reject candidates spatially. It uses 35 ticks by default instead of a roughly one-second setting, samples the current shape at a historical pose, and requires an exact starting tick plus a successor rather than falling back to an endpoint. Choose this approach for stable collider shapes and read-only queries when maintaining an extra proxy per target is acceptable.",
+  "contract": "The server owns one tick-keyed history per tracked parent and a child proxy linked to it. Each record contains world-space position, rotation and AABB endpoints in engine units; collider geometry is local and is not snapshotted. Rays use a world-space origin, unit direction, maximum distance in engine length units, and a solid flag passed to both casts. Output is no hit or a parent ID, distance and normal, optionally with the source tick, dimensionless fraction and sampled pose. No matching tick or no next record means no sample, even at fraction zero; there is no endpoint clamp. The supplied files do not define delay conversion, tick wrap, pruning inclusivity, or spatial-query traversal and tie semantics. The query path expects every indexed marked child to resolve to a parent with geometry, layers and history.",
+  "steps": [
+    "1. Create a history and a proxy handle for each registered collider. Keep parent exclusions distinct from proxy exclusions. For a standalone port, publish only initialized proxies and remove them with their parents.",
+    "2. After each physics solve, capture each parent pose and world AABB under the server tick. Prune old records, reduce retained lower and upper endpoints per axis, and replace the proxy’s center and dimensions.",
+    "3. Publish the proxy snapshot before answering rays. In a minimal engine, scan the proxy list using a ray–box slab test; retain only proxy intersections that pass the proxy filter and whose parents pass the parent filter.",
+    "4. Look up the supplied view tick exactly and read its next stored record. Interpolate the pose, inverse-transform the world ray into the collider’s sampled local frame, intersect the local shape, and rotate the local normal back to world space.",
+    "5. Apply the parent predicate to exact hits and emit parent-space identity with world-space hit data and sample metadata. For deterministic nearest-hit behavior in the port, evaluate every accepted candidate and minimize exact distance, breaking ties by parent ID; this is a proposed policy, not an observed guarantee."
+  ],
+  "integration": "Observed order: solver → history and layer update set → physics finalization; schedule lag-compensated collisions after the outer spatial-query update. The captured AABB can have been computed before the solver. With union endpoints L and U, center = (L+U)/2 and full dimensions = U−L. For source and successor poses, position = p0 + f(p1−p0), rotation = slerp(q0,q1,f). The observed retention setting is 35 ticks, not a fixed duration. Proposed standalone settings: use monotonic tick integers, retain keys at or above T−35 (at most 36 at one record per tick), accept only finite fractions in [0,1], and return no historical hit when a sample is unavailable. Validate view times at the caller; do not silently retry against live geometry. Feed the exact hit to the caller and use the sample metadata for overlays.",
+  "cost": "With N colliders, H retained records each and d axes, a direct union rebuild costs about 2dNH scalar endpoint comparisons per tick. A flat scan performs N proxy tests per ray; C candidates incur at most C exact shape casts and O(CH) sampling with linear searches. A proposed 3D layout with 13 float32 pose/bounds values and one 32-bit tick uses 56 bytes per record before overhead, or 2,016 bytes per collider at H=36. Profile history rebuild, proxy publication, candidates per ray, sample misses and exact-cast time separately while varying collider count, history span and motion.",
+  "risks": "A historical hit can be missed if the proxy is stale or fails to cover an interpolated pose: endpoint bounds need not cover a rotating elongated shape halfway through its turn. Overlay the proxy, sampled shape and ray; consider conservative swept bounds in a port. Large movements can make envelopes loose, increasing exact tests; track candidate-to-hit ratios. A ray starting inside a proxy can also lose candidates under exit-only casting if the proxy exit lies beyond the ray limit; test this case before choosing broad-phase inside semantics. If a historical pose looks right but the shape does not, check for live geometry changes. Unexpected misses at the history edge should be diagnosed using the requested tick, retained keys and successor availability.",
+  "fixture": "Use a 2D parent with a 2×2 rectangle, zero rotation and matching filters. Tick 100 stores center (4,0) and bounds [(3,−1),(5,1)]; tick 101 stores center (8,0) and bounds [(7,−1),(9,1)]. The proxy has center (6,0) and dimensions (6,2). Request tick 100 with f=0.25. A solid ray from (0,0) in direction (1,0) with limit 10 enters the proxy at distance 3. The sampled center is (5,0), so the exact result is the parent ID at distance 4, normal (−1,0), with tick 100, fraction 0.25 and zero rotation.",
+  "test": "Run the fixture and assert all stated values. Set the ray limit to 3.5: the proxy still hits but the final result must be empty. Request tick 99 or tick 101 with fraction zero: both must produce no sample for this history. Exclude the parent but not its proxy, then repeat with a rejecting parent predicate; both casts must miss. Verify that successful casts leave live poses unchanged. For the proposed nearest-hit policy, reverse proxy iteration order in a two-hit fixture and require the same nearer exact hit. These are unexecuted checks; the supplied upstream test only verifies that history can be attached to two entities.",
+  "evidence": [
+    {
+      "path": "crates/integration/avian/src/lag_compensation/history.rs",
+      "start": 29,
+      "end": 45,
+      "symbol": "max_collider_history_ticks"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/history.rs",
+      "start": 62,
+      "end": 117,
+      "symbol": "LagCompensationHistory"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/history.rs",
+      "start": 121,
+      "end": 169,
+      "symbol": "update_collision_layers"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/history.rs",
+      "start": 171,
+      "end": 230,
+      "symbol": "update_collider_history"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/history.rs",
+      "start": 234,
+      "end": 249,
+      "symbol": "lag_compensation_history_can_be_inserted_on_multiple_entities"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/query.rs",
+      "start": 48,
+      "end": 97,
+      "symbol": "sample_collider"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/query.rs",
+      "start": 171,
+      "end": 214,
+      "symbol": "cast_ray_predicate_with_sample"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/query.rs",
+      "start": 216,
+      "end": 257,
+      "symbol": "exact_hit_data"
+    },
+    {
+      "path": "crates/integration/avian/src/lag_compensation/query.rs",
+      "start": 260,
+      "end": 309,
+      "symbol": "sample_history"
+    }
+  ],
+  "files": [
+    "crates/integration/avian/src/lag_compensation/history.rs#L29-L45",
+    "crates/integration/avian/src/lag_compensation/history.rs#L62-L117",
+    "crates/integration/avian/src/lag_compensation/history.rs#L121-L169",
+    "crates/integration/avian/src/lag_compensation/history.rs#L171-L230",
+    "crates/integration/avian/src/lag_compensation/history.rs#L234-L249",
+    "crates/integration/avian/src/lag_compensation/query.rs#L48-L97",
+    "crates/integration/avian/src/lag_compensation/query.rs#L171-L214",
+    "crates/integration/avian/src/lag_compensation/query.rs#L216-L257",
+    "crates/integration/avian/src/lag_compensation/query.rs#L260-L309"
+  ],
+  "blobs": {
+    "crates/integration/avian/src/lag_compensation/history.rs": "1dd760b05c792f851d6bf742f2a5985ef1bc2280",
+    "crates/integration/avian/src/lag_compensation/query.rs": "f23501bf59e505eb7439fea977b0e91e19d83593"
+  },
+  "verify": {
+    "score": 0.833,
+    "supported": 25,
+    "unsupported": 5,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The stored pose and AABB endpoints and the ray origin are in world space, distances are in engine length units, and collider geometry is local.",
+        "verdict": "unsupported",
+        "note": "The supplied lines pass engine types through but do not define their coordinate-space or length-unit conventions."
+      },
+      {
+        "section": "steps",
+        "claim": "The exact cast inverse-transforms the world ray into the sampled collider's local frame and rotates the local normal back to world space.",
+        "verdict": "unsupported",
+        "note": "The call supplies a sampled pose to Collider::cast_ray, but that routine's implementation is not supplied."
+      },
+      {
+        "section": "differs",
+        "claim": "Source SDK 2013 scans player records, checks death and teleport discontinuities, writes reconstructed transforms, bounds, and animation inputs before querying, and uses a roughly one-second setting.",
+        "verdict": "unsupported",
+        "note": "No Source SDK 2013 implementation or configuration is present in the supplied lines."
+      },
+      {
+        "section": "risks",
+        "claim": "With exit-only casting, a ray originating inside a proxy can lose that candidate if the exit is beyond the ray limit.",
+        "verdict": "unsupported",
+        "note": "The supplied code forwards solid and max_distance but does not show how the spatial index handles inside-origin rays."
+      },
+      {
+        "section": "fixture",
+        "claim": "The fixture's solid ray enters the proxy at distance 3 and produces a parent hit at distance 4 with normal (−1,0).",
+        "verdict": "unsupported",
+        "note": "The numeric values are consistent with the proposed geometry, but the supplied lines contain neither the underlying cast implementations nor an executed test of this fixture."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:11:02.867Z"
+  }
+}

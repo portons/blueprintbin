@@ -1,0 +1,169 @@
+{
+  "id": "animation-blending-compression--nfrechette-acl",
+  "technique": "animation-blending-compression",
+  "variant": "Segmented variable bitrate quantization",
+  "repo": "nfrechette/acl",
+  "sha": "a4ef5899d69e924b33029af4ff9abdb4e3115c7e",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Compress uniformly sampled skeletal animation by narrowing component ranges per segment and selecting separate rotation, translation, and scale rates against object-space error.",
+  "needs": "Finite local-space transform keys, unit quaternions, a positive sample rate in Hz, an acyclic parent map, per-joint shell radii and positive tolerances, and basic affine transform math.",
+  "mechanism": "Observed: If the clip fits the segment maximum, it stays intact. Otherwise, start with ceil(N/ideal) segments, fill all but the last to the ideal, and put the remainder in the last. If the preceding segments have enough combined slack to absorb the entire tail, distribute it one key per segment per pass, starting at the front, then remove the tail. The splitter copies contiguous animated slices, duplicates constant streams, records clip-relative offsets, and captures the first sample of each stream before segment normalization.\n\nClip ranges are extracted from the unsplit working clip; clip and segment normalization have separate flags. Per component, normalization uses (x−min)/extent, caps the result at 1, and returns 0 for extents strictly below 1e−9. Constant tracks are skipped. Segment range padding operates in clip-normalized space. On the documented 8-bit grid (Q=255), floor and clamp the minimum code, decode it, and use the preceding code if that decoded minimum exceeds the original minimum. Compute the required extent as original maximum minus padded minimum. Ceil and clamp its code, then use the next code, capped at Q, only if the decoded candidate extent is smaller than the required extent. This is an extent-to-extent comparison, not an upper-endpoint test. The excerpts give the affine inverse for one normalization stage, but do not show the upstream decoder applying both inverses.\n\nQuantization binds one segment at a time, searches when a variable format is enabled, then quantizes the streams. The visible v2 initialization starts animated variable channels at the highest rate (three float32 components). Its candidate evaluator samples at min((offset+i)/Hz, clip duration), applies any additive base before conversion, and evaluates the changed joint or a critical descendant in object space. Ancestor motion therefore contributes to error even if the descendant's local keys are unchanged. The scan tracks squared error, can stop at or above the squared threshold, and returns the square root of the maximum seen. The policy shows cached composition and explicit chain composition; the sample database, packing details, and complete search loop are not supplied.",
+  "contract": "For the proposed port, keep the original local keys immutable during encoding; the encoder owns temporary normalized samples and reference poses. The asset owns the sample rate, ordered segment starts and lengths, constant values, range metadata, rate tags, and payloads. Segment membership is the half-open key interval [start,start+length). Translation, shell radii, and tolerances use engine length units; scale and normalized components are dimensionless. Object space is relative to the skeleton origin, not the scene. Decode returns local transforms. Empty clips have no keys; a one-key clip returns its sole pose.",
+  "steps": [
+    "1. Validate inputs and topologically order joints. Mark exactly constant channels and store one value for each. Preserve an unmodified reference clip.",
+    "2. Find per-component clip minima and extents, normalize animated channels, then partition those keys using the split rule above. For a multi-segment clip, extract and pad each segment range before normalizing it. Omit the segment range for a single segment.",
+    "3. Implement the port's candidate codec. For b bits per scalar, set L=2^b−1, encode floor(u·L+0.5), and decode by dividing by L. Undo segment normalization if present, then clip normalization, using x=min+u·extent at each stage. This order is the mathematical inverse for the port, not an upstream decoder observation. Use four quaternion components and renormalize after reconstruction; reject a candidate that reconstructs a zero quaternion.",
+    "4. Cache reference object poses. For each candidate, decode the trial pose and compose parent before child. Compare the raw and trial positions of the six local points ±radius along the coordinate axes, transformed by the respective object transforms. Reject if any squared displacement reaches that joint's squared tolerance at any key.",
+    "5. Commit passing rates and write the asset. Decode and validate the finished asset with the same metric before returning it."
+  ],
+  "integration": "Proposed starting settings: ideal 16 keys, maximum 24, and 2, 4, 8, 12, or 16 bits per scalar. Initialize every animated channel to a raw bypass that preserves its original keys. Visit joints leaves first and channels in rotation, translation, scale order. Try candidates in ascending size, changing only the current channel; commit the first that passes the full-pose scan and reduces stored size, including range overhead. Keep the prior rate if none qualifies. This is a deterministic greedy search, not a global optimum. For column-vector math use local L=T·R·S and object O=Oparent·L, with identity above roots. The minimal port excludes additive and mesh-rotation tracks. At playback, clamp time to [0,(N−1)/Hz], look up the two neighboring global keys independently across segment boundaries, interpolate local translation and scale linearly and rotation with shortest-path slerp, then feed the local pose to the engine's blender. Key-only acceptance does not bound interpolation error; add subframe validation if required.",
+  "cost": "For B joints and S keys per segment, five trials on each of three channels yield at most 15B trial scans. Full-pose evaluation costs up to 15SB² joint evaluations, plus a final scan; each joint evaluation compares six point pairs. A raw segment reference cache of 3×4 float32 affine matrices costs 48SB bytes, excluding keys and payloads. Profile range preparation, trial decoding, hierarchy composition, and packing separately; count trials, scanned keys, early exits, and payload versus metadata bytes.",
+  "risks": "Clipped extrema suggest mismatched range arithmetic: log decoded minimum, required extent from that minimum, and decoded candidate extent separately. Good local scores but drifting end joints suggest missing ancestor composition; isolate a root-only perturbation. A seam at a split suggests using a segment-local index as a clip index; log both key offsets and segment IDs.",
+  "fixture": "At 30 Hz, take one root with identity rotation, unit scale, and X keys 0 through 8. With ideal 4 and maximum 5, [4,4,1] becomes [5,4], with starts [0,5]. The first segment's clip-normalized X range is [0,1/2], giving minimum code 0 and extent code 128. For X=2 its segment-normalized value is 255/512. At 2 bits the code is 1 and reconstructed X is 1024/765; the error exceeds a tolerance of 0.5. At 4 bits the first segment's codes are [0,4,7,11,15]; the maximum absolute error is 482/3825 at X=2, so 4 bits passes the error scan. These fractions are exact-arithmetic expectations; the separate stored-size gate can still select raw.",
+  "test": "Normal: reproduce the fixture's segment starts and codes exactly and its decoded values within 1e−6 length units. Boundary: with ideal 4 and maximum 5, verify N=5 stays whole and N=7 stays [4,3]; verify zero extent normalizes to zero and an exactly equal error threshold rejects. Range regression: instrument the extent decision and verify its operands are the decoded extent and original maximum minus padded minimum; equality takes the first candidate. Hierarchy regression: translate only a parent by one unit with a fixed child; the child's object-space point error must also be one unit. Finally, decode both keys bracketing each split and compare them with standalone key decoding before interpolation.",
+  "evidence": [
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 65,
+      "end": 124,
+      "symbol": "split_samples_per_segment"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 130,
+      "end": 177,
+      "symbol": "segment_streams"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 203,
+      "end": 260,
+      "symbol": "constant_translation"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 106,
+      "end": 143,
+      "symbol": "extract_clip_bone_ranges"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 145,
+      "end": 199,
+      "symbol": "fixup_range"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 201,
+      "end": 238,
+      "symbol": "normalize_sample"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 250,
+      "end": 289,
+      "symbol": "normalized_rotation"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 294,
+      "end": 330,
+      "symbol": "normalize_translation_streams"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 335,
+      "end": 374,
+      "symbol": "normalize_scale_streams"
+    },
+    {
+      "path": "includes/acl/compression/impl/normalize.transform.h",
+      "start": 384,
+      "end": 439,
+      "symbol": "normalize_segment_streams"
+    },
+    {
+      "path": "includes/acl/compression/impl/quantize.transform.h",
+      "start": 302,
+      "end": 311,
+      "symbol": "set_segment"
+    },
+    {
+      "path": "includes/acl/compression/impl/quantize.transform.h",
+      "start": 1156,
+      "end": 1192,
+      "symbol": "local_query"
+    },
+    {
+      "path": "includes/acl/compression/impl/quantize.transform.h",
+      "start": 1194,
+      "end": 1221,
+      "symbol": "max_error_sq"
+    },
+    {
+      "path": "includes/acl/compression/impl/quantize.transform.h",
+      "start": 1681,
+      "end": 1706,
+      "symbol": "initialize_bone_bit_rates_v2"
+    },
+    {
+      "path": "includes/acl/compression/impl/quantize.transform.h",
+      "start": 3666,
+      "end": 3682,
+      "symbol": "quantize_all_streams"
+    },
+    {
+      "path": "includes/acl/compression/impl/bit_rate_policies.transform.h",
+      "start": 327,
+      "end": 354,
+      "symbol": "local_to_object_space"
+    },
+    {
+      "path": "includes/acl/compression/impl/bit_rate_policies.transform.h",
+      "start": 358,
+      "end": 410,
+      "symbol": "measure_chain"
+    }
+  ],
+  "files": [
+    "includes/acl/compression/impl/segment.transform.h#L65-L124",
+    "includes/acl/compression/impl/segment.transform.h#L130-L177",
+    "includes/acl/compression/impl/segment.transform.h#L203-L260",
+    "includes/acl/compression/impl/normalize.transform.h#L106-L143",
+    "includes/acl/compression/impl/normalize.transform.h#L145-L199",
+    "includes/acl/compression/impl/normalize.transform.h#L201-L238",
+    "includes/acl/compression/impl/normalize.transform.h#L250-L289",
+    "includes/acl/compression/impl/normalize.transform.h#L294-L330",
+    "includes/acl/compression/impl/normalize.transform.h#L335-L374",
+    "includes/acl/compression/impl/normalize.transform.h#L384-L439",
+    "includes/acl/compression/impl/quantize.transform.h#L302-L311",
+    "includes/acl/compression/impl/quantize.transform.h#L1156-L1192",
+    "includes/acl/compression/impl/quantize.transform.h#L1194-L1221",
+    "includes/acl/compression/impl/quantize.transform.h#L1681-L1706",
+    "includes/acl/compression/impl/quantize.transform.h#L3666-L3682",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h#L327-L354",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h#L358-L410"
+  ],
+  "excerpted": [
+    "includes/acl/compression/impl/quantize.transform.h"
+  ],
+  "blobs": {
+    "includes/acl/compression/impl/segment.transform.h": "d7b67e897e192d12f399278c04374fe83d3af1f7",
+    "includes/acl/compression/impl/normalize.transform.h": "df9767f085d08ffcaf1b9f0244efba789dfffc3e",
+    "includes/acl/compression/impl/quantize.transform.h": "bbd4ebfc9e06e57bfb22bbe0cd4f5963b84cce78",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h": "c7466c7ec7f5800250e9736742a82eda9f333ba6"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:48:53.517Z"
+  }
+}

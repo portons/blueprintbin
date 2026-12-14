@@ -1,0 +1,202 @@
+{
+  "id": "ambient-occlusion--gametechdev-xegtao",
+  "technique": "ambient-occlusion",
+  "variant": "Ground truth horizon integration",
+  "repo": "GameTechDev/XeGTAO",
+  "sha": "a5b1686c7ea37788eeb3576b5be47f7c03db532c",
+  "tech": "HLSLI / C / HLSL / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build a view-space depth pyramid, integrate the visible arcs of sampled horizon slices, and denoise the resulting visibility without freely blurring across depth discontinuities.",
+  "needs": "Single-sample perspective depth, matching camera projection and viewport, and unit view-space normals supplied by the renderer or reconstructed from depth; compute textures or equivalent CPU arrays.",
+  "mechanism": "Depth gathers and horizon depth samples use g_samplerPointClamp. The denoiser also uses that sampler for its texture gathers, but the normal map and optional Hilbert lookup use unsampled integer Load operations. Each depth reduction favors the farthest of four texels by fading out nearer contributors. Horizon sampling then uses progressively coarser depth for larger offsets. Each slice projects the surface normal into the plane containing the eye direction and sample axis. Samples on both sides raise separate horizon cosines; radius falloff blends distant samples toward the initial, unoccluded limits. Integrating the remaining arcs gives cosine-weighted visibility. The denoiser averages visibility using depth-derived connectivity rather than treating all neighbors equally. The shader entry points establish bindings and quality presets; the include defines the algorithms, and the host supplies dispatch order and resource lifetime.",
+  "contract": "Pixel coordinates are integer, with Y increasing downward; UV is the pixel center divided by viewport dimensions. Depth Z is positive forward in view-space length units, matching the radius; angles are radians. The renderer owns input depth, optional normals, and final output. The AO module reuses its five-level float depth pyramid, R8_UNORM edge image, and integer ping-pong textures across frames, reallocating for relevant size or format changes. External normals are decoded from unsigned 11/11/10 fields, remapped to signed components, and normalized. Depth taps clamp their fetch coordinates, but horizon position reconstruction uses the original offset UV. Output is visibility (1 means open), as a byte or packed with signed view-space bent direction remapped into RGB bytes and visibility in the high byte.",
+  "steps": [
+    "1. Reconstruct depth as Z=A/(B−d), where d is device depth and A,B are projection coefficients. For the observed centered projection, reconstruct position as Z·((2u−1)tan(FOVx/2), (1−2v)tan(FOVy/2), 1). For each 2×2 reduction, let M be maximum Z and r=0.75R. Average depths with weights saturate((r−(M−Z))/(fr)), where R is effective radius and f is the falloff fraction. The GPU implementation builds levels 0–4 inside 16×16 tiles using 8×8 threads and shared-memory synchronization.",
+    "2. Compute neighbor depth differences in left/right/top/bottom order. For each opposite pair a,b use slope (b−a)/2 and residuals a+slope,b−slope. Per neighbor take the smaller absolute raw or adjusted residual e. Quantize saturate(1.25−e/(0.011Z)) by rounding after multiplying by 2.9; pack the four results at bit offsets 6,4,2,0. Decode each by dividing by 3. If normals are missing, normalize the four center-to-neighbor vectors, sum cross products of consecutive pairs L–T, T–R, R–B, B–L with weights saturate(product of their edge values + 0.01), and normalize.",
+    "3. Bias center Z by 0.99999 for FP32 depth or 0.99920 otherwise. Set V=normalize(−center position) and pixel radius ρ=R/(2Z·tan(FOVx/2)/width), using biased Z. For slice i of S, let φ=π(i+noise.x)/S. Project N into the plane spanned by V and D=(cosφ,sinφ,0), obtaining P. Let c=saturate(P·V/|P|) and n=acos(c) signed by P·(D−V(D·V)). Initialize positive and negative horizon cosines to cos(n+π/2) and cos(n−π/2).",
+    "4. For step j of K, use t=(j+fract(noise.y+0.61803398875(i+jK)))/K. Form the pixel offset (ρt^p+1.3)(cosφ,−sinφ), pick point LOD from log2(offset length) minus the mip bias, then round offset components before sampling both sides. For each reconstructed delta Δ, blend the initial cosine toward normalize(Δ)·V with weight saturate((R−|Δ|)/(fR)), and retain the maximum. The dynamic thickness path scales Δ.z by 1+compensation for the weight only.",
+    "5. Convert the negative-side cosine to h0=−acos and the positive-side cosine to h1=+acos. Sum G(h0)+G(h1), where G(h)=(c+2h sin n−cos(2h−n))/4, weighted by 0.95|P|+0.05. Add the small-radius term 0.5·saturate((10−ρ)/100) once before dividing the total by S. Apply the final power, floor at 0.03, divide by 1.5, saturate and quantize. The observed shader approximates acos and leaves the optional final angle clamp disabled.",
+    "6. For each cardinal neighbor multiply the center edge by the neighbor's reverse edge. Add 0.5·saturate(1.5−sum of those products)/1.5 to each product and saturate. For each diagonal sum its two cardinal routes, using the adjusted center edge on the first leg and the intermediate pixel's decoded edge on the second, then multiply by 0.425. Compute the normalized weighted mean of the eight neighbors and center."
+  ],
+  "integration": "Observed: update camera constants, generate normals if needed, prefilter depth, integrate, then run max(1, configured passes) denoise iterations. Reuse edges, ping-pong intermediate visibility, and restore the 1.5 scale only on the last write. Center weight is β on the last pass and β/5 earlier; β is 1.2, or 10000 for nominally disabled denoise. Defaults: radius 0.5, multiplier 1.457 (R=0.7285), f=0.615, distribution power p=2, thickness compensation 0, final power 2.2, mip bias 3.30, one denoise pass and High quality. Slice/step pairs are 1/2, 2/2, 3/3 and 9/3. Noise is fract(0.5+k·(0.75487766625,0.56984029100)); k is the 64×64 tiled Hilbert index plus 288 times frame modulo 64, with the frame contribution zero without TAA or with denoise disabled. Compute the Hilbert index directly if no LUT is available. For optional bent output, sum slice moments: define U(h)=6sin(h−n)−sin(3h−n)−3sin(h+n) and J(h)=−cos(3h−n)−3cos(h+n). The local moment is D·(U(h0)+U(h1)+16sin n)/12 minus the positive Z axis times (J(h0)+J(h1)+8cos n)/12. Rotate from camera-forward-toward-eye (0,0,−1) to V, weight as for visibility, and normalize after accumulation and after each denoise write. Proposed port: start with FP32, exact acos with domain guards, and scalar visibility; skip degenerate slices or zero-length deltas, return neutral visibility for invalid depth or zero radius, and use a hard radius cutoff at f=0. Clamp LOD to available levels 0–4, explicitly handle partial tiles and guard stores, and synchronize each producer before its consumer. Decode the final byte by dividing by 255 and apply it to indirect diffuse lighting.",
+  "cost": "High quality issues 18 horizon depth samples plus two depth gathers per pixel. Each denoise iteration issues seven gathers per two output pixels. At dimensions divisible by 16, FP16 depth, one edge byte and two scalar working buffers total about 5.66 bytes per pixel, excluding caller resources and padding; bent output adds six bytes per pixel. Timestamp each pass and compare cache misses, bandwidth and timings across presets and frame sizes.",
+  "risks": "Halos suggest wrong edge order, reversed normals, or mixed depths; inspect decoded edges, view normals and selected mips separately. Border streaks warrant checking partial dispatches and distinguishing clamped sampling from unsampled loads. NaNs warrant checking projection, zero deltas and projected normal length. An image uniformly too dark may have missed the final 1.5 rescale.",
+  "fixture": "Set R=8/3 and f=0.5. A mip block of [10,10,8.5,7] has r=2 and weights [1,1,0.5,0]; the reduced value is 24.25/2.5=9.7 before storage rounding. Separately, center Z=10 with L/R/T/B depths [9,10,10,10] yields residuals [0.5,0,0,0] after taking the minima. Quantized edges [0,3,3,3] must produce byte 63.",
+  "test": "Check the fixture with mip error below 1e−5 in FP32 and exact edge bytes. For the exact-acos reference use an isolated slice with P=V, ρ≥10 and no contributing depth taps: horizons remain ±π/2 and each arc contributes 0.5. Feed a constant working byte of 120 to the denoiser: intermediate writes must remain 120 and the final write must be 180. On a 17×19 viewport require every output pixel to be initialized with no out-of-range stores. Compare LUT and direct Hilbert indices over the full 64×64 tile, and verify the frame sequence repeats at 64.",
+  "evidence": [
+    {
+      "path": "Source/Rendering/Shaders/vaGTAO.hlsl",
+      "start": 52,
+      "end": 85,
+      "symbol": "LoadNormal"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.h",
+      "start": 101,
+      "end": 159,
+      "symbol": "GTAOSettings"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.h",
+      "start": 163,
+      "end": 198,
+      "symbol": "GTAOUpdateConstants"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 103,
+      "end": 160,
+      "symbol": "XeGTAO_CalculateEdges"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 170,
+      "end": 206,
+      "symbol": "XeGTAO_OutputWorkingTerm"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 211,
+      "end": 243,
+      "symbol": "XeGTAO_RotFromToMatrix"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 245,
+      "end": 287,
+      "symbol": "XeGTAO_MainPass"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 300,
+      "end": 352,
+      "symbol": "screenspaceRadius"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 366,
+      "end": 414,
+      "symbol": "projectedNormalVec"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 416,
+      "end": 442,
+      "symbol": "mipLevel"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 458,
+      "end": 507,
+      "symbol": "horizonCos0"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 531,
+      "end": 562,
+      "symbol": "localVisibility"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 578,
+      "end": 637,
+      "symbol": "XeGTAO_DepthMIPFilter"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 639,
+      "end": 696,
+      "symbol": "XeGTAO_UnpackEdges"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 704,
+      "end": 755,
+      "symbol": "XeGTAO_Denoise"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 757,
+      "end": 816,
+      "symbol": "edgesC_LRTB"
+    },
+    {
+      "path": "Source/Rendering/Shaders/XeGTAO.hlsli",
+      "start": 829,
+      "end": 854,
+      "symbol": "XeGTAO_ComputeViewspaceNormal"
+    },
+    {
+      "path": "Source/Rendering/Effects/vaGTAO.cpp",
+      "start": 35,
+      "end": 54,
+      "symbol": "m_hilbertLUT"
+    },
+    {
+      "path": "Source/Rendering/Effects/vaGTAO.cpp",
+      "start": 239,
+      "end": 287,
+      "symbol": "m_workingAOTermPong"
+    },
+    {
+      "path": "Source/Rendering/Effects/vaGTAO.cpp",
+      "start": 289,
+      "end": 335,
+      "symbol": "Compute"
+    },
+    {
+      "path": "Source/Rendering/Effects/vaGTAO.cpp",
+      "start": 336,
+      "end": 377,
+      "symbol": "m_CSGenerateNormals"
+    },
+    {
+      "path": "Source/Rendering/Effects/vaGTAO.cpp",
+      "start": 379,
+      "end": 401,
+      "symbol": "passCount"
+    }
+  ],
+  "files": [
+    "Source/Rendering/Shaders/vaGTAO.hlsl#L52-L85",
+    "Source/Rendering/Shaders/XeGTAO.h#L101-L159",
+    "Source/Rendering/Shaders/XeGTAO.h#L163-L198",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L103-L160",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L170-L206",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L211-L243",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L245-L287",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L300-L352",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L366-L414",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L416-L442",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L458-L507",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L531-L562",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L578-L637",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L639-L696",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L704-L755",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L757-L816",
+    "Source/Rendering/Shaders/XeGTAO.hlsli#L829-L854",
+    "Source/Rendering/Effects/vaGTAO.cpp#L35-L54",
+    "Source/Rendering/Effects/vaGTAO.cpp#L239-L287",
+    "Source/Rendering/Effects/vaGTAO.cpp#L289-L335",
+    "Source/Rendering/Effects/vaGTAO.cpp#L336-L377",
+    "Source/Rendering/Effects/vaGTAO.cpp#L379-L401"
+  ],
+  "blobs": {
+    "Source/Rendering/Shaders/vaGTAO.hlsl": "f79adcaed6fb555106a087b45efd5ff9b62ddca1",
+    "Source/Rendering/Shaders/XeGTAO.h": "a2b366c9144d7ff7d904eec8faed68f328122925",
+    "Source/Rendering/Shaders/XeGTAO.hlsli": "f7f4e10af931d2761156920689d20cf33b6a25ce",
+    "Source/Rendering/Effects/vaGTAO.cpp": "d4a027c17f6f36bed893d8a93504f299d1ba1165"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 31,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:23:35.814Z"
+  }
+}

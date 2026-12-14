@@ -1,0 +1,208 @@
+{
+  "id": "state-replication--simgine-bevy-replicon",
+  "technique": "state-replication",
+  "variant": "Acknowledged ECS mutation streams",
+  "repo": "simgine/bevy_replicon",
+  "sha": "a1d2572d5d12ce76f51cf9379b83afceee433b23",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Send structural changes reliably and in order, and send ordinary component mutations separately with packet ACKs and a structural dependency tick.",
+  "needs": "An authoritative entity store with per-component write versions, stable entity IDs, a shared component codec registry, a monotonic clock, and separate ordered-reliable and unordered-unreliable message queues; in-memory queues suffice for the first build.",
+  "mechanism": "Observed: the server captures one ECS system tick per replication pass. For each client, it compares known components against that client's entity ECS baseline, skipping hidden or Once components. For eligible changes it sends when priority × (current replication tick − entity baseline replication tick) ≥ 1, unless an insertion or removal bypasses the gate. An insertion is detected before scanning component values so iteration order cannot suppress a mutation. New entities, insertions, and removals take the reliable path, absorbing that entity's collected mutations. During collection, update_ticks stores both entity baselines and any carried diff cursors, before updates.send is called—not when the channel accepts the batch. Ordinary mutations can use a shared cached full snapshot when no cursor is present, or a client-specific serialization call with a cursor. Pending mutations keep their archetype eligible for scanning without fresh writes, so a later pass can serialize current values again rather than retransmit old bytes. The client ACKs a mutation index after parsing its prefix and retaining the remaining bytes, not after decoding all components or applying them. Mutation application waits for the required update tick; an observer can defer it further. The server registers packet metadata containing both the replication tick and captured ECS tick, then delegates received indices to ack_mutate_message. That method's body is not supplied, so its exact baseline and cursor transitions are not established.",
+  "contract": "Replication ticks count send epochs; ECS versions count change-detection epochs; neither is wall time. Send timestamps and ACK expiry use real elapsed time, and packet budgets are in bytes. The server owns per-client entity membership, baselines and cursors, a latest structural tick, and indexed outstanding mutation records. Per-pass message builders reference serialized byte ranges until packing; the client owns retained message bytes, the server-to-local entity map, and entity confirmation history. Reliable output contains flags, tick, and flagged sections for userdata, mappings, despawns, removals and changes. Mutation output contains flags, index, required update tick, current replication tick, optional userdata and split count, then entity records with byte lengths. The supplied paths dispatch to registered serializers and writers; payload coordinates, units and transforms are not established here. Entity ID translation is separate from payload interpretation. An entity record or related-entity mutation group is indivisible for splitting; the configured size is not a hard cap on a single message.",
+  "steps": [
+    "1. Build a full-scan reference with one always-visible integer component, generation-qualified entity IDs, and independent increasing replication and ECS counters. Start both counters at zero with empty client state. Use full snapshots first; omit diff codecs and visibility filtering in this reference.",
+    "2. After gameplay writes, capture the ECS version and collect mappings, despawns, removals, then changed values. For the reference's nonwrapping counters, select a write version w when baseline < w ≤ captured version. Route new entities and structural changes to reliable records, folding in eligible value changes for the same entity. Record structural baselines during collection, even for a new entity with no components.",
+    "3. Enqueue the reliable batch first. Then pack independent mutation records with the latest nonempty update tick as their dependency and a unique index per message. Register each index with its send epochs, elapsed timestamp and entity list before enqueueing. Retain metadata, not old payloads, for retry decisions.",
+    "4. On receipt, process reliable records in order and retry waiting mutations after each update. Retain accepted mutations and return their indices even if the structural gate is closed. For the snapshot reference, apply only newer entity ticks, skip missing entities, and feed resulting component writes and lifecycle events into the local world.",
+    "5. Implement the reference ACK rule explicitly: consume a matching outstanding index once; per live entity generation, advance the baseline to that record's epoch pair only if its replication tick is newer than the current baseline. Ignore unknown, duplicate and superseded records. Expire metadata without advancing baselines; reset all connection state on reconnect."
+  ],
+  "integration": "Observed defaults: increment in FixedPostUpdate, mutation tracking off, ACK cleanup every 10 seconds using max(0, elapsed − 10 seconds) as the cutoff passed to the cleanup method. Priority uses client override, then entity priority, then 1.0. The client attempts older receive batches first and newer message ticks first within each batch; a deferred reliable head blocks later updates. Older entity data may still reach history-aware or diff-aware writers; marker history uses an age below 64 ticks. For observed packing, visit related groups before standalone entities. With positive byte limit M, let fit(s,a) mean s mod M > 0 and (s mod M) + a ≤ M. For current body B, new chunk C and header H, split a nonempty body only if neither fit(H+B,C) nor fit(H+C,B) holds. Recalculate index width per split; tracking reserves maximum count width while sizing and writes the actual count, including a header-only message when empty. Proposed reference choices: use M=1200 bytes for tests, expire records strictly older than the cutoff, and resnapshot the connection on reliable enqueue failure, invalid structural data or buffer exhaustion; do not silently discard already ACKed buffered mutations. The observed client sets its update tick at the start of application, before section decoding; the reference may instead validate the whole reliable batch before committing.",
+  "cost": "A full pass over E entities, C clients and K component types costs O(ECK) candidate checks plus serialization and output copies. At 1,000 entities, 16 clients and 4 components, the main loop has up to 64,000 component-client visits per pass before early skips. At 60 sends/s, two mutation messages per client per send, and 10 seconds without ACKs or cleanup, expect 19,200 packet records, excluding their entity lists. A sorted vector can shift O(Q) entries per insertion with Q buffered messages. Profile scan, serialization, packing and apply separately; log queued bytes and oldest outstanding age under controlled loss and deferral.",
+  "risks": "A mutation ACK with no visible change can be normal: compare its dependency against the client's update tick and inspect the deferred queue head. If a low-priority entity stalls forever, verify priority and that pending work is revisited without fresh writes. Oversized messages can result from indivisible chunks; measure encoded chunk sizes and configure transport fragmentation or constrain the schema. Divergence after a reliable send error calls for checking whether collection already advanced the baseline and then resnapshotting.",
+  "fixture": "Client has applied update 9. Entity 7 has reference baseline (replication 10, ECS 100), local value 4, and priority 0.5. Its value becomes 8 at ECS write version 101. At replication tick 11, an unrelated reliable update is queued and delayed; entity 7 scores 0.5 × (11−10)=0.5, so no mutation is sent for it. At tick 12, capture ECS version 105: 100 < 101 ≤ 105 and the score is 1.0. Assign index 30 and dependency 11 to the snapshot. Deliver it first: expect ACK 30, one retained mutation, and value 4. After update 11 applies: expect an empty mutation buffer and value 8. The proposed ACK rule records (12,105), not (12,101); the upstream ACK transition is unverified.",
+  "test": "Run the fixture with deterministic queue delivery. Drop its first mutation and write value 9 before the next eligible pass; require the retry candidate to contain 9. Insert a second component while priority is zero; require both insertion and eligible mutation in one reliable batch and instrument the baseline write before the send call. For M=1200, require fit(10,1190) true, fit(10,1191) false and fit(1200,0) false. With tracking on and no records require one header-only message; with tracking off require none. Defer an ordered update ahead of another and require neither the later update nor its dependent mutation to apply early. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/server.rs",
+      "start": 115,
+      "end": 129,
+      "symbol": "mutations_timeout"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 177,
+      "end": 211,
+      "symbol": "collect_changes"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 401,
+      "end": 447,
+      "symbol": "ack_mutate_message"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 809,
+      "end": 841,
+      "symbol": "has_pending_replication"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 879,
+      "end": 924,
+      "symbol": "SerializeCtx"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 935,
+      "end": 994,
+      "symbol": "base_priority"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 995,
+      "end": 1024,
+      "symbol": "add_diff_cursor"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 1038,
+      "end": 1084,
+      "symbol": "update_ticks"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 1166,
+      "end": 1193,
+      "symbol": "set_diff_cursor"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 1213,
+      "end": 1252,
+      "symbol": "send"
+    },
+    {
+      "path": "src/server/replication_messages/updates.rs",
+      "start": 296,
+      "end": 352,
+      "symbol": "UpdateFlags"
+    },
+    {
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 158,
+      "end": 209,
+      "symbol": "can_pack"
+    },
+    {
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 213,
+      "end": 232,
+      "symbol": "register_mutate_message"
+    },
+    {
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 249,
+      "end": 289,
+      "symbol": "MutateFlags"
+    },
+    {
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 340,
+      "end": 363,
+      "symbol": "EntityChunks"
+    },
+    {
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 406,
+      "end": 432,
+      "symbol": "can_pack"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 268,
+      "end": 323,
+      "symbol": "apply_buffered_mutations"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 326,
+      "end": 360,
+      "symbol": "ServerUpdateTick"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 400,
+      "end": 419,
+      "symbol": "apply_update_message"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 481,
+      "end": 517,
+      "symbol": "buffer_mutate_message"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 912,
+      "end": 950,
+      "symbol": "advance_checked"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 976,
+      "end": 1026,
+      "symbol": "consume_or_write"
+    },
+    {
+      "path": "src/client.rs",
+      "start": 1171,
+      "end": 1193,
+      "symbol": "BufferedMutations"
+    }
+  ],
+  "files": [
+    "src/server.rs#L115-L129",
+    "src/server.rs#L177-L211",
+    "src/server.rs#L401-L447",
+    "src/server.rs#L809-L841",
+    "src/server.rs#L879-L924",
+    "src/server.rs#L935-L994",
+    "src/server.rs#L995-L1024",
+    "src/server.rs#L1038-L1084",
+    "src/server.rs#L1166-L1193",
+    "src/server.rs#L1213-L1252",
+    "src/server/replication_messages/updates.rs#L296-L352",
+    "src/server/replication_messages/mutations.rs#L158-L209",
+    "src/server/replication_messages/mutations.rs#L213-L232",
+    "src/server/replication_messages/mutations.rs#L249-L289",
+    "src/server/replication_messages/mutations.rs#L340-L363",
+    "src/server/replication_messages/mutations.rs#L406-L432",
+    "src/client.rs#L268-L323",
+    "src/client.rs#L326-L360",
+    "src/client.rs#L400-L419",
+    "src/client.rs#L481-L517",
+    "src/client.rs#L912-L950",
+    "src/client.rs#L976-L1026",
+    "src/client.rs#L1171-L1193"
+  ],
+  "blobs": {
+    "src/server.rs": "dc3633b1e312bff5ca75a46f8a246f0b70aebc44",
+    "src/server/replication_messages/updates.rs": "4a9b81df743b94acba4747b4f1986a3d271e3004",
+    "src/server/replication_messages/mutations.rs": "5536aae54db892a2839ecc87bbb86fa4024705fb",
+    "src/client.rs": "4b7f67a42f2fae5b1243807b0cc5c0582a055a4c"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:35:33.779Z"
+  }
+}

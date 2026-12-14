@@ -1,0 +1,124 @@
+{
+  "id": "physarum-slime-mold--suboptimaleng-slime-sim-webgpu",
+  "technique": "physarum-slime-mold",
+  "variant": "Three-pass trail feedback",
+  "repo": "SuboptimalEng/slime-sim-webgpu",
+  "sha": "99ca2b7444ec41d84e12ffa2145c162b4a3aa74f",
+  "tech": "WGSL / TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Move agents and stamp their trails against a stable field snapshot, then fade and optionally blur the result for display and the next tick.",
+  "needs": "A 2D byte grid, an array of agents, binary32 arithmetic, and ordered pass execution; a serial CPU implementation needs no GPU, external assets, or network access.",
+  "mechanism": "The observed host runs update/deposit → fade → blur → render once per animation callback, with no elapsed-time multiplier shown. All three compute passes use the same read view and write view. After each compute pass, the host copies from storage to read over the same canvas-width × canvas-height × 1 extent; the allocation descriptors are not supplied, so identical allocation dimensions are not established. Deposits overwrite only selected texels, leaving the previous final field intact elsewhere. Reading a separate snapshot prevents any agent from sensing a deposit made during that tick. Fade subtracts a fixed amount from RGB, rather than multiplying by a retention factor, and writes alpha 1. The normalized byte store clamps and quantizes the result. Blur copies RGBA unchanged below a blur-control value of 1; otherwise it averages nine RGBA loads with a fixed divisor of 9, including at edges. The final copy supplies both the renderer and next tick's sensors.",
+  "contract": "The port owns persistent agent records (two binary32 components each for position and direction) and two persistent RGBA8 normalized grids: writable field W and sampled snapshot R. For the port, allocate both at integer width w and height h. Positions, movement, sensor offset, and stamp radius are in texels; directions are dimensionless, angles are in degrees, and decay is in normalized channel units per tick. Use a common texel-coordinate space, not normalized UVs. The source reflects direction only when the old coordinate is strictly below zero or above the corresponding resolution component; equality does not reflect, and position is not clamped. Sensor and blur-neighbor loads and deposit stores have no explicit shader edge policy. Proposed portable policy: return zero RGBA outside the grid, discard out-of-range writes, and process each valid agent exactly once. Output the updated agent array and final R.",
+  "steps": [
+    "1. Initialize W and R identically and give each agent a finite position and a nonzero heading. Keep R immutable throughout the agent pass; do not clear W before stamping.",
+    "2. For each agent, negate the heading component for each axis on which its old position is strictly outside the resolution. Normalize that heading and move by stepSize. At the new position, place forward, left, and right sensors at sensorOffset along the normalized heading and its rotations by +sensorAngle and −sensorAngle. The source's positive rotation maps (x,y) to (x cos θ + y sin θ, −x sin θ + y cos θ). Truncate each sensor center toward zero, then sum the red channel of its 3×3 neighborhood in binary32, iterating x outermost and y innermost from −1 through +1.",
+    "3. Steer for the next tick. If F strictly exceeds both FL and FR, keep the heading. If F is strictly below both, first add F and FR in binary32, then add FL in binary32, then truncate the nonnegative result to u32. Multiply by 2654435761 with 32-bit wrapping and take modulo 2: zero selects left and one selects right. The odd multiplier preserves parity. Otherwise choose the side with the larger score, or keep the heading if the sides tie. A turn rotates the normalized heading by +rotationAngle for left or −rotationAngle for right.",
+    "4. Stamp opaque white into W. Truncate the moved position toward zero for the center. Enumerate offsets on each axis from −radius through +radius in 0.5-texel increments. Accept only offsets with squared length strictly less than radius squared; truncate each accepted offset separately before adding it to the center. Duplicate or overlapping stamps write the same white value. Copy W into R after all agents finish.",
+    "5. Fade every texel from R into W, subtracting decay from each RGB component and writing alpha 1. Commit the byte conversion, then copy W into R. Blur from R into W: below threshold copy the input; otherwise accumulate rows at y offsets +1, 0, −1 in that order, with x offsets −1, 0, +1 within each row, then divide by 9. Commit the byte conversion and copy W into R before rendering or advancing."
+  ],
+  "integration": "Observed: the host starts with requested canvas dimensions 800×600. Agent and fade workgroups have one invocation each; the host dispatches the configured agent count and the canvas dimensions, respectively. Blur uses 8×8 groups, dispatched with canvas dimensions divided by 8, and guards output coordinates against uniform resolution. Agent motion is bounds-guarded by array length, but stamping is outside that guard. The supplied files call initializers and bind a render pipeline; they do not show simulation defaults, allocation descriptors, initial agent placement, or display color mapping. Proposed starting values, not upstream defaults: step 1, sensor offset 3, sensor angle 45°, turn 30°, radius 0.5, decay 0.02, blur control 1, and opaque black in both grids. Use +x for an invalid heading as a port fallback. For tiled dispatch, round blur group counts up and retain the guard; use exact coverage or explicit guards for the other passes. Display final R as grayscale from red and use it unchanged as next tick's snapshot.",
+  "cost": "For N agents and P=w×h texels, expect 27 sensor loads per agent and approximately (floor(4r)+1)² stamp candidates per agent, assuming exact half-step enumeration at radius r. Fade reads and writes P texels; blur reads P or 9P and writes P. Two tightly packed grids and four floats per agent take 8P+16N bytes, excluding overhead. Three copies move 12P bytes of payload per tick. Time each stage and copies separately; vary N, P, radius, and blur independently and count accepted writes to separate stamp cost from field cost.",
+  "risks": "If heading changes alter the current move, inspect pass ordering: steering follows movement. If results depend on agent order in a serial port, check for sensing from W rather than R. For a missing right or bottom strip, inspect tiled dispatch coverage; for a dark rim, inspect neighbor-load policy before changing the fixed divisor. If a parity regression flips the turn, log both intermediate binary32 sums and the truncated integer and disable reassociation.",
+  "fixture": "Use a 9×9 opaque-black field in both grids, one agent at (3,4) heading (1,0), step 1, sensor offset 1, sensor angle 45°, turn 30°, radius 0.5, decay 0.2, and blur control 1. The agent moves to (4,4); all three scores are zero and heading stays (1,0). Only the center passes the strict radius test. Its faded RGB bytes are 204; each of nine blur windows containing it gets 204/9 ≈ 22.667 in byte units. With round-to-nearest byte conversion, exactly the square x=3…5, y=3…5 has RGB bytes (23,23,23); every other RGB byte is zero. All nine lit texels have alpha 255.",
+  "test": "Normal: compare position, heading, and RGB byte-for-byte with the fixture. Bypass: repeat with blur control 0.99; only (4,4) has nonzero RGB, at byte 204 in each channel. Boundary: on a blank width-9 grid with radius zero, start at x=9 heading +x with step 1; expect x=10 after one update, then x=9 heading −x after the next. Check that a radius-zero stamp writes nothing. For a 9×9 tiled grid with blur bypass, require the last row and column to be copied. Parity regression: inject F=2⁻²⁵, FR=0.75−2⁻²⁴, FL=0.25−2⁻²⁶. Round-to-nearest-even binary32 gives 0.75 for F+FR and 1.0 after adding FL, so the result must turn right; adding FL first instead yields 1−2⁻²⁴ before truncation and would turn left.",
+  "evidence": [
+    {
+      "path": "src/slime-mold/shaders/compute-01-update-agents.wgsl",
+      "start": 4,
+      "end": 47,
+      "symbol": "checkTrail"
+    },
+    {
+      "path": "src/slime-mold/shaders/compute-01-update-agents.wgsl",
+      "start": 50,
+      "end": 91,
+      "symbol": "updateAgents"
+    },
+    {
+      "path": "src/slime-mold/shaders/compute-01-update-agents.wgsl",
+      "start": 95,
+      "end": 145,
+      "symbol": "zeroOrOne"
+    },
+    {
+      "path": "src/slime-mold/shaders/compute-02-fade-agents-trail.wgsl",
+      "start": 4,
+      "end": 16,
+      "symbol": "fadeAgentsTrail"
+    },
+    {
+      "path": "src/slime-mold/shaders/compute-03-blur-agents-trail.wgsl",
+      "start": 4,
+      "end": 54,
+      "symbol": "blurAgentsTrail"
+    },
+    {
+      "path": "src/slime-mold/main.ts",
+      "start": 23,
+      "end": 49,
+      "symbol": "canvasWidth"
+    },
+    {
+      "path": "src/slime-mold/main.ts",
+      "start": 63,
+      "end": 96,
+      "symbol": "initializeGPUTextures"
+    },
+    {
+      "path": "src/slime-mold/main.ts",
+      "start": 104,
+      "end": 150,
+      "symbol": "gpuTextureForReadView"
+    },
+    {
+      "path": "src/slime-mold/main.ts",
+      "start": 155,
+      "end": 202,
+      "symbol": "copyTextureToTexture"
+    },
+    {
+      "path": "src/slime-mold/main.ts",
+      "start": 207,
+      "end": 255,
+      "symbol": "requestAnimationFrame"
+    }
+  ],
+  "files": [
+    "src/slime-mold/shaders/compute-01-update-agents.wgsl#L4-L47",
+    "src/slime-mold/shaders/compute-01-update-agents.wgsl#L50-L91",
+    "src/slime-mold/shaders/compute-01-update-agents.wgsl#L95-L145",
+    "src/slime-mold/shaders/compute-02-fade-agents-trail.wgsl#L4-L16",
+    "src/slime-mold/shaders/compute-03-blur-agents-trail.wgsl#L4-L54",
+    "src/slime-mold/main.ts#L23-L49",
+    "src/slime-mold/main.ts#L63-L96",
+    "src/slime-mold/main.ts#L104-L150",
+    "src/slime-mold/main.ts#L155-L202",
+    "src/slime-mold/main.ts#L207-L255"
+  ],
+  "blobs": {
+    "src/slime-mold/shaders/compute-01-update-agents.wgsl": "47e4172e539de427dc521beb0484ff913199e453",
+    "src/slime-mold/shaders/compute-02-fade-agents-trail.wgsl": "b0f565e5699be042f7479f8dba9b3e234b46a229",
+    "src/slime-mold/shaders/compute-03-blur-agents-trail.wgsl": "5faff3447e51c041456b7c9ac9703c9d2cad2e14",
+    "src/slime-mold/main.ts": "f9a2ebb70cf8e96f98b4a1f31567bc4781a7374e"
+  },
+  "verify": {
+    "score": 0.968,
+    "supported": 30,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "Every RGB byte outside the fixture's lit square is zero.",
+        "verdict": "unsupported",
+        "note": "The claim follows under the proposed zero-outside policy, but the supplied source does not establish the values returned by out-of-range neighbor loads at the border."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:19:59.128Z"
+  }
+}

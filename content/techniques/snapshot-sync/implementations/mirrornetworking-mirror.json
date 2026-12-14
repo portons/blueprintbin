@@ -1,0 +1,159 @@
+{
+  "id": "snapshot-sync--mirrornetworking-mirror",
+  "technique": "snapshot-sync",
+  "variant": "Adaptive snapshot playback clock",
+  "repo": "MirrorNetworking/Mirror",
+  "sha": "ff17fbdad17dd9229a9fb1e1ffd7ee58ce33e1f8",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Buffer snapshots in sender-time order, use delivery jitter to choose a playback delay, and steer one shared playback clock for independently buffered consumers.",
+  "needs": "A positive nominal send interval S in seconds, a nominal send rate in snapshots per second, sender timestamps, receiver clock readings taken on receipt, sender scaled-time samples, and unscaled frame deltas.",
+  "mechanism": "The client builds each clock sample from the batch's remote timestamp, a receiver clock reading, and the message's scaled-time payload. The sorted key and playback clocks are double precision; the supplied code does not show the snapshot field declarations or establish that the receiver clock is monotonic. With adaptation enabled, receipt first computes the multiplier M = (S + σ)/S + tolerance from the existing delivery estimator's standard deviation σ, then passes delay D = S × M into insertion. This turns measured interval variability into extra buffering rather than treating the mean delivery interval as jitter. A newly inserted key updates the delivery estimator, if two or more entries exist, using the receiver readings of the two greatest sender keys, newest key minus previous key. Reordering can repeat a measurement or produce a negative interval. The new measurement affects a later receipt's delay, not the current one. The controller clamps playback P against the inserted key R, not the greatest buffered key, then feeds R − P to the drift EMA and steers from its updated mean minus D. The EMA constructor arguments and call sites are supplied, but its recurrence and startup behavior are not. On a nonempty frame step, the clock advances P, samples the first inclusive adjacent bracket, saves the endpoint values, and prunes. The prune loop checks its increasing index against the shrinking count, so it can leave part of the older prefix. The shared clock blends the endpoints' scaled-time payloads using the bracket factor; the bracket itself stays local to the method. The update comment calls for early execution, but no supplied call site verifies frame order.",
+  "contract": "For the port, store each record as three binary64 seconds values: sender unscaled key R, receiver reading A in the receiver's own clock domain, and sender scaled-time payload Q. Only subtract receiver readings from receiver readings; P belongs to the sender's unscaled domain. A client session owns the ordered clock buffer, both estimators, the runtime delay multiplier, P, scaled output Q̂, and the dimensionless playback rate. Serialize mutation and reads on the update thread. Clear session state on reinitialization. Sampling requires at least one record; outside the key range, return the nearest boundary sample twice with factor zero, without extrapolating the payload. A single record covers all sample positions. The clock output is P and Q̂, not a shared bracket. Spatial consumers own their snapshot buffers and choose their own coordinate space.",
+  "steps": [
+    "1. Allocate an ordered buffer with unique sender keys. Reject arrivals when already at capacity, including duplicates. Below capacity, replace an equal-key record without treating it as a new insertion for estimator or rate updates.",
+    "2. Initialize session state and build the two estimators. On every receipt, calculate the adaptive delay from the delivery estimator before attempting insertion. If the buffer is empty, seed P = R − D before the attempt.",
+    "3. After a new key is accepted, update delivery statistics from the last two sorted records when available. Clamp P, add the resulting lag to the drift estimator, and select the frame rate multiplier using the strict threshold rules below.",
+    "4. Advance P once per nonempty frame and scan adjacent pairs in ascending order. For the first pair containing P, use t = (P − R₀)/(R₁ − R₀); otherwise use the boundary fallback. Save the two records before pruning and compute Q̂ = Q₀ + t × (Q₁ − Q₀).",
+    "5. For revision parity, remove min(lower index, ceil(pre-prune count/2)) leading records, the result of the shrinking-count loop for a valid lower index. An exact-prefix erase is a deliberate behavior change. After the clock step, let each consumer independently sample its own buffer at P."
+  ],
+  "integration": "Observed defaults: M = 2, capacity 32, relative thresholds −1 and +1 send intervals, catch-up about 0.02, slowdown about 0.04, adaptation enabled, tolerance 1, and drift/delivery estimator constructor sizes equal to send rate times 1/2 seconds respectively (1 second for drift and 2 seconds for delivery). Reset P and Q̂ to zero and rate to one. Clamp P to [R − 2D, R]. For error E = drift mean − D, use 1 + catch-up above the positive threshold, 1 − slowdown below the negative threshold, and one otherwise, including equality. Frames use P ← P + unscaled delta × rate, with no step when empty. Proposed port choices: require finite inputs and positive cadence and capacity; use a monotonic receiver clock, without assuming key order matches arrival order. To replace the unavailable estimator, use α = 2/(N+1); seed mean with the first sample and variance with zero, exposing σ = 0 before any samples. Thereafter, for d = sample − old mean, add αd to the mean and set variance to (1−α)(old variance + αd²); return its square root for σ. With adaptation disabled from reset, retain the configured multiplier. Drain arrivals, step the shared clock, then run consumers; hold their previous outputs before a usable sample. This is a proposed schedule, not verified upstream ordering. The supplied transform base demonstrates a separate buffer and pose application, not a shared-clock consumer call site or a delta codec.",
+  "cost": "For a packed array of 32 records at 24 bytes each, clock samples occupy 768 bytes before estimator state and container overhead. A linear scan checks at most 31 pairs; insertion shifts at most 31 records. Repeated front erases at full capacity can shift 31 + 30 + … + 16 = 376 records; a single bulk move of the same prefix preserves behavior. Profile receipt and frame steps separately with steady delivery, reordered bursts, and long frame gaps; log occupancy, moved records, elapsed time, and allocations.",
+  "risks": "Visible holds can indicate P has passed the newest key; log boundary fallbacks, occupancy, and delay. Sudden jumps can come from receive-time clamping, including on late keys; log the inserted key, maximum key, and P before and after clamping. Unexpected jitter estimates can come from subtracting receiver readings in sender-key order; log both selected readings. Persistent stale records or full-buffer drops warrant tracing the requested versus actual prune count.",
+  "fixture": "Use S = 0.125, tolerance 1, pre-receipt σ = 0.0625, P = 9.5, and buffered (R,A,Q) records (9.375,29.875,40) and (9.75,30,44). Insert (10,30.1875,48). M = 2.5 and D = 0.3125, so the clamp is [9.375,10], P stays 9.5, and the lag input is 0.5. The delivery sample is 0.1875. Stub the post-add drift mean to 0.375 to isolate the observed controller: E = 0.0625, so rate is exactly 1. Advance by 0.0625 seconds: P = 9.5625, t = 0.5 on the first pair, Q̂ = 42, and all three entries remain. No upstream EMA startup behavior is assumed.",
+  "test": "Run the fixture and assert all stated outputs. At S = 0.125, test errors of exactly ±0.125 for rate 1, then ±0.25 for the configured fast and slow rates. Check empty-frame no-op, single-record fallback, and exact interior-key selection of the earlier pair with t = 1. Below capacity, overwrite a duplicate and assert unchanged count and no estimator additions; at capacity assert the record is not overwritten. For the pruning regression, sample keys 1 through 6 at P = 7: both outputs must be key 6, t = 0, and keys 4, 5, 6 must remain in parity mode. Insert an out-of-order interior key and verify the clamp uses that key while the delivery sample still uses the final two sorted keys. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 16,
+      "end": 25,
+      "symbol": "RemoveRange"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 34,
+      "end": 85,
+      "symbol": "Timescale"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 91,
+      "end": 139,
+      "symbol": "TimelineClamp"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 193,
+      "end": 216,
+      "symbol": "deliveryTimeEma"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 213,
+      "end": 255,
+      "symbol": "driftEma"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 265,
+      "end": 309,
+      "symbol": "Sample"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs",
+      "start": 318,
+      "end": 364,
+      "symbol": "StepInterpolation"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolationSettings.cs",
+      "start": 17,
+      "end": 41,
+      "symbol": "catchupSpeed"
+    },
+    {
+      "path": "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolationSettings.cs",
+      "start": 60,
+      "end": 68,
+      "symbol": "dynamicAdjustmentTolerance"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs",
+      "start": 18,
+      "end": 43,
+      "symbol": "localTimeline"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs",
+      "start": 63,
+      "end": 98,
+      "symbol": "InitTimeInterpolation"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs",
+      "start": 101,
+      "end": 131,
+      "symbol": "OnTimeSnapshot"
+    },
+    {
+      "path": "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs",
+      "start": 136,
+      "end": 160,
+      "symbol": "UpdateTimeInterpolation"
+    },
+    {
+      "path": "Assets/Mirror/Components/NetworkTransform/NetworkTransformBase.cs",
+      "start": 44,
+      "end": 75,
+      "symbol": "clientSnapshots"
+    },
+    {
+      "path": "Assets/Mirror/Components/NetworkTransform/NetworkTransformBase.cs",
+      "start": 243,
+      "end": 293,
+      "symbol": "Apply"
+    }
+  ],
+  "files": [
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L16-L25",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L34-L85",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L91-L139",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L193-L216",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L213-L255",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L265-L309",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs#L318-L364",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolationSettings.cs#L17-L41",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolationSettings.cs#L60-L68",
+    "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs#L18-L43",
+    "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs#L63-L98",
+    "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs#L101-L131",
+    "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs#L136-L160",
+    "Assets/Mirror/Components/NetworkTransform/NetworkTransformBase.cs#L44-L75",
+    "Assets/Mirror/Components/NetworkTransform/NetworkTransformBase.cs#L243-L293"
+  ],
+  "blobs": {
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolation.cs": "50339fbceb244243a6d6bf2ed452aedd64d7f781",
+    "Assets/Mirror/Core/SnapshotInterpolation/SnapshotInterpolationSettings.cs": "74feae40c2fdd57ab76aea86e53516dff2f9bfb0",
+    "Assets/Mirror/Core/NetworkClient_TimeInterpolation.cs": "af6d13c0550ab870f23a0123dd2465906e77a990",
+    "Assets/Mirror/Components/NetworkTransform/NetworkTransformBase.cs": "9d948a4b520c59ee4749a388d491523d52cf5d12"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "Spatial consumers actually sample their own buffers at shared P after the shared clock step.",
+        "verdict": "unsupported",
+        "note": "The transform base shows separate buffers and pose application but no shared-clock sampling call site or verified consumer schedule."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:33:53.147Z"
+  }
+}

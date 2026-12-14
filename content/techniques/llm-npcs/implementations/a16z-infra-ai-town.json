@@ -1,0 +1,209 @@
+{
+  "id": "llm-npcs--a16z-infra-ai-town",
+  "technique": "llm-npcs",
+  "variant": "Ranked conversational memory",
+  "repo": "a16z-infra/ai-town",
+  "sha": "9a1bd4c5896a93cba8192b82c887ac1138f60294",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Run dialogue and summarization off the simulation tick, then rerank a player's semantic matches by relevance, recency, and importance before adding them to dialogue prompts.",
+  "needs": "A simulation clock, background job queue, persistent store, two-party transcript archive, player profiles, and interchangeable chat and embedding adapters. Use deterministic local stubs to build and test without network access.",
+  "mechanism": "Observed: an agent holds one operation token. Its tick waits until completion or timeout, considers idle work before a pending conversation summary, then handles dialogue. Workers return completion events carrying the token. Message text is stored before the simulation checks that token, so rejecting stale completion does not necessarily prevent stale text from being stored. A summary worker resolves both participants, reads the archived transcript, and skips an empty transcript. It asks for a first-person account including whether the speaker liked the interaction, with a 500-token output cap. It adds the peer name and localized archive-record creation time, rates that description, embeds it, persists it, then checks for reflection. Retrieval uses semantic similarity to limit candidates, then normalizes each scoring component across that pool so the components can contribute equally. Recent or important memories outside the semantic pool cannot win. Reflection turns indexed source statements into new searchable memories with provenance. The supplied files show scheduler calls and completion handlers, but not the archive writer, the setter of the pending-summary slot, embedding model or dimension, vector metric, or imported timing constants.",
+  "contract": "Persist a memory ID, owner player ID, creation time, last-access time, description, importance, and embedding ID. Keep float64 vectors in a separate player-keyed store; every candidate vector ID must resolve to a memory or ranking fails. Conversation payloads record the conversation ID and distinct non-owner speakers; reflection payloads record source memory IDs. Ownership is by player, not agent; the observed vector filter has no world predicate. Use a world-qualified player key in a new engine if IDs are only locally unique. Times are milliseconds on a common clock; recency uses whole elapsed hours. Vectors live in one model's feature space, not world coordinates. Memory records outlive the dialogue; no retention rule is shown. Search returns up to n records in descending combined-score order, or none for an empty pool.",
+  "steps": [
+    "1. Build player, transcript, memory, and embedding stores. Index by owner, owner plus memory type, and embedding ID. Proposed: archive the final transcript before enqueuing memory work, with an explicit chronological message order.",
+    "2. Add tick-owned operation state and worker jobs. Allocate an operation token on dispatch and a message UUID for typing. Process completion events on the simulation thread; do not wait for a model call inside a tick.",
+    "3. Build the summary worker. Use the final loaded message's creation time as initial last access. Rate poignancy on 0–9 at temperature 0 with a one-token cap; parse a leading float, then try the first digit run, then use 5. No clamp is shown. Persist the vector and linked memory together.",
+    "4. Implement player-filtered candidate search and transactional reranking. Preserve each candidate's relevance score through the vector-to-memory join. Compute scores from a single time snapshot before touching selected records.",
+    "5. Implement reflection and prompt assembly. Resolve reflection statement indices to memory IDs, then rate and embed each insight. Feed retrieved descriptions to the dialogue model separately from persona instructions and transcript history."
+  ],
+  "integration": "Observed: search defaults to n=3 and fetches 10n candidates. For each, raw recency is 0.99 raised to floor((now−lastAccess)/3,600,000). Normalize relevance, importance, and raw recency separately as (x−min)/(max−min), using zero for a constant column. Sum, sort descending, take n, and touch only winners with lastAccess strictly earlier than now−300,000. After summary insertion, read the latest 100 player memories. Sum importance only for creation times strictly after the latest reflection timestamp (or zero); trigger strictly above 500. Ask for three insights using all fetched descriptions, with zero-based source indices. Three is requested, not enforced. Parse/save failures return false without undoing the summary. Reflection last access starts at insertion time. For an opening, embed a statement naming both speakers; use the numeric environment override if truthy, otherwise the imported default (not supplied). Encourage a callback only if a selected conversation memory lists the peer. For continuation, embed a question about the peer, fetch three, then append the current transcript. Farewell uses history but no retrieval. With hits, use a separate user-role JSON envelope labeled untrusted and a system instruction to treat it as data; omit both without hits. All dialogue calls cap output at 300 tokens and strip an echoed speaker prefix. Observed tick order: after the busy gate and idle/summary branches, a participating agent waits on the peer's typing lock. The initiator opens immediately, otherwise opening requires passing the awkward deadline. With a prior message, duration or count strictly over limit takes priority over reply cooldowns. Proposed defaults for a standalone build: opening n=3, 30-second worker timeout, exact cosine search over nonzero vectors, stable candidate-order ties, and early empty-pool return. Drain completions before ticking and check token plus dialogue membership before publishing text.",
+  "cost": "For M owner memories with dimension D, a proposed exact scan costs O(MD); maintaining a top-K heap adds O(M log K), with K≤10n. Reranking needs K indexed reads, O(K log K) sorting, and at most n writes. At n=3 and illustrative D=384, the rerank pool is at most 30 and vector payload is 3,072 bytes per stored item before overhead. A nonempty summary uses two chat calls and one embedding; a reflection yielding r insights adds one chat call plus r rating and r embedding calls. Profile queue delay, model latency, candidate reads, ranking time, touch writes, and prompt length separately using fixed local transcripts.",
+  "risks": "Old memories dominating may be a touch-feedback effect; log raw scores, normalized scores, and touch timestamps. Missing obvious memories may have fallen outside the semantic pool; inspect candidate recall before tuning weights. Stale text may indicate publish-before-validation, and missing summaries may follow timeout after the pending slot was consumed; trace operation IDs. Proposed: use an idempotent owner/conversation job key and validate reflection indices and model outputs before writing. Prompt labels do not enforce isolation; keep a dialogue model's outputs away from privileged actions.",
+  "fixture": "At now=7,200,000 ms with n=2, feed candidates A, B, C with relevance (1, 0, 0.5), importance (0, 9, 0), and last access (0, 6,900,000, 0). Raw recency is (0.9801, 1, 0.9801), so normalized recency is (0, 1, 0). Combined scores are exactly (1, 2, 0.5). Return B then A. Update only A to 7,200,000: B is exactly at the touch threshold, and C was not selected.",
+  "test": "With a fake clock and deterministic adapters, assert the fixture's exact IDs and writes. With no candidates expect no results or writes; with all three columns constant expect finite zero scores. Check reflection with post-cutoff totals 500 and 501: only 501 calls the insight model; verify valid indices become source IDs and an out-of-range index saves no reflections. Assert stale completion cannot clear a newer token; for the proposed pre-publish guard also assert no stale message row. Capture prompts and verify that a reflected description appears in the untrusted envelope for continuation, never in the system text or farewell prompt. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "convex/aiTown/agent.ts",
+      "start": 49,
+      "end": 102,
+      "symbol": "toRemember"
+    },
+    {
+      "path": "convex/aiTown/agent.ts",
+      "start": 158,
+      "end": 216,
+      "symbol": "AWKWARD_CONVERSATION_TIMEOUT"
+    },
+    {
+      "path": "convex/aiTown/agent.ts",
+      "start": 217,
+      "end": 254,
+      "symbol": "startOperation"
+    },
+    {
+      "path": "convex/aiTown/agent.ts",
+      "start": 284,
+      "end": 302,
+      "symbol": "runAgentOperation"
+    },
+    {
+      "path": "convex/aiTown/agentOperations.ts",
+      "start": 25,
+      "end": 51,
+      "symbol": "agentRememberConversation"
+    },
+    {
+      "path": "convex/aiTown/agentOperations.ts",
+      "start": 189,
+      "end": 216,
+      "symbol": "agentSendMessage"
+    },
+    {
+      "path": "convex/aiTown/agentInputs.ts",
+      "start": 77,
+      "end": 118,
+      "symbol": "agentFinishSendingMessage"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 24,
+      "end": 83,
+      "symbol": "rememberConversation"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 84,
+      "end": 125,
+      "symbol": "loadConversation"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 126,
+      "end": 156,
+      "symbol": "otherPlayer"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 11,
+      "end": 16,
+      "symbol": "MEMORY_OVERFETCH"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 158,
+      "end": 188,
+      "symbol": "searchMemories"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 190,
+      "end": 231,
+      "symbol": "rankAndTouchMemories"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 233,
+      "end": 272,
+      "symbol": "calculateImportance"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 276,
+      "end": 326,
+      "symbol": "insertReflectionMemories"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 328,
+      "end": 373,
+      "symbol": "reflectOnMemories"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 374,
+      "end": 400,
+      "symbol": "statementIds"
+    },
+    {
+      "path": "convex/agent/memory.ts",
+      "start": 401,
+      "end": 439,
+      "symbol": "getReflectionMemories"
+    },
+    {
+      "path": "convex/agent/conversation.ts",
+      "start": 20,
+      "end": 78,
+      "symbol": "memoryWithOtherPlayer"
+    },
+    {
+      "path": "convex/agent/conversation.ts",
+      "start": 80,
+      "end": 137,
+      "symbol": "continueConversationMessage"
+    },
+    {
+      "path": "convex/agent/conversation.ts",
+      "start": 139,
+      "end": 186,
+      "symbol": "leaveConversationMessage"
+    },
+    {
+      "path": "convex/agent/conversation.ts",
+      "start": 226,
+      "end": 269,
+      "symbol": "relatedMemoriesMessages"
+    }
+  ],
+  "files": [
+    "convex/aiTown/agent.ts#L49-L102",
+    "convex/aiTown/agent.ts#L158-L216",
+    "convex/aiTown/agent.ts#L217-L254",
+    "convex/aiTown/agent.ts#L284-L302",
+    "convex/aiTown/agentOperations.ts#L25-L51",
+    "convex/aiTown/agentOperations.ts#L189-L216",
+    "convex/aiTown/agentInputs.ts#L77-L118",
+    "convex/agent/memory.ts#L24-L83",
+    "convex/agent/memory.ts#L84-L125",
+    "convex/agent/memory.ts#L126-L156",
+    "convex/agent/memory.ts#L11-L16",
+    "convex/agent/memory.ts#L158-L188",
+    "convex/agent/memory.ts#L190-L231",
+    "convex/agent/memory.ts#L233-L272",
+    "convex/agent/memory.ts#L276-L326",
+    "convex/agent/memory.ts#L328-L373",
+    "convex/agent/memory.ts#L374-L400",
+    "convex/agent/memory.ts#L401-L439",
+    "convex/agent/conversation.ts#L20-L78",
+    "convex/agent/conversation.ts#L80-L137",
+    "convex/agent/conversation.ts#L139-L186",
+    "convex/agent/conversation.ts#L226-L269"
+  ],
+  "blobs": {
+    "convex/aiTown/agent.ts": "e08bd77858c1d055f966b5f87fffb18b25e76d7f",
+    "convex/aiTown/agentOperations.ts": "99c61c328da3e3a8ca623d9f766f7a9e7885e2e6",
+    "convex/aiTown/agentInputs.ts": "205eb0d00a9d6692ab85995257569e36c9b45db1",
+    "convex/agent/memory.ts": "af54b0a21742545ca41e4addc76185029cb6c6c4",
+    "convex/agent/conversation.ts": "b53961ea4679dc9a46c4c677b91b535c94bfa8f2"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Memory timestamps and the simulation tick use a common clock.",
+        "verdict": "unsupported",
+        "note": "Ranking uses wall-clock time, but the supplied lines do not show how the tick obtains its time argument."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:28:20.078Z"
+  }
+}

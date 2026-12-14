@@ -1,0 +1,95 @@
+{
+  "id": "stylized-rendering--blinue-magpie",
+  "technique": "stylized-rendering",
+  "variant": "Free-scale xBRZ reconstruction",
+  "repo": "Blinue/Magpie",
+  "sha": "3f421b58f11ade67221ec9bdb5e303cafa0b525b",
+  "tech": "HLSL",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Classify the four corners of each source texel, then use those classifications to blend diagonal contours at output-pixel centers without filtering flat regions.",
+  "needs": "An RGB source image, positive source and destination dimensions, integer texel addressing or point sampling at mip 0, and a four-byte metadata buffer per source texel. A CPU implementation is sufficient as a reference; no Magpie helpers are required.",
+  "mechanism": "Use a source-space grid with x right and y down. Label the central 3×3 neighborhood A,B,C / D,E,F / G,H,I in row order, with E at offset (0,0); T(x,y) denotes any tap by offset from E. For RGB difference Δ, compute Y = dot(Δ,(0.2627,0.6780,0.0593)), Cb = 0.5(Δb−Y)/(1−0.0593), and Cr = 0.5(Δr−Y)/(1−0.2627). Distance d is the Euclidean length of (Y,Cb,Cr), with luminance weight 1. Exact equality compares all three channels; near equality means d < 30/255. Keep those predicates separate.\nFor the bottom-right corner, start at class 0. Skip classification if E=F and H=I, or E=H and F=I, using exact equality. Otherwise, score the H–F diagonal by summing distances for pairs G–E, E–C, T(0,2)–I and I–T(2,0), plus 4d(H,F). Score E–I using D–H, H–T(1,2), B–F and F–T(2,1), plus 4d(E,I). Assign class 1 only if the H–F score is strictly smaller and E differs exactly from both F and H; promote to class 2 if 3.6 times the smaller score is strictly below the other. The comparison favors the diagonal with less color change along its supporting taps. Rotate the entire rule for other corners with R(x,y) = (−y,x): zero, one, two and three turns give bottom-right, bottom-left, top-left and top-right.\nAfter all four classes are known, evaluate line eligibility in the same rotated frame. Class 2 always qualifies. Class 1 qualifies unless the top-right class is nonzero and E is not near G, the bottom-left class is nonzero and E is not near C, or the chain G–H–I–F–C is pairwise near along every link but E is not near I. A rejected line still gets a corner blend. On an eligible line, let a = d(F,G), b = d(H,C). Set shallow if 2.2a ≤ b and G differs exactly from E and D. Set steep if 2.2b ≤ a and C differs exactly from E and B. These flags are independent.",
+  "contract": "The source owns the sampled RGB values; input alpha is ignored. Use normalized RGB values for the stated thresholds. The classifier owns one metadata texel per source texel and keeps it readable until reconstruction finishes. In RGBA order its bytes represent top-left, top-right, bottom-right and bottom-left; each byte is class + 4·line + 16·shallow + 64·steep. The observed buffer is RGBA8 UNORM: write byte/255 and recover the integer by nearest rounding after point sampling. Treat it as data, not sRGB or composited color. Local offsets and contour geometry are in source-texel units; the smoothing distance is scaled to output-pixel units. Both passes discard out-of-range dispatch lanes. The file specifies point filtering but not sampler addressing or host color conversion. Proposed standalone boundary policy: clamp each out-of-range source tap to the nearest edge texel and use consistent RGB decoding in both passes. Output is destination-sized RGB with alpha 1.",
+  "steps": [
+    "1. Implement indexed source reads and the two equality predicates. Build the 5×5 footprint centered on each source texel; only 21 positions affect classification because the four outermost corners are unused.",
+    "2. Evaluate the four rotated diagonal comparisons into initially zero classes. Store the classes locally before evaluating any adjacent-corner veto.",
+    "3. Evaluate line, shallow and steep flags, then pack the four bytes. Complete the source-resolution pass before allowing reconstruction to read metadata.",
+    "4. Map each destination-pixel center to a source cell and a fractional offset. Fetch E and its four axial neighbors plus the cell's metadata; initialize the running RGB to E.",
+    "5. Apply the active contours in bottom-right, bottom-left, top-right, top-left order. Write the final RGB and opaque alpha directly to the destination."
+  ],
+  "integration": "For destination index j, use componentwise u = (j+0.5)/outputSize, q = u·inputSize, source cell floor(q), and f = frac(q)−0.5. The shader calls GetScale without defining it here; for a full-image resize use S = outputSize/inputSize componentwise in the standalone adapter. In the bottom-right frame the default line origin is (0,1/√2) and direction is (1,−1). If the line flag is set, use origin (0,0.25) for shallow and (0,0.5) otherwise, and direction (1+shallow,−1−steep). Rotate origin and direction into image axes before applying S. With p = f−origin, subtract the projection of p onto direction to obtain residual r. Set v = sign(dot(p,(−direction.y,direction.x)))·length(r·S). Clamp t = (v+1/√2)/√2 to [0,1] and use weight t²(3−2t). Choose the nearer of the two axial neighbors in that corner; ties choose F, D, B, B respectively in the stated application order. Interpolate from the running result, not E, for each corner. With no active corners the fallback is the point-sampled center color. The observed GPU passes use 8×8 blocks and 64 threads; a standalone engine can use ordinary tile indexing. Insert a write-to-read barrier and rebuild metadata when source RGB changes. The supplied fixed-2× shader is a separate path with discrete weights, not a numerical reference for free-scale output.",
+  "cost": "For N source and M destination texels, budget 4N metadata bytes, 21N logical source fetches in a direct classifier, and five source fetches plus one metadata fetch per destination texel. A conservative classifier bound is 76 distance evaluations per source texel: 40 in the scores and at most 36 across veto and slope checks before reuse or short-circuiting. Reconstruction needs at most eight color distances and four coverage evaluations per output texel. Time each pass separately on flat fills, diagonals and dense noise at several output sizes; record active-corner counts alongside timings.",
+  "risks": "Unexpected blends on flat fills suggest interpolated metadata or inconsistent source decoding; inspect exact tap values and decoded bytes. Mirrored diagonals suggest a rotation or channel-order mismatch; log the four corner classes before drawing. Stretch-dependent edge widths suggest scaling before projection or rotating the scale factors; compare signed distance at an anisotropic size. Border streaks warrant checking sampler addressing. Overlapping blends can change color if their application order changes.",
+  "fixture": "Use a 5×5 grayscale patch centered on E: each tap is white when x+y≥1 and black otherwise. At E the bottom-right scores are 0 for H–F and 6 for E–I, since each black–white distance is 1. Its class is 2, line is 1, and shallow and steep are both 0 because their distances are both 1. Other corners are inactive because each has at least one axial neighbor exactly equal to E. The metadata bytes are (0,0,6,0). At 2×, output index (5,5) maps to cell (2,2) with f=(0.25,0.25). This is on the line through (0,0.5) in direction (1,−1), so the weight is 0.5 and the exact mathematical output is (0.5,0.5,0.5,1).",
+  "test": "With the proposed clamp policy, resize a constant 3×2 RGB image to 7×5: require zero metadata and exact constant output with alpha 1, including at the borders. Repeat with a 1×1 image to exercise all out-of-range taps. For the diagonal fixture, require exact bytes and floating output within 10⁻⁶ per channel; rotate the input 90 degrees and require the active byte to move to the corresponding corner and the matching subpixel to remain half gray. Unit-test the isolated rules: equal scores never activate a corner, a score ratio exactly 3.6 is not dominant, and slope equality at 2.2 is accepted when both exact-inequality guards pass. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 136,
+      "end": 190,
+      "symbol": "blendResult"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 197,
+      "end": 250,
+      "symbol": "FragColor"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 257,
+      "end": 273,
+      "symbol": "tex1"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 276,
+      "end": 320,
+      "symbol": "Pass2"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 326,
+      "end": 370,
+      "symbol": "get_left_ratio"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_Freescale.hlsl",
+      "start": 375,
+      "end": 389,
+      "symbol": "OUTPUT"
+    },
+    {
+      "path": "src/Effects/xBRZ/xBRZ_2x.hlsl",
+      "start": 59,
+      "end": 80,
+      "symbol": "ScalePixel"
+    }
+  ],
+  "files": [
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L136-L190",
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L197-L250",
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L257-L273",
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L276-L320",
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L326-L370",
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl#L375-L389",
+    "src/Effects/xBRZ/xBRZ_2x.hlsl#L59-L80"
+  ],
+  "blobs": {
+    "src/Effects/xBRZ/xBRZ_Freescale.hlsl": "b0afe789c3ad6c0a9b7c91ef79b576052f340ae3",
+    "src/Effects/xBRZ/xBRZ_2x.hlsl": "b6a066709f2886c0b93aeb8e669bdd2830748485"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T21:51:33.365Z"
+  },
+  "brief": "Show one oversized, two-color pixel-art comet in an in-engine close-up, its bright tail sweeping diagonally across a dark field. Lay a thin source-pixel grid over one bend, with tiny tap dots and two crossing diagonal traces; make the lower-color-change trace brighter. At that corner, show a short run of blended subpixels following the winning slope, while a neighboring corner retains a single rounded blend. Keep the rest visibly blocky. No text, numbers, logos, or interface."
+}

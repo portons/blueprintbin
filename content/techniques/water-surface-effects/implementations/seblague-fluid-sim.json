@@ -1,0 +1,125 @@
+{
+  "id": "water-surface-effects--seblague-fluid-sim",
+  "technique": "water-surface-effects",
+  "variant": "Screen space particle reconstruction",
+  "repo": "SebLague/Fluid-Sim",
+  "sha": "4717b7259718d349b0001c82836f24ce5fec81d7",
+  "tech": "ShaderLab",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rasterize particle billboards into front-depth and thickness fields, smooth them without freely mixing depth layers, and reconstruct normals for reflective and refractive shading.",
+  "needs": "World-space particle centers, a positive particle scale, a perspective camera with near/far planes and inverse projection, instanced quads, floating-point render targets, depth testing, additive blending, and an environment color function.",
+  "mechanism": "Both particle shaders index the center buffer by instance ID and offset the quad along camera right and up by mesh XY times twice scale. With q = 2(UV − 0.5), the depth pass discards |q|² > 1 and emits radial depth D = distance(camera, billboard point) − scale × sqrt(1 − |q|²). This is a spherical-cap approximation, not a ray–sphere intersection. The explicit hardware depth uses u = (D − near)/(far − near) and (1 − uZy)/(uZx), with Unity supplying Zx and Zy. The thickness pass discards |q|² ≥ 1 and adds 0.1 per surviving fragment. It tests the billboard's raster depth with LEqual, writes no depth, and does not compute a chord length. Which depth attachment it tests is not shown.\nThe bilateral pass reconstructs center view position as a normalized inverse-projection ray times alpha depth. For image width W and horizontal projection coefficient P00, it rounds |W P00 worldRadius/(2 viewZ)| to pixels and caps the radius at maxScreenSpaceRadius. Over the inclusive square, the weight is exp(−(dx²+dy²)/(2σ²) − (Acenter−Asample)² diffStrength), with σ = max(10⁻⁷, radius × strength). It divides by the weight sum when positive, blends RGB toward the weighted result per smoothMask component, and preserves center alpha. Thus smoothing can cross small depth variations while suppressing contributions from distant layers.\nThe normal pass selects red or alpha, rejects center depths strictly above 10000, and unprojects the center and four one-texel neighbors. For each axis it forms forward and backward tangents, both pointing toward increasing texture coordinates, and takes the backward tangent only if its absolute view-Z change is strictly smaller. The normalized Y-tangent × X-tangent is rotated into world space and written with alpha 1; rejection returns zero.",
+  "differs": "The catalog’s Monsoon entry describes phase-blended detail advection, while its Crest entry describes depth-aware distortion of a background lookup. Those are catalog comparisons, not findings from the supplied Fluid-Sim files. Fluid-Sim instead derives visible surface geometry from particle coverage, spends a variable square filter window on reconciling nearby depths, and uses reconstructed normals to shade a procedural environment. Pick this approach when particles must define the silhouette and surface orientation, rather than when an existing water surface only needs moving detail or a background refraction effect.",
+  "contract": "Centers are float3 world positions; scale, radial depths, and worldRadius use the same length unit. Thickness is an additive coverage proxy, not a measured distance. Radius and neighbor offsets use texels; strength and smoothMask are dimensionless, and diffStrength has inverse squared length units. The compositor reads R as smooth depth, G as smooth thickness, B as hard thickness, and A as hard depth; the supplied files do not establish how those channels are initialized. Normals are signed world-space vectors, and the compositor outputs color. Resource owners, allocation lifetimes, producer synchronization, texture address modes, and attachment bindings are not established. For the port, let the caller supply a stable center snapshot and let the render graph own intermediates through the composite pass; use clamp-to-edge sampling.",
+  "steps": [
+    "1. Establish a perspective pixel-ray convention and render camera-facing, UV-mapped quads. Export radial depth while resolving overlapping caps with a depth test.",
+    "2. Clear a separate thickness target to zero and add 0.1 for each accepted disk fragment. Keep thickness depth writes disabled.",
+    "3. Assemble a packed image for the port, then bilateral-filter into a separate image so no pixel reads partially updated data.",
+    "4. Reconstruct signed normals from the selected depth channel. Keep the strict tangent comparison and check winding against a front-facing plane.",
+    "5. Feed packed depth, thickness, and normals into a fullscreen lighting pass. Use a deterministic environment first, before adding the upstream procedural floor and sky."
+  ],
+  "integration": "Proposed wiring, not observed host behavior: render depth and thickness, pack (D,T,T,D), filter with mask (1,1,0), reconstruct normals from red, then composite. Use a monotonic target-engine depth encoding for cap visibility. Bind opaque-scene depth for thickness when available; otherwise use a far-cleared attachment rather than the fluid front-depth target, so overlapping particles can contribute. Start with worldRadius = 2 × scale, radius cap 4, strength 0.5, diffStrength = 1/scale², and missing depth 20000. If filtering leaves visible particle scallops, try cap 6 while inspecting silhouettes; these are port settings, not upstream presets. Bypass filtering at invalid centers and fall back to a camera-facing normal for valid but degenerate tangents.\nObserved composite: depth above 1000 selects the environment with a white foam mix. Otherwise the world hit is camera + ray × R; the shader adjusts the normal near box edges, then uses dielectric Fresnel with indices 1 and 1.33. It samples reflection along the reflected ray, offsets the transmission origin along the refracted ray by G × refractionMultiplier, corrects that origin against the floor, then samples along the original world view ray. Transmission is attenuated per channel by exp(−G × extinction). Foam whitens transmission and also reflection if foam depth is nearer than R. For a minimal port, omit foam and edge adjustment, start with refractionMultiplier 1 length unit per thickness unit and extinction (1,1,1) per thickness unit, and skip the floor correction for a near-horizontal refracted ray. Use reflection alone for total internal reflection.",
+  "cost": "At 1280×720 and radius cap 4, the direct filter issues at most 921600 × (1 + 81) = 75,571,200 shader sample calls, not necessarily that many memory transactions. The normal pass adds up to five samples per pixel. Three full-resolution RGBA32F intermediates occupy 44,236,800 bytes, excluding raster inputs, depth attachments, and final color. Particle fragment work scales with projected quad area and overdraw. Time each pass separately while sweeping resolution, radius cap, and particle coverage; record the radius distribution to explain filter cost.",
+  "risks": "A halo can indicate weak range rejection or sentinel leakage: inspect alpha and compare neighbor weights across the edge. Inverted highlights can indicate a UV-axis or cross-product mismatch: test a flat eye-Z plane before tuning optics. Missing thickness can result from testing billboards against their own cap-depth image: inspect attachment bindings. Nonfinite output near the floor can come from dividing by a near-zero refracted Y component: capture that component and guard the correction.",
+  "fixture": "Use a 3×3 input with radial depth 5 in red and alpha everywhere, center G and B of 0.2, and all other G and B values zero. Take P00 = P11 = 8/9 and a +Z-forward camera with identity rotation. At the center, worldRadius 15/4 gives radius 1; set cap 1 and strength 1/sqrt(2 ln 2). The spatial weights are 1, 1/2 on axes, and 1/4 on diagonals; range weights are all 1. The sum is 4, so mask (1,1,0) gives center RGBA (5,0.05,0.2,5). The right and upper unit rays are (3/5,0,4/5) and (0,3/5,4/5). Both forward tangents win the ties: (3,0,−1) and (0,3,−1). Their Y×X cross product is (−3,−3,−9); expected center normal is (−1/√11,−1/√11,−3/√11,1).",
+  "test": "Reproduce the fixture with absolute tolerance 10⁻⁶. At a billboard fragment with radial distance 6, scale 1, and centered UV, expect depth 5 and thickness contribution 0.1 if the depth test passes. At UV (1,0.5), expect depth to retain the fragment and thickness to discard it; outside the disk both discard. With radius zero and finite input, expect packed data unchanged within 10⁻⁶. For a normal regression, assign radial depths that put all five reconstructed points on the same eye-Z plane and expect (0,0,−1,1) in the fixture convention. A normal-pass center depth of 10001 must return zero. These are acceptance checks, not reported test results.",
+  "evidence": [
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleDepth.shader",
+      "start": 16,
+      "end": 61,
+      "symbol": "LinearDepthToUnityDepth"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleThickness.shader",
+      "start": 4,
+      "end": 51,
+      "symbol": "contribution"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Smoothing/Bilateral_2D/BilateralFilter2D.shader",
+      "start": 39,
+      "end": 69,
+      "symbol": "CalculateScreenSpaceRadius"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Smoothing/Bilateral_2D/BilateralFilter2D.shader",
+      "start": 70,
+      "end": 109,
+      "symbol": "smoothMask"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/NormalsFromDepth.shader",
+      "start": 39,
+      "end": 84,
+      "symbol": "useSmoothedDepth"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader",
+      "start": 144,
+      "end": 165,
+      "symbol": "SmoothEdgeNormals"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader",
+      "start": 250,
+      "end": 299,
+      "symbol": "SampleEnvironment"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader",
+      "start": 332,
+      "end": 382,
+      "symbol": "CalculateReflectionAndRefraction"
+    },
+    {
+      "path": "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader",
+      "start": 422,
+      "end": 479,
+      "symbol": "depthSmooth"
+    }
+  ],
+  "files": [
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleDepth.shader#L16-L61",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleThickness.shader#L4-L51",
+    "Assets/Scripts/Rendering/ScreenSpace/Smoothing/Bilateral_2D/BilateralFilter2D.shader#L39-L69",
+    "Assets/Scripts/Rendering/ScreenSpace/Smoothing/Bilateral_2D/BilateralFilter2D.shader#L70-L109",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/NormalsFromDepth.shader#L39-L84",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader#L144-L165",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader#L250-L299",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader#L332-L382",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader#L422-L479"
+  ],
+  "blobs": {
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleDepth.shader": "3bc365747b3f66d9d7d2ac486b650116981ba5f7",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/ParticleThickness.shader": "d9deaf608904583a847dc6476515978b53bb1607",
+    "Assets/Scripts/Rendering/ScreenSpace/Smoothing/Bilateral_2D/BilateralFilter2D.shader": "3b6c4fc0c150dde30eeac5b68e0cd8eb0c28772f",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/NormalsFromDepth.shader": "b26c5453f81eb5726c46c2fa8a2d0e8915a091b1",
+    "Assets/Scripts/Rendering/ScreenSpace/Shaders/FluidRender.shader": "9bd59bdff357d40e0ea018f5c44112589be9e2c2"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The front-depth pass resolves overlapping caps with a depth test.",
+        "verdict": "unsupported",
+        "note": "Writing SV_Depth supplies a depth value but does not establish that the pass has a usable depth attachment bound."
+      },
+      {
+        "section": "fixture",
+        "claim": "The fixture's two stated projection coefficients and +Z-forward identity camera are sufficient to fix the right and upper unit rays at (3/5, 0, 4/5) and (0, 3/5, 4/5).",
+        "verdict": "unsupported",
+        "note": "Those rays follow for a centered symmetric perspective projection, but the shader uses the full inverse projection and the two diagonal entries do not establish that symmetry."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:18:19.348Z"
+  }
+}

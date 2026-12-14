@@ -1,0 +1,178 @@
+{
+  "id": "clustered-forward-shading--jpvanoosten-volumetiledforwardshading",
+  "technique": "clustered-forward-shading",
+  "variant": "Morton Sorted Light BVH",
+  "repo": "jpvanoosten/VolumeTiledForwardShading",
+  "sha": "47ac3a5aad0a2978d60dfcac0be40b04417a33b1",
+  "tech": "HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build separate 32-way trees over spatially sorted point and spot lights, query them for each view-space cluster, and give the forward shader compact lists of candidate light IDs.",
+  "needs": "A perspective camera with an inverse projection, viewport and depth limits; point and spot records with position, range, and enabled state; an integer sort; and a forward pass that can read structured buffers. A CPU reference is sufficient to build and validate the mechanism offline.",
+  "mechanism": "The cluster kernel defaults to 1024 threads per group. For slice k it intersects rays through two diagonal pixel-tile corners with view-space planes at n·|K|^k and n·|K|^(k+1), then takes componentwise bounds of the four intersections. The Morton kernel also defaults to 1024 threads. It shares the supplied light AABB and reciprocal extent within each group, normalizes view-space centers, scales by 1023, converts to unsigned integer coordinates, and interleaves X, Y, Z bits into a 30-bit key. It emits a separate key/ID stream per light type. The builder consumes sorted IDs; the sort and the light-AABB producer are not supplied. Each consecutive block of 32 implicit leaves becomes the union of center ± range boxes, with inverted sentinel bounds for missing lanes. Upper passes union 32 stored boxes at a time. The default build group has 512 threads, with 16 reductions in groups of 32 lanes. Spatial ordering tends to put nearby centers together so a single box rejection can eliminate many leaves; large ranges can defeat that pruning without changing correctness. Assignment uses one 32-thread group per entry in UniqueClusters. It starts at the root's children without testing the root, pushes intersecting internal children on a shared stack, and tests enabled leaves against the cluster using range spheres for both types. It atomically reserves separate global spans and publishes offset/count pairs. The pixel shader looks up the cluster using raster XY and view-space Z, rechecks enabled flags, and accumulates point and spot contributions from the spans; directional lights are evaluated separately. The supplied files do not define the intersection helpers, cluster indexing helpers, host dispatch, or lighting equations.",
+  "contract": "Use view-space XYZ and a common scene-length unit for depths and ranges; use integer pixels for tile dimensions. Observed AABBs are two float4s; geometric comparisons in the port use XYZ only. IDs are unsigned indices into the original per-type light arrays, not sorted positions. Grid offsets count uint IDs, not bytes. In the proposed port, the camera owns cluster geometry and a frame snapshot owns light records, sorted IDs, trees, grids, and packed lists until forward reads finish. Lists are conservative candidates, not final lighting decisions. Accept finite inputs, nonnegative ranges, and positive forward depth; tangent contact counts as overlap.",
+  "steps": [
+    "1. Construct all cluster boxes on the CPU: unproject the four corners of each clipped tile to view rays, intersect each ray with both slice planes using ray·(depth/ray.z), and bound the eight points.",
+    "2. Transform light centers to view space and reduce their centers to a common XYZ box. Quantize each axis as floor(1023·clamp((p−min)/(max−min),0,1)), using zero for a zero extent. Put axis a's bit b at bit 3b+a, with X=0, Y=1, Z=2. Sort each type by (key, original ID). Skip key generation when both types are empty.",
+    "3. For each type with N>32, choose the smallest integer L with 32^L≥N. Store L internal levels breadth-first; level j begins at (32^j−1)/31. Reduce padded leaf blocks, then internal blocks from deepest level to root, using an explicit empty-box state. With N≤32, build no nodes and query the valid leaves directly.",
+    "4. Traverse from the root's children: node p has children 32p+1 through 32p+32, and indices at or beyond S=(32^L−1)/31 denote sorted leaf slots at index−S. Reject empty boxes and boxes with a separated axis. For each valid enabled leaf, clamp its center to the cluster box; append the original ID if squared distance to that point is ≤ range².",
+    "5. Pack two offset/count grids and two ID arrays. Upload them and use the spans to drive the engine's existing point and spot lighting functions, including its spot-cone and attenuation evaluation."
+  ],
+  "integration": "The build stages above specify the proposed portable implementation, not missing upstream host behavior. Start with 16×16-pixel tiles and 16 slices as untuned defaults; set K=(far/near)^(1/16). For covered pixels use floor(pixel/tileSize) and assign depth to the largest slice boundary not exceeding it, clamping exact far to the last slice. Flatten x+Nx·(y+Ny·z). Use the same stored boundaries for box construction and lookup. Start with all clusters; only compact later if every cluster used by the forward pass is included. Update camera and light snapshots before clustering, complete each build level before consuming it, and make list writes visible before drawing. If a cluster's list cannot be stored, mark it and shade all enabled lights of the affected type rather than silently truncating.",
+  "cost": "With dense levels and L>0, one type uses 32S bytes of float4-pair bounds plus 8N bytes of key/ID pairs before sort scratch. For N=1000, L=2 and S=33, that is 1056+8000 bytes. Two grids cost 16 bytes per cluster, plus 4 bytes per emitted ID. A query can examine up to 32S child slots per type if no internal box prunes. Time cluster setup, key/sort, build, query/pack, and forward shading separately; record visited children, emitted IDs, fallback frequency, and peak allocation for dispersed and heavily overlapping scenes.",
+  "risks": "Missing lights at slice edges suggest mismatched depth sign, projection, or boundary rounding: visualize fragment cluster IDs and overlay boxes. Frame-dependent corruption suggests stale spans or missing build barriers: compare with a serialized reference. The observed 2048-entry shared lists guard writes but not counter growth or subsequent reads; do not replicate that overflow behavior. Use a checked stack or dynamic CPU stack instead of relying on the observed 1024-slot stack. GPU reductions need explicit synchronization or verified subgroup semantics rather than assuming 32-lane lockstep.",
+  "fixture": "Use a 32×32 viewport with rays (u/16−1, 1−v/16, 1), 16-pixel tiles, near=1, far=4, and two slices (K=2). Cluster (0,0,0) has bounds [−2,0,1] to [0,2,2]. Two enabled point lights have IDs 0 and 1, centers (−1,1,1.5) and (1,1,1.5), and range 0.25. Quantized coordinates are (0,0,0) and (1023,0,0); keys are 0 and 153391689. Squared distances to the box are 0 and 1 versus radius²=0.0625. With only this cluster packed and counters initially zero, its point grid entry is (0,1) and point list is [0]; the spot entry is (0,0) and the spot list is empty.",
+  "test": "Reproduce the fixture exactly. Compare candidate sets against a brute-force sphere/box scan for both types, ignoring list order. Test counts 0, 1, 32, 33, 1024, and 1025, including equal keys, disabled lights, and a tangent sphere; require exact set equality, no duplicates, and valid spans. Verify depth 2 maps to slice 1 in the fixture and depth 4 stays in slice 1. Force an undersized output buffer and require the fallback to reproduce all-lights shading without invalid accesses. Repeat after a camera move and a light disable to detect stale data.",
+  "evidence": [
+    {
+      "path": "Assets/shaders/ComputeClusterAABBs_CS.hlsl",
+      "start": 3,
+      "end": 43,
+      "symbol": "RWClusterAABBs"
+    },
+    {
+      "path": "Assets/shaders/ComputeLightMortonCodes_CS.hlsl",
+      "start": 3,
+      "end": 30,
+      "symbol": "MortonCode"
+    },
+    {
+      "path": "Assets/shaders/ComputeLightMortonCodes_CS.hlsl",
+      "start": 32,
+      "end": 78,
+      "symbol": "gs_AABBRange"
+    },
+    {
+      "path": "Assets/shaders/BuildBVH_CS.hlsl",
+      "start": 19,
+      "end": 66,
+      "symbol": "LogStepReduction"
+    },
+    {
+      "path": "Assets/shaders/BuildBVH_CS.hlsl",
+      "start": 77,
+      "end": 123,
+      "symbol": "BuildBottom"
+    },
+    {
+      "path": "Assets/shaders/BuildBVH_CS.hlsl",
+      "start": 125,
+      "end": 162,
+      "symbol": "RWSpotLightBVH"
+    },
+    {
+      "path": "Assets/shaders/BuildBVH_CS.hlsl",
+      "start": 167,
+      "end": 214,
+      "symbol": "BuildTop"
+    },
+    {
+      "path": "Assets/shaders/BuildBVH_CS.hlsl",
+      "start": 215,
+      "end": 251,
+      "symbol": "RWSpotLightBVH"
+    },
+    {
+      "path": "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl",
+      "start": 3,
+      "end": 52,
+      "symbol": "AppendLight"
+    },
+    {
+      "path": "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl",
+      "start": 54,
+      "end": 107,
+      "symbol": "GetFirstChild"
+    },
+    {
+      "path": "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl",
+      "start": 109,
+      "end": 157,
+      "symbol": "PointLightIndices"
+    },
+    {
+      "path": "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl",
+      "start": 159,
+      "end": 193,
+      "symbol": "SpotLightIndices"
+    },
+    {
+      "path": "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl",
+      "start": 195,
+      "end": 218,
+      "symbol": "RWPointLightGrid_Cluster"
+    },
+    {
+      "path": "Assets/shaders/Clustered_PS.hlsl",
+      "start": 3,
+      "end": 60,
+      "symbol": "DoLighting"
+    },
+    {
+      "path": "Assets/shaders/Clustered_PS.hlsl",
+      "start": 155,
+      "end": 159,
+      "symbol": "ComputeClusterIndex1D"
+    }
+  ],
+  "files": [
+    "Assets/shaders/ComputeClusterAABBs_CS.hlsl#L3-L43",
+    "Assets/shaders/ComputeLightMortonCodes_CS.hlsl#L3-L30",
+    "Assets/shaders/ComputeLightMortonCodes_CS.hlsl#L32-L78",
+    "Assets/shaders/BuildBVH_CS.hlsl#L19-L66",
+    "Assets/shaders/BuildBVH_CS.hlsl#L77-L123",
+    "Assets/shaders/BuildBVH_CS.hlsl#L125-L162",
+    "Assets/shaders/BuildBVH_CS.hlsl#L167-L214",
+    "Assets/shaders/BuildBVH_CS.hlsl#L215-L251",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl#L3-L52",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl#L54-L107",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl#L109-L157",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl#L159-L193",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl#L195-L218",
+    "Assets/shaders/Clustered_PS.hlsl#L3-L60",
+    "Assets/shaders/Clustered_PS.hlsl#L155-L159"
+  ],
+  "blobs": {
+    "Assets/shaders/ComputeClusterAABBs_CS.hlsl": "6a2bab997e4cd01593af3dcfdad8e27cc993f756",
+    "Assets/shaders/ComputeLightMortonCodes_CS.hlsl": "69090a615de4ef0830fdd5fe81cd629994327334",
+    "Assets/shaders/BuildBVH_CS.hlsl": "1bd49fc4ae3a0517aadab822e72cc46e48693f29",
+    "Assets/shaders/AssignLightsToClustersBVH_CS.hlsl": "1269dd7bd7a4fe0f1ae08930190a316a4ae9178d",
+    "Assets/shaders/Clustered_PS.hlsl": "003c049650a862b2be9bcaa78c5d1fda62d44734"
+  },
+  "verify": {
+    "score": 0.867,
+    "supported": 26,
+    "unsupported": 4,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "The ID streams supplied to the BVH builder have already been sorted by Morton key.",
+        "verdict": "unsupported",
+        "note": "The builder dereferences the per-type index buffers but the supplied lines do not establish how those buffers were ordered before the build."
+      },
+      {
+        "section": "contract",
+        "claim": "A sphere that only touches a cluster AABB counts as overlapping in the upstream leaf test.",
+        "verdict": "unsupported",
+        "note": "The supplied calls to SphereInsideAABB do not reveal whether the helper includes equality at the boundary."
+      },
+      {
+        "section": "fixture",
+        "claim": "Upstream quantization yields (0,0,0) and (1023,0,0) for the two fixture light centers.",
+        "verdict": "unsupported",
+        "note": "The fixture does not specify the supplied LightAABB, and the shader has no zero-extent guard if that box is taken to be the tight bounds of the two centers."
+      },
+      {
+        "section": "fixture",
+        "claim": "With only the fixture cluster packed and initially zero counters, upstream assignment emits point grid entry (0,1) and list [0], and spot grid entry (0,0) and an empty list.",
+        "verdict": "unsupported",
+        "note": "Packing would produce those results if only point ID 0 were accepted, but the supplied lines do not define the sphere predicate needed to establish that outcome."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:21:58.489Z"
+  }
+}
