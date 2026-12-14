@@ -707,10 +707,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     /Target Zig/,
   )
   await tool('search_techniques', { query: 'holographic smell rendering' })
-  assert.equal(
-    (await store.get('demand/holographic-smell-rendering')).count,
-    1,
-  )
+  assert.equal((await store.get('demand/holographic-smell-rendering')).count, 1)
   // Writing needs the person's token. A browser session is not enough here.
   const who = await signIn('x')
   const anon = await tool('add_comment', {
