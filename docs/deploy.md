@@ -70,6 +70,16 @@ The site's address also goes into the tags that give a shared link its picture, 
 
 The site's Docs tab is written in [docs/site/](site). The build also publishes those pages as Markdown at `/docs/<page>.md` and an index at `/llms.txt`, for agents that read a site before they connect to it.
 
+## The www address
+
+The site's pages are static assets, which Cloudflare serves before any Worker code runs, so the main Worker cannot redirect `www`. A second, tiny Worker does. `worker/www.mjs` answers every request with a permanent redirect to the bare address, path and query kept, and `wrangler.www.jsonc` gives it the `www` address. Put your own address there, then deploy it once:
+
+```sh
+npm run deploy:www
+```
+
+Cloudflare creates the DNS record and the certificate. It needs deploying again only when `worker/www.mjs` changes.
+
 ## What runs when
 
 | Schedule               | Job                                                                 |
