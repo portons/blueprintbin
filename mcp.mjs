@@ -7,11 +7,11 @@
 //
 //   claude mcp add --transport http blueprintbin https://<site>/api/mcp
 import { McpServer } from '@modelcontextprotocol/server'
-import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
+import { serveStdio } from '@modelcontextprotocol/server/stdio'
 import * as z from 'zod/v4'
 import fs from 'node:fs'
 import path from 'node:path'
-import { library, miss, root } from './lib/catalog.mjs'
+import { library, miss, root, siteConfig } from './lib/catalog.mjs'
 import { register, instructions } from './lib/mcp-tools.mjs'
 const { version } = JSON.parse(
   fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
@@ -22,7 +22,7 @@ async function hosted(route, body) {
   const api = process.env.BLUEPRINTBIN_API
   if (!api)
     throw Error(
-      'Votes and comments are shared through the published site. Set BLUEPRINTBIN_API to its /api address, and BLUEPRINTBIN_TOKEN to a token from your account menu there.',
+      'Votes, saves and comments are shared through the published site. Set BLUEPRINTBIN_API to its /api address, and BLUEPRINTBIN_TOKEN to a token from your account menu there.',
     )
   const r = await fetch(api.replace(/\/$/, '') + route, {
     method: body ? 'POST' : 'GET',
@@ -39,11 +39,7 @@ async function hosted(route, body) {
   if (!r.ok) throw Error(j.error || 'HTTP ' + r.status)
   return j
 }
-const server = new McpServer(
-  { name: 'blueprintbin', version },
-  { instructions },
-)
-register(server, z, {
+const api = {
   library: async () => library(),
   miss: async (term) => miss(term),
   async suggest(repo, note) {
@@ -58,7 +54,26 @@ register(server, z, {
     return 'Queued ' + repo + ' for the content pipeline.'
   },
   vote: (id) => hosted('/vote', { id }),
+  save: (id) => hosted('/like', { id }),
   comments: (id) => hosted('/comments?id=' + encodeURIComponent(id)),
   comment: (id, text) => hosted('/comment', { id, text }),
+  counts: async () =>
+    process.env.BLUEPRINTBIN_API ? (await hosted('/votes')).counts : {},
+  viewer: async () =>
+    process.env.BLUEPRINTBIN_API && process.env.BLUEPRINTBIN_TOKEN
+      ? (await hosted('/me')).user
+      : null,
+  site: siteConfig().site,
+  view: async () =>
+    fs.readFileSync(path.join(root, 'lib/mcp-app.html'), 'utf8'),
+}
+// One server per connection, speaking whichever protocol revision the client
+// opens with.
+serveStdio(() => {
+  const server = new McpServer(
+    { name: 'blueprintbin', title: 'Blueprint Bin', version },
+    { instructions },
+  )
+  register(server, z, api)
+  return server
 })
-await server.connect(new StdioServerTransport())

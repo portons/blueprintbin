@@ -149,22 +149,50 @@ export async function handle(request, env, { store, fetch }) {
           '/api/mcp\n\nAny other agent: add it as a remote MCP server (streamable HTTP).\n',
         { headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
       )
+    // One address may ask often, never without end.
+    const ip = request.headers.get('CF-Connecting-IP') || 'local'
+    if (env.MCP_LIMIT && !(await env.MCP_LIMIT.limit({ key: ip })).success)
+      return json(
+        {
+          jsonrpc: '2.0',
+          error: {
+            code: -32000,
+            message: 'Too many requests. Wait a minute and try again.',
+          },
+          id: null,
+        },
+        429,
+        { 'Retry-After': '60', 'Access-Control-Allow-Origin': '*' },
+      )
     const ctx = context(env, store, fetch)
-    const bearer = /^Bearer pb_/.test(
-      request.headers.get('Authorization') || '',
-    )
-    const user = bearer ? await auth.whoami(request, env, store) : null
-    const exists = async (id) =>
-      (await ctx.catalog()).specs.some((s) => s.id === id)
+    // A token says who is asking. One that is sent and not known is said to
+    // be so, or its owner is left wondering why nothing they do is kept.
+    const sent = request.headers.has('Authorization')
+    const user = sent ? await auth.whoami(request, env, store) : null
+    const has = async (kinds, id) => {
+      const c = await ctx.catalog()
+      return kinds.some((k) => c[k].some((x) => x.id === id))
+    }
     const need = () => {
       if (!user)
         throw Error(
-          'This needs a personal token. Create one from your account menu on the site and send it as "Authorization: Bearer pb_...".',
+          sent
+            ? 'This token is not known. It may have been replaced by a newer one. Create a token from your account menu on ' +
+                url.origin +
+                ' and connect again with it.'
+            : 'This needs a personal token. Create one from your account menu on ' +
+                url.origin +
+                ' and send it as "Authorization: Bearer pb_...".',
         )
     }
     return mcp(request, {
       library: () => ctx.catalog(),
-      miss: (term) => missed(store, term),
+      // Recording what was asked for and not found costs a write, so one
+      // address gets a few a minute.
+      miss: async (term) =>
+        (!env.MISS_LIMIT ||
+          (await env.MISS_LIMIT.limit({ key: ip })).success) &&
+        missed(store, term),
       async suggest(repo, note) {
         need()
         await social.ask(store, user)
@@ -178,8 +206,13 @@ export async function handle(request, env, { store, fetch }) {
       },
       async vote(id) {
         need()
-        const ok = await exists(id)
+        const ok = await has(['specs'], id)
         return social.vote(store, user, id, () => ok)
+      },
+      async save(id) {
+        need()
+        const ok = await has(['techniques', 'specs', 'packs'], id)
+        return social.like(store, user, id, () => ok)
       },
       comments: (id) =>
         social.comments(
@@ -190,8 +223,16 @@ export async function handle(request, env, { store, fetch }) {
         ),
       async comment(id, text) {
         need()
-        const ok = await exists(id)
+        const ok = await has(['specs'], id)
         return social.comment(store, user, id, text, () => ok)
+      },
+      counts: async () => (await social.votes(store, null)).counts,
+      viewer: async () => user,
+      site: url.origin,
+      view: async () => {
+        const r = await env.ASSETS.fetch('https://assets.local/mcp-app.html')
+        if (!r.ok) throw Error('mcp-app.html is missing from the build')
+        return r.text()
       },
     })
   }

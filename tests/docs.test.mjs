@@ -132,7 +132,7 @@ test('Every command the docs show exists, with ids from the catalog', () => {
 
 test('The tool reference is read from the tools themselves', () => {
   const list = tools()
-  assert.equal(list.length, 10)
+  assert.equal(list.length, 12)
   const mcp = all.find((p) => p.id === 'mcp').body
   for (const t of list) {
     assert.ok(mcp.includes('### `' + t.name + '`'), t.name)
@@ -142,7 +142,7 @@ test('The tool reference is read from the tools themselves', () => {
   }
   assert.deepEqual(
     list.filter((t) => t.writes).map((t) => t.name),
-    ['suggest_repository', 'vote_implementation', 'add_comment'],
+    ['suggest_repository', 'vote_implementation', 'save_item', 'add_comment'],
   )
   assert.doesNotMatch(mcp, /\{\{tools\}\}/)
 })

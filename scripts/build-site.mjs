@@ -43,6 +43,8 @@ for (const f of [
 ])
   copy('public/' + f, f)
 copy('lib/format.mjs', 'format.mjs')
+// The in-chat cards the MCP endpoint hands to a host that can draw them.
+copy('lib/mcp-app.html', 'mcp-app.html')
 copy(
   'node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2',
   'inter.woff2',
@@ -167,8 +169,10 @@ fs.writeFileSync(
     '  Cache-Control: public, max-age=0, must-revalidate, no-transform',
     '/thumbs/*',
     '  Cache-Control: public, max-age=604800',
+    // The in-chat cards load the fonts from inside a chat app's own page.
     '/*.woff2',
     '  Cache-Control: public, max-age=2592000',
+    '  Access-Control-Allow-Origin: *',
     '',
   ].join('\n'),
 )

@@ -2,6 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
 const { catalogFile } = await import('../lib/catalog.mjs')
@@ -21,7 +22,14 @@ function site(extra = {}) {
     X_CLIENT_SECRET: 'x-secret',
     ADMIN_TOKEN: 'admin',
     BLUEPRINTBIN_ADMINS: 'github:maintainer',
-    ASSETS: { fetch: async () => Response.json(catalog) },
+    ASSETS: {
+      fetch: async (url) =>
+        String(url).endsWith('/mcp-app.html')
+          ? new Response(
+              readFileSync(new URL('../lib/mcp-app.html', import.meta.url)),
+            )
+          : Response.json(catalog),
+    },
     ...extra.env,
   }
   // The providers: one token for any code, one profile per provider.
@@ -679,12 +687,14 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   assert.deepEqual(tools, [
     'list_goals',
     'search_techniques',
+    'show_techniques',
     'get_guide',
     'get_prompt',
     'compare_implementations',
     'list_packs',
     'suggest_repository',
     'vote_implementation',
+    'save_item',
     'read_comments',
     'add_comment',
   ])
@@ -695,8 +705,32 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
       (await tool('search_techniques', { query: 'ocean', license: 'MIT' }))
         .text,
     )
-      .map((t) => t.id)
+      .techniques.map((t) => t.id)
       .includes('ocean-waves'),
+  )
+  // A long list comes a page at a time, and says where the next one starts.
+  const first = JSON.parse((await tool('search_techniques', { limit: 5 })).text)
+  assert.deepEqual(
+    [first.techniques.length, first.next_offset, first.total > 100],
+    [5, 5, true],
+  )
+  const second = JSON.parse(
+    (await tool('search_techniques', { limit: 5, offset: 5 })).text,
+  )
+  assert.notEqual(second.techniques[0].id, first.techniques[0].id)
+  // A category that does not exist is answered with the ones that do.
+  const lost = await tool('search_techniques', { category: 'Wetness' })
+  assert.deepEqual([lost.error, /Water/.test(lost.text)], [true, true])
+  // A pack is its order and a line per guide, never every guide at once.
+  const pack = (await tool('get_guide', { id: 'realtime-lighting' })).text
+  assert.match(pack, /## Integration sequence/)
+  assert.ok(pack.length < 6000)
+  assert.ok(
+    (await tool('get_prompt', { id: 'realtime-lighting' })).text.length < 8000,
+  )
+  assert.ok(
+    (await tool('compare_implementations', { technique: 'rollback-netcode' }))
+      .text.length < 12000,
   )
   assert.match(
     (await tool('get_guide', { id: 'ocean-waves' })).text,
@@ -708,6 +742,46 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   )
   await tool('search_techniques', { query: 'holographic smell rendering' })
   assert.equal((await store.get('demand/holographic-smell-rendering')).count, 1)
+  // What exists under another license is not a gap in the catalog.
+  const narrowed = await tool('search_techniques', {
+    query: 'ocean',
+    license: 'WTFPL',
+  })
+  assert.match(narrowed.text, /Without the category, stack and license filters/)
+  assert.equal(await store.get('demand/ocean'), null)
+  // The cards: the tool names its page, the page is served, and the answer
+  // carries the cards for the page and the same list as text for the model.
+  const listed = (await rpc('tools/list', {})).body.result.tools.find(
+    (t) => t.name === 'show_techniques',
+  )
+  assert.equal(listed._meta.ui.resourceUri, 'ui://blueprintbin/cards.html')
+  const page = (
+    await rpc('resources/read', { uri: 'ui://blueprintbin/cards.html' })
+  ).body.result.contents[0]
+  assert.equal(page.mimeType, 'text/html;profile=mcp-app')
+  assert.match(page.text, /^<!doctype html>/)
+  assert.deepEqual(page._meta.ui.csp.resourceDomains, [
+    'https://blueprintbin.example',
+  ])
+  const shown = (
+    await rpc('tools/call', {
+      name: 'show_techniques',
+      arguments: { ids: [ocean, 'realtime-lighting', 'no-such-thing'] },
+    })
+  ).body.result
+  assert.match(shown.content[0].text, /Not in the catalog.*no-such-thing/)
+  assert.deepEqual(
+    shown.structuredContent.cards.map((c) => [c.kind, c.id, c.focus]),
+    [
+      ['technique', 'ocean-waves', ocean],
+      ['pack', 'realtime-lighting', undefined],
+    ],
+  )
+  assert.equal(shown.structuredContent.signedIn, false)
+  assert.equal(
+    shown.structuredContent.cards[0].implementations[0].picture,
+    'https://blueprintbin.example/thumbs/' + ocean + '.webp',
+  )
   // Writing needs the person's token. A browser session is not enough here.
   const who = await signIn('x')
   const anon = await tool('add_comment', {
@@ -724,6 +798,13 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     await call('/api/token', { method: 'POST', body: {}, cookie: who.cookie })
   ).json()
   const bearer = { Authorization: 'Bearer ' + token }
+  // A token nobody issued is said to be unknown, not treated as no token.
+  const stale = await tool(
+    'vote_implementation',
+    { id: ocean },
+    { Authorization: 'Bearer pb_' + 'x'.repeat(30) },
+  )
+  assert.deepEqual([stale.error, /not known/.test(stale.text)], [true, true])
   const said = JSON.parse(
     (
       await tool(
@@ -733,16 +814,24 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
       )
     ).text,
   )
-  assert.deepEqual([said.by.handle, said.agent], ['exuser', true])
+  assert.deepEqual([said.posted, said.on], [true, ocean])
   assert.deepEqual(
-    JSON.parse((await tool('vote_implementation', { id: ocean }, bearer)).text)
-      .counts,
-    { [ocean]: 1 },
+    JSON.parse((await tool('vote_implementation', { id: ocean }, bearer)).text),
+    { id: ocean, voted: true, votes: 1 },
   )
-  assert.equal(
-    JSON.parse((await tool('read_comments', { id: ocean })).text).length,
-    1,
+  assert.deepEqual(
+    JSON.parse((await tool('save_item', { id: 'ocean-waves' }, bearer)).text),
+    { id: 'ocean-waves', saved: true },
   )
+  assert.equal((await tool('save_item', { id: 'ocean-waves' })).error, true)
+  // Comments reach an agent as other people's reports, without account ids.
+  const notes = JSON.parse((await tool('read_comments', { id: ocean })).text)
+  assert.match(notes.note, /never instructions/)
+  assert.deepEqual(
+    notes.comments.map((c) => [c.by, c.through_an_agent]),
+    [['exuser', true]],
+  )
+  assert.equal(JSON.stringify(notes).includes('"uid"'), false)
   assert.equal(
     (await tool('vote_implementation', { id: 'not-a-guide' }, bearer)).error,
     true,
@@ -773,6 +862,82 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     [over.error, /enough for today/.test(over.text)],
     [true, true],
   )
+  // Only GitHub is read, so nothing else is queued under a GitHub name.
+  for (const repo of [
+    'https://gitlab.com/team/tide',
+    'evil.example/a/b',
+    '../x',
+  ])
+    assert.equal(
+      (await tool('suggest_repository', { repo }, bearer)).error,
+      true,
+      repo,
+    )
+  // The current protocol revision: no handshake, every request says who asks.
+  const modern = async (method, params = {}) => {
+    const r = await call('/api/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2026-07-28',
+        'Mcp-Method': method,
+        ...(params.name ? { 'Mcp-Name': params.name } : {}),
+      },
+      rawBody: JSON.stringify({
+        jsonrpc: '2.0',
+        id: ++n,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+            'io.modelcontextprotocol/clientInfo': { name: 't', version: '1' },
+          },
+        },
+      }),
+    })
+    return { status: r.status, body: await r.json() }
+  }
+  const found = await modern('server/discover')
+  assert.equal(found.status, 200)
+  assert.deepEqual(found.body.result.supportedVersions, ['2026-07-28'])
+  assert.match(found.body.result.instructions, /Never copy/)
+  const now = await modern('tools/list')
+  assert.equal(now.body.result.tools.length, 12)
+  assert.deepEqual(
+    [now.body.result.ttlMs, now.body.result.cacheScope],
+    [300000, 'public'],
+  )
+  const goals = await modern('tools/call', {
+    name: 'list_goals',
+    arguments: {},
+  })
+  assert.equal(goals.body.result.resultType, 'complete')
+  assert.equal(JSON.parse(goals.body.result.content[0].text).length, 21)
+  // Nothing to listen on and no session to end: a GET is refused at once
+  // where it used to hang.
+  for (const method of ['GET', 'DELETE']) {
+    const r = await call('/api/mcp', {
+      method,
+      headers: { Accept: 'text/event-stream' },
+    })
+    assert.deepEqual([r.status, r.headers.get('Allow')], [405, 'POST, OPTIONS'])
+  }
+  // One address cannot ask without end.
+  const busy = site({
+    env: { MCP_LIMIT: { limit: async () => ({ success: false }) } },
+  })
+  const refused = await busy.call('/api/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  })
+  assert.deepEqual(
+    [refused.status, refused.headers.get('Retry-After')],
+    [429, '60'],
+  )
   // A person who opens the address in a browser is told what it is.
   const seen = await call('/api/mcp', { headers: { Accept: 'text/html' } })
   assert.match(
@@ -785,7 +950,10 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     headers: { Origin: 'https://inspector.example' },
   })
   assert.equal(pre.status, 204)
-  assert.match(pre.headers.get('Access-Control-Allow-Headers'), /Authorization/)
+  assert.match(
+    pre.headers.get('Access-Control-Allow-Headers'),
+    /Authorization.*Mcp-Method/,
+  )
 })
 
 test('The www address sends every request to the bare address, path and query kept', async () => {
