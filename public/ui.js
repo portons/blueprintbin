@@ -1295,7 +1295,7 @@ function profile() {
   panel(
     u.name,
     `<p class="signed">${brand(u.provider)}<span>Signed in with ${e(via)}${u.handle ? ' · @' + e(u.handle) : ''}${account.admin ? ' · moderator' : ''}</span></p>
- <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you over MCP. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>
+ <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you over MCP. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>${account.admin ? '\n <h3>Usage</h3><a class="link" href="/api/usage" target="_blank" rel="noopener">Agents on the MCP endpoint, by day</a><p class="fine">Visitors to the site are in Cloudflare, under Analytics &amp; Logs, Web Analytics.</p>' : ''}
  <div class="leave">${button('signout', 'Sign out', 'log-out')}</div>`,
   )
 }

@@ -992,3 +992,44 @@ test('The www address sends every request to the bare address, path and query ke
   )
   assert.equal(other.status, 404)
 })
+test('The MCP endpoint counts each client once a day, and only a moderator reads the count', async () => {
+  const { call, signIn, store } = site({ login: 'maintainer' })
+  const ask = (agent, address) =>
+    call('/api/mcp', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': agent,
+        'CF-Connecting-IP': address,
+      },
+      rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    })
+  await ask('claude-code/2.1.0 (cli)', '203.0.113.1')
+  await ask('claude-code/2.1.0 (cli)', '203.0.113.1')
+  await ask('claude-code/2.2.0', '203.0.113.2')
+  await ask('Codex CLI', '203.0.113.3')
+  await ask('', '203.0.113.4')
+  // A preflight is a browser asking, not a client using the endpoint.
+  await call('/api/mcp', {
+    method: 'OPTIONS',
+    headers: { 'CF-Connecting-IP': '203.0.113.5' },
+  })
+  const [day] = await store.list('usage/mcp/')
+  assert.deepEqual(day.value, {
+    clients: 4,
+    by: { 'claude-code': 2, codex: 1, unnamed: 1 },
+  })
+  // No address is kept, only marks that the daily job deletes.
+  assert.ok(
+    (await store.list('')).every(({ key }) => !key.includes('203.0.113')),
+  )
+  assert.equal((await call('/api/usage')).status, 403)
+  const x = await signIn('x')
+  assert.equal((await call('/api/usage', { cookie: x.cookie })).status, 403)
+  const mod = await signIn('github')
+  const page = await (await call('/api/usage', { cookie: mod.cookie })).text()
+  assert.match(
+    page,
+    /^\d{4}-\d\d-\d\d +4 +claude-code 2 · codex 1 · unnamed 1$/m,
+  )
+})

@@ -106,6 +106,47 @@ export async function counts(store) {
   }
   return out
 }
+// Which agents use the MCP endpoint: the clients seen each day, by the name
+// each one gives itself. A client is counted once a day, so a busy one costs
+// one write. visitor is an opaque hash, never an address.
+export async function client(store, visitor, agent) {
+  const seen = 'seen/' + day() + '/' + visitor + '/mcp'
+  if (await store.get(seen)) return
+  await store.put(seen, 1)
+  const name =
+    String(agent || '')
+      .toLowerCase()
+      .match(/^[a-z0-9][a-z0-9._-]{0,30}/)?.[0] || 'unnamed'
+  const key = 'usage/mcp/' + day()
+  const row = (await store.get(key)) || { clients: 0, by: {} }
+  // Anyone can send any name, so the list of names has an end.
+  const as = name in row.by || Object.keys(row.by).length < 30 ? name : 'other'
+  row.clients++
+  row.by[as] = (row.by[as] || 0) + 1
+  await store.put(key, row)
+}
+// The last 30 days of it, newest first, as a page a moderator reads.
+export async function usage(store) {
+  const days = (await store.list('usage/mcp/')).reverse().slice(0, 30)
+  return [
+    'Clients of the MCP endpoint, each counted once a day (UTC).',
+    '',
+    ...(days.length
+      ? days.map(
+          ({ key, value }) =>
+            key.slice(10) +
+            '  ' +
+            String(value.clients).padStart(5) +
+            '   ' +
+            Object.entries(value.by)
+              .sort((a, b) => b[1] - a[1])
+              .map(([name, n]) => name + ' ' + n)
+              .join(' · '),
+        )
+      : ['Nothing yet.']),
+    '',
+  ].join('\n')
+}
 // Yesterday's visitor marks are of no further use.
 export async function forget(store) {
   let gone = 0

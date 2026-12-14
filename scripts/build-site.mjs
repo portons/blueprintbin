@@ -176,12 +176,10 @@ fs.writeFileSync(
   [
     '/*',
     '  X-Content-Type-Options: nosniff',
-    "  Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://raw.githubusercontent.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
-    // Cloudflare adds its own analytics script to the pages of a domain it
-    // serves, and the policy above then blocks it with an error in the
-    // console. no-transform asks for the page to be sent as it was built.
-    '/',
-    '  Cache-Control: public, max-age=0, must-revalidate, no-transform',
+    // Cloudflare Web Analytics counts visits: Cloudflare adds its script to
+    // the page as it serves it, and the script reports to Cloudflare. It sets
+    // no cookie.
+    "  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://raw.githubusercontent.com https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
     '/thumbs/*',
     '  Cache-Control: public, max-age=604800',
     // The in-chat cards load the fonts from inside a chat app's own page.

@@ -22,7 +22,11 @@ You can sign in with GitHub, Google or X.
 
 The site counts how often a guide is copied or downloaded, once per visitor per guide per day. To do that it keeps a one-way hash for the rest of that day. It never stores an address, and the previous day's marks are deleted daily.
 
-The site loads nothing from third parties. The one exception is the cited source lines of a guide, which your browser reads from GitHub when you open one.
+The MCP endpoint counts the agents that use it, once per client per day, by the name the client sends. It uses the same kind of one-day mark.
+
+Visits to the site are counted with Cloudflare Web Analytics. Cloudflare, which also serves the site, adds a small script to the page. It sets no cookie, keeps no profile of you and does not follow you to other sites.
+
+Beyond that the site loads nothing from third parties. The one exception is the cited source lines of a guide, which your browser reads from GitHub when you open one.
 
 ## Your comments
 

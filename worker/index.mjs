@@ -129,6 +129,14 @@ async function missed(store, q) {
   })
   return true
 }
+// A visitor is an opaque hash, never an address.
+const visitor = async (request, env) =>
+  (
+    await auth.sha256(
+      (env.SESSION_SECRET || '') +
+        (request.headers.get('CF-Connecting-IP') || 'local'),
+    )
+  ).slice(0, 16)
 export async function handle(request, env, { store, fetch }) {
   const url = new URL(request.url)
   const path = url.pathname
@@ -164,6 +172,14 @@ export async function handle(request, env, { store, fetch }) {
         429,
         { 'Retry-After': '60', 'Access-Control-Allow-Origin': '*' },
       )
+    if (request.method === 'POST')
+      await social
+        .client(
+          store,
+          await visitor(request, env),
+          request.headers.get('User-Agent'),
+        )
+        .catch((e) => console.log('error', e.stack || e.message))
     const ctx = context(env, store, fetch)
     // A token says who is asking. One that is sent and not known is said to
     // be so, or its owner is left wondering why nothing they do is kept.
@@ -360,15 +376,22 @@ export async function handle(request, env, { store, fetch }) {
       )
     if (is('POST', '/api/count')) {
       const b = await body()
-      const visitor = (
-        await auth.sha256(
-          (env.SESSION_SECRET || '') +
-            (request.headers.get('CF-Connecting-IP') || 'local'),
-        )
-      ).slice(0, 16)
       return json(
-        await social.count(store, b.what, b.id, visitor, await known()),
+        await social.count(
+          store,
+          b.what,
+          b.id,
+          await visitor(request, env),
+          await known(),
+        ),
       )
+    }
+    // Who uses the MCP endpoint, for moderators.
+    if (is('GET', '/api/usage')) {
+      if (!who.admin) return json({ error: 'Moderators only.' }, 403)
+      return new Response(await social.usage(store), {
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      })
     }
     if (is('GET', '/api/votes')) return json(await social.votes(store, user))
     if (is('POST', '/api/vote'))
