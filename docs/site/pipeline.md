@@ -32,14 +32,17 @@ A repository without proof is turned away as "no traction yet". It comes back wh
 
 ## After publishing
 
-Once a day, every cited file is checked upstream.
+Once a day, every guide is compared with its repository, and the catalog is brought up to date without waiting for anyone. Each change is a line in the changelog.
 
-| What changed upstream                  | What happens                                        |
-| -------------------------------------- | --------------------------------------------------- |
-| Nothing in the cited files             | Nothing                                             |
-| The cited lines moved                  | The guide is pinned again, with the new line ranges |
-| The cited logic changed                | The guide goes back through draft and audit         |
-| A cited file or the repository is gone | The guide is flagged, and its pinned links stay     |
-| The owner [opted out](#docs/owners)    | A removal is filed                                  |
+| What changed upstream                  | What happens                                                               |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| Nothing in the cited files             | Nothing. The guide's "Checked" date moves to today                         |
+| The cited lines moved                  | The guide moves to the new revision, with the new line ranges              |
+| The cited logic changed                | The guide is drafted and audited again, and replaces the old one           |
+| The new draft fails its audit          | The guide stays pinned to the code it describes, marked "upstream changed" |
+| A cited file or the repository is gone | The guide is marked, and its pinned links stay                             |
+| The repository was archived            | The guide is marked                                                        |
+| The license changed                    | The guide shows the new license                                            |
+| The owner [opted out](#docs/owners)    | The repository and its guides are removed                                  |
 
 The pipeline's code is in the repository, in `pipeline/`. `docs/pipeline.md` there covers running it yourself.

@@ -1,0 +1,84 @@
+# Once a day, every repository in the catalog is compared with the revision
+# its guides were written from, and the catalog is brought up to date:
+#
+#   cited lines only moved    the guide moves to the new revision, free
+#   cited logic changed       the guide is written and audited again
+#   anything it cannot settle is marked on the guide and listed in the
+#                             "Daily guide check" issue
+#
+# See pipeline/upkeep.mjs. It needs two Actions secrets:
+#
+#   OPENAI_API_KEY              rewrites. Without it changed guides wait.
+#   BLUEPRINTBIN_GITHUB_TOKEN   a token of a maintainer, to push to the
+#                               protected main branch. A push made with it
+#                               starts CI, which deploys the site.
+name: Daily guide check
+on:
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      drafts:
+        description: How many guides may be rewritten in this run. Empty for the usual limit.
+        default: ''
+      dry:
+        description: Only report. Write nothing.
+        type: boolean
+        default: false
+permissions:
+  contents: write
+  issues: write
+  actions: write
+concurrency: upkeep
+jobs:
+  upkeep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PUSH_TOKEN: ${{ secrets.BLUEPRINTBIN_GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tests read the changelog from the whole history.
+          fetch-depth: 0
+          token: ${{ secrets.BLUEPRINTBIN_GITHUB_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Compare every guide with its repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BLUEPRINTBIN_GITHUB_TOKEN: ${{ secrets.BLUEPRINTBIN_GITHUB_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          BLUEPRINTBIN_REPO: ${{ github.repository }}
+          DRAFTS: ${{ inputs.drafts }}
+          DRY: ${{ inputs.dry }}
+        run: |
+          write=yes
+          if [ "$DRY" = "true" ]; then write=no; fi
+          node cli.mjs pipeline upkeep --write "$write" --issue yes \
+            --report "$RUNNER_TEMP/report.md" ${DRAFTS:+--drafts "$DRAFTS"}
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+      # Nothing reaches main that the catalog check and the tests turn away.
+      - run: node cli.mjs check > /dev/null
+      - run: npm test
+      - name: Publish what changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add content docs/site/changes.json
+          if git diff --cached --quiet; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git config user.name "blueprintbin-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          { echo "Daily guide check $(date -u +%F)"; echo; cat "$RUNNER_TEMP/report.md"; } > "$RUNNER_TEMP/message.txt"
+          git commit --quiet -F "$RUNNER_TEMP/message.txt"
+          git pull --quiet --rebase origin main
+          git push origin HEAD:main
+          # A push made with the workflow's own token starts nothing, so CI
+          # is asked to deploy.
+          if [ -z "$PUSH_TOKEN" ]; then gh workflow run ci.yml --ref main; fi

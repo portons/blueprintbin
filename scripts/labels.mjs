@@ -28,6 +28,11 @@ export const labels = [
     '57606a',
     'The pipeline’s latest status, kept in one issue',
   ],
+  [
+    'guide-upkeep',
+    '57606a',
+    'What the daily guide check wants a person to look at, kept in one issue',
+  ],
   ['new-technique', '1a7f37', 'Adds a technique the catalog did not have'],
   [
     'new-implementation',

@@ -18,6 +18,7 @@ import { createContext, tick, runRepo } from './run.mjs'
 import { discover, sight } from './feeds.mjs'
 import { triage } from './triage.mjs'
 import { refresh } from './refresh.mjs'
+import { upkeep, markdown as upkeepReport } from './upkeep.mjs'
 import { digest } from './digest.mjs'
 import { settleProposal, illustration, implPath } from './propose.mjs'
 import { removal } from './optout.mjs'
@@ -207,6 +208,57 @@ export async function illustrate(ctx, ids = []) {
   }
   return drawn
 }
+// The daily check, run from this checkout: reads content/upstream.json,
+// and with `write` puts the changed guides, the new state and the changelog
+// lines into the working tree. Returns what upkeep returns.
+export async function keep(
+  ctx,
+  {
+    write = false,
+    drafts,
+    only = [],
+    log = path.join(root, 'docs/site/changes.json'),
+  } = {},
+) {
+  const file = path.join(content, 'upstream.json')
+  const state = fs.existsSync(file)
+    ? JSON.parse(fs.readFileSync(file, 'utf8'))
+    : {}
+  const result = await upkeep(ctx, { state, drafts, only })
+  if (write) {
+    apply(result)
+    if (result.entries.length) {
+      fs.writeFileSync(
+        log,
+        JSON.stringify(
+          [...result.entries, ...JSON.parse(fs.readFileSync(log, 'utf8'))],
+          null,
+          2,
+        ) + '\n',
+      )
+    }
+  }
+  return result
+}
+// One issue on the repository always holds what the daily check wants a
+// person to look at. It is opened the first time there is something to say.
+export async function report(ctx, body) {
+  if (!ctx.cfg.repo || !ctx.cfg.keys.github) return null
+  const [issue] = await ctx.gh.issues(ctx.cfg.repo, 'guide-upkeep')
+  if (issue)
+    return ctx.gh.api('repos/' + ctx.cfg.repo + '/issues/' + issue.number, {
+      method: 'PATCH',
+      body: { body },
+    })
+  return ctx.gh.api('repos/' + ctx.cfg.repo + '/issues', {
+    method: 'POST',
+    body: {
+      title: 'Daily guide check',
+      body,
+      labels: ['guide-upkeep'],
+    },
+  })
+}
 // Write an accepted proposal into the working tree.
 export function apply(proposal) {
   for (const f of proposal.files) {
@@ -241,7 +293,8 @@ blueprintbin pipeline suggest <owner/repo> [--x <post url> --likes <n>]   queue 
 blueprintbin pipeline import <survey.json>        queue a list of surveyed leads, with their hints
 blueprintbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, triage, map, draft, sync, refresh under today's caps
 blueprintbin pipeline discover [feed ...]         run the feeds only
-blueprintbin pipeline refresh                     compare cited files with upstream
+blueprintbin pipeline refresh                     compare cited files with upstream, as proposals
+blueprintbin pipeline upkeep [owner/repo ...] [--write yes] [--drafts n] [--report file]   the daily check: bring every guide up to date with its repository, in place
 blueprintbin pipeline illustrate [guide id ...]   draw the picture of every guide that has none
 blueprintbin pipeline review                      proposals waiting for you
 blueprintbin pipeline show <id>                   one proposal with its report
@@ -483,6 +536,26 @@ export async function cli(args) {
           flag('force') === 'yes' ? 0 : 24,
         ),
       )
+    case 'upkeep': {
+      const result = await keep(ctx, {
+        write: flag('write') === 'yes',
+        drafts: flag('drafts') === '' ? undefined : Number(flag('drafts')),
+        only: words,
+      })
+      const text = upkeepReport(result.report)
+      if (flag('report')) fs.writeFileSync(path.resolve(flag('report')), text)
+      // The standing issue is for the whole catalog, written with the run.
+      if (flag('write') === 'yes' && flag('issue') === 'yes' && !words.length)
+        await report(ctx, text).catch((e) =>
+          console.error('· The issue was not updated: ' + e.message),
+        )
+      return out(
+        text +
+          (flag('write') === 'yes'
+            ? ''
+            : '\nNothing was written. Add --write yes to change content/.'),
+      )
+    }
     case 'illustrate': {
       const drawn = await illustrate(ctx, words)
       return out(

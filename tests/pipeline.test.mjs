@@ -28,7 +28,9 @@ const { settleProposal } = await import('../pipeline/propose.mjs')
 const { removal, optedOut, TOPIC } = await import('../pipeline/optout.mjs')
 const { digest } = await import('../pipeline/digest.mjs')
 const { repoLinks } = await import('../pipeline/github.mjs')
-const { fsStore, apply, illustrate } = await import('../pipeline/node.mjs')
+const { fsStore, apply, illustrate, keep } =
+  await import('../pipeline/node.mjs')
+const { markdown: upkeepReport } = await import('../pipeline/upkeep.mjs')
 const seed = readContent()
 const sha1 = (t) => createHash('sha1').update(t).digest('hex')
 const now = Date.parse('2026-12-13T12:00:00Z')
@@ -1300,6 +1302,211 @@ test('Refresh leaves unchanged guides alone, re-pins moved lines and queues chan
     flags.map((p) => JSON.parse(p.files[0].text).upstream).sort(),
     ['moved on', 'unavailable'],
   )
+})
+test('The daily check brings guides up to date in place, and lists what it cannot settle', async () => {
+  const base = process.env.BLUEPRINTBIN_CONTENT
+  const file = join(
+    base,
+    'techniques/gerstner-swell-bank/implementations/team-ocean.json',
+  )
+  const guide = () => JSON.parse(fs.readFileSync(file, 'utf8'))
+  const state = () =>
+    JSON.parse(fs.readFileSync(join(base, 'upstream.json'), 'utf8'))
+  const log = join(home, 'changes.json')
+  fs.writeFileSync(log, '[]\n')
+  const logged = () => JSON.parse(fs.readFileSync(log, 'utf8'))
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ ...guide(), brief: 'A swell.' }, null, 2) + '\n',
+  )
+  const first = guide()
+  const repos = { 'team/ocean': ocean() }
+  let audit = claims(9)
+  const { ctx, calls, asked } = context({
+    repos,
+    script: ({ name }) =>
+      name === 'engineering_guide'
+        ? guideFor('src/swell.wgsl')
+        : { claims: audit },
+  })
+  // The list for a person covers the whole catalog. Keep this guide's part.
+  const run = async (more = {}) => {
+    const { report } = await keep(ctx, {
+      write: true,
+      only: ['team/ocean'],
+      log,
+      ...more,
+    })
+    return {
+      ...report,
+      attention: report.attention.filter((x) => x.id === first.id),
+    }
+  }
+  // The head is the pinned revision: one look, nothing read, nothing changed.
+  let r = await run()
+  assert.equal(r.current, 1)
+  assert.deepEqual(guide(), first)
+  assert.ok(!calls.some((c) => c.includes('/git/trees/')))
+  assert.deepEqual(state().repos['team/ocean'], {
+    checked: '2026-12-13',
+    head: 'c'.repeat(40),
+    license: 'MIT',
+  })
+  invalidate()
+  assert.equal(
+    readContent().specs.find((s) => s.id === first.id).checked,
+    '2026-12-13',
+  )
+  assert.deepEqual(logged(), [])
+  // Upstream adds a header: the guide moves to the new revision, free.
+  const moved = '// header\n// more\n\n' + source
+  repos['team/ocean'] = ocean({
+    head: 'd'.repeat(40),
+    files: { 'src/swell.wgsl': moved, 'README.md': 'new docs' },
+    at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
+  })
+  r = await run()
+  assert.deepEqual(
+    r.repinned.map((x) => x.id),
+    [first.id],
+  )
+  assert.equal(guide().sha, 'd'.repeat(40))
+  assert.deepEqual(guide().files, [
+    'src/swell.wgsl#L5-L10',
+    'src/swell.wgsl#L11-L14',
+  ])
+  assert.equal(guide().blobs['src/swell.wgsl'], sha1(moved))
+  assert.equal(guide().mechanism, first.mechanism)
+  assert.equal(guide().title, undefined)
+  assert.equal(guide().checked, undefined)
+  assert.deepEqual(asked, [])
+  assert.match(logged()[0].text, /One guide now points at the newest version/)
+  // A commit that leaves the cited file alone changes nothing in the guide.
+  repos['team/ocean'] = ocean({
+    head: '1'.repeat(40),
+    files: { 'src/swell.wgsl': moved, 'README.md': 'newer docs' },
+  })
+  const pinned = guide()
+  r = await run()
+  assert.equal(r.current, 1)
+  assert.deepEqual(guide(), pinned)
+  assert.equal(state().repos['team/ocean'].head, '1'.repeat(40))
+  // Upstream rewrites the cited function: the guide is written and audited
+  // again, and keeps its name, its picture brief and its place.
+  const changed = source.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 9')
+  repos['team/ocean'] = ocean({
+    head: 'e'.repeat(40),
+    files: { 'src/swell.wgsl': changed },
+    at: { ['d'.repeat(40)]: { 'src/swell.wgsl': moved } },
+  })
+  // With no rewrites allowed the guide waits, and is read again next time.
+  r = await run({ drafts: 0 })
+  assert.equal(r.waiting.length, 1)
+  assert.deepEqual(guide(), pinned)
+  assert.equal(state().repos['team/ocean'].head, '1'.repeat(40))
+  r = await run()
+  assert.deepEqual(
+    r.rewritten.map((x) => x.id),
+    [first.id],
+  )
+  assert.deepEqual(asked, ['engineering_guide', 'claim_audit'])
+  let now_ = guide()
+  assert.equal(now_.id, first.id)
+  assert.equal(now_.sha, 'e'.repeat(40))
+  assert.equal(now_.repo, 'team/ocean')
+  assert.equal(now_.brief, 'A swell.')
+  assert.equal(now_.variant, first.variant)
+  assert.equal(now_.blobs['src/swell.wgsl'], sha1(changed))
+  assert.deepEqual(now_.files, [
+    'src/swell.wgsl#L2-L7',
+    'src/swell.wgsl#L8-L11',
+  ])
+  assert.equal(now_.verify.supported, 9)
+  assert.match(logged()[0].text, /^Guide rewritten/)
+  // The next change fails its audit twice: the guide stays as it was, is
+  // marked, and the same code is not paid for again.
+  const worse = source.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 12')
+  repos['team/ocean'] = ocean({
+    head: 'f'.repeat(40),
+    files: { 'src/swell.wgsl': worse },
+    at: { ['e'.repeat(40)]: { 'src/swell.wgsl': changed } },
+  })
+  audit = [...claims(3), ...claims(6, 'contradicted')]
+  asked.length = 0
+  r = await run()
+  assert.equal(asked.length, 4)
+  assert.deepEqual(
+    r.flagged.map((x) => x.upstream),
+    ['changed'],
+  )
+  assert.equal(guide().upstream, 'changed')
+  assert.equal(guide().sha, 'e'.repeat(40))
+  assert.match(state().held[first.id].reason, /Audit below the bar/)
+  assert.match(upkeepReport(r), /Needs a person[^]*could not be brought up/)
+  // A new commit elsewhere moves the head but not the cited code.
+  repos['team/ocean'] = ocean({
+    head: '2'.repeat(40),
+    files: { 'src/swell.wgsl': worse, 'README.md': 'x' },
+    at: { ['e'.repeat(40)]: { 'src/swell.wgsl': changed } },
+  })
+  r = await run()
+  assert.equal(asked.length, 4)
+  assert.equal(r.held.length, 1)
+  assert.equal(r.flagged.length, 0)
+  assert.equal(r.attention.length, 1)
+  // Upstream goes back to code the guide describes: the mark comes off.
+  repos['team/ocean'] = ocean({
+    head: '3'.repeat(40),
+    files: { 'src/swell.wgsl': changed },
+  })
+  r = await run()
+  assert.equal(guide().upstream, undefined)
+  assert.equal(state().held[first.id], undefined)
+  assert.equal(r.attention.length, 0)
+  // A license change is written into the guide and listed.
+  repos['team/ocean'] = ocean({
+    head: '3'.repeat(40),
+    files: { 'src/swell.wgsl': changed },
+    license: { spdx_id: 'GPL-3.0' },
+  })
+  r = await run()
+  assert.deepEqual(r.licenses, [
+    { repo: 'team/ocean', from: 'MIT', to: 'GPL-3.0' },
+  ])
+  assert.equal(guide().license, 'GPL-3.0')
+  // The cited file disappears.
+  repos['team/ocean'] = ocean({
+    head: '4'.repeat(40),
+    files: { 'src/other.wgsl': 'x' },
+    license: { spdx_id: 'GPL-3.0' },
+  })
+  r = await run()
+  assert.equal(guide().upstream, 'moved on')
+  // The repository disappears: a note the first day, a mark the second.
+  repos['team/ocean'] = { gone: true }
+  r = await run()
+  assert.equal(guide().upstream, 'moved on')
+  const s = state()
+  s.repos['team/ocean'].gone = '2026-12-12'
+  fs.writeFileSync(join(base, 'upstream.json'), JSON.stringify(s))
+  r = await run()
+  assert.equal(guide().upstream, 'unavailable')
+  assert.equal(r.attention[0].upstream, 'unavailable')
+  // The owner sets the opt-out topic: the repository and its guide go.
+  repos['team/ocean'] = ocean({ topics: [TOPIC] })
+  const out = await keep(ctx, { only: ['team/ocean'], log })
+  assert.equal(out.report.removed, 'team/ocean')
+  assert.ok(
+    out.files.some(
+      (f) => f.delete && f.path.endsWith('implementations/team-ocean.json'),
+    ),
+  )
+  assert.ok(out.files.some((f) => f.path === 'content/optout.json'))
+  assert.equal(out.state.repos['team/ocean'], undefined)
+  // Put the guide back as the tests after this one expect it.
+  fs.writeFileSync(file, JSON.stringify(first, null, 2) + '\n')
+  fs.rmSync(join(base, 'upstream.json'))
+  invalidate()
 })
 test('Moved blocks are found by content, nearest first', () => {
   const lines = ['a', 'b', 'x', 'a', 'b', 'y']

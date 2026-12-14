@@ -3,7 +3,7 @@
 //
 //   1. Add the topic `blueprintbin-optout` to the repository. Only its maintainers
 //      can set topics, so the topic is its own proof of ownership. The next
-//      upstream check proposes the removal.
+//      daily check removes it.
 //   2. Open a "Remove my repository" issue on the Blueprint Bin repository.
 //
 // A removal deletes the repository's guides, drops techniques it leaves empty,

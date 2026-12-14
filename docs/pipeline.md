@@ -5,20 +5,20 @@ The pipeline grows the catalog and keeps it tied to living code. It runs the sam
 ```
 feeds → discover → triage → map → draft → verify → propose → a person decides
                                               ↑
-                         daily check of cited files (refresh)
+                         daily check of every guide (upkeep)
 ```
 
 ## Stages
 
-| Stage    | Model        | What it does                                                                                                                                                                                                                                                            |
-| -------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Discover | none         | Reads the feeds and records each repository it sees, with any proof of traction the feed carries.                                                                                                                                                                       |
-| Triage   | none         | Reads GitHub metadata, turns away what does not belong, and scores the rest.                                                                                                                                                                                            |
-| Map      | small        | Reads the file tree, the README and a declaration index of the 36 most telling files. Names up to six subsystems and places each in the taxonomy: an existing technique and this repository's variant of it, or a new technique under one of the goals, or not notable. |
-| Draft    | strong       | Writes the guide from up to five files, with the schema, directions and validation in `lib/guide.mjs`. An implementation of a known technique also gets a section on how it differs.                                                                                    |
-| Verify   | second model | Measures text shared with the source and rejects copies. Then a different model lists the guide's factual claims and marks each supported, unsupported or contradicted against the cited lines. A failed audit sends the notes back for one redraft.                    |
-| Propose  | small, image | Builds the exact content files and a report. Opens a pull request when a repository is configured. Otherwise the proposal waits in the local store.                                                                                                                     |
-| Refresh  | none         | Compares the blob id of every cited file with upstream, once a day per guide.                                                                                                                                                                                           |
+| Stage    | Model                                | What it does                                                                                                                                                                                                                                                            |
+| -------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Discover | none                                 | Reads the feeds and records each repository it sees, with any proof of traction the feed carries.                                                                                                                                                                       |
+| Triage   | none                                 | Reads GitHub metadata, turns away what does not belong, and scores the rest.                                                                                                                                                                                            |
+| Map      | small                                | Reads the file tree, the README and a declaration index of the 36 most telling files. Names up to six subsystems and places each in the taxonomy: an existing technique and this repository's variant of it, or a new technique under one of the goals, or not notable. |
+| Draft    | strong                               | Writes the guide from up to five files, with the schema, directions and validation in `lib/guide.mjs`. An implementation of a known technique also gets a section on how it differs.                                                                                    |
+| Verify   | second model                         | Measures text shared with the source and rejects copies. Then a different model lists the guide's factual claims and marks each supported, unsupported or contradicted against the cited lines. A failed audit sends the notes back for one redraft.                    |
+| Propose  | small, image                         | Builds the exact content files and a report. Opens a pull request when a repository is configured. Otherwise the proposal waits in the local store.                                                                                                                     |
+| Upkeep   | strong, only when cited code changed | Once a day, compares every guide with its repository and brings the catalog up to date in place. See "Keeping guides current".                                                                                                                                          |
 
 ## Goals, techniques, implementations
 
@@ -70,14 +70,24 @@ The rest are ranked by `signal × demand × gap × feed`:
 
 ## Keeping guides current
 
-| Upstream                                 | What happens                                                                   |
-| ---------------------------------------- | ------------------------------------------------------------------------------ |
-| Cited files unchanged                    | Nothing.                                                                       |
-| Cited lines moved, text unchanged        | A re-pin proposal with the new revision and line numbers.                      |
-| Cited logic changed                      | The guide goes back through draft and verify against the new code.             |
-| A cited file is gone                     | A proposal to flag the entry "upstream moved on". The pinned links still work. |
-| Repository archived or gone              | A proposal to flag the entry.                                                  |
-| Repository carries `blueprintbin-optout` | A removal proposal.                                                            |
+A scheduled job, `.github/workflows/upkeep.yml`, runs `blueprintbin pipeline upkeep --write yes` once a day. It looks at each repository once. A repository whose newest commit is the one already seen costs two requests and nothing else. This is the one part of the pipeline that does not wait for a person: what the code decides is written to `main` and deployed, and what it cannot decide is marked on the guide and listed in the "Daily guide check" issue.
+
+| Upstream                                      | What happens                                                                                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| No new commits, or cited files unchanged      | Nothing. The guide's "Checked" date moves to today.                                                                             |
+| Cited lines moved, text unchanged             | The guide moves to the new revision and line numbers. No model is called.                                                       |
+| Cited logic changed                           | The guide goes back through draft and verify against the new code. It keeps its id, its picture and its votes.                  |
+| The rewrite fails its checks twice            | The guide stays as it was, pinned to the code it describes, with an "upstream changed" badge. The same code is not tried again. |
+| A cited file is gone                          | The guide gets an "upstream moved on" badge. The pinned links still work.                                                       |
+| Repository archived, or gone two days running | The guide gets a badge.                                                                                                         |
+| License changed                               | The guide shows the new license, and the change is listed.                                                                      |
+| Repository carries `blueprintbin-optout`      | The repository and its guides are removed, one repository a run, and it is listed in `content/optout.json`.                     |
+
+A badge comes off by itself when its reason goes away. Every change is a line in the changelog. `content/upstream.json` holds what the job knows between runs: for each repository the day it was last checked, the newest commit seen and the license GitHub reported, and for each failed rewrite the code it failed on. At most `caps.drafts` guides are rewritten in one run, and the rest wait for the next.
+
+The job needs two Actions secrets: `OPENAI_API_KEY` for rewrites, and `BLUEPRINTBIN_GITHUB_TOKEN`, a maintainer's token, to push to a protected `main`. Without the first, changed guides wait and everything else still happens.
+
+`blueprintbin pipeline upkeep` with no `--write yes` only reports. `blueprintbin pipeline refresh` is the older form of the same check, which ends in proposals.
 
 ## Opt-out and removal
 

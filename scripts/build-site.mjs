@@ -119,6 +119,7 @@ const light = (s) => ({
   origin: s.origin,
   status: s.status,
   verified_at: s.verified_at,
+  checked: s.checked,
   summary: s.summary,
   gist: sentence(s.differs || s.summary),
   thumb: s.thumb ? 'webp' : null,

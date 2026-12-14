@@ -84,11 +84,11 @@ Cloudflare creates the DNS record and the certificate. It needs deploying again 
 
 ## What runs when
 
-| Schedule               | Job                                                                 |
-| ---------------------- | ------------------------------------------------------------------- |
-| minute 7 of every hour | discover, triage, pull request outcomes, removal requests           |
-| every 10 minutes       | one map or one draft, under the day's caps                          |
-| 04:23 UTC daily        | check cited files upstream, then update the "Pipeline digest" issue |
+| Schedule               | Job                                                             |
+| ---------------------- | --------------------------------------------------------------- |
+| minute 7 of every hour | discover, triage, pull request outcomes, removal requests       |
+| every 10 minutes       | one map or one draft, under the day's caps                      |
+| 04:23 UTC daily        | forget old visit marks, then update the "Pipeline digest" issue |
 
 ## API
 

@@ -86,10 +86,11 @@ const jobs = {
     const mapped = await tick(ctx, { stages: ['draft'], drafts: 1 })
     return mapped.drafted ? mapped : tick(ctx, { stages: ['map'], maps: 1 })
   },
-  // Daily: compare cited files with upstream, then post the digest.
+  // Daily: tidy up, then post the digest. Guides are compared with their
+  // repositories by the daily check in .github/workflows/upkeep.yml, which
+  // can write to the catalog.
   daily: async (ctx) => {
-    const report = await tick(ctx, { stages: ['refresh'] })
-    report.forgotten = await social.forget(ctx.store)
+    const report = { forgotten: await social.forget(ctx.store) }
     await publish(ctx)
     return report
   },
