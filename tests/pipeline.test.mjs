@@ -617,7 +617,11 @@ test('A map answer is placed in the taxonomy and cut down to what the tree backs
           goal: 'camera',
           notability: 7,
         }),
-        sub({ title: 'Buoyancy', variant: 'Voxel buoyancy' }),
+        sub({
+          title: 'Quest system',
+          technique: 'quest-system',
+          variant: 'Voxel buoyancy',
+        }),
         sub({ title: 'Made up', files: ['nope.rs'], notability: 9 }),
         sub({
           title: 'Build script',
@@ -647,7 +651,13 @@ test('A map answer is placed in the taxonomy and cut down to what the tree backs
       // In the taxonomy with guides: another implementation, goal from the taxonomy.
       ['spectral-ocean', 'ocean-waves', 'add-water', 'new_implementation', 1],
       // In the taxonomy without a guide yet: the technique's first.
-      ['voxel-buoyancy', 'buoyancy', 'add-water', 'new_technique', 1],
+      [
+        'voxel-buoyancy',
+        'quest-system',
+        'gameplay-systems',
+        'new_technique',
+        1,
+      ],
       ['build-script', 'build-script', '', 'not_notable', 1],
     ],
   )
@@ -710,7 +720,7 @@ test('One repository goes from a link to a reviewed-ready proposal, and acceptan
         )
         assert.match(
           input,
-          /"id":"buoyancy","title":"Buoyancy","goal":"add-water","guides":0/,
+          /"id":"quest-system","title":"[^"]+","goal":"gameplay-systems","guides":0/,
         )
         return {
           subsystems: [
@@ -941,7 +951,7 @@ test('Two waiting proposals for one new technique write different guides and the
     category: 'Water',
     summary: 's',
     files: ['src/swell.wgsl'],
-    technique: 'buoyancy',
+    technique: 'quest-system',
     variant,
     goal: '',
     verdict: 'new_technique',
@@ -971,7 +981,7 @@ test('Two waiting proposals for one new technique write different guides and the
     ['new-technique', 'new-technique'],
   )
   const [a, b] = proposals.map((p) => p.files)
-  const dir = 'content/techniques/buoyancy/'
+  const dir = 'content/techniques/quest-system/'
   assert.deepEqual(
     a.map((f) => f.path),
     [dir + 'technique.json', dir + 'implementations/team-pair.json'],
@@ -989,16 +999,16 @@ test('Two waiting proposals for one new technique write different guides and the
   assert.doesNotMatch(proposals[0].body, /introduces the same technique/)
   assert.match(
     proposals[1].body,
-    /"Add Buoyancy · Voxel buoyancy \(team\/pair\)" introduces the same technique/,
+    /"Add .+ · Voxel buoyancy \(team\/pair\)" introduces the same technique/,
   )
   // Merged in either order, both guides are published under one technique.
   apply(proposals[1])
   apply(proposals[0])
   assert.deepEqual(
     library()
-      .techniques.find((t) => t.id === 'buoyancy')
+      .techniques.find((t) => t.id === 'quest-system')
       .implementations.toSorted(),
-    ['buoyancy--team-pair', 'buoyancy--team-pair--spring-buoyancy'],
+    ['quest-system--team-pair', 'quest-system--team-pair--spring-buoyancy'],
   )
 })
 // An OpenAI images endpoint that records what it was asked.
