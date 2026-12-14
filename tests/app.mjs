@@ -262,7 +262,7 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
 {
   const { view, shot, fits, close } = await open(
     { ids: ['rollback-netcode'] },
-    { theme: 'light', token: 'pb_' + 'x'.repeat(30) },
+    { theme: 'light', token: 'pb_' + 'x'.repeat(30), named: 1 },
   )
   await view.locator('.impl').first().waitFor()
   assert.equal(await view.locator('[data-act="back"]').count(), 0)

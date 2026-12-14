@@ -70,6 +70,17 @@ const bridge = new AppBridge(
   {
     hostContext: {
       theme,
+      ...(q.get('named')
+        ? {
+            styles: {
+              variables: {
+                '--color-background-primary': getComputedStyle(
+                  document.documentElement,
+                ).getPropertyValue('--bg'),
+              },
+            },
+          }
+        : {}),
       displayMode: 'inline',
       availableDisplayModes: ['inline', 'fullscreen'],
       containerDimensions: { maxHeight: 5000 },
