@@ -1,0 +1,259 @@
+{
+  "id": "probe-surfel-gi--mrdoob-three-js",
+  "technique": "probe-surfel-gi",
+  "variant": "Voxel radiance cone tracing",
+  "repo": "mrdoob/three.js",
+  "sha": "61de141e9c36721b1a339eb497f3b9f6a9d68bdb",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-14",
+  "summary": "Build a dense voxel hierarchy of scene opacity and outgoing radiance, then trace widening cones to estimate indirect diffuse irradiance and ambient visibility.",
+  "needs": "World-space triangles with linear albedo and emission, scene bounds, a directional light or emissive geometry, and receiver positions and normals. A CPU reference needs only vector math and dense arrays; a GPU port needs synchronized volume writes and explicit-LOD 3D sampling.",
+  "mechanism": "A widening cone covers more space farther from its origin. Sampling a mip that matches its diameter approximates that footprint without tracing many individual rays. The opacity hierarchy preserves blocking along each axis by multiplying transmittances along that axis before averaging across it. The default radiance hierarchy instead averages premultiplied RGBA, so empty cells do not dilute the recovered surface color. Front-to-back compositing reduces contributions behind blockers.\n\nObserved trace: intersect the center ray with the padded world box using slabs, replacing direction components with magnitude below EPSILON by positive EPSILON for intersection only. Start at t=max(entry, h), with h the voxel width. Stop before sampling at t≥min(exit, trace limit), accumulated alpha≥0.98, or the step cap (128 normally, 256 for injection visibility). For unit direction d and full aperture θ, use diameter=max(h, 2t tan(θ/2)) and LOD=clamp(log2(diameter/h), 0, lastMip). Sample at normalized volume coordinates with linear interpolation in space and between mips. With sampled axis opacities p, set a=1−(1−clamp(Σ pᵢdᵢ²,0,1))^s, where s is stepScale. Add a(1−alpha) to alpha and that same weight times sampled RGB/max(sampled radiance weight, 0.0001) to color. Advance by h·2^LOD·s.\n\nSeparate AO starts at zero. If AO distance D is supplied, add a(1−AO)/(1+t·k), where k=1/max(D, EPSILON) for D>0 and k=0 otherwise. Omitting D leaves AO at zero. The supplied code imports EPSILON without showing its numeric definition.",
+  "contract": "The volume owns persistent opacity and radiance grids and temporary build buffers; rebuild or release them with the volume. Base indexing is x-fastest. World lengths include h, t, and D; aperture controls are in degrees. Opacity RGBA stores three dimensionless projected coverages plus occupied fraction; isotropic radiance RGBA stores linear RGB times surface occupancy, plus that occupancy. Filtering clamps to texture edges, but the trace stops at the box, not at a repeated edge sample. A trace returns color, alpha and AO occlusion; shading exports indirect irradiance and AO visibility, not AO occlusion.",
+  "steps": [
+    "1. Fit the requested or eligible-scene AABB; the observed empty fallback is [−1,1] on each axis. For positive extent, set R=max(8,resolution), h=longest extent/R and L=clamp(floor(log₂ R)−2,1,8). Shift the minimum by −h and round each dimension ceil(extent/h)+2 upward to a multiple of 2^(L−1).",
+    "2. Collect world-space triangle positions, albedo, side flag and emission. Upstream rejects opacity below 0.1 and splits longest edges at their midpoints until no edge exceeds 16 half-voxels. Proposed minimal path: use opaque triangles with constant material colors and reject zero-area faces explicitly.",
+    "3. Rasterize into a 2×2×2 subcell mask per voxel. Observed: project along the largest absolute face-normal component, test projected cell centers with an inward edge function expanded by half the edge normal's L1 norm, and mark the floored plane-depth interval over each accepted cell, clipped to triangle depth and grid. Pick the surface with greatest quantized plane closeness to the voxel center (63 levels of scale; larger triangle index wins a tie). Upstream also fills eligible closed interiors; a minimal port can omit that pass but then lacks interior blocking.",
+    "4. For each axis, count the four subcell columns with any occupied bit and divide by four; divide occupied bits by eight for occupancy. Upstream ORs solid-fill bits into this resolve but uses surface bits alone for lighting. For each coarser opacity cell, combine each axial child pair as 1−(1−p₀)(1−p₁), then average the four pairs; average all eight occupancy values.",
+    "5. Inject surface radiance, then average each block of eight radiance RGBA children. For a minimal directional light, use irradiance=color×intensity×visibility×max(0,n·d). Store occupancy×(albedo×irradiance/π+emission) and occupancy. Leave empty cells zero.",
+    "6. Gather at the receiver with N cones. Use u=(i+e)/N for stratum offset e in [0,1), radial component √u and normal component √(1−u). Build tangent from normal crossed with Y, or X when |normal.y|≥0.99, and bitangent from normal crossed with tangent. The observed azimuth uses the fractional part of rSequence(i,1) plus rotation, in turns; proposed offline substitute: fractional part of 0.61803398875i plus rotation. Average the cone results."
+  ],
+  "integration": "Observed order: update transforms, rebuild dirty geometry and opacity, reinject when lighting is dirty or the light key changes, then shade. With no shadow map, injection uses 1−traceAlpha from an origin shifted 1.5h along the normal, capped at light distance minus h; the directional light uses 10¹⁰ as its distance. Cached bounces ping-pong: gather eight cones at 60° from 1.5h off the surface, add occupancy×albedo×mean cone color to fixed direct RGB, preserve alpha, and rebuild mips each pass. Defaults: resolution 128, one bounce, isotropic radiance, s=0.5, nonpositive trace distance mapped to 10¹⁰; shading uses three 40° cones, origin offset 1.5h, D=1, unit GI gain and AO power, and minimum visibility zero. Output π×gain×mean color and interpolate from minimum visibility to 1 with clamp(1−mean AO,0,1)^AO power. Proposed first build: resolution 32, zero cached bounces, fixed sampling phase, and use receiver positions directly rather than reconstructing from depth. Feed irradiance into the diffuse indirect term and visibility into the ambient term. Point/spot attenuation, shadow-map conventions, directional radiance and temporal filtering are outside this minimal port.",
+  "cost": "For N base voxels and S texels summed across allocated mips, an isotropic allocation with RGBA8 opacity, two RGBA16F radiance chains, a base RGBA16F direct grid and 9 bytes/voxel of masks and winner storage costs approximately 20S+17N bytes, excluding alignment and triangle records (80 bytes each). At three cones and 128 steps, a covered pixel can issue up to 768 filtered volume lookups. Time geometry, injection, mips and shading separately; record occupied cells, actual steps per cone and exit reasons.",
+  "risks": "Bright leaks through thin walls: inspect base coverage and coarse opacity before raising resolution or narrowing cones. Dark contact halos: inspect reconstructed normals and origin offsets. Stale GI after motion: verify geometry and lighting invalidation separately; if shadow content changes without a light-key change, explicitly dirty lighting. Reject zero-extent bounds and nonpositive step scale in the port.",
+  "fixture": "Trace with h=1, d=(1,0,0), s=0.5, LOD 0, entry 0, exit 4, limit 2 and D=1 (EPSILON≤1). Supply constant opacity X=0.75 and radiance RGBA=(1,0.5,0,0.5). Samples at t=1 and 1.5 each give a=0.5; compositing weights are 0.5 and 0.25. At t=2 the limit stops the trace. RGB=(1.5,0.75,0), alpha=0.75, and AO=0.25+0.5×0.75/2.5=0.4.",
+  "test": "Run the fixture with float arrays and require absolute error ≤10⁻⁶. Repeat with D=0 and D=−1: AO must equal alpha; omit D and require zero AO. For a one-sample AO regression with t=EPSILON and a=0.5, both D=EPSILON/2 and D=EPSILON must yield 0.25. Set the trace limit to its first sample distance and require zero samples and zero outputs. For an opacity mip, put unit X opacity in both children of one X column only: the parent X channel must be 0.25 before quantization.",
+  "evidence": [
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIConeTracer.js",
+      "start": 12,
+      "end": 34,
+      "symbol": "intersectVolume"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIConeTracer.js",
+      "start": 92,
+      "end": 145,
+      "symbol": "aoFalloff"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIConeTracer.js",
+      "start": 146,
+      "end": 193,
+      "symbol": "radiance"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIConeTracer.js",
+      "start": 211,
+      "end": 242,
+      "symbol": "gather"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGISceneCollector.js",
+      "start": 275,
+      "end": 330,
+      "symbol": "longest"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGISceneCollector.js",
+      "start": 374,
+      "end": 420,
+      "symbol": "alpha"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGISceneCollector.js",
+      "start": 495,
+      "end": 524,
+      "symbol": "computeSolidVoxels"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 12,
+      "end": 16,
+      "symbol": "CLOSENESS_LEVELS"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 89,
+      "end": 139,
+      "symbol": "resolution"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 141,
+      "end": 159,
+      "symbol": "directionalRadiance"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 178,
+      "end": 209,
+      "symbol": "stepScale"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 295,
+      "end": 298,
+      "symbol": "_traceDistance"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 367,
+      "end": 395,
+      "symbol": "update"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 410,
+      "end": 460,
+      "symbol": "voxelSize"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 491,
+      "end": 550,
+      "symbol": "_allocateGrid"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 542,
+      "end": 556,
+      "symbol": "_createTexture"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 658,
+      "end": 706,
+      "symbol": "shadowTexture"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 710,
+      "end": 742,
+      "symbol": "_updateLighting"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 852,
+      "end": 900,
+      "symbol": "invSubVoxel"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 902,
+      "end": 955,
+      "symbol": "closeness"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 967,
+      "end": 1003,
+      "symbol": "coverage"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1007,
+      "end": 1065,
+      "symbol": "combine"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1067,
+      "end": 1104,
+      "symbol": "_createRadianceMipKernel"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1239,
+      "end": 1258,
+      "symbol": "maxSteps"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1274,
+      "end": 1313,
+      "symbol": "visibility"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1372,
+      "end": 1388,
+      "symbol": "irradiance"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGIVolume.js",
+      "start": 1396,
+      "end": 1440,
+      "symbol": "_createBounceKernel"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGINode.js",
+      "start": 118,
+      "end": 173,
+      "symbol": "normalOffset"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGINode.js",
+      "start": 429,
+      "end": 476,
+      "symbol": "occlusion"
+    },
+    {
+      "path": "examples/jsm/lighting/vxgi/VXGINode.js",
+      "start": 558,
+      "end": 580,
+      "symbol": "outputStruct"
+    }
+  ],
+  "files": [
+    "examples/jsm/lighting/vxgi/VXGIConeTracer.js#L12-L34",
+    "examples/jsm/lighting/vxgi/VXGIConeTracer.js#L92-L145",
+    "examples/jsm/lighting/vxgi/VXGIConeTracer.js#L146-L193",
+    "examples/jsm/lighting/vxgi/VXGIConeTracer.js#L211-L242",
+    "examples/jsm/lighting/vxgi/VXGISceneCollector.js#L275-L330",
+    "examples/jsm/lighting/vxgi/VXGISceneCollector.js#L374-L420",
+    "examples/jsm/lighting/vxgi/VXGISceneCollector.js#L495-L524",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L12-L16",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L89-L139",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L141-L159",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L178-L209",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L295-L298",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L367-L395",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L410-L460",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L491-L550",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L542-L556",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L658-L706",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L710-L742",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L852-L900",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L902-L955",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L967-L1003",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1007-L1065",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1067-L1104",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1239-L1258",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1274-L1313",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1372-L1388",
+    "examples/jsm/lighting/vxgi/VXGIVolume.js#L1396-L1440",
+    "examples/jsm/lighting/vxgi/VXGINode.js#L118-L173",
+    "examples/jsm/lighting/vxgi/VXGINode.js#L429-L476",
+    "examples/jsm/lighting/vxgi/VXGINode.js#L558-L580"
+  ],
+  "blobs": {
+    "examples/jsm/lighting/vxgi/VXGIVolume.js": "7c90549a1f9450a5a07e4dda70484b13890a0962",
+    "examples/jsm/lighting/vxgi/VXGISceneCollector.js": "7c97ff51a8f7aa8bcb2c5e3f4ebd21c92592154f",
+    "examples/jsm/lighting/vxgi/VXGIConeTracer.js": "eb2f78443aeb9fa6245247d995e1e2500cb06077",
+    "examples/jsm/lighting/vxgi/VXGINode.js": "6ecf90e6fbd87ff793298e9048cd11e10cff7884"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-14T00:23:19.994Z"
+  },
+  "brief": "Show an in-engine view of a sunlit orange wall bouncing warm light onto a gray floor, with a dark pillar interrupting the glow. From one lit floor patch, draw a thin wireframe cone widening toward the wall. Along its centerline, use a few voxel outlines that grow to match the cone’s width; fade the cone and grid sharply behind the pillar. No text, numbers, logos, or interface."
+}
