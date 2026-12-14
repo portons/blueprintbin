@@ -432,9 +432,10 @@ export function entries(report, date) {
     out.push(
       line(
         (report.repinned.length === 1
-          ? 'One guide now points'
-          : report.repinned.length + ' guides now point') +
-          ' at the newest version of their repository. The code they describe is the same and only its line numbers moved' +
+          ? 'One guide now points at the newest version of its repository. The code it describes'
+          : report.repinned.length +
+            ' guides now point at the newest version of their repositories. The code they describe') +
+          ' is the same and only the line numbers moved' +
           (report.repinned.length <= 6
             ? ': ' + names(report.repinned) + '.'
             : '.'),
