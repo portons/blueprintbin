@@ -13,7 +13,7 @@ The site links to these forms with the fields already filled in: from a search t
 
 ## What gets in
 
-A repository is only studied once there is proof that people noticed it: a post that travelled, a front page, a place on a curated list, or at least 100 stars. This keeps the catalog from filling up with projects nobody has tried. A repository without proof waits, and comes back when proof arrives.
+A repository is only studied once there is proof that people noticed it: a post that travelled, a front page, a place on a curated list, or at least 50 stars. This keeps the catalog from filling up with projects nobody has tried. A repository without proof waits, and comes back when proof arrives.
 
 A guide explains how the technique works, in its author's own words, and links the lines it describes at a pinned revision. It never contains upstream code.
 

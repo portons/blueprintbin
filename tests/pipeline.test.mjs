@@ -307,7 +307,7 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
       'solo/frontpage': few(),
       'solo/faint': few(),
       'solo/listed': few(),
-      'solo/starred': ocean({ stars: 100 }),
+      'solo/starred': ocean({ stars: 50 }),
     },
     script: () => ({}),
   })
@@ -345,7 +345,7 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   )
   assert.deepEqual(
     (await row('solo/starred')).traction.map((t) => t.text),
-    ['100 stars'],
+    ['50 stars'],
   )
   // The same quiet repository, after a post about it travels.
   await sight(ctx, {
@@ -364,6 +364,15 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   // Seen again with nothing new, it stays turned away until two weeks pass.
   await sight(ctx, { repo: 'solo/faint', feed: 'search', url: 's' })
   assert.equal((await row('solo/faint')).state, 'rejected')
+  // A lower star bar lets it back in the next time it is seen.
+  ctx.cfg.traction = { ...ctx.cfg.traction, stars: 4 }
+  await sight(ctx, { repo: 'solo/faint', feed: 'search', url: 's' })
+  assert.equal((await row('solo/faint')).state, 'discovered')
+  await triage(ctx)
+  assert.deepEqual(
+    (await row('solo/faint')).traction.map((t) => t.text),
+    ['4 stars'],
+  )
 })
 test('Triage looks for a Hacker News post about a repository nobody else vouched for', async () => {
   const { ctx, store } = context({

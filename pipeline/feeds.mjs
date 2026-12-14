@@ -384,6 +384,7 @@ export async function sight(ctx, s) {
     }
     // Someone asking again reopens a past rejection. So does new proof of
     // traction, or two weeks passing, for a repository nobody had noticed yet.
+    // So does a star bar that has since come down to where its stars were.
     if (
       row.state === 'rejected' &&
       !fresh &&
@@ -391,6 +392,7 @@ export async function sight(ctx, s) {
         (row.reason === 'no traction yet' &&
           (s.evidence ||
             s.evidences?.length ||
+            row.meta?.stars >= ctx.cfg.traction.stars ||
             ctx.now() - new Date(row.updated) > 14 * 864e5)))
     ) {
       row.state = 'discovered'

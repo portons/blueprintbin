@@ -15,7 +15,7 @@ The site links straight to these forms with the fields filled in: from a search 
 
 ## What gets in
 
-A repository is only studied once there is proof that people noticed it: a post that travelled, a front page, a curated list, or at least 100 stars. Repositories nobody has noticed yet wait until they have been. A maintainer can add the `vouched` label to an issue to wave one past that check.
+A repository is only studied once there is proof that people noticed it: a post that travelled, a front page, a curated list, or at least 50 stars. Repositories nobody has noticed yet wait until they have been. A maintainer can add the `vouched` label to an issue to wave one past that check.
 
 A guide explains how the technique works, in its author's own words, and links the lines it describes at a pinned revision. It never contains upstream code and never suggests copying any, whatever the license.
 
