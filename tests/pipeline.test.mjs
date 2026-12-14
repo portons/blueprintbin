@@ -1467,11 +1467,11 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   })
   assert.deepEqual(
     [a.json, a.provider, a.model],
-    [{ ok: true }, 'openai', 'gpt-6.2-sol@low'],
+    [{ ok: true }, 'openai', 'gpt-6.2-sol@high'],
   )
   // The effort after @ goes in the request's own field, not in the model id.
   assert.equal(seen[0].body.model, 'gpt-6.2-sol')
-  assert.deepEqual(seen[0].body.reasoning, { effort: 'low' })
+  assert.deepEqual(seen[0].body.reasoning, { effort: 'high' })
   assert.deepEqual(
     [b.json, b.provider, b.model],
     [{ ok: true }, 'gemini', 'gemini-4-neon'],
@@ -1504,7 +1504,7 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   const day = await store.get('budget/2026-12-13')
   assert.equal(day.tokens, 26)
   assert.deepEqual(Object.keys(day.by), [
-    'draft · openai:gpt-6.2-sol@low',
+    'draft · openai:gpt-6.2-sol@high',
     'verify · gemini:gemini-4-neon',
   ])
   // A stage set to a model with no effort leaves the effort to the model, and
@@ -1524,8 +1524,8 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   assert.equal(seen[2].body.model, 'gpt-5.5')
   assert.ok(!('reasoning' in seen[2].body))
   const audit = await plain.models.call('verify', request)
-  assert.equal(audit.model, 'gpt-6.2-sol@low')
-  assert.deepEqual(seen[3].body.reasoning, { effort: 'low' })
+  assert.equal(audit.model, 'gpt-6.2-sol@high')
+  assert.deepEqual(seen[3].body.reasoning, { effort: 'high' })
 })
 test('No published guide cites an opted-out repository', () => {
   const real = readContent(new URL('../content', import.meta.url).pathname)

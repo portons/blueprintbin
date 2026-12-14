@@ -3,7 +3,7 @@
 // booked against the day's budget in the ledger.
 import { day, update } from './store.mjs'
 export class BudgetError extends Error {}
-const fallback = { openai: 'gpt-6.2-sol@low', gemini: 'gemini-4-neon' }
+const fallback = { openai: 'gpt-6.2-sol@high', gemini: 'gemini-4-neon' }
 const timeout = () => AbortSignal.timeout(420000)
 const split = (s) => {
   const i = String(s).indexOf(':')
@@ -33,7 +33,7 @@ async function fail(provider, r) {
   throw e
 }
 async function openai({ key, fetch, model, system, input, schema, name }) {
-  // 'gpt-6.2-sol@low' is that model at a fixed reasoning effort. With no
+  // 'gpt-6.2-sol@high' is that model at a fixed reasoning effort. With no
   // effort named, the model uses its own default.
   const [id, effort] = model.split('@')
   const r = await fetch('https://api.openai.com/v1/responses', {
