@@ -1,0 +1,168 @@
+{
+  "id": "deterministic-physics--erincatto-box2d",
+  "technique": "deterministic-physics",
+  "variant": "Ordered Reduction Deterministic Math",
+  "repo": "erincatto/box2d",
+  "sha": "1b7aa84014e40caeb90cd80523d08f1473a2ebbc",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Separate parallel contact detection from ordered state changes, and use fixed floating-point formulas for angle conversion so scheduling and platform trigonometry do not choose the result.",
+  "needs": "Stable contact IDs, a step coordinator with a worker completion barrier, unsigned 64-bit words, IEEE binary32 and binary64 arithmetic, and correctly rounded binary32 square root; a Boolean contact detector is enough to build the minimal version.",
+  "mechanism": "Observed: the world creates one contact-state bitset per worker, passing 1024 as its initial bit capacity, and frees it when destroying worker contexts. The bitset stores 64-bit words and starts with zero active words. Reset sets the active length to ceil(requested bits / 64) and zeros those words; if capacity is insufficient, it reallocates for the requested bit count plus floor(half that count), rounded up to words. The in-place union requires equal active lengths and ORs corresponding words. The world excerpt shows pair handling before collision setup, followed by separately dispatched collision and solve batches. Validation distinguishes awake touching contacts in graph colors from awake non-touching contacts without a color; it also allows transient start, stop, and disjoint states in storage checks. These are assertions, not the transition implementation. The supplied rows do not show contact-bit production, the contact-specific union call, scan order, or graph and event mutations. The ordered commit below is a proposed equivalent to the behavior described in the hint, not a reconstruction of those missing lines.\n\nOR is associative, commutative, and idempotent: worker completion order cannot change the union if every worker reports the same membership. The consequential order is the scan that turns membership into graph changes and events. That order must be fixed independently of task assignment. This does not resolve disagreements about payloads or floating-point sums.\n\nObserved math replaces library trigonometry with arithmetic and branches. For atan2, return positive zero when both inputs compare equal to zero. Otherwise let a be the smaller absolute component divided by the larger, u = a², v = u·a, and w = u². Form two affine terms in w with coefficient/intercept pairs (0.024840285, 0.18681418) and (−0.094097948, −0.33213072). Multiply the first term by u and add the second; multiply that result by v and add a. Reflect about the quadrant boundaries in this order: if |y| > |x|, subtract from 1.57079637; if x < 0, subtract from 3.14159274; if y < 0, negate. These are binary32 constants and operations. For sine and cosine, first unwind the angle: validation checks |angle| < 10,000 radians, the arithmetic path clamps to ±1,000,000, and binary64 reduction subtracts the nearest integer multiple of the period. The period is twice the binary32 π constant; the source rounds the quotient using a binary64 add/subtract bias of 6755399441055744. For cosine, fold the wrapped angle into ±π/2 by shifting by π outside that interval and negating the result on either shifted branch. At folded angle t the unsigned-branch formula is (π² − 4t²)/(π² + t²). For sine, use t equal to the wrapped angle if nonnegative, otherwise add π and negate the result. Its magnitude formula is 16t(π−t)/(5π²−4t(π−t)); evaluate each product left to right, without factoring out t(π−t). Both components are scaled by the reciprocal of their binary32 Euclidean norm, or by zero if the norm is zero. This removes dependence on platform sine, cosine, atan2 and remainder routines, not on floating-point semantics or square root.",
+  "contract": "Proposed: the world owns a committed touching flag per contact slot and reusable scratch for W workers. A step snapshots the live slots and read-only detector inputs; each live slot has one evaluator and one pending result, and slot identity cannot change until commit finishes. IDs and masks are dimensionless; IDs are not dense solver-array offsets. Slot i maps to word floor(i/64), bit i mod 64, least significant bit first. Ignore padding and never mark holes. The contact commit produces an ordered list of begin/end events and updates solver membership. Rotation math takes finite angles in radians or Cartesian components in a common 2D frame and returns radians or dimensionless (cosine, sine), representing the direction of the rotated local x-axis in the destination frame.",
+  "steps": [
+    "1. Assign IDs for new contacts at a step boundary in deterministic order, for example by sorting canonical shape-pair keys. Freeze the slot mapping and allocate masks for the highest live slot plus one, or zero slots if none exist.",
+    "2. Clear all active mask words and partition live slots among workers. Each worker evaluates its slots from the snapshot, stores the new touching flag in a slot-owned pending record, and marks its private mask when old and new flags differ.",
+    "3. Join all jobs. Merge masks into worker zero in ascending worker index. Visit words low to high; within a nonzero word visit the least significant set bit and remove it, repeating until the word is empty.",
+    "4. Commit each visited slot once: false to true inserts a solver constraint and appends Begin; true to false removes it and appends End. In the minimal version, process pair retirement separately at a boundary; do not recycle a dirty slot during commit.",
+    "5. Implement the arithmetic kernels independently from the formulas. Install them at angle-to-rotation and rotation-to-angle boundaries, then capture masks, event sequences, and numeric output bits for regression tests."
+  ],
+  "integration": "Observed: the default task callback executes synchronously; world creation logs a determinism warning when denormal flushing is enabled. The shown step setup marks solving skipped if the time step is not positive or there are no awake body simulations. The rotation helpers route construction through cosine/sine, extraction through atan2(s,c), and relative-angle extraction through atan2(cross(a,b), dot(a,b)). Proposed: snapshot after pair discovery, run detection, join, commit, solve, then publish events. Use one worker with the same path when no executor is available. Start with 1024 reserved bits per worker, no density tuning, and binary32 π = 3.14159274 rounded once; its defining header is not supplied. Reject nonfinite inputs and unwinding inputs with magnitude at least 10,000 radians. Require round-to-nearest-even, gradual underflow, no reassociation or fused contraction, and no excess intermediate precision, including on worker threads. If these settings cannot be ensured, fail deterministic-mode initialization rather than silently selecting platform trig. Whole-engine determinism also requires fixed time-step inputs and deterministic solver update order.",
+  "cost": "For N addressable slots, W workers, B = ceil(N/64), and K changed slots, active mask storage is 8WB bytes, excluding allocation slack and pending records. Per step, budget WB cleared words, (W−1)B word ORs, B scan checks, and K bit extractions and commits. For 4096 slots and four workers this is 2048 active bytes and 192 ORs. Profile reset, detection, barrier wait, merge/scan, and commit separately across sparse IDs, dense changes, and different worker counts.",
+  "risks": "Stable union but reordered events points to a noncanonical scan or an event side effect in a worker; compare the first differing committed ID. Missing changes near slot 64 suggest word-index or active-length errors; dump both adjacent words. Sporadic payload differences suggest multiple writers or an incomplete barrier; assert slot ownership and capture pending records immediately after joining. Cross-build numeric differences with identical inputs warrant checking the first divergent intermediate for contraction, rounding, precision, or denormal handling.",
+  "fixture": "Use 70 slots and two workers. Slot 1 starts not touching and becomes touching; slot 63 starts touching and stops; slot 64 starts not touching and becomes touching. All other slots are unchanged. Worker zero marks 64 and worker one marks 63 and 1. Their word pairs are (0x0, 0x1) and (0x8000000000000002, 0x0), so the merged words are (0x8000000000000002, 0x1). Expected events, in order: Begin(1), End(63), Begin(64). With the proposed numeric constants, input angle 2π reduces with quotient 1 and residual 0; raw cosine and sine are (1, 0), the norm is 1, and the final binary32 words are (0x3f800000, 0x00000000). For atan2(y=1, x=0), the ratio is zero and quadrant restoration returns 0x3fc90fdb.",
+  "test": "Run the fixture with one, two, and four workers, reversing completion order and repartitioning slots; require identical event bytes and final flags. Test zero slots, all-unchanged input, and changes at IDs 0, 63, 64, and the last valid slot; require exactly the expected events and none for padding. Repeat with no changes after a dirty step and after shrinking then growing the active mask; require no stale events. Inject a duplicate bit into a merge-only test and require one output ID. Test atan2 with both inputs zero, axis inputs, equal-magnitude inputs in every quadrant, and tiny finite inputs; test rotation near ±π/2, ±π, and the accepted angle limit. Require the exact fixture bits and, for nonzero rotations, squared norm within 0.0006 of one. Save scalar and step traces from a strict reference build and require bitwise equality across target builds; report the first differing step and field.",
+  "evidence": [
+    {
+      "path": "src/physics_world.c",
+      "start": 101,
+      "end": 142,
+      "symbol": "contactStateBitSet"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 144,
+      "end": 161,
+      "symbol": "b2IsDenormalFlushEnabled"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 89,
+      "end": 99,
+      "symbol": "b2DefaultAddTaskFcn"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 1057,
+      "end": 1095,
+      "symbol": "b2BeginCollide"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 1361,
+      "end": 1375,
+      "symbol": "b2RunTaskBatch"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 3947,
+      "end": 3965,
+      "symbol": "b2_simStartedTouching"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 4019,
+      "end": 4037,
+      "symbol": "b2_simStoppedTouching"
+    },
+    {
+      "path": "src/physics_world.c",
+      "start": 4133,
+      "end": 4185,
+      "symbol": "b2ValidateContacts"
+    },
+    {
+      "path": "src/bitset.c",
+      "start": 8,
+      "end": 39,
+      "symbol": "b2SetBitCountAndClear"
+    },
+    {
+      "path": "src/bitset.c",
+      "start": 59,
+      "end": 67,
+      "symbol": "b2InPlaceUnion"
+    },
+    {
+      "path": "src/math_functions.c",
+      "start": 96,
+      "end": 136,
+      "symbol": "b2Atan2"
+    },
+    {
+      "path": "src/math_functions.c",
+      "start": 142,
+      "end": 183,
+      "symbol": "b2ComputeCosSin"
+    },
+    {
+      "path": "include/box2d/math_functions.h",
+      "start": 316,
+      "end": 339,
+      "symbol": "b2MakeRot"
+    },
+    {
+      "path": "include/box2d/math_functions.h",
+      "start": 384,
+      "end": 388,
+      "symbol": "b2Rot_GetAngle"
+    },
+    {
+      "path": "include/box2d/math_functions.h",
+      "start": 431,
+      "end": 457,
+      "symbol": "b2UnwindAngle"
+    }
+  ],
+  "files": [
+    "src/physics_world.c#L101-L142",
+    "src/physics_world.c#L144-L161",
+    "src/physics_world.c#L89-L99",
+    "src/physics_world.c#L1057-L1095",
+    "src/physics_world.c#L1361-L1375",
+    "src/physics_world.c#L3947-L3965",
+    "src/physics_world.c#L4019-L4037",
+    "src/physics_world.c#L4133-L4185",
+    "src/bitset.c#L8-L39",
+    "src/bitset.c#L59-L67",
+    "src/math_functions.c#L96-L136",
+    "src/math_functions.c#L142-L183",
+    "include/box2d/math_functions.h#L316-L339",
+    "include/box2d/math_functions.h#L384-L388",
+    "include/box2d/math_functions.h#L431-L457"
+  ],
+  "excerpted": [
+    "src/physics_world.c"
+  ],
+  "blobs": {
+    "src/physics_world.c": "18f56b3a28d5416174b198ee12b5ca879dcb89a4",
+    "src/bitset.c": "a30464c6703739c8bcaa0132c92d946b2d1559da",
+    "src/math_functions.c": "c56adca01cc8143485711bfda567e11463262e1e",
+    "include/box2d/math_functions.h": "4c2a860ec0312b1f9d880a5cba74ad3b590b06a6"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Parallel contact detection feeds a separate, ordered commit of contact state changes.",
+        "verdict": "unsupported",
+        "note": "The excerpts show worker bitsets and batch dispatch but not contact-bit production, a contact-specific union, the commit scan order, or the associated graph and event mutations."
+      },
+      {
+        "section": "mechanism",
+        "claim": "The period is twice a binary32 π constant.",
+        "verdict": "unsupported",
+        "note": "The multiplication by 2 is visible, but the definition of B2_PI is not supplied to establish the constant's type."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:45:52.357Z"
+  }
+}

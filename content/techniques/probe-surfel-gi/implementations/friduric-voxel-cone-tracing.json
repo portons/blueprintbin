@@ -1,0 +1,124 @@
+{
+  "id": "probe-surfel-gi--friduric-voxel-cone-tracing",
+  "technique": "probe-surfel-gi",
+  "variant": "Mipmapped voxel cone tracing",
+  "repo": "Friduric/voxel-cone-tracing",
+  "sha": "746fa6cd1f8c2703ad12937128cc65b1798ec4bd",
+  "tech": "GEOM / GLSL / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rasterize lit surfaces into a 3D grid, downsample the grid, and gather diffuse and glossy indirect light with progressively wider texture lookups.",
+  "needs": "Triangle positions and normals, material colors and reflectivities, emissivity and transparency, zero or one point light, a camera position, a triangle rasterizer, and a writable 3D grid with explicit-LOD sampling or a software equivalent.",
+  "mechanism": "Observed injection: take the absolute cross product of two triangle edges. Choose XY only if Z strictly exceeds X and Y, YZ only if X strictly exceeds Y and Z, and XZ otherwise. This is not always a maximum-area projection: an X/Z tie above Y selects XZ. Rasterization passes the original 3D position and normal to each fragment. Reject any position with a component of magnitude at least 1. For the first point light, use the positive normal–light cosine times light RGB divided by 1+(1.1r)², with r in volume-space units; use zero if there is no light. Multiply componentwise by the sum of the diffuse and specular colors weighted by their respective reflectivities, then add diffuse color times emissivity clamped to [0,1]. Store premultiplied RGB and alpha, with alpha=(1−transparency)⁴. Coarser mip levels let a single lookup gather a larger neighborhood. The visible host code requests a four-channel zero clear, binds level zero for writes, and conditionally requests mip generation. The clear implementation, sampler state, and synchronization guarantees are not established by these excerpts.",
+  "contract": "Use a cubic RGBA8 volume. The renderer owns it across frames and releases it at shutdown. Positions, light and camera positions, and cone distances share the shader's world space, with the voxel cube spanning (−1,1) on each axis. Remap p to u=(p+1)/2; the write index is floor(Nu) componentwise, whereas a texel center is at (i+0.5)/N. For the port, transform inputs consistently into this space and use N=128 so the shader's fixed distance unit h=1/64 matches the cell pitch 2/N. Store linear premultiplied RGB plus occupancy-like alpha, not straight RGB. The cone stage outputs linear RGB contributions to surface shading. Injection and glossy tracing exclude cube faces; diffuse tracing does not perform that bounds check.",
+  "steps": [
+    "1. Allocate a 128³ base image and levels down to 1³; initialize the port's volume to zero. Prepare positions, normalized shading normals, material inputs and the optional point light in the common volume space.",
+    "2. Select the projection with the strict comparisons above. Rasterize at N by N without depth testing, face culling, or blending. Interpolate the original attributes, reject out-of-volume fragments, and store the lit RGBA value at the computed index.",
+    "3. After writes complete, build coarser levels. Proposed offline reference: average each 2×2×2 block componentwise, quantize each output to RGBA8, and sample trilinearly within levels with linear interpolation between adjacent levels and clamp-to-edge addressing.",
+    "4. At each visible surface, launch nine diffuse cones and one reflected glossy cone when enabled. Use the distinct accumulators below; do not replace the diffuse weighting with glossy compositing.",
+    "5. Add the resulting linear contributions to the surface shader before display conversion. Keep direct lighting, shadow cones, and refraction outside the minimal port; disable them for isolated comparisons."
+  ],
+  "integration": "Observed scheduling: rebuild before rendering if queued, or if automatic voxelization is enabled and its positive frame threshold is reached. A rebuild resets the counter and queue flag; mip generation is requested inside that pass when automatic or queued, consuming the mip queue. Proposed: clear the base explicitly on every rebuild, resolve collisions in fixed submission order in the software reference, and publish only after all levels complete. Before first publication return zero indirect light; otherwise retain the last complete volume. Reject zero normals and skip a coincident light in the port. Observed diffuse: build tangent t from the normal crossed with (0.99146,0.11664,0.05832), using +Y instead when the absolute dot exceeds 0.99999; normalize t and b=normalize(t×n). Use lateral vectors q=0, ±t, ±b, ±(t+b)/2, ±(t−b)/2. Trace along normalize(n+q), from p+n(1+4×0.707106)h−0.01q; for q=0 subtract 0.01n instead. Start d=0.1953125 and zero RGBA. While d<1.414213 and accumulated alpha<1, compute L=log₂(1+0.325d/h), w=(L+1)², sample V at remap(origin+d×direction) with LOD min(L,5.4), add 0.075wV(1−V.a)², and advance by 2hw. Return (2acc.rgb)^1.5 per cone; sum and multiply by 0.52×diffuse reflectivity×(diffuse color+0.001). Observed glossy: reflect the normalized camera-to-surface vector about n. Start at p+8hn with d=8h and zero RGBA. Stop when d reaches |abs(p)+(1,1,1)|, alpha reaches 1, or the sample point leaves the open cube. For diffusion s, L=0.1s log₂(1+d/h); sample at min(L,5.4), add 0.25(1+s)V.rgb V.a(1−acc.a) to RGB and 0.25V.a(1−acc.a) to alpha using the old alpha, then advance by h(1+0.125L). Scale RGB by (1+s)^0.8, specular color and specular reflectivity. Each observed indirect term also requires its toggle and reflectivity×(1−transparency)>0.01. The observed final shader applies an RGB power of 1/2.2 after lighting; omit it in linear tests.",
+  "cost": "At N=128, eight RGBA8 levels consume 9,586,980 bytes before padding. An eight-input box reduction reads 2,396,744 child texels and writes 299,593 parents per rebuild. For an in-cube shaded point and nonnegative specular diffusion, minimum step sizes bound lookups by 40 per diffuse cone and 214 for glossy, before early exits. Time injection, reduction, and shading separately; count raster fragments, duplicate writes, cone iterations, and exit reasons. These are budgets, not measurements.",
+  "risks": "Missing thin surfaces can come from ordinary raster coverage or the strict tie fallback; inspect projected triangles and occupied slices. Flickering colors at shared voxels can come from competing stores; count writes per cell and compare a deterministic reference. Stale broad reflections can come from stale mips or missing write-to-read synchronization; inspect the same region at successive levels. Diffuse edge streaks can come from sampling outside the cube with clamp addressing; log out-of-range UVs before changing the sampler.",
+  "fixture": "Populate an otherwise zero N=128 base grid with one injected fragment at (1,1,63)/64: opaque, red diffuse color, emissivity 1, no lights. Its store is (1,0,0,1) at (65,65,127). Shade p=(1,1,47)/64 with normal and reflected direction +Z, diffusion 0, white specular color and reflectivity 1; disable all other terms and display conversion. The 8h normal offset and initial distance 8h place the first lookup at N·u=(65,65,127), a boundary on all axes, at LOD 0. Under the proposed trilinear sampler the red texel contributes 1/8, so V=(1/8,0,0,1/8), accumulated alpha is 1/32, and linear RGB is (1/256,0,0). The next point has z=1 and is excluded. These exact color values are for the proposed sampler only; the excerpts establish the coordinates, LOD and exit, not the boundary sample value.",
+  "test": "Normal: reduce one opaque red child and seven zero children; require an unquantized parent of (1/8,0,0,1/8), then compare the stored value against the port's documented UNORM quantization. Boundary: reject positions with any coordinate exactly ±1; for triangle vertices (0,0,0), (0,0.5,0), (−0.5,0,0.5), require XZ despite the X/Z tie. Regression: run the numeric fixture; require one lookup, exact integer store coordinates, and linear RGB within 10⁻⁶. With an all-zero grid, require zero indirect RGB; with a diffuse lookup stub returning alpha 1, require zero contribution from that lookup. These checks are specified, not executed.",
+  "evidence": [
+    {
+      "path": "Shaders/Voxelization/voxelization.geom",
+      "start": 17,
+      "end": 33,
+      "symbol": "worldPositionFrag"
+    },
+    {
+      "path": "Shaders/Voxelization/voxelization.frag",
+      "start": 7,
+      "end": 17,
+      "symbol": "attenuate"
+    },
+    {
+      "path": "Shaders/Voxelization/voxelization.frag",
+      "start": 33,
+      "end": 71,
+      "symbol": "imageStore"
+    },
+    {
+      "path": "Source/Graphic/Graphics.cpp",
+      "start": 38,
+      "end": 56,
+      "symbol": "voxelizeNow"
+    },
+    {
+      "path": "Source/Graphic/Graphics.cpp",
+      "start": 139,
+      "end": 182,
+      "symbol": "regenerateMipmapQueued"
+    },
+    {
+      "path": "Source/Graphic/Graphics.cpp",
+      "start": 264,
+      "end": 272,
+      "symbol": "voxelTexture"
+    },
+    {
+      "path": "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag",
+      "start": 23,
+      "end": 43,
+      "symbol": "VOXEL_SIZE"
+    },
+    {
+      "path": "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag",
+      "start": 76,
+      "end": 100,
+      "symbol": "orthogonal"
+    },
+    {
+      "path": "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag",
+      "start": 128,
+      "end": 180,
+      "symbol": "textureLod"
+    },
+    {
+      "path": "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag",
+      "start": 185,
+      "end": 243,
+      "symbol": "indirectDiffuseLight"
+    },
+    {
+      "path": "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag",
+      "start": 317,
+      "end": 343,
+      "symbol": "GAMMA_CORRECTION"
+    }
+  ],
+  "files": [
+    "Shaders/Voxelization/voxelization.geom#L17-L33",
+    "Shaders/Voxelization/voxelization.frag#L7-L17",
+    "Shaders/Voxelization/voxelization.frag#L33-L71",
+    "Source/Graphic/Graphics.cpp#L38-L56",
+    "Source/Graphic/Graphics.cpp#L139-L182",
+    "Source/Graphic/Graphics.cpp#L264-L272",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag#L23-L43",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag#L76-L100",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag#L128-L180",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag#L185-L243",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag#L317-L343"
+  ],
+  "blobs": {
+    "Shaders/Voxelization/voxelization.geom": "df60e17df4030bced7735622931dccbc70963082",
+    "Shaders/Voxelization/voxelization.frag": "befeec744aeb3645124a5c3b12a7b42d493711ed",
+    "Source/Graphic/Graphics.cpp": "713243091be85752cebbc31648fe7b7e81cf24bb",
+    "Shaders/Voxel Cone Tracing/voxel_cone_tracing.frag": "83a7e647140885af1f6c4fff6ba84ce5a58a8454"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:25:01.152Z"
+  }
+}

@@ -1,0 +1,323 @@
+{
+  "id": "voxel-world-streaming--zylann-godot-voxel",
+  "technique": "voxel-world-streaming",
+  "variant": "Clipbox and octree streaming",
+  "repo": "Zylann/godot_voxel",
+  "sha": "5c13111d4589f0a2b0ea7fb07837776ab714230b",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Stream voxel data and mesh resources separately, then switch between coarse and fine coverage when the replacement meshes are ready.",
+  "needs": "Signed integer 3D boxes, an inverse terrain transform, stable viewer IDs, a finite voxel volume, per-LOD maps, and interfaces for block loading or generation, meshing, and completion events. For an offline prototype, use a deterministic plane sampler and a face-emitting mesher; the supplied files orchestrate these dependencies but do not implement them.",
+  "mechanism": "Clipbox uses the difference between each viewer's previous and current boxes to avoid revisiting their unchanged interiors. It constructs fine-to-coarse mesh boxes, rounds non-root endpoints outward to even coordinates, and expands each parent to contain the halved child box plus one parent block on every side. This keeps subdivisions in groups of eight and reserves space between detail levels. It clips mesh boxes only after constructing the hierarchy. Each mesh box drives a same-LOD data box with a one-data-block halo, including edges and corners. A data-only viewer instead gets independently sized data boxes without the parent expansion pass. Data requests can proceed at several LODs concurrently; resident fine data does not guarantee resident parents. Mesh residency is separate from activation: the shown refinement path replaces an active parent only when all eight children are loaded for the relevant feature, independently for visuals and collision. On retreat the shown path can reactivate an existing parent based on the first child's reference count, relying on the all-or-none sibling grouping; it does not wait for a fresh parent mesh. Octree mode instead polls readiness during traversal, selecting a forest for the first viewer only. It requests all eight prospective children even if an earlier one is missing, and ordinarily waits for an up-to-date parent before joining. The region-extent helper for octree eviction and the downstream application of mesh completions are not supplied.",
+  "contract": "Key data and mesh maps separately by signed block coordinate and LOD i, with i=0 finest. Base edges D and M are powers of two in terrain-local base voxels; edges at i are D·2^i and M·2^i. Require M≥D and use ratio r=M/D. Use half-open boxes, mathematical floor division for negative positions, and empty boxes with no cells. For the prototype require bounds aligned to the coarsest mesh grid. Viewer positions enter in world space; selection uses terrain-local space. Clipbox distance conversion assumes uniform scale. The updater owns viewer snapshots, residency counts and work queues; workers should hold immutable payload references until done. The render/physics owner consumes per-feature activation, deactivation and release commands, distinct from load/save requests and visual seam-mask updates.",
+  "steps": [
+    "1. Build box intersection and difference. Partition A minus B into up to six disjoint slabs around the intersection, returning A itself if disjoint. Verify signed coordinate conversion before adding streaming.",
+    "2. Build clipboxes per viewer ID. Snapshot the old boxes and flags; start new viewers with empty boxes and represent departed viewers by empty new boxes until their removals are applied.",
+    "3. Apply data and mesh deltas coarse to fine. Acquire new-minus-old and release old-minus-new; apply changed visual or collision flags separately on the intersection. Deduplicate missing data by key, count pending as well as resident demand, and cancel pending work at zero. Drop one mesh feature when only its count reaches zero; remove the entry when both do.",
+    "4. Gate meshing on the clipped padded data footprint. Check it immediately on first feature demand, and after loads map the completed data block's clipped 3×3×3 neighborhood to candidate mesh keys by floor division by r; deduplicate per LOD and batch. Queue each ready mesh once, upgrading its unsent visual flag if needed. In full-load clipbox mode, wait for full-load completion and then queue directly on first demand.",
+    "5. Add the octree selector over the same job interface. Diff the clipped root region, dropping departing trees and creating entering trees. Evict lower-LOD data and meshes with separate sliding regions; forest exit explicitly unloads the coarsest mesh. Traverse children before considering a join, and join only if none remains subdivided. The observed join allows a missing parent entry as an exception.",
+    "6. Publish completed resources and apply coverage changes as a batch. Recompute visual transition masks for the changed level and its adjacent levels. Put seams on the finer side facing an active coarser neighbor, not between active same-level neighbors; the coarsest mask is zero. With neither a same-level nor coarser neighbor, the observed implementation sets the bit only when i>0 and its representative finer neighbor is inactive or absent."
+  ],
+  "integration": "Observed clipbox math: inverse-transform and floor the position p; multiply world horizontal and vertical distances by the length of the inverse basis's X vector, truncate, and cap each by the terrain setting. Compute a=max(1,floor(ceil(primary)/M)) and b likewise for secondary. Mesh radius in blocks is a at level 0 and floor(a/2^i)+b otherwise; at the last level take the componentwise max with ceil((horizontal,vertical,horizontal)/edge). For block edge S and voxel radius R, endpoints are floor((p−R)/S) and ceil((p+R+1)/S). For data-only viewers use D as base edge and multiply a and b by r. Observed octree math: root edge T=M·2^(L−1), region center floor((floor(p)+T/2)/T), extent 1+floor(view distance/T) for a valid viewer, otherwise zero. Split when squared distance to the node center is strictly below (primary·2^i)² in base voxels; equality permits a join. Fitting can skip movement below M/2 unless forced or previously blocked. Observed update order is edits, selection and eviction, then dispatch; within clipbox, data deltas precede mesh deltas, followed by viewer removal, data-ready events, and mesh-ready events. Requests can reuse data still queued for saving, load from a stream, generate cached data, or represent a loaded block without a voxel payload when generation is deferred. Proposed startup, not upstream defaults: D=16, M=32, L=2, both distances 32 voxels, empty maps. Replay unapplied demand when loading resumes; reject stale completions using request generations and retry failed loads while still wanted.",
+  "cost": "With hash maps, clipbox delta work is proportional to entering plus leaving cells, plus the overlap scanned for changed feature flags. A batch of B data completions visits at most 27B candidate positions before deduplication. With r=2 a readiness check uses at most 64 data lookups. Octree fitting visits maintained nodes and can probe eight children per attempted split. Profile stationary, steady-motion and teleport traces separately; record delta cells, readiness lookups, blocked nodes, queue age, retained bytes and seam scan time.",
+  "risks": "Stationary holes suggest missing completion events or dropped jobs: trace each desired key from request to ready and retry outstanding demand. A parent activation with no usable resource can leave a retreat hole; log per-feature readiness and, as a prototype safeguard, keep fine coverage until the parent is usable. Cracks suggest bad signed division, unaligned bounds, or stale seam masks; compare exact sibling groups and recompute masks from the active set.",
+  "fixture": "Use the proposed settings, identity transform, bounds [−256,256) on each axis, zero viewer distance caps, and one visual viewer at (0,0,0). The fine mesh interval starts as [−1,2) and rounds to [−2,2) on each axis. The parent minimum is [−1,1) padded to [−2,2), so both mesh boxes have 64 entries. Both data boxes are [−5,5)³, or 1,000 entries per LOD. Move to (64,0,0): the fine mesh X interval becomes [0,4), and fine data X becomes [−1,9). Expect exactly 32 fine mesh and 400 fine data entries on each side of the delta.",
+  "test": "Check the fixture counts and verify a repeat at the same position emits no residency changes. Add an identical viewer, then remove the original: no shared entry may unload. Flip collision on without moving: only collision counts change in the overlap. Delay the eighth child: the active parent must survive the first seven completions and yield on the eighth. For octree with M=32 and primary=32, a LOD1 root centered at (32,32,32) must not split for a viewer at (96,32,32), but must be eligible at (95,32,32). These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 53,
+      "end": 104,
+      "symbol": "get_base_box_in_chunks"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 106,
+      "end": 135,
+      "symbol": "get_relative_lod_distance_in_chunks"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 151,
+      "end": 199,
+      "symbol": "view_distance_scale"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 210,
+      "end": 249,
+      "symbol": "local_position_voxels"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 262,
+      "end": 313,
+      "symbol": "enforce_neighboring_rule"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 341,
+      "end": 399,
+      "symbol": "mesh_to_data_factor"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 416,
+      "end": 469,
+      "symbol": "add_loading_block"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 558,
+      "end": 617,
+      "symbol": "unview_area"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 726,
+      "end": 745,
+      "symbol": "schedule_mesh_load"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 789,
+      "end": 840,
+      "symbol": "data_available"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 901,
+      "end": 957,
+      "symbol": "collision_needed"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 956,
+      "end": 965,
+      "symbol": "mesh_blocks_to_drop_collision"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 974,
+      "end": 1033,
+      "symbol": "child_bpos0"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 1125,
+      "end": 1165,
+      "symbol": "difference_to_vec"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 1172,
+      "end": 1192,
+      "symbol": "unview_mesh_box"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 1524,
+      "end": 1569,
+      "symbol": "all_siblings_loaded"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 1594,
+      "end": 1621,
+      "symbol": "update_transition_masks"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp",
+      "start": 1647,
+      "end": 1687,
+      "symbol": "process_mesh_blocks_sliding_box"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 23,
+      "end": 81,
+      "symbol": "data_block_region_extent"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 130,
+      "end": 187,
+      "symbol": "mesh_block_region_extent"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 205,
+      "end": 219,
+      "symbol": "octree_region_extent"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 257,
+      "end": 315,
+      "symbol": "last_octree_region_box"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 467,
+      "end": 524,
+      "symbol": "data_blocks_box"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 537,
+      "end": 553,
+      "symbol": "force_update_octrees"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 643,
+      "end": 678,
+      "symbol": "can_split"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 681,
+      "end": 738,
+      "symbol": "can_join"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp",
+      "start": 743,
+      "end": 781,
+      "symbol": "process_octree_streaming"
+    },
+    {
+      "path": "terrain/variable_lod/lod_octree.h",
+      "start": 194,
+      "end": 215,
+      "symbol": "is_below_split_distance"
+    },
+    {
+      "path": "terrain/variable_lod/lod_octree.h",
+      "start": 286,
+      "end": 341,
+      "symbol": "has_split_child"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 127,
+      "end": 185,
+      "symbol": "quick_reloading_blocks"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 229,
+      "end": 268,
+      "symbol": "apply_block_data_requests_as_empty"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 344,
+      "end": 394,
+      "symbol": "get_blocks_with_voxel_data"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 703,
+      "end": 738,
+      "symbol": "visible_neighbors_of_same_lod"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 740,
+      "end": 795,
+      "symbol": "lower_neighbor_pos"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 797,
+      "end": 844,
+      "symbol": "update_transition_masks"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 912,
+      "end": 971,
+      "symbol": "flush_pending_lod_edits"
+    },
+    {
+      "path": "terrain/variable_lod/voxel_lod_terrain_update_task.cpp",
+      "start": 991,
+      "end": 1047,
+      "symbol": "send_mesh_requests"
+    }
+  ],
+  "files": [
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L53-L104",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L106-L135",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L151-L199",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L210-L249",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L262-L313",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L341-L399",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L416-L469",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L558-L617",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L726-L745",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L789-L840",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L901-L957",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L956-L965",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L974-L1033",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L1125-L1165",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L1172-L1192",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L1524-L1569",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L1594-L1621",
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp#L1647-L1687",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L23-L81",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L130-L187",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L205-L219",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L257-L315",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L467-L524",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L537-L553",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L643-L678",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L681-L738",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp#L743-L781",
+    "terrain/variable_lod/lod_octree.h#L194-L215",
+    "terrain/variable_lod/lod_octree.h#L286-L341",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L127-L185",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L229-L268",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L344-L394",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L703-L738",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L740-L795",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L797-L844",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L912-L971",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp#L991-L1047"
+  ],
+  "excerpted": [
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp"
+  ],
+  "blobs": {
+    "terrain/variable_lod/voxel_lod_terrain_update_clipbox_streaming.cpp": "b99238d3fe0bebf82475fd89b4cf1dc5aed6dc46",
+    "terrain/variable_lod/voxel_lod_terrain_update_octree_streaming.cpp": "dbb8c3e664728f9d3d28529158c62a2aa23b5bc8",
+    "terrain/variable_lod/lod_octree.h": "8cc60465d2ff4dc3ccde36ef3871a21a98cecfe1",
+    "terrain/variable_lod/voxel_lod_terrain_update_task.cpp": "d52cddd84bb7b46ce1137f5972400a92d62fd5cf"
+  },
+  "verify": {
+    "score": 0.935,
+    "supported": 29,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "Box difference partitions A minus B into up to six disjoint slabs around the intersection and returns A itself if the boxes are disjoint.",
+        "verdict": "unsupported",
+        "note": "The supplied callers use the difference helpers but do not show their partition algorithm or disjoint-case implementation."
+      },
+      {
+        "section": "cost",
+        "claim": "With r=2, a clipbox readiness check performs at most 64 data lookups.",
+        "verdict": "unsupported",
+        "note": "The padded footprint contains at most 64 cells, but the supplied lines do not show how many lookups has_all_blocks_in_area_unbound performs."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:40:41.216Z"
+  }
+}

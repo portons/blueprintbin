@@ -1,0 +1,198 @@
+{
+  "id": "culling--zeux-niagara",
+  "technique": "culling",
+  "variant": "Two-phase Hi-Z meshlet culling",
+  "repo": "zeux/niagara",
+  "sha": "4a6e611ffe68ecdead6ca86b665dd9cf0093b472",
+  "tech": "C++ / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rasterize last frame’s visible geometry at current transforms, then use its reversed-Z depth hierarchy to reject occluded candidates before submitting the remaining meshlets.",
+  "needs": "An indexed rasterizer with a depth buffer, stable instance IDs, conservative mesh and meshlet bounds, current camera and transforms, persistent visibility storage, and an ordered way to build and read a mip chain. A CPU reference plus ordinary indexed draws is sufficient; mesh shaders are optional.",
+  "mechanism": "Observed: early draw culling admits only previously visible draws and rechecks their current frustum bounds. With cluster occlusion enabled on the main pass, early meshlet culling also requires the old meshlet bit. Early rasterization clears depth to 0; late rasterization loads the same depth and color attachments. The pyramid is rebuilt from early depth, not reused from last frame. Reversed depth is znear/z, so a footprint minimum represents the farthest sampled depth; a clear pixel contributes 0 and prevents that footprint from proving occlusion. The shader samples the projected sphere rectangle’s midpoint at the mip selected by getOcclusionMip and retains the sphere only if znear/(center.z−radius) is strictly greater than the sample. A failed projection leaves visibility unchanged. The host builds each R32F mip from the preceding image, starting with raster depth, with a barrier between levels. Reduction runs in 32×32 groups, sampling at output texel centers. Native min filtering reduces a 2×2 footprint; the fallback uses nearest lookup and dilated minima from 3×3 gathers for mip 0 and 2×2 gathers thereafter, each gather returning four values. Late draw culling updates draw history even without emitting a command. With cluster culling active, a surviving draw can be revisited even if previously visible: its command carries the old draw flag, and meshlet culling updates visibility for valid tested lanes separately from skipping previously submitted lanes. Compute appends packed meshlet references to a global list; the task path compacts into a workgroup payload. The supplied files call but do not define projectSphere, getOcclusionMip, or coneCull, and do not establish the allocated pyramid base dimensions or the submit shaders’ overflow handling.",
+  "contract": "Observed: centers start in mesh-local units, then rotation, positive uniform scale and translation place them in world space; view transforms them to camera space with +Z forward. Radii and clip distances use the same length unit, depth is normalized, and pyramid dimensions are in texels. Meshlet cone components and cutoff decode by division by 127; the axis is rotated into view space and tested against the camera at the origin. Draw history uses one 32-bit value per draw; meshlet history uses packed 32-bit words with a per-instance offset reserving the maximum meshlet count across LODs. Both histories start at zero. Proposed ownership: the scene owns immutable bounds and stable IDs, the frame scheduler owns ordered history updates, and the renderer owns frame-local lists and depth images. Output is early and late indexed ranges or meshlet IDs plus updated history. Reinitialize history on ID reuse or incompatible LOD remapping; retain candidates whose projected bounds cannot be evaluated safely.",
+  "steps": [
+    "1. Build one object-space sphere per mesh and per meshlet. Start with one LOD and store indexed ranges for each meshlet. Allocate zeroed previous and next visibility plus a frame-local marker for each early submission.",
+    "2. Freeze the camera and transforms for the frame. Frustum-test old-visible draws and meshlets, rasterize the surviving opaque meshlets with reversed depth, and mark exactly the IDs submitted early.",
+    "3. Build a conservative minimum hierarchy. For the portable version, use raster depth as level 0 and at each higher level reduce existing 2×2 children; use ceiling division for odd dimensions so no edge texel is dropped.",
+    "4. Retest the current scene against the frustum and pyramid. Record draw results and valid tested meshlet results independently of emission; emit late survivors only if their early-submission marker is unset.",
+    "5. Load and extend the early attachments, then publish next-frame history. When moving to GPU lists, reset counters before producers, synchronize writes before indirect or shader reads, and never silently truncate visible work."
+  ],
+  "integration": "Observed defaults: draw and cluster occlusion, frustum culling and LOD start enabled; task shading starts off, so supported mesh shading uses compute cluster submission by default, otherwise the host uses indexed indirect draws. The shaders use strict inward plane distance > −radius and require z+r>znear and z−r<zfar, with zfar=200 scene units despite infinite projection. Draw LOD starts at 0 and selects the last level whose error is below max(|center|−r,0)·lodTarget/scale; lodTarget=2·2^debugLodStep/(P11·viewportHeight), initially one pixel. The cone tests are gated in the shaders, but the shown host sets clusterBackfaceEnabled only in the draw-cull parameter copy; the displayed meshlet dispatches inherit zero. Do not assume cone rejection is active. Proposed portable test: when z−r>znear, project the eight corners of the enclosing box using NDC=(P00·x/z,P11·y/z). Map the rectangle to raster pixels with the same Y convention as rasterization, round outward and clip. For a nonempty footprint of width w and height h pixels, start at mip ceil(log2(max(w,h))) clamped to the available chain, and explicitly minimize all cells overlapping the footprint. Otherwise skip occlusion. Start with cone rejection off and use strict candidateDepth<minimum for rejection in the portable version, retaining equality as a conservative deviation. If occlusion is disabled, keep frustum testing and submit every surviving ID once. Place dependencies from depth writes to reduction, between mips, and from completed pyramid writes to late tests; feed the combined attachments to shading.",
+  "cost": "For the proposed 1024×1024 power-of-two reference, aliasing raster depth as mip 0, higher levels contain 349,525 floats (1,398,100 bytes) and require 1,398,100 child reads before caching. Two phases make at most 2N draw visits for N main-pass draws, plus meshlet visits under surviving parents. The observed history allocation is 4N+4·ceil(S/32) bytes for S reserved meshlet slots. Time early cull, early raster, reduction, late cull and late raster separately; count pyramid queries, emitted meshlets and list overflow, and compare on identical static and moving-camera sequences.",
+  "risks": "Holes or popping: inspect projected footprints, Y orientation, depth polarity, odd-edge coverage and barriers against an uncullled depth reference. Missing geometry after an LOD switch: inspect history-slot reuse and duplicate suppression; a frame-local submission marker avoids treating history as proof of submission. Stray reads on a partial workgroup: the supplied task shader reads metadata before checking lane validity; guard those reads in the port while keeping all lanes participating in barriers. Work disappearing at high counts: instrument attempted versus stored commands and batch or fall back when capacity is exceeded.",
+  "fixture": "Use an 8×8 viewport, P00=P11=1, near=1, and a previously invisible sphere centered at (0,0,9) with radius 1. Its enclosing box projects to NDC ±1/8 and pixel coordinates [3.5,4.5] on each axis. Outward rounding covers pixels 3 and 4 in each axis; mip 1 therefore queries cells (1,1), (1,2), (2,1), (2,2). If early depth is 1/4 everywhere, the footprint minimum is 1/4 and nearest sphere depth is 1/8: reject, emit zero late commands and write history 0. Change pixel (3,3) to clear depth 0: the footprint minimum becomes 0; emit one late command and write history 1.",
+  "test": "Run both fixture variants and assert exact mip cells, minima, emission counts and history values. With a sphere crossing the near plane but passing the frustum test, require no occlusion rejection. On a 5×3 depth image with a zero in the last row and column, require the root minimum to be zero. On a static two-frame scene with no occluders, require surviving IDs to be emitted once per frame, first late and then early. Move the camera to reveal a hidden meshlet of an already visible draw and require that meshlet to appear late that frame. Compare final depth against a deterministic non-occlusion render and require no missing nearer samples. These checks are proposed, not executed.",
+  "evidence": [
+    {
+      "path": "src/niagara.cpp",
+      "start": 31,
+      "end": 36,
+      "symbol": "taskShadingEnabled"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 424,
+      "end": 437,
+      "symbol": "perspectiveProjection"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 594,
+      "end": 605,
+      "symbol": "meshShadingSupported"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 648,
+      "end": 651,
+      "symbol": "depthReduction"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1036,
+      "end": 1056,
+      "symbol": "meshletVisibilityBytes"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1098,
+      "end": 1118,
+      "symbol": "dvb"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1488,
+      "end": 1506,
+      "symbol": "mvbCleared"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1525,
+      "end": 1564,
+      "symbol": "lodTarget"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1578,
+      "end": 1612,
+      "symbol": "clusterBackfaceEnabled"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1622,
+      "end": 1669,
+      "symbol": "clustercullProgram"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1681,
+      "end": 1734,
+      "symbol": "passGlobals"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1744,
+      "end": 1777,
+      "symbol": "depthreduceProgram"
+    },
+    {
+      "path": "src/niagara.cpp",
+      "start": 1808,
+      "end": 1836,
+      "symbol": "depthClear"
+    },
+    {
+      "path": "src/shaders/depthreduce.comp.glsl",
+      "start": 3,
+      "end": 42,
+      "symbol": "DILATE"
+    },
+    {
+      "path": "src/shaders/drawcull.comp.glsl",
+      "start": 54,
+      "end": 104,
+      "symbol": "getOcclusionMip"
+    },
+    {
+      "path": "src/shaders/drawcull.comp.glsl",
+      "start": 106,
+      "end": 155,
+      "symbol": "lateDrawVisibility"
+    },
+    {
+      "path": "src/shaders/clustercull.comp.glsl",
+      "start": 56,
+      "end": 110,
+      "symbol": "coneCull"
+    },
+    {
+      "path": "src/shaders/clustercull.comp.glsl",
+      "start": 112,
+      "end": 146,
+      "symbol": "clusterCount"
+    },
+    {
+      "path": "src/shaders/meshlet.task.glsl",
+      "start": 64,
+      "end": 100,
+      "symbol": "taskCount"
+    },
+    {
+      "path": "src/shaders/meshlet.task.glsl",
+      "start": 103,
+      "end": 147,
+      "symbol": "EmitMeshTasksEXT"
+    }
+  ],
+  "files": [
+    "src/niagara.cpp#L31-L36",
+    "src/niagara.cpp#L424-L437",
+    "src/niagara.cpp#L594-L605",
+    "src/niagara.cpp#L648-L651",
+    "src/niagara.cpp#L1036-L1056",
+    "src/niagara.cpp#L1098-L1118",
+    "src/niagara.cpp#L1488-L1506",
+    "src/niagara.cpp#L1525-L1564",
+    "src/niagara.cpp#L1578-L1612",
+    "src/niagara.cpp#L1622-L1669",
+    "src/niagara.cpp#L1681-L1734",
+    "src/niagara.cpp#L1744-L1777",
+    "src/niagara.cpp#L1808-L1836",
+    "src/shaders/depthreduce.comp.glsl#L3-L42",
+    "src/shaders/drawcull.comp.glsl#L54-L104",
+    "src/shaders/drawcull.comp.glsl#L106-L155",
+    "src/shaders/clustercull.comp.glsl#L56-L110",
+    "src/shaders/clustercull.comp.glsl#L112-L146",
+    "src/shaders/meshlet.task.glsl#L64-L100",
+    "src/shaders/meshlet.task.glsl#L103-L147"
+  ],
+  "excerpted": [
+    "src/niagara.cpp"
+  ],
+  "blobs": {
+    "src/niagara.cpp": "ccabd01fa9bde58abb89f33e5bc6673d5e1b2810",
+    "src/shaders/depthreduce.comp.glsl": "590992fb527bc9139cb79000c6cc2c4649511ae4",
+    "src/shaders/drawcull.comp.glsl": "ce583d705f6d3947dc20a97f1ef38088b503805f",
+    "src/shaders/clustercull.comp.glsl": "f0ca36562ce5679ba8cc0c2ce1e1f2b7cf04a01d",
+    "src/shaders/meshlet.task.glsl": "03c161fa72ed124786614099c22be742fef134a6"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The renderer guarantees a positive uniform instance scale.",
+        "verdict": "unsupported",
+        "note": "The shader uses a scalar directly, and the positive scale shown for generated draws does not establish a guarantee for all loaded or animated draws."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:23:43.004Z"
+  }
+}

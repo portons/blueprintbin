@@ -1,0 +1,119 @@
+{
+  "id": "immediate-mode-ui--ocornut-imgui",
+  "technique": "immediate-mode-ui",
+  "variant": "Scissored Draw List Replay",
+  "repo": "ocornut/imgui",
+  "sha": "f81df82ba56d69b58adf881525f1f0ca980c3677",
+  "tech": "C++ / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Build an indexed UI overlay that preserves command order, clips each draw in target pixels, and selects images independently of filtering, without assuming the omitted Vulkan replay logic.",
+  "needs": "An ordered UI draw stream, a color target with known pixel dimensions, indexed triangle drawing, rectangular scissors, texture sampling, straight-alpha blending, and a way to tell when submitted work has finished.",
+  "mechanism": "Observed: Vulkan teardown shows a vertex/index buffer pair and separate memory for each per-frame record; the visible render-state setup binds a graphics pipeline. Initialization advertises support for command vertex offsets and registers reset, linear-filter, and nearest-filter callbacks. The changelog documents framebuffer-scaled clipping and nearest-integer framebuffer dimensions, but does not show the clip transform or scissor conversion. The supplied excerpts omit geometry copying, command traversal, the rest of render-state setup, callback bodies, and indexed draw arguments. They therefore do not establish upload ordering, initial viewport/buffer/sampler bindings, per-draw state ordering, callback effects during replay, or offset arithmetic. The supplied vertex shader applies a componentwise scale and translation to position and forwards color and UV; the fragment shader multiplies interpolated color by a sample from a separate image and sampler. Texture registration writes a sampled-image descriptor from an image view and layout. The two samplers use clamp-to-edge on all axes, matching linear or nearest minification, magnification, and mip filtering, LOD bounds −1000 to 1000, and a max-anisotropy field of 1. The pipeline describes filled, uncullled triangle lists with one viewport and one scissor and defaults to one sample when the sample count is zero. For straight-alpha source color Cs and alpha As, its first attachment uses RGB = Cs × As + Cd × (1 − As) and alpha = As + Ad × (1 − As). In the proposed port, shared uploads keep geometry stationary during replay, scissors restrict fragment writes without cutting triangle geometry, and ordered draws give predictable compositing where translucent items overlap.",
+  "contract": "Proposed port: each frame supplies a top-left logical origin O, positive per-axis scale S in pixels per logical unit, and actual target dimensions W and H in pixels. Each ordered list owns vertices (float2 position in logical units, float2 normalized UV, normalized RGBA) and unsigned 16-bit indices. A draw contains a half-open logical clip rectangle, image handle, list-local first index i, nonnegative list-local base vertex v, and index count n. Offsets and counts are in elements, not bytes; index values are relative to v. Reset and filter changes are typed commands without geometry. The producer retains immutable input until the renderer has consumed it; the renderer owns its upload buffers and samplers and retains image references through GPU completion. Output is an overlay on the existing color target, with no clear and no writes outside the quantized scissors.",
+  "steps": [
+    "1. Define the frame and command types. Reject invalid dimensions or transforms before recording. For each draw, check that its index span lies inside its list, its count is divisible by three, and every referenced v plus index lies inside the list. Use wide arithmetic before narrowing to API limits.",
+    "2. Allocate one vertex buffer and one index buffer per reusable submission slot. After the slot's fence signals, compute preceding-list vertex and index totals V and I and copy each list into its corresponding spans without modifying the index values.",
+    "3. Create a UI pipeline with depth testing and writes off, no culling, and the observed blend equations. Interpolate UV and color, multiply them by the image sample as appropriate: sample using UV, then multiply the sampled RGBA by the color. Create single-mip images for the minimal build and independent clamp-to-edge linear and nearest samplers.",
+    "4. Emit initial UI state, then visit lists and their commands in input order. Interpret filter and reset commands at their stream positions. For each valid, visible draw, set its scissor, bind its image and the current sampler, and issue the indexed draw.",
+    "5. Submit after making geometry and image writes visible to the graphics queue. Mark the slot and image references busy until completion. Have the next pass bind its own state rather than relying on whatever the UI pass leaves bound."
+  ],
+  "integration": "Proposed rules, not reconstructed Vulkan behavior: start with a full-target viewport and scissor, the UI pipeline, the slot buffers, and linear filtering. Map position p to pixel q = (p − O) × S componentwise; for a clip convention with top-left (−1,+1), use clip coordinates (2qx/W − 1, 1 − 2qy/H). Adapt the Y mapping once in the API adapter if needed. Transform both clip corners with the same q equation, clamp each to [0,W] × [0,H], and skip if either maximum is no greater than its minimum. Floor the minima and ceil the maxima; subtract the integer minima to get pixel extents. Draw with first index I+i, base vertex V+v, and count n. Skip zero-count draws and diagnose and skip missing images or malformed draw records. A filter command changes the sampler for subsequent draws, across list boundaries; reset restores the initial state, including linear filtering. A zero-size target produces no work. If base vertex is unavailable, append absolute indices V+v+index into a separate 32-bit span for each surviving draw and draw that span with base zero.",
+  "cost": "With a packed 20-byte vertex (four floats and RGBA8) and 2-byte indices, N vertices and M indices require 20N+2M bytes uploaded per frame. For 10,000 vertices and 30,000 indices, that is 260,000 bytes, or 520,000 bytes for two exact-capacity slots before padding and driver overhead. CPU work is linear in copied elements, command count, and indices inspected for validation, counting reused spans each time they are checked. Measure upload, validation, command recording, slot waits, and GPU pass time separately; vary draw count at fixed geometry, then vary overlapping pixel area at fixed draw count.",
+  "risks": "Shifted or mirrored clips suggest mismatched origins, scale, or Y conventions; log transformed corners alongside vertex pixel positions. Wrong triangles after the first list suggest byte/element confusion or a bad prefix total; log fetched vertex IDs. Unexpected blur after reset suggests stale sampler state; capture state changes with command ordinals. Intermittent corruption suggests early slot reuse or image retirement; compare fence completion against writes and releases.",
+  "fixture": "Proposed-port fixture only: O=(10,20), S=(2,2), target 200×100. Give each list six vertices and indices [0,1,2,0,1,2]. List A draws i=0, v=0, n=3 with clip (5,15)–(120,80); pixel corners (−10,−10)–(220,120) clamp to scissor (0,0,200,100). List B starts with a nearest command, then draws i=3, v=3, n=3 with clip (8,25)–(40.25,75); pixel corners (−4,10)–(60.5,110) yield scissor (0,10,61,90). With valid image handles, expect A first with linear filtering and draw arguments (0,0,3), then B with nearest filtering and (9,9,3), expressed as (first index, base vertex, count). B fetches global vertices 9, 10, and 11.",
+  "test": "Capture a mock recorder trace and require the exact fixture order, scissors, samplers, and draw arguments. Insert reset between nearest and B and require B to use linear with unchanged geometry and scissor. Change B's logical maximum x to 10 and require no B draw because the clamped width is zero. Set B's v to 4 and require rejection because index 2 reaches local vertex 6. Test a list with 65,539 vertices and a draw using v=65,536 with indices [0,1,2]; both native and fallback paths must fetch the same three vertices. In a linear floating-point target, draw half-alpha red then half-alpha green over transparent black at an interior covered pixel using a white texture; require RGBA (0.25,0.5,0,0.75) within 0.0001.",
+  "evidence": [
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 30,
+      "end": 36,
+      "symbol": "DrawCallback_ResetRenderState"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 99,
+      "end": 105,
+      "symbol": "FramebufferScale"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 541,
+      "end": 548,
+      "symbol": "ImGui_ImplVulkan_SetupRenderState"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 1047,
+      "end": 1082,
+      "symbol": "VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 1205,
+      "end": 1229,
+      "symbol": "SamplerLinear"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 1415,
+      "end": 1425,
+      "symbol": "ImGuiBackendFlags_RendererHasVtxOffset"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 1495,
+      "end": 1528,
+      "symbol": "ImGui_ImplVulkan_AddTexture"
+    },
+    {
+      "path": "backends/imgui_impl_vulkan.cpp",
+      "start": 1546,
+      "end": 1563,
+      "symbol": "ImGui_ImplVulkan_DestroyFrameRenderBuffers"
+    },
+    {
+      "path": "backends/vulkan/glsl_shader.vert",
+      "start": 2,
+      "end": 25,
+      "symbol": "uScale"
+    },
+    {
+      "path": "backends/vulkan/glsl_shader.frag",
+      "start": 2,
+      "end": 15,
+      "symbol": "_Sampler"
+    }
+  ],
+  "files": [
+    "backends/imgui_impl_vulkan.cpp#L30-L36",
+    "backends/imgui_impl_vulkan.cpp#L99-L105",
+    "backends/imgui_impl_vulkan.cpp#L541-L548",
+    "backends/imgui_impl_vulkan.cpp#L1047-L1082",
+    "backends/imgui_impl_vulkan.cpp#L1205-L1229",
+    "backends/imgui_impl_vulkan.cpp#L1415-L1425",
+    "backends/imgui_impl_vulkan.cpp#L1495-L1528",
+    "backends/imgui_impl_vulkan.cpp#L1546-L1563",
+    "backends/vulkan/glsl_shader.vert#L2-L25",
+    "backends/vulkan/glsl_shader.frag#L2-L15"
+  ],
+  "excerpted": [
+    "backends/imgui_impl_vulkan.cpp"
+  ],
+  "blobs": {
+    "backends/imgui_impl_vulkan.cpp": "8a24220a2dbaa9f547306cea07c423ce0333a5ca",
+    "backends/vulkan/glsl_shader.vert": "9425365a53c3ec5b8dd6356c990472395d79eeec",
+    "backends/vulkan/glsl_shader.frag": "00fa28c647c1c18bb3cc374c69f9d094496414f0"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:57:28.266Z"
+  }
+}

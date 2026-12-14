@@ -1,0 +1,227 @@
+{
+  "id": "client-prediction--mirrornetworking-mirror",
+  "technique": "client-prediction",
+  "variant": "Ghosted rigidbody reconciliation",
+  "repo": "MirrorNetworking/Mirror",
+  "sha": "ff17fbdad17dd9229a9fb1e1ffd7ee58ce33e1f8",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Correct each predicted body by replaying recorded motion deltas over a server snapshot, then smooth the rendered pose independently of the corrected physics body.",
+  "needs": "A server-authoritative snapshot stream, synchronized prediction and server timestamps in seconds, a fixed-step rigidbody solver, vector and quaternion math, and independent physics and render transforms. A single dynamic body with one primitive collider is enough for the minimal port.",
+  "mechanism": "Mirror approximates rollback without rerunning physics: a server snapshot replaces the starting pose and velocities, and the client's recorded changes carry that state forward. Position, linear velocity and angular velocity use additive deltas. Rotation uses a normalized left delta, current rotation × inverse(previous rotation), applied as delta × corrected prior rotation. The receiver linearly samples vectors and spherically samples rotation between surrounding history entries; an exact timestamp supplies the same entry on both sides. If correction is needed, scale the first successor's vector deltas by (successor time − snapshot time)/(successor time − predecessor time), using zero for a zero denominator. Slerp its rotation delta from identity by the same fraction. Write back that shortened delta, rebuild absolute states from that successor onward, and apply the final state. The active implementation does not insert the authoritative timestamp during replay, despite the helper's description; it can still evict the oldest entry when full. This preserves recorded motion approximately, not contacts or joint responses that would have occurred from the corrected pose.",
+  "differs": "Lightyear selects a globally completed checkpoint, prepares eligible histories for rollback, and protects simulation from visual writes by restoring the fixed value in the shared component. Mirror instead matches a timestamp per body, uses explicit pose tolerances, and reapplies recorded deltas without resimulating interactions. Smooth mode separates physics from rendering only while ghosting; Fast mode avoids that separation. Pick this approach when per-body correction and smooth presentation matter more than reconstructing coupled contact outcomes, and when temporary visual lag is acceptable.",
+  "contract": "The server owns authoritative world-space position, unit quaternion, linear velocity and angular velocity; the payload also carries server frame duration, not sleep state. The connection supplies the remote timestamp. The client-only predictor owns a bounded, time-sorted history per body: double timestamp, the four absolute quantities, and their four deltas from the preceding capture. Use metres, m/s and rad/s; quaternion error is measured in degrees. The physics output is the corrected pose and, for dynamic bodies, both velocities. The render output is a separate world pose when ghosted. Gameplay must follow the active body handle across ghost transitions; client stop returns physics to the original object. The supplied files show the clock and serialization calls, not the clock synchronization algorithm or wire layout.",
+  "steps": [
+    "1. Create a body, collider and visual transform. Expose a stable gameplay handle to the active body and keep exactly one colliding representation.",
+    "2. Build the bounded history. Record from the fixed callback on client-only instances: take world pose from the visible transform and velocities from the active body, calculate deltas against the latest stored sample, and cache the last recorded sample separately.",
+    "3. Implement the timestamped receive path. Compare against live physics first if enabled, try to capture a fresh sample, then branch on history coverage before attempting interpolation.",
+    "4. Implement correction as a pure history operation first. Shorten the first successor delta, walk forward in timestamp order, and hand the final state to the engine adapter. Test this independently of physics.",
+    "5. Add Smooth and Fast adapters. Mirror migrates joints, colliders and then the body, preserving physics layer and using current world pose and scale on ghost creation. For a minimal port, keep the body and collider allocated and switch only the visual binding; use a root primitive and defer joint migration."
+  ],
+  "integration": "Observed defaults: history capacity 32, capture interval 0.050 s, change-only capture and live-pose shortcut enabled. Fixed capture skips when both visible pose errors from the cached sample are strictly below 0.10 m and 5°; receive-side capture bypasses that change gate but still respects the unscaled-time interval and duplicate-last-predicted-time check. The server marks dirty each update and, with idle reduction enabled, selects a sync interval of 0 s while moving or 1 s otherwise. Receive at remote timestamp plus one server frame duration, plus a second by default. Update the optional server debug ghost before comparisons. Skip if both live pose errors are below threshold. After attempted capture, drop with fewer than two samples; apply an older snapshot directly; apply a newer one only if live position error reaches 0.10 m; apply directly if in-range sampling fails. Otherwise correct when either sampled pose error reaches threshold. Application hard-snaps and reseeds history if both live speed magnitudes are ≤2 in their respective units; otherwise Smooth directly sets pose and Fast uses engine motion calls with body interpolation enabled. Kinematic bodies skip velocity writes. On render updates, Smooth checks every fourth frame: begin at linear speed ≥0.1 or angular speed ≥5; while ghosted, refresh last-moving time on moving checks, and end on a quiet check ≥0.5 s after that time. Creation itself does not refresh the timer. Late render follows with position fraction min(1, 15Δt) and normalized rotation slerp at clamp(10Δt, 0, 1); instead copy both poses if distance strictly exceeds ten times the initial collider bounds diagonal. Proposed: serialize capture, correction and ghost rebinding on the simulation thread and run visual following after them.",
+  "cost": "With 32 entries, float32 vectors/quaternions and float64 keys and timestamps, raw history payload is 32 × (8 + 8 + 72 + 32) = 3,840 bytes per body, excluding container overhead and the cached sample. A linear bracket search visits at most 32 entries; replay processes at most 32 entries, each with three vector additions and one quaternion product plus normalization. Sorted-array eviction shifts up to 31 entries. Profile capture, bracket search, replay, ghost transitions and late following separately; record history occupancy, replay length, allocation counts and frame times for idle, moving and correction-heavy scenes.",
+  "risks": "If looping motion hides corrections, disable the live shortcut and inspect timestamped pose errors. If corrections drift on repeated interior snapshots, inspect the already-shortened successor delta. A full-history exact-oldest correction can evict the entry, decrement its index to −1 and then reinsert the key without restoring the index; proposed fix: overwrite in place for exact matches and keep the count bounded. If visual lag pollutes later corrections, log the visible pose captured alongside the physics pose. Missing collisions after migration warrant checking shape ownership and layer; the supplied child-copy helper preserves immediate-child local transforms, not arbitrary nested hierarchies.",
+  "fixture": "Preload samples at 1, 1.125 and 1.25 s with x = 0, 2, 5 m and vx = 4, 6, 7 m/s. Use identity rotations and zero angular velocities and other vector components. In Smooth mode with live vx = 7 and capture interval still closed, receive remote time 0.9375 s and frame duration 0.0625 s, with authoritative x = 0.5 and vx = 8. Default timestamp bias yields 1.0625 s. Sampled x = 1, so 0.5 m error triggers replay. The remaining fraction is 0.5: the first successor becomes x = 1.5, vx = 9; the last becomes x = 4.5, vx = 10. The body takes that final state. With visual x = 4, a ghost already active, a teleport threshold above 0.5 m and render Δt = 1/60 s, visual x becomes 4.125 m.",
+  "test": "Run the fixture and require its body and visual results within 10⁻⁶. Repeat with a live speed of exactly 2 m/s and zero angular speed: require direct application of the recomputed output and a single reseeded entry at 1.25 s. With the live shortcut disabled and capture gated, require a rotation-only mismatch at the newest key to correct, but the same mismatch strictly beyond that key with zero position error to do nothing. Test the proposed full-history fix with an exact-oldest mismatch: require no invalid index and at most 32 entries. Toggle ghosting and stop the client; require one active collider and a valid gameplay body handle throughout. These are acceptance checks, not executed results.",
+  "evidence": [
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 38,
+      "end": 97,
+      "symbol": "stateHistoryLimit"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 118,
+      "end": 146,
+      "symbol": "Awake"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 181,
+      "end": 225,
+      "symbol": "CreateGhosts"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 244,
+      "end": 293,
+      "symbol": "DestroyGhosts"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 326,
+      "end": 385,
+      "symbol": "MoveTowardsCustom"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 389,
+      "end": 432,
+      "symbol": "UpdateServer"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 433,
+      "end": 473,
+      "symbol": "UpdateGhosting"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 506,
+      "end": 553,
+      "symbol": "FixedUpdate"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 555,
+      "end": 609,
+      "symbol": "RecordState"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 615,
+      "end": 633,
+      "symbol": "lastRecorded"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 642,
+      "end": 693,
+      "symbol": "ApplyState"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 695,
+      "end": 742,
+      "symbol": "OnReceivedState"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 774,
+      "end": 814,
+      "symbol": "compareLastFirst"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 816,
+      "end": 875,
+      "symbol": "CorrectHistory"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 876,
+      "end": 928,
+      "symbol": "OnSerialize"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs",
+      "start": 930,
+      "end": 980,
+      "symbol": "OnDeserialize"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictionUtils.cs",
+      "start": 62,
+      "end": 83,
+      "symbol": "CopyRelativeTransform"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/PredictionUtils.cs",
+      "start": 409,
+      "end": 428,
+      "symbol": "MovePhysicsComponents"
+    },
+    {
+      "path": "Assets/Mirror/Components/PredictedRigidbody/RigidbodyState.cs",
+      "start": 8,
+      "end": 58,
+      "symbol": "Interpolate"
+    },
+    {
+      "path": "Assets/Mirror/Core/Prediction/Prediction.cs",
+      "start": 32,
+      "end": 88,
+      "symbol": "Sample"
+    },
+    {
+      "path": "Assets/Mirror/Core/Prediction/Prediction.cs",
+      "start": 103,
+      "end": 128,
+      "symbol": "afterIndex"
+    },
+    {
+      "path": "Assets/Mirror/Core/Prediction/Prediction.cs",
+      "start": 153,
+      "end": 192,
+      "symbol": "rotationDelta"
+    }
+  ],
+  "files": [
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L38-L97",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L118-L146",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L181-L225",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L244-L293",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L326-L385",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L389-L432",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L433-L473",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L506-L553",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L555-L609",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L615-L633",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L642-L693",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L695-L742",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L774-L814",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L816-L875",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L876-L928",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs#L930-L980",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictionUtils.cs#L62-L83",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictionUtils.cs#L409-L428",
+    "Assets/Mirror/Components/PredictedRigidbody/RigidbodyState.cs#L8-L58",
+    "Assets/Mirror/Core/Prediction/Prediction.cs#L32-L88",
+    "Assets/Mirror/Core/Prediction/Prediction.cs#L103-L128",
+    "Assets/Mirror/Core/Prediction/Prediction.cs#L153-L192"
+  ],
+  "blobs": {
+    "Assets/Mirror/Components/PredictedRigidbody/PredictedRigidbody.cs": "663c46d1eec88fabf87034e21e8495bf607b0047",
+    "Assets/Mirror/Components/PredictedRigidbody/PredictionUtils.cs": "82945c90743080be403cf1a48e271f1c8d33546b",
+    "Assets/Mirror/Components/PredictedRigidbody/RigidbodyState.cs": "c30ce4a0ca2755b85f572c3b0ec4d5725f86626d",
+    "Assets/Mirror/Core/Prediction/Prediction.cs": "d66994527d3a0e7f8fa952aea4f4f280fb97064b"
+  },
+  "verify": {
+    "score": 0.871,
+    "supported": 27,
+    "unsupported": 4,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Lightyear selects a globally completed checkpoint, prepares eligible histories for rollback, and restores the fixed value in a shared component to protect simulation from visual writes.",
+        "verdict": "unsupported",
+        "note": "No supplied lines show Lightyear's checkpoint selection, rollback preparation, or visual-write protection."
+      },
+      {
+        "section": "contract",
+        "claim": "The authoritative quaternion is guaranteed to have unit length.",
+        "verdict": "unsupported",
+        "note": "The supplied code forwards the transform rotation without normalizing or checking it at serialization, and does not show the engine getter's guarantee."
+      },
+      {
+        "section": "integration",
+        "claim": "The effective render rotation slerp argument is clamped to [0, 1].",
+        "verdict": "unsupported",
+        "note": "The caller passes speed times frame duration directly, and the supplied lines do not show whether Quaternion.Slerp clamps that argument internally."
+      },
+      {
+        "section": "fixture",
+        "claim": "The fixture as specified necessarily reaches replay and applies the final state to the body.",
+        "verdict": "unsupported",
+        "note": "The fixture specifies the live velocity and visual position but not the live physics pose, so the default live-pose shortcut may return before replay."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:11:22.506Z"
+  }
+}

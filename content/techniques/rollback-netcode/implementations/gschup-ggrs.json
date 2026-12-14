@@ -1,0 +1,258 @@
+{
+  "id": "rollback-netcode--gschup-ggrs",
+  "technique": "rollback-netcode",
+  "variant": "Request driven peer rollback",
+  "repo": "gschup/ggrs",
+  "sha": "5ad0e634f98ddb7dd80aff9329a4b454e8945b45",
+  "tech": "Rust",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Predict missing player inputs, find the earliest invalid simulation frame, and return an ordered batch that lets the engine restore and replay its own state.",
+  "needs": "A deterministic fixed-step simulation, complete restorable snapshots, stable player handles, comparable input values with a neutral default, and a nonblocking source of ordered input records per player; an in-memory inbox is sufficient for offline development.",
+  "mechanism": "Each player has a 128-entry ring of actual inputs. When not predicting, the queue returns a retained actual input if available. Otherwise it computes one speculative payload: neutral at frame 0 or without prior input, or the configured predictor applied to the newest actual payload. The supplied predictors repeat the previous value or return the default. The queue reuses that payload across speculative reads. Its comparison cursor starts at the first frame after the newest actual, or at 0 without an actual. Each sequential arrival is stored and compared with the speculative payload; the first mismatch is latched. Matching arrivals end prediction only when they reach the last requested frame without any mismatch. Reads are forbidden while a mismatch is pending. The queue calls `input_matches`; that helper's implementation is not supplied. The sync layer selects the minimum set mismatch across players and the pending disconnect marker. Restoring a snapshot and clearing prediction bookkeeping, but retaining actual inputs, lets deterministic replay reconstruct the state with corrected inputs. The supplied session shows endpoint polling and event handling, not the handshake, reliability, or packet encoding internals.",
+  "differs": "Like GGPO, this implementation detects divergence in per-player queues and selects the earliest mismatch, but it hands the game an ordered request batch instead of invoking simulation callbacks. It also exposes a configurable predictor and a sparse checkpoint mode that reduces save frequency at the cost of potentially longer replay. Unlike netfox's arrival-driven, per-object history, this design compares speculative input values and restores a whole-game snapshot. Pick it when the engine can capture deterministic whole-state snapshots and needs explicit control over when restore and replay execute.",
+  "contract": "A frame is a signed 32-bit simulation index, starting at 0; −1 means unset. Snapshot S[f] is the whole game state before applying frame f. There is no world-coordinate conversion: the engine owns the snapshot representation and its spatial units. The session owns the timeline, input histories, and M+1 snapshot cells for prediction limit M; frame f addresses cell f modulo (M+1). A load must target a matching frame tag within [current−M, current−1]. Cells are shared handles to reusable storage, not immutable copies. Save and Load carry a frame and cell; Advance carries one payload and status per player in handle order, with no explicit frame. The engine owns the live state and must consume the batch in order before asking for another.",
+  "steps": [
+    "1. Implement the engine adapter: capture an independent S[f], restore it with its frame counter, and apply one deterministic step from an input vector. Include RNG and other mutable simulation state; keep presentation effects out of replay.",
+    "2. Build the input rings. Keep separate raw submission and effective frame indices. For delay d, target raw+d; drop submissions targeting an already filled slot and fill forward gaps with the previous payload, or the initial blank payload. Observed public delay limit: 127 frames. Live increases expose fill records for transmission; queue insertion fills the actual gap on submission.",
+    "3. Add the prediction cursor, held payload, last-read frame, and earliest mismatch per player. Reject nonsequential arrivals once a prior frame exists. For the standalone build, use exact equality on a canonical integer or button bitmask and repeat-last prediction.",
+    "4. Allocate frame-tagged snapshot cells and generate Save, Load, and Advance requests. On correction, load before replay, reset prediction for every queue, and regenerate input vectors rather than reusing those from the discarded simulation.",
+    "5. Connect the peer adapter: pump inbound events before planning, stage one input per local handle, and send accepted effective-frame inputs. The observed sender starts with the earliest bundle containing every local handle, then sends only complete consecutive bundles. For the offline build, start at zero delay with paired ordered inboxes."
+  ],
+  "integration": "Observed order: poll, require Running and every local input, do optional checksum work, request a frame-0 save in rollback mode, then propagate disconnects. A remote disconnect can set the pending rewind marker to last-live+1 if that frame was already simulated; reads after a disconnected player's recorded last frame return neutral with Disconnected status. Let C be the next frame and F the minimum last-input frame among connected players. Repair before pruning: dense mode loads the first incorrect frame L, sparse mode loads the last saved frame L at or before the error. Replay L through C−1. Dense mode saves before each replay step except L, then saves C; sparse mode saves at F if replay passes through F. When a sparse checkpoint is at least M frames old, save C if F≥C; otherwise replay from the checkpoint to save at F. After repair the session exports newly confirmed spectator inputs, caps internal confirmation K at C and, in sparse mode, at the last save, then asks queues to prune using K−1 when K>0. It registers local input next. Append a new Advance only if C−K<M, using C instead of C−K when K is unset. At the threshold, still execute the returned batch: there is no fresh step, but repair or save requests may be present. Successful fresh steps clear staged input. With M=0 the session disables sparse saving, registers local input first, and steps only if F≥C, with neither predictions nor snapshots. Proposed starting settings: 60 Hz, M=8, delay 0, dense saves; keep pumping and retry on stalls rather than stepping the engine independently.",
+  "cost": "For P players, S snapshot bytes and I bytes per stored input record, payload storage is (M+1)S+128PI, excluding metadata, transport, and requests. One dense correction of depth R costs R replay steps, RP replay input reads, one restore and R snapshot writes before the optional new step, excluding frame-zero initialization. At M=8, P=2, S=64 KiB and I=8 bytes, base payload storage is 578 KiB. Profile planning, snapshot copying, and simulation execution separately; histogram replay depth, ring occupancy, and stall duration under scripted latency.",
+  "risks": "A wrong snapshot tag suggests stale storage or an unfulfilled Save; log engine and planner frames with requested slot tags. Persistent divergence after corrected inputs suggests incomplete snapshots or nondeterministic simulation; compare per-frame hashes with an all-confirmed run. Duplicate sounds or rewards indicate replayed side effects; trace them by frame and defer or deduplicate them. A stall without an error is expected at the prediction limit; inspect confirmation and per-player arrival gaps rather than advancing outside the request batch.",
+  "fixture": "Use dense saves, M=8, local input always 0, and integer state x initially 0 with x advanced by the remote payload. Execute confirmed remote frame 0 with value 2, then predict 2 for frames 1 and 2. At C=3, S[1]=2 and live x=6. Deliver remote frames 1 and 2 with value 4; local actuals exist through 2, so F=2 and the first mismatch is 1. With fresh local 0 staged, expect exactly Load(1), Advance(1, remote 4 confirmed), Save(2, x=6), Advance(2, remote 4 confirmed), Save(3, x=10), Advance(3, remote 4 predicted). The frame numbers on Advance are inferred by the consumer. Final state: frame 4, x=14.",
+  "test": "Run the fixture and assert the entire batch and final state. Repeat with late values 2 and 2: no Load and final x=8. At C=2, K=0, M=2 with no mismatch, assert the dense batch saves frame 2 but executes no step. In a separate M=0 run, withhold a current remote input and require an empty batch; supply it and require one confirmed step and no snapshot. For sparse mode, start a call at C=4 with last save 0, M=4, F=2 and no mismatch: require Load(0), replay of frames 0–3, and only Save(2) before replaying frame 2, followed by a fresh step at 4. Compare corrected states against an all-confirmed baseline at the same frame.",
+  "evidence": [
+    {
+      "path": "src/lib.rs",
+      "start": 148,
+      "end": 153,
+      "symbol": "NULL_FRAME"
+    },
+    {
+      "path": "src/lib.rs",
+      "start": 309,
+      "end": 334,
+      "symbol": "GgrsRequest"
+    },
+    {
+      "path": "src/lib.rs",
+      "start": 587,
+      "end": 620,
+      "symbol": "InputPredictor"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 5,
+      "end": 10,
+      "symbol": "MAX_INPUT_DELAY"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 78,
+      "end": 98,
+      "symbol": "reset_prediction"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 113,
+      "end": 132,
+      "symbol": "discard_confirmed_frames"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 134,
+      "end": 190,
+      "symbol": "game"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 192,
+      "end": 248,
+      "symbol": "add_input_by_frame"
+    },
+    {
+      "path": "src/input_queue.rs",
+      "start": 250,
+      "end": 283,
+      "symbol": "advance_queue_head"
+    },
+    {
+      "path": "src/sync_layer.rs",
+      "start": 14,
+      "end": 24,
+      "symbol": "GameStateCell"
+    },
+    {
+      "path": "src/sync_layer.rs",
+      "start": 140,
+      "end": 194,
+      "symbol": "SavedStates"
+    },
+    {
+      "path": "src/sync_layer.rs",
+      "start": 200,
+      "end": 255,
+      "symbol": "load_frame"
+    },
+    {
+      "path": "src/sync_layer.rs",
+      "start": 279,
+      "end": 310,
+      "symbol": "synchronized_inputs"
+    },
+    {
+      "path": "src/sync_layer.rs",
+      "start": 312,
+      "end": 350,
+      "symbol": "check_simulation_consistency"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 195,
+      "end": 226,
+      "symbol": "sparse_saving"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 257,
+      "end": 314,
+      "symbol": "advance_frame"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 362,
+      "end": 419,
+      "symbol": "advance_frame_after_poll"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 433,
+      "end": 478,
+      "symbol": "poll_remote_clients"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 591,
+      "end": 617,
+      "symbol": "set_input_delay"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 662,
+      "end": 700,
+      "symbol": "confirmed_frame"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 723,
+      "end": 753,
+      "symbol": "register_local_inputs"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 755,
+      "end": 806,
+      "symbol": "next_complete_outgoing_input_frame"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 838,
+      "end": 878,
+      "symbol": "disconnect_player_at_frame"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 880,
+      "end": 901,
+      "symbol": "check_initial_sync"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 903,
+      "end": 947,
+      "symbol": "advance_lockstep_frame"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 953,
+      "end": 1009,
+      "symbol": "handle_rollback_and_save"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 1011,
+      "end": 1067,
+      "symbol": "adjust_gamestate"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 1215,
+      "end": 1239,
+      "symbol": "check_last_saved_state"
+    },
+    {
+      "path": "src/sessions/p2p_session.rs",
+      "start": 1285,
+      "end": 1309,
+      "symbol": "Input"
+    }
+  ],
+  "files": [
+    "src/lib.rs#L148-L153",
+    "src/lib.rs#L309-L334",
+    "src/lib.rs#L587-L620",
+    "src/input_queue.rs#L5-L10",
+    "src/input_queue.rs#L78-L98",
+    "src/input_queue.rs#L113-L132",
+    "src/input_queue.rs#L134-L190",
+    "src/input_queue.rs#L192-L248",
+    "src/input_queue.rs#L250-L283",
+    "src/sync_layer.rs#L14-L24",
+    "src/sync_layer.rs#L140-L194",
+    "src/sync_layer.rs#L200-L255",
+    "src/sync_layer.rs#L279-L310",
+    "src/sync_layer.rs#L312-L350",
+    "src/sessions/p2p_session.rs#L195-L226",
+    "src/sessions/p2p_session.rs#L257-L314",
+    "src/sessions/p2p_session.rs#L362-L419",
+    "src/sessions/p2p_session.rs#L433-L478",
+    "src/sessions/p2p_session.rs#L591-L617",
+    "src/sessions/p2p_session.rs#L662-L700",
+    "src/sessions/p2p_session.rs#L723-L753",
+    "src/sessions/p2p_session.rs#L755-L806",
+    "src/sessions/p2p_session.rs#L838-L878",
+    "src/sessions/p2p_session.rs#L880-L901",
+    "src/sessions/p2p_session.rs#L903-L947",
+    "src/sessions/p2p_session.rs#L953-L1009",
+    "src/sessions/p2p_session.rs#L1011-L1067",
+    "src/sessions/p2p_session.rs#L1215-L1239",
+    "src/sessions/p2p_session.rs#L1285-L1309"
+  ],
+  "blobs": {
+    "src/lib.rs": "bb4e5d4f70993ab711fa8774e944e8b23c4f6ea5",
+    "src/input_queue.rs": "09a60cdb55dc219bb83c3d9050d4b2134ca83654",
+    "src/sync_layer.rs": "a0c708cebd65b23429d9d38a87a315f77ee6353a",
+    "src/sessions/p2p_session.rs": "1e6ee57e3e564ae22cecfc4de6678a76b2fd26e5"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "GGPO also detects divergence in per-player queues and selects the earliest mismatch, whereas netfox uses arrival-driven per-object history.",
+        "verdict": "unsupported",
+        "note": "The supplied lines describe GGRS but do not establish those implementation details for GGPO or netfox."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:24:46.952Z"
+  }
+}

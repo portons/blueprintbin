@@ -1,0 +1,177 @@
+{
+  "id": "frame-profiler-instrumentation--wolfpld-tracy",
+  "technique": "frame-profiler-instrumentation",
+  "variant": "Queued remote zone tracing",
+  "repo": "wolfpld/tracy",
+  "sha": "f5bc14a2d1ca1535542738a004f4b952a1b548f6",
+  "tech": "C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Record scope boundaries in per-thread queues, then batch them off the application threads for a collector that reconstructs nested zones and frame intervals.",
+  "needs": "An engine scope-exit hook, a process-wide monotonic clock, lock-free 64-bit atomics on the deployment target, one background thread, a static site-ID table, and an ordered byte sink such as a file or a reliable socket.",
+  "mechanism": "Observed: ScopedZone is noncopyable and nonmovable. An active constructor publishes a timestamp and a 64-bit source-location reference; the destructor publishes a timestamp without a matching ID. On-demand mode gates entry on connectivity and suppresses exit if the saved connection ID differs. Callstack depth defaults to −1; a positive depth with capture support queues a callstack before a distinct begin type. The ordinary queue path gets an explicit producer token, writes the item, then release-publishes the next tail index. Fibers instead use a locked serial queue and carry a thread handle. Frame markers also use the locked serial queue: a null-name continuous marker increments the frame count even before the on-demand connection check, while explicit start/end variants do not. The clock can return hardware ticks or nanoseconds on its fallback path; the live receiver takes its timer multiplier and base from the welcome message. The client dequeues in single-producer bulks with a thread-context check, and its buffer commits before an append would exceed TargetFrameSize. Queue slots are 32 bytes, but the packed size table gives 17 bytes for a full-width static begin, 9 for a full-width end, and 17 for a frame mark, excluding surrounding records and compression. Narrow timestamp forms exist, but their selection is not shown. The receiver initializes LZ4 stream decoding; the excerpts do not establish the sender's compression call, numeric batch target, or flush cadence. The supplied import path demonstrates per-thread stack completion, not the full live zone decoder. Live frame handlers do show ordered continuous starts and separate explicit start/end handling.",
+  "contract": "Proposed minimal format, not Tracy-compatible: serialize each event as a little-endian 17-byte record: 1-byte kind (1 begin, 2 end, 3 continuous frame mark), 4-byte lane ID, 8-byte unsigned timestamp in nanoseconds since capture start, and 4-byte site or frame-track ID. Use zero for an end's unused ID and for the default frame track. Give both endpoints the same immutable site-ID-to-label table before capture; never serialize process pointers. A thread owns its scope guards and writes its own ring; the worker owns the read cursors and encoded blocks; the collector owns the reconstructed intervals. Scope exit must run on the entry thread in last-in, first-out order. Time is in one process-relative coordinate space, not receiver wall time. Output is half-open intervals with lane, site, and depth, plus a separate frame track. Equal timestamps are valid; a final unpaired boundary is incomplete, not a fabricated interval. Omit fibers, callstacks, dynamic metadata, and explicit frame start/end in the minimal build.",
+  "steps": [
+    "1. Register instrumented threads before capture with unique lane IDs and preallocate one 4,096-slot single-producer/single-consumer ring per lane. Initialize read and write counters to zero, use the low 12 bits for indexing, and keep the counters on separate cache lines. Do not reclaim a ring until its producer and the worker have stopped using it.",
+    "2. At scope entry, snapshot the active capture generation and enqueue the begin if enabled; arm the scope guard only after publication. At scope exit, publish the end only for the same still-active generation. Use one designated frame-loop producer to submit a continuous mark at each frame start. Unlike the observed serial frame path, this proposed marker uses that producer's ring.",
+    "3. For each enqueue, acquire-load the read counter and compare occupancy with capacity. Write the event and generation before release-storing the incremented write counter. The worker acquire-loads the write counter, copies published slots in FIFO order, then release-stores its advanced read counter; the producer does not reuse slots until it observes that advance.",
+    "4. Drain lanes round-robin, copying at most 64 records per lane per pass. Filter out stale generations before serialization. Batch whole records and write blocks to the byte sink; make each capture a separate stream or file so generations cannot mix at the collector.",
+    "5. Decode each block before applying its records. Maintain a stack per lane: push a begin with depth equal to the prior stack size, then pop on end and emit the interval. On the frame track, each new mark closes the preceding one. Feed closed intervals to the timeline view and show open scopes or the last frame boundary as incomplete."
+  ],
+  "integration": "Proposed defaults: generation 0 means off; the worker publishes a fresh nonzero generation after the sink is ready. Subtract the capture's monotonic origin from each reading. The worker polls at 1 ms intervals when idle; flush before the next record would exceed 4,096 raw bytes, when the oldest buffered record has waited 2 ms since staging, or at graceful shutdown. Start with raw mode. Optional offline compression encodes consecutive identical bytes as count/value pairs with counts 1–255; split longer runs and use the encoded form only if strictly smaller. Prefix each block with a mode byte (0 raw, 1 runs), a little-endian 32-bit raw length, and a 32-bit stored length. Require raw length at most 4,096 and divisible by 17; validate mode, lengths, and exact expansion before replay. Duration is end minus start; do not globally sort before pairing. On overflow, the producer release-publishes a fault tagged with its generation and stops writing that generation; the worker checks faults each pass, aborts that capture, and discards its unsent batch. On sink failure do the same. Start again only in a fresh generation; do not retry from the instrumented thread. For graceful shutdown, quiesce producers with guards closed, drain, flush, then close the stream.",
+  "cost": "Assuming 32-byte in-memory slots including generation and padding, eight 4,096-slot rings consume 1 MiB before cursor padding, dictionaries, and collector storage. Each ordinary completed zone takes two clock reads, two enqueue capacity checks, and two publications. At 100,000 completed zones/s the proposed uncompressed record payload is 3.4 MB/s before framing and metadata. Compare disabled versus enabled frame-time percentiles under identical work; track enqueue time, ring high-water marks, worker CPU, oldest-batch age, and stored/raw byte ratio with compression on and off.",
+  "risks": "Cross-thread guard destruction produces unmatched ends; assert ownership and inspect lane IDs. Backward timestamps suggest mixed clock origins or a broken clock adapter; log raw readings and the capture origin. Rising occupancy with an idle producer points to worker or sink stalls; inspect drain latency and sink write time. On an empty-stack end or a timestamp earlier than its matching begin, stop replay and report the lane and block offset rather than inventing a duration.",
+  "fixture": "With origin 1,000 ns, lane A begins site 7 at 1,010, begins site 9 at 1,014, then ends at 1,020 and 1,025. Lane B begins site 7 at 1,012 and ends at 1,018. Frame marks are at 1,000 and 1,030. In raw mode, flushing these eight records together gives raw and stored lengths of 136 bytes. A's stack depths after its records are 1, 2, 1, 0. Expected closed zones: A/site 9/depth 1 [14,20) = 6 ns; A/site 7/depth 0 [10,25) = 15 ns; B/site 7/depth 0 [12,18) = 6 ns. Exactly one complete frame [0,30) and one open boundary at 30 ns.",
+  "test": "Replay the fixture with multiple lane interleavings that preserve each lane's FIFO order; require identical interval sets and frame output. With the consumer paused, publish 4,096 records to one empty ring and require the next enqueue to fault without overwriting any slot. Without overflow, drive repeated wraps and require no omissions or duplicates. Verify 240 records fit in one block and record 241 starts the next. Reconnect while an old scope is open and verify its exit cannot close a new scope. Verify zero-duration zones replay, while truncated blocks and run payloads with an incorrect expanded length are rejected before any record in that block is applied.",
+  "evidence": [
+    {
+      "path": "public/client/TracyProfiler.hpp",
+      "start": 177,
+      "end": 216,
+      "symbol": "TracyLfqCommit"
+    },
+    {
+      "path": "public/client/TracyProfiler.hpp",
+      "start": 277,
+      "end": 309,
+      "symbol": "GetTime"
+    },
+    {
+      "path": "public/client/TracyProfiler.hpp",
+      "start": 328,
+      "end": 350,
+      "symbol": "CLOCK_MONOTONIC_RAW"
+    },
+    {
+      "path": "public/client/TracyProfiler.hpp",
+      "start": 365,
+      "end": 411,
+      "symbol": "SendFrameMark"
+    },
+    {
+      "path": "public/client/TracyProfiler.hpp",
+      "start": 1015,
+      "end": 1065,
+      "symbol": "NeedDataSize"
+    },
+    {
+      "path": "public/client/TracyProfiler.cpp",
+      "start": 2647,
+      "end": 2673,
+      "symbol": "ThreadCtxCheck"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 150,
+      "end": 202,
+      "symbol": "QueueZoneBegin"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 236,
+      "end": 245,
+      "symbol": "QueueFrameMark"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 853,
+      "end": 876,
+      "symbol": "QueueHeader"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 969,
+      "end": 1002,
+      "symbol": "QueueDataSize"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 1048,
+      "end": 1063,
+      "symbol": "QueueFrameMark"
+    },
+    {
+      "path": "public/common/TracyQueue.hpp",
+      "start": 1109,
+      "end": 1114,
+      "symbol": "QueueItemSize"
+    },
+    {
+      "path": "server/TracyWorker.cpp",
+      "start": 105,
+      "end": 138,
+      "symbol": "LZ4_createStreamDecode"
+    },
+    {
+      "path": "server/TracyWorker.cpp",
+      "start": 219,
+      "end": 257,
+      "symbol": "NewZone"
+    },
+    {
+      "path": "server/TracyWorker.cpp",
+      "start": 2745,
+      "end": 2767,
+      "symbol": "TscTime"
+    },
+    {
+      "path": "server/TracyWorker.cpp",
+      "start": 5247,
+      "end": 5285,
+      "symbol": "ProcessFrameMark"
+    },
+    {
+      "path": "server/TracyWorker.cpp",
+      "start": 5287,
+      "end": 5327,
+      "symbol": "ProcessFrameMarkEnd"
+    }
+  ],
+  "files": [
+    "public/client/TracyProfiler.hpp#L177-L216",
+    "public/client/TracyProfiler.hpp#L277-L309",
+    "public/client/TracyProfiler.hpp#L328-L350",
+    "public/client/TracyProfiler.hpp#L365-L411",
+    "public/client/TracyProfiler.hpp#L1015-L1065",
+    "public/client/TracyProfiler.cpp#L2647-L2673",
+    "public/common/TracyQueue.hpp#L150-L202",
+    "public/common/TracyQueue.hpp#L236-L245",
+    "public/common/TracyQueue.hpp#L853-L876",
+    "public/common/TracyQueue.hpp#L969-L1002",
+    "public/common/TracyQueue.hpp#L1048-L1063",
+    "public/common/TracyQueue.hpp#L1109-L1114",
+    "server/TracyWorker.cpp#L105-L138",
+    "server/TracyWorker.cpp#L219-L257",
+    "server/TracyWorker.cpp#L2745-L2767",
+    "server/TracyWorker.cpp#L5247-L5285",
+    "server/TracyWorker.cpp#L5287-L5327"
+  ],
+  "excerpted": [
+    "public/client/TracyProfiler.cpp",
+    "server/TracyWorker.cpp"
+  ],
+  "blobs": {
+    "public/client/TracyProfiler.hpp": "03a819f2a49815eeadd3b903c24dbd0da54cdeea",
+    "public/client/TracyProfiler.cpp": "523bd38e6f41cf2c5fe857b6a8ef44cfae5d260f",
+    "public/common/TracyQueue.hpp": "9a4a57df45697f321a29ecd81125bcf870d48ecd",
+    "server/TracyWorker.cpp": "fbc46a761d1026b0d5110ee3b47ba79fc9d71885"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The client batches queued boundaries off the application threads.",
+        "verdict": "unsupported",
+        "note": "The client excerpts show dequeue and buffering methods but not the worker loop that would establish which thread calls them."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:27:10.519Z"
+  }
+}

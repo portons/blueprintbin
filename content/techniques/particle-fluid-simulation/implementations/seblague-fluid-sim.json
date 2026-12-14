@@ -1,0 +1,195 @@
+{
+  "id": "particle-fluid-simulation--seblague-fluid-sim",
+  "technique": "particle-fluid-simulation",
+  "variant": "Spatially hashed GPU SPH",
+  "repo": "SebLague/Fluid-Sim",
+  "sha": "4717b7259718d349b0001c82836f24ce5fec81d7",
+  "tech": "HLSL / C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Rebuild sorted particle bins each substep, then use them to evaluate density, pressure, and optional viscosity before advancing particles.",
+  "needs": "Finite initial world-space positions and velocities, a positive smoothing radius, an invertible box transform, and compute buffers with ordered dispatches. Supply a key/index sort; the host calls a hash helper, but its sort implementation is not supplied.",
+  "mechanism": "With radius h, cell coordinates are floor(predicted position/h), including for negatives. Shift each cell component by 25 in 32-bit unsigned arithmetic, then split it into a quotient b and remainder l by 50. The hash is lx + 50ly + 2500lz + 15823bx + 9737333by + 440817757bz, with uint32 wraparound; the key is hash modulo particle count N. Query the 27 adjacent-or-current cells, x offset fastest, and scan each key's contiguous sorted run. Reject squared distances greater than h². There is no exact-cell check or key deduplication, so repeated keys can count the same accepted particle more than once.\n\nFor d<h, sum A(h−d)² and B(h−d)³ into ordinary and near density, respectively, including self visits. Here A=15/(2πh⁵) and B=15/(πh⁶). For d≤h, the respective derivatives are −2A(h−d) and −3B(h−d)²; both are zero at h and beyond. Viscosity skips self but reaches the accumulation at d=h, where its weight is zero. Its weight for d<h is 315(h²−d²)³/(64×3.1415926×h⁹). These are separate particle passes, not transfers to a grid momentum field.",
+  "differs": "Both solvers visit 27 spatial locations, but WebGPU-Ocean uses a quadratic grid transfer with integer atomic accumulation and affine reconstruction. Here the 27 cells are candidate bins: actual particle distances drive two density kernels and pressure, with no grid momentum or affine state. This trades fixed stencil transfers and quantization concerns for sorting, variable neighbor scans, and possible repeated hash keys. Pick this version when you want direct particle interactions and can budget for changing bucket occupancy.",
+  "contract": "The simulation owns persistent float32 position and velocity triples, initialized from spawn data. Predicted triples and density pairs are rebuilt each substep; uint32 keys, offsets, permutation indices, and reorder scratch are reused. Position and radius use world length units, velocity uses length/s, and gravity uses length/s². The two kernel sums have units of inverse world length cubed; no particle mass is supplied. Sorted slots are not stable particle IDs. Final positions and velocities are the primary outputs. Collision testing uses box-local coordinates with inclusive faces at ±0.5; transform positions as points and velocities as vectors.",
+  "steps": [
+    "1. Allocate the particle arrays and upload spawn positions and velocities; initialize predicted positions from spawn positions. Use one lane per particle, with groups of 256 and a lane bounds check.",
+    "2. Apply gravity, predict positions, and generate keys. Sort key/original-slot pairs by ascending key. Fill all N offsets with N, then write each key's first sorted slot at the start of its run.",
+    "3. Gather current positions, predictions, and velocities with the same sorted permutation into scratch; publish them together before queries. Scan each run until the key changes or the slot reaches N.",
+    "4. Sum both densities for every predicted position. After density writes complete, evaluate pressure, then optionally viscosity. Pressure skips self before the key check; viscosity checks the key before skipping self.",
+    "5. Advance current positions with final velocities, clamp and reflect in box-local space, then publish world-space results to rendering. Rebuild the bins on the next substep."
+  ],
+  "integration": "Observed defaults: time scales 1 and 0.1, cap rate 60, three substeps, g=−10, h=0.2, target density 630, ordinary and near pressure multipliers 288 and 2.15, viscosity strength 0, collision damping 0.95. For each unpaused frame, divide min(frame seconds × active scale, 1/cap rate) by the substep count to get Δt; a nonpositive cap rate removes the cap. Refresh coefficients when h changes. Add (0,g,0)Δt to velocity, then predict x+v/120 independently of Δt.\n\nSet P=(ρ−target)×ordinary multiplier and Q=η×near multiplier, where ρ and η are the density pair. Per accepted non-self visit j, accumulate the direction toward j times [D′(Pᵢ+Pⱼ)/(2ρⱼ)+E′(Qᵢ+Qⱼ)/(2ηⱼ)], using +Y when distance is zero. Divide the sum by ρᵢ, multiply by Δt, and add to velocity. If the accepted visit count is below 8, multiply velocity by 1−0.75Δt. When viscosity strength is nonzero, add Δt×strength times the sum of weighted neighbor-minus-own velocities, without density normalization. The shader reads and writes the same velocity buffer in that pass. Advance x by vΔt; for each local axis at or beyond a face, clamp position and multiply that velocity component by −damping, even if it points inward.\n\nProposed port choices: use barriers between stages, skip empty workloads before hashing, and reject invalid radius or transform inputs. A CPU sort and upload is enough for bring-up. Use a frozen post-pressure velocity snapshot for deterministic viscosity if desired; that changes the observed in-place read/write behavior. Omit the pressure pass's foam side effects in a fluid-only port. Render the final position buffer directly, or sample the final substep's predicted bins for an optional scalar field; the observed volume kernel samples ordinary density on an origin-centered, axis-aligned lattice scaled by box size, not by the box transform.",
+  "cost": "With packed 12-byte triples, core storage is 92N bytes: six triples, one density pair, and three uint32 arrays per particle, excluding sort workspace, alignment, and optional outputs. Let C be mean entries scanned per query across all 27 runs, including repeats. Two or three neighbor passes each perform 27N bucket lookups and about NC entry inspections; a comparison sort adds O(N log N). Crowded or aliased buckets can make traversal quadratic. Timestamp sort, reorder, and each query pass separately; histogram scanned entries, accepted visits, and repeated keys on sparse and clustered inputs.",
+  "risks": "Excess pressure or unexpectedly weak sparse drag can come from repeated keys; log key multiplicities and accepted visits before retuning. Flickering viscosity can come from concurrent neighbor reads and writes; compare with a snapshot run. If particles jump or densities become nonfinite, inspect radius, divisions, and permutation alignment. If rendered density appears offset in a moved or rotated container, compare its lattice transform with the collision transform.",
+  "fixture": "Use N=2, h=1, positions (0,0,0) and (0.5,0,0), zero velocities and gravity, ordinary multiplier 0, near multiplier 1, viscosity 0, Δt=1/16 s, and a centered box scaled by 4 on all axes. Both predictions stay in cell (0,0,0), with hash 63775 and key 1. Nine stencil cells have key 1, so each particle gets nine self visits and nine visits at d=0.5. The density pair is (45A/4, 81B/8). Shared near pressure divided by neighbor near density is 1; the summed force magnitude is 27B/4. With B/A=2, acceleration magnitude is 6/5; nine non-self visits prevent drag. Exact real-arithmetic results in input-position order: x velocities (−3/40, +3/40), x positions (−3/640, 323/640), and all y/z components zero.",
+  "test": "Run the fixture and match outputs by position rather than sort tie order; require exact visit counts and numeric error ≤10⁻⁶ absolute for the final positions and velocities. For sorted keys [0,2,2,3], require offsets [0,4,1,3]. Move the fixture's second particle to x=1: with zero initial velocities and h=1, instrument viscosity to confirm 18 non-self accumulation visits per query at equality and zero contribution; separately require both derivatives to be zero there. At h=1 and d=0.5 require the near derivative to be −3B/4, not −3B/2. For an identity box, test collision resolution at x=0.5 with vx=−2 and damping 0.95: require x=0.5 and vx=+1.9 within 10⁻⁶.",
+  "evidence": [
+    {
+      "path": "Assets/Scripts/Simulation/Compute/SpatialHash3D.hlsl",
+      "start": 1,
+      "end": 38,
+      "symbol": "offsets3D"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/SpatialHash3D.hlsl",
+      "start": 40,
+      "end": 68,
+      "symbol": "HashCell3D"
+    },
+    {
+      "path": "Assets/Scripts/Helpers/SpatialHash/Offsets/Resources/SpatialOffsets.compute",
+      "start": 11,
+      "end": 37,
+      "symbol": "CalculateOffsets"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidMaths3D.hlsl",
+      "start": 1,
+      "end": 47,
+      "symbol": "SmoothingKernelPoly6"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidMaths3D.hlsl",
+      "start": 49,
+      "end": 88,
+      "symbol": "NearDensityDerivative"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 17,
+      "end": 29,
+      "symbol": "ThreadGroupSize"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 85,
+      "end": 131,
+      "symbol": "ResolveCollisions"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 133,
+      "end": 185,
+      "symbol": "ExternalForces"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 187,
+      "end": 239,
+      "symbol": "CalculateDensitiesAtPoint"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 268,
+      "end": 326,
+      "symbol": "CalculatePressureForce"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 327,
+      "end": 379,
+      "symbol": "neighbourCount"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 409,
+      "end": 459,
+      "symbol": "CalculateViscosity"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/Compute/FluidSim.compute",
+      "start": 461,
+      "end": 488,
+      "symbol": "UpdateDensityTexture"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 15,
+      "end": 26,
+      "symbol": "smoothingRadius"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 96,
+      "end": 132,
+      "symbol": "positionBuffer"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 265,
+      "end": 308,
+      "symbol": "RunSimulationFrame"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 323,
+      "end": 378,
+      "symbol": "UpdateSmoothingConstants"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 391,
+      "end": 402,
+      "symbol": "SetInitialBufferData"
+    },
+    {
+      "path": "Assets/Scripts/Simulation/FluidSim.cs",
+      "start": 435,
+      "end": 445,
+      "symbol": "OnDestroy"
+    }
+  ],
+  "files": [
+    "Assets/Scripts/Simulation/Compute/SpatialHash3D.hlsl#L1-L38",
+    "Assets/Scripts/Simulation/Compute/SpatialHash3D.hlsl#L40-L68",
+    "Assets/Scripts/Helpers/SpatialHash/Offsets/Resources/SpatialOffsets.compute#L11-L37",
+    "Assets/Scripts/Simulation/Compute/FluidMaths3D.hlsl#L1-L47",
+    "Assets/Scripts/Simulation/Compute/FluidMaths3D.hlsl#L49-L88",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L17-L29",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L85-L131",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L133-L185",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L187-L239",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L268-L326",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L327-L379",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L409-L459",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute#L461-L488",
+    "Assets/Scripts/Simulation/FluidSim.cs#L15-L26",
+    "Assets/Scripts/Simulation/FluidSim.cs#L96-L132",
+    "Assets/Scripts/Simulation/FluidSim.cs#L265-L308",
+    "Assets/Scripts/Simulation/FluidSim.cs#L323-L378",
+    "Assets/Scripts/Simulation/FluidSim.cs#L391-L402",
+    "Assets/Scripts/Simulation/FluidSim.cs#L435-L445"
+  ],
+  "blobs": {
+    "Assets/Scripts/Simulation/Compute/SpatialHash3D.hlsl": "0fd70aa46ac70515b53adf7b63b1d6c3c93bcf22",
+    "Assets/Scripts/Helpers/SpatialHash/Offsets/Resources/SpatialOffsets.compute": "e87f717094e984d5c5d21f4bc3e04207da080d70",
+    "Assets/Scripts/Simulation/Compute/FluidMaths3D.hlsl": "330d817d3b7228bd514cffe0240580a51609f61e",
+    "Assets/Scripts/Simulation/Compute/FluidSim.compute": "be5eea5cc935fdaf84e18f9c0c40d8200d5dd4e6",
+    "Assets/Scripts/Simulation/FluidSim.cs": "60836d2a0072e363f7cb4e594f788248451e5e7e"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "WebGPU-Ocean visits 27 spatial locations and uses quadratic grid transfer, integer atomic accumulation, and affine reconstruction.",
+        "verdict": "unsupported",
+        "note": "No numbered source for WebGPU-Ocean is supplied."
+      },
+      {
+        "section": "steps",
+        "claim": "The hash helper sorts key/original-slot pairs in ascending key order.",
+        "verdict": "unsupported",
+        "note": "The host calls a hash helper and the offset kernel expects grouped keys, but the helper implementation and its sort direction are not supplied."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:21:02.400Z"
+  }
+}

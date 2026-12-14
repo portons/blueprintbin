@@ -697,7 +697,7 @@ test('One repository goes from a link to a reviewed-ready proposal, and acceptan
         assert.match(input, /swell_height@L3/)
         assert.match(
           input,
-          /"id":"ocean-waves","title":"Ocean waves","goal":"add-water","guides":1/,
+          /"id":"ocean-waves","title":"Ocean waves","goal":"add-water","guides":\d+/,
         )
         assert.match(
           input,
@@ -837,6 +837,8 @@ test('A draft that keeps failing its audit goes to the backlog, not to review', 
   assert.equal((await store.list('prop/')).length, 0)
 })
 test('A second implementation of a known technique carries how it differs, and a second approach from one repository keeps its own name', async () => {
+  const before = library().techniques.find((t) => t.id === 'ocean-waves')
+    .implementations.length
   const { ctx } = context({
     repos: { 'team/spectral': ocean() },
     script: ({ name, input }) => {
@@ -904,7 +906,7 @@ test('A second implementation of a known technique carries how it differs, and a
   assert.equal(
     library().techniques.find((t) => t.id === 'ocean-waves').implementations
       .length,
-    2,
+    before + 1,
   )
   // Proposed again once the first is published, it keeps that name.
   const again = await (

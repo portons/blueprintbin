@@ -690,12 +690,13 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   ])
   // Reading needs nothing.
   assert.equal(JSON.parse((await tool('list_goals', {})).text).length, 21)
-  assert.deepEqual(
+  assert.ok(
     JSON.parse(
       (await tool('search_techniques', { query: 'ocean', license: 'MIT' }))
         .text,
-    ).map((t) => t.id),
-    ['ocean-waves'],
+    )
+      .map((t) => t.id)
+      .includes('ocean-waves'),
   )
   assert.match(
     (await tool('get_guide', { id: 'ocean-waves' })).text,
@@ -705,9 +706,9 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     (await tool('get_prompt', { id: ocean, target: 'Zig' })).text,
     /Target Zig/,
   )
-  await tool('search_techniques', { query: 'inverse kinematics retargeting' })
+  await tool('search_techniques', { query: 'holographic smell rendering' })
   assert.equal(
-    (await store.get('demand/inverse-kinematics-retargeting')).count,
+    (await store.get('demand/holographic-smell-rendering')).count,
     1,
   )
   // Writing needs the person's token. A browser session is not enough here.

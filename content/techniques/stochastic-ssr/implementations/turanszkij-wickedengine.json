@@ -1,0 +1,194 @@
+{
+  "id": "stochastic-ssr--turanszkij-wickedengine",
+  "technique": "stochastic-ssr",
+  "variant": "Hierarchical stochastic ray marching",
+  "repo": "turanszkij/WickedEngine",
+  "sha": "42f03d3b89adf2afe6087555b8d96e6399a24dd2",
+  "tech": "HLSL / HLSLI",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Trace one roughness-dependent reflection per eligible pixel, reconstruct neighboring samples, and accumulate depth-validated history.",
+  "needs": "Reversed-Z depth with zero for background, decoded normals and roughness, current and previous camera transforms, current-to-previous UV motion, a readable scene-color buffer, and persistent reflection color, variance, and depth history. The supplied shaders do not show host scheduling, exact resource formats, or the implementations of shared camera, noise, and BRDF helpers.",
+  "mechanism": "Observed: The hierarchy stores nearest depth in red (maximum) and farthest in green (minimum). Its bounded builder gathers four scene-depth values at (destination pixel + 0.5) × downscale / source dimensions for the first level; subsequent levels gather each channel at destination texel-center UV and reduce max-of-max and min-of-min. Hi-Z uses red: a ray above the nearest surface can skip a cell if it reaches an XY boundary first. Otherwise it descends to test a finer cell without discarding a possible crossing. Hit validation fades disagreement with full-resolution depth; the spatial pass reuses rays according to the receiving surface's BRDF; temporal reprojection chooses between surface motion and a ray-length-based proxy before testing depth. The separate cheap variant uses green and point-clamped sampling: ratio-scale UV, jitter by interleaved noise with frame modulo 8, start at LOD 1, grow the step by 1.05 and LOD by 0.3 × roughness, and allow up to 61 coarse samples and two refinements with depth tolerance 0.000002. It returns refined UV but the coarse crossing sample's depth.",
+  "contract": "UV is top-left-origin; pixel centers are (pixel + 0.5)/extent. Trace Z is post-divide device depth, not linear distance. Positions, normals and ray directions used for reflection are world-space; thickness and ray length use scene distance units. Per trace pixel write RGB plus confidence, world direction plus the stored half-vector density (not a reflected-direction density), and scalar length. Resolve writes RGBA, scalar variance of compressed luminance, and a device-depth reprojection proxy. Observed hit color is sampled at hit UV plus motion; ownership and generation of that input are not shown. Proposed ownership: the renderer supplies current G-buffer and previous scene color; the reflection pass owns transient hierarchy, trace and resolve textures plus ping-ponged temporal outputs, with previous scene depth retained by the renderer. Reset history on cuts and resize.",
+  "steps": [
+    "1. Build the two-channel depth pyramid with a dependency barrier between levels. For a minimal port, use a full-resolution base and power-of-two fixture dimensions, copying depth into both base channels and explicitly reducing 2×2 children thereafter. This is a proposed simplification of the observed gather-based base and downscaled dispatch.",
+    "2. Trace only where depth > 0 and roughness ≤ cutoff; clear all three ray outputs for rejected pixels. The observed tiled path offsets the material fetch by floor(blueNoise(0,0).xy × downscale) after scaling the pixel, but applies that offset directly on the pass grid for depth and reconstruction UV. In the proposed full-resolution port the offset is zero. Reconstruct P and normalize the vector from P toward the pixel's near-plane point. At roughness ≤ 0.05 use H=N and density 1. Otherwise sample a visible GGX half-vector in the normal's tangent frame: multiply the second uniform by 0.9, map to a disk with radius √u₂ and angle 2πu₁, and stretch tangent-view XY by α=clamp(roughness,minRoughness,1)² before normalization. In the frame around this stretched view S, take the first axis along Z×S (X when S.z ≥ 0.9999), and the second along S×first. Blend disk Y from √(1−diskX²) toward its original value with factor (1+S.z)/2. Lift onto the hemisphere, stretch XY again by α, clamp Z nonnegative, and normalize. Store density G₁(V)·(V·H)·D/(N·V), with G₁=2n/(√(n²(1−α²)+α²)+n), n=N·V, and D=α²/[π(1+(α²−1)(N·H)²)²]. Transform H to world space and reflect −V about it.",
+    "3. Project P and P+L, divide each by clip W, and map NDC XY to UV with Y flipped. March p=o+td using the difference of the projected endpoints as d. Start at mip 0; first jump to the earlier forward XY boundary to avoid the origin cell. For axis resolution R, the forward plane is (floor(Rp)+1)/R for positive d and floor(Rp)/R for negative d, overshot in the travel direction by 0.005/base extent. At each step read red at floor(R·p.xy); compare absolute ray parameters (plane−o)/d for XY and, only for d.z<0, the surface plane. If p.z>surfaceZ, advance to the minimum. Ascend one mip only if above the surface and the selected parameter is not bitwise equal to the Z candidate; otherwise descend. Halve resolution on ascent and double it on descent. Exit below mip 0 or after 64 iterations. An out-of-range UV checked inside the loop misses; the observed loop-exit predicate also accepts exhaustion. Proposed port: require descent below mip 0, reject UV outside [0,1), treat stationary axes as having no crossing, and miss if an ascent would exceed the pyramid.",
+    "4. At the candidate UV point-sample scene depth and motion. Confidence is the smaller of the two edge masks at hit and reprojected hit UV, times 1−smoothstep(0,1.5,view-space separation between ray and scene depth). Each mask is clamp01(1−dot(e,e)), with e=clamp01(5|2uv−1|−4). Fetch RGB only for positive confidence. Observed length reconstructs hit Z at the receiver's jittered UV, not at hit UV, and is zero on a traversal miss.",
+    "5. Resolve four frame-shifted Hammersley neighbors over a square of width 2+6·clamp01(5·roughness) trace pixels. Use a shifted fractional i/4 and a scrambled base-2 radical inverse, subtract 0.5, scale by width, and truncate the resulting pixel coordinates. For positive neighbor depth, weight by receiving-surface Smith-correlated GGX visibility × GGX distribution × max(N·L,0), divided by max(stored density,0.00001); form the half-vector from L+V. Compress RGB by dividing by 1+luminance, average RGBA by weight, and decompress averaged RGB by dividing by 1−luminance. Track weighted population variance in compressed luminance and the maximum length among weights >0.001. Add that length to receiver linear depth in scene units and convert to device depth for the reprojection proxy."
+  ],
+  "integration": "Order: G-buffer → hierarchy → trace → resolve → temporal → lighting and history swap. Observed temporal: frame zero copies color only. Otherwise compute componentwise mean and standard deviation over the current 3×3 RGBA neighborhood. Compare history at UV+motion against history at the UV obtained by inverse-current/previous projection of the reprojection proxy; choose the luminance closer to the mean (tie: proxy). Use luminance coefficients (0.2126,0.7152,0.0722). Score depth agreement as exp(−|oldLinear−currentLinear|/currentLinear). Below 0.9, search a radius-one neighborhood in row order, immediately recentering after each improvement; if still below, bilinearly combine four color/depth taps and rescore. For in-bounds history with score >0.9, clamp history to mean±2σ and blend 95% history color; else retain current. Variance blends 90% history except at score <0.9 or outside UV, where it becomes 1. Thus equality rejects color but can retain variance. Proposed defaults: cutoff 0.6, minRoughness 0.045, frame-indexed deterministic random pairs, and plane-normalized axial depth converted by the port's projection. On reset initialize variance from current resolve; skip nonfinite or zero-weight samples and fall back to the local trace if all weights vanish. Use output alpha to mix SSR with environment specular; that composition is not shown.",
+  "cost": "For N power-of-two trace pixels at full resolution, the pyramid has fewer than 4N/3 texels (under 10.67N bytes at RG32F); the trace is bounded by 64N hierarchy loads, resolve by 4N neighbor candidates, and temporal moments by 9N color reads, excluding reprojection. Profile stages separately; histogram trace iterations, empty resolves, and history rejections on flat geometry, rough clutter, and camera motion.",
+  "risks": "Border flashes suggest invalid loads or bad reprojection: log integer coordinates and clamp temporal neighborhoods in the port. False long streaks suggest budget exhaustion being treated as a hit: record termination reason. Black or NaN resolve pixels suggest zero total weight, degenerate directions, or decompressing near unit luminance: inspect per-tap values and guard denominators. Ghosting calls for visualizing the winning UV, depth score, and history reset.",
+  "fixture": "Use a 4×4 base with red depth 0.55 everywhere, o=(0.125,0.375,0.8), d=(0.25,0,−0.4). Treat the stationary Y axis as having no boundary. Initial X plane is 0.25125: t=0.505 and p.z=0.598. The next XY crossing is later than the surface crossing at t=0.625, so mip 0 descends and the hit is (0.28125,0.375,0.55). With scene depth 0.55 and zero motion, both edge masks and thickness confidence are 1; a scene-color sample of (2,1,0) yields trace RGBA (2,1,0,1).",
+  "test": "Check the fixture within 10⁻⁶ per component. Reduce child depths (0.1,0.7,0.4,0.2) and require (0.7,0.1). Require exact zero trace outputs at background depth and above cutoff, eligibility at cutoff, and a finite mirror direction at roughness 0.05. Force an off-screen ray and a 64-step exhaustion and require misses in the proposed port. For four identical valid resolve samples, require recovered RGB and zero variance within 10⁻⁶. With constant current neighborhood and matching-depth bright history, require the temporal clamp to preserve the current color; with all history depths twice the current linear depth, require current color and variance 1.",
+  "evidence": [
+    {
+      "path": "WickedEngine/shaders/ssr_depthHierarchyCS.hlsl",
+      "start": 11,
+      "end": 41,
+      "symbol": "depthMax"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 24,
+      "end": 75,
+      "symbol": "AdvanceRay"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 77,
+      "end": 130,
+      "symbol": "HierarchicalRaymarch"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 132,
+      "end": 191,
+      "symbol": "BinarySearch"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 192,
+      "end": 225,
+      "symbol": "ValidateHit"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 227,
+      "end": 282,
+      "symbol": "screenJitter"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 313,
+      "end": 353,
+      "symbol": "rayStartScreen"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_raytraceCS.hlsl",
+      "start": 355,
+      "end": 376,
+      "symbol": "prevHitUV"
+    },
+    {
+      "path": "WickedEngine/shaders/stochasticSSRHF.hlsli",
+      "start": 6,
+      "end": 28,
+      "symbol": "NeedReflection"
+    },
+    {
+      "path": "WickedEngine/shaders/stochasticSSRHF.hlsli",
+      "start": 56,
+      "end": 115,
+      "symbol": "SampleDisk"
+    },
+    {
+      "path": "WickedEngine/shaders/stochasticSSRHF.hlsli",
+      "start": 112,
+      "end": 148,
+      "symbol": "Luminance"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_resolveCS.hlsl",
+      "start": 16,
+      "end": 50,
+      "symbol": "GetWeight"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_resolveCS.hlsl",
+      "start": 57,
+      "end": 84,
+      "symbol": "hammersley2d_random"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_resolveCS.hlsl",
+      "start": 105,
+      "end": 163,
+      "symbol": "closestRayLength"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_temporalCS.hlsl",
+      "start": 16,
+      "end": 49,
+      "symbol": "GetDisocclusion"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_temporalCS.hlsl",
+      "start": 51,
+      "end": 105,
+      "symbol": "SamplePreviousColor"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_temporalCS.hlsl",
+      "start": 107,
+      "end": 152,
+      "symbol": "ssr_frame"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_temporalCS.hlsl",
+      "start": 157,
+      "end": 212,
+      "symbol": "prevUVReflectionHit"
+    },
+    {
+      "path": "WickedEngine/shaders/ssr_temporalCS.hlsl",
+      "start": 220,
+      "end": 235,
+      "symbol": "varianceResponse"
+    }
+  ],
+  "files": [
+    "WickedEngine/shaders/ssr_depthHierarchyCS.hlsl#L11-L41",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L24-L75",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L77-L130",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L132-L191",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L192-L225",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L227-L282",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L313-L353",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl#L355-L376",
+    "WickedEngine/shaders/stochasticSSRHF.hlsli#L6-L28",
+    "WickedEngine/shaders/stochasticSSRHF.hlsli#L56-L115",
+    "WickedEngine/shaders/stochasticSSRHF.hlsli#L112-L148",
+    "WickedEngine/shaders/ssr_resolveCS.hlsl#L16-L50",
+    "WickedEngine/shaders/ssr_resolveCS.hlsl#L57-L84",
+    "WickedEngine/shaders/ssr_resolveCS.hlsl#L105-L163",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl#L16-L49",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl#L51-L105",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl#L107-L152",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl#L157-L212",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl#L220-L235"
+  ],
+  "blobs": {
+    "WickedEngine/shaders/ssr_depthHierarchyCS.hlsl": "a99910c623b10ef63169df2d04fb763144ad4d77",
+    "WickedEngine/shaders/ssr_raytraceCS.hlsl": "97270696cd4b3c7d181aed9d05e03a03c4c3f016",
+    "WickedEngine/shaders/stochasticSSRHF.hlsli": "3d2421e50097b3160e56c179dc50339c5bdb6fc2",
+    "WickedEngine/shaders/ssr_resolveCS.hlsl": "a00dc8b44e4e1c6a0fb9b3b9f19b7a086a2ef37b",
+    "WickedEngine/shaders/ssr_temporalCS.hlsl": "3b8969c9b46205ffd847fb49fc8b095af317ae9d"
+  },
+  "verify": {
+    "score": 0.931,
+    "supported": 27,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Larger device-depth values are nearer, and the renderer encodes background as exactly zero.",
+        "verdict": "unsupported",
+        "note": "The trace treats larger depth as nearer and rejects zero, but the supplied lines do not show which value the renderer writes for background."
+      },
+      {
+        "section": "integration",
+        "claim": "The renderer schedules G-buffer, hierarchy, trace, resolve, temporal, then lighting and history swap, with a dependency barrier between hierarchy levels.",
+        "verdict": "unsupported",
+        "note": "The supplied shaders expose data dependencies but do not show host scheduling, barrier insertion, lighting dispatch, or history swaps."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T23:09:22.593Z"
+  }
+}

@@ -1,0 +1,271 @@
+{
+  "id": "rigid-body-solver--erincatto-solver2d",
+  "technique": "rigid-body-solver",
+  "variant": "Side-by-side constraint solvers",
+  "repo": "erincatto/solver2d",
+  "sha": "1e0492d81f68c7831cfa549699dd98bcb8454060",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Run identical contact inputs through PGS, sticky TGS, SoftStep, and XPBD while keeping each solver’s step order and caches independent.",
+  "needs": "2D vector and rotation math, body mass and inertia, forces and gravity, a fixed outer timestep, and contact manifolds from a collision detector or hand-authored fixtures. Collision generation and joint equations are outside the supplied implementation; a minimal port can omit joints.",
+  "mechanism": "For direction d, inverse effective mass K(d) = mA + mB + iA cross(rA,d)² + iB cross(rB,d)², where m and i are inverse mass and inertia. Relative contact speed u(d) is the projection of B’s point velocity minus A’s; point velocity is v + ω×r. A directional impulse acts negatively on A and positively on B, with angular changes from its moment about each center. Applying each update immediately lets subsequent constraints see the corrected state. PGS, sticky TGS, and SoftStep project the accumulated normal impulse onto [0,∞) and apply only the change. Their friction passes similarly project the accumulated tangent impulse. XPBD instead corrects poses, reconstructs velocities from the corrected motion, then adjusts those velocities without moving the poses again.",
+  "contract": "World owns bodies and persistent manifolds; a solver owns scratch constraints for one outer step. Supply 1–2 points per active manifold, ordered bodies A/B, world unit normal n from A toward B, right tangent t=(ny,−nx), dimensionless friction μ, signed gap s0 (positive when separated), and body-local anchors relative to each body origin. Subtract local centers before rotating anchors into world lever arms r. Centers and accumulated translations Δc are world-space; use meters, seconds, kilograms and radians consistently. Start each step with zero Δc for dynamic bodies. Output poses, velocities and per-point reports. Velocity impulses have units kg·m/s; XPBD position multipliers have units kg·m. XPBD reports normal multiplier/h and also divides its tangent field by h even when kinetic friction has overwritten that field with a velocity impulse; do not treat that tangent report as uniformly dimensioned.",
+  "steps": [
+    "1. Clone initial bodies and manifolds per solver; feed identical time and external loads. Compact live, nonempty contacts in stable order. Freeze manifold normals and point identities within each outer step.",
+    "2. Compute initial lever arms r0, inverse effective masses M=1/K (zero for nonpositive K), and gap offset a=s0−dot(rB0−rA0,n). Updated gap is dot(ΔcB−ΔcA+rB−rA,n)+a. Keep a separate persistent sticky-friction cache.",
+    "3. Implement the shared velocity row: normal trial increment is −M(u+b) unless softened; tangent trial is −M(u+bT). Project the new totals and apply their differences. Solve all normal rows before tangent rows within each manifold.",
+    "4. Implement XPBD position rows with current lever arms and recomputed K. For gap C>0, clear the normal multiplier and skip. Otherwise replace it with −max(C,−Vh)/K; active compliance is zero. Apply the multiplier through the same inverse-mass and moment mapping to translation and rotation. For static friction use tangent displacement since outer-step start, including changes in lever arms; apply −C_t/K only if its magnitude is at most μ times the normal multiplier, otherwise store zero.",
+    "5. Add the schedules below, commit transforms, and feed each solver’s reports to its own diagnostics. Keep solver switching from reusing another mode’s cached data."
+  ],
+  "integration": "Observed: velocity integration adds h times force and gravity acceleration and h times inverse-inertia torque, then divides velocities by 1+h times their respective damping rates. Drift by hv and hω; committing adds Δc to center and clears it. Let V be the correction speed cap. PGS uses h=dt: integrate velocity, prepare and optionally warm start, run iteration sweeps, drift once, commit. Use fixed gap and levers; b=s0/h for positive gap, otherwise max(−V, β min(0,s0+slop)/h). Tangent bias is zero; bound is μ times the point’s normal impulse. Its preparation checks scratch separation before loading the manifold separation, so deterministic warm-start behavior cannot be inferred from that check.\nSticky TGS starts impulses at zero. Each substep integrates velocity, solves with bias, then drifts; commit before extra relaxation sweeps, which disable correction bias but retain positive-gap speculation. Rotate current levers but retain prepared masses. For overlap use max(−V,0.8s/h). Reuse friction anchors only if every cached pair’s rotated normals have dot≥0.98 and absolute anchor gap along cached A normal is ≤2 slop. Otherwise refresh all anchors and local normals from the current manifold. Tangent error is the current friction-lever and Δc difference projected on t plus the starting center difference projected on t. Use bT=0.5 error/h during biased solving. Each point’s bound is 0.5μ times the sum of normal impulses, even for one point. Strict clipping invalidates persistence for the next step.\nSoftStep prepares once; each substep integrates, optionally reapplies cached impulses, solves biased rows, drifts, then performs exactly one relaxation sweep if extraIterations>0. Commit at end. Only gap evaluation uses current levers; impulse application and point speeds use r0. Set f=min(contactHz,0.25/h), then double it if either inverse mass is zero. With Ω=2πf and c=hΩ(20+hΩ), overlap bias is max(−0.5V,sΩ/(20+hΩ)); normal increment is −M c(u+b)/(1+c)−oldImpulse/(1+c). Positive gap uses ordinary speculation; unbiased overlap uses the hard row. Friction is ordinary PGS friction.\nXPBD: h=dt/substeps. Integrate velocities and predict poses, solve positions, reconstruct dynamic velocities from corrected substep displacement and relative rotation divided by h, then solve velocity rows. Cancel normal speed with −u/K only where the normal multiplier is nonzero; clamp the kinetic tangent impulse to ±μλn/h. Commit dynamic poses after all substeps. Where routed, joint solves precede contact solves; dispatch is visible but joint internals are not.\nProposed starting profile, not upstream defaults: dt=1/60 s, four iterations or substeps, one extra sweep, h=dt/substeps for substepped modes, β=0.2, slop=0.005 m, V=2 m/s, contactHz=30, cold starts. Reject nonpositive dt or counts and skip singular XPBD rows. If enabling PGS warm start, explicitly use the initialized manifold gap.",
+  "cost": "With P active points, I PGS sweeps, S substeps and R sticky relaxation sweeps, count up to 2PI, 2P(S+R), 2PS(1+[extra>0]), or 4PS row visits respectively; SoftStep warm starting adds PS point visits when enabled. Preparation is linear in scanned pool capacity; scratch is one constraint record per contact slot upstream. Profile preparation, integration, solve and commit separately while recording visits, peak scratch bytes and maximum penetration.",
+  "risks": "Unexpected spin: verify anchor origin and impulse moment signs. Sticky creep or cache churn: log tangent error, both anchor validation checks and clipping; distinguish the half-sum bound from per-point friction. Excess separation speed: check timestep units, cap and relaxation scheduling. XPBD report spikes without comparable motion: inspect tangent-field overwrite and conversion before changing physics.",
+  "fixture": "One static A and unit-mass B with zero inverse inertia, zero lever arms, n=(0,1), μ=0.5, s0=0, vB=(2,−1) m/s, no loads or damping, h=dt=0.125 s, V=2 m/s, one sweep/substep, cold start and no extras. PGS: K=1, normal impulse=1, tangent impulse=−0.5; final vB=(1.5,0), center displacement=(0.1875,0). XPBD predicts (0.25,−0.125), then λn=0.125 and the tangent position trial −0.25 exceeds the 0.0625 bound. Corrected displacement is (0.25,0); kinetic impulse −0.5 gives final vB=(1.5,0).",
+  "test": "Run the fixture and compare each stated component within 10⁻⁶. Set μ=0 and require no tangential velocity change. For PGS with zero tangent speed and s0=h, verify no normal impulse at vn=−1 and impulse 1 at vn=−2. For the sticky fixture require tangent impulse −0.25 and persistence false. Compare SoftStep traces with extraIterations=1 and 3: each must show one relaxation per substep and the same final state from identical inputs. These checks are specified, not executed.",
+  "evidence": [
+    {
+      "path": "src/solve_common.c",
+      "start": 10,
+      "end": 45,
+      "symbol": "s2IntegrateVelocities"
+    },
+    {
+      "path": "src/solve_common.c",
+      "start": 47,
+      "end": 91,
+      "symbol": "s2FinalizePositions"
+    },
+    {
+      "path": "src/solve_common.c",
+      "start": 107,
+      "end": 165,
+      "symbol": "constraint"
+    },
+    {
+      "path": "src/solve_common.c",
+      "start": 219,
+      "end": 272,
+      "symbol": "massCoefficient"
+    },
+    {
+      "path": "src/solve_common.c",
+      "start": 295,
+      "end": 326,
+      "symbol": "s2RotateVector"
+    },
+    {
+      "path": "src/solve_common.c",
+      "start": 396,
+      "end": 410,
+      "symbol": "s2StoreContactImpulses"
+    },
+    {
+      "path": "src/solve_pgs.c",
+      "start": 39,
+      "end": 81,
+      "symbol": "normalImpulse"
+    },
+    {
+      "path": "src/solve_pgs.c",
+      "start": 84,
+      "end": 120,
+      "symbol": "maxFriction"
+    },
+    {
+      "path": "src/solve_pgs.c",
+      "start": 125,
+      "end": 170,
+      "symbol": "s2Solve_PGS"
+    },
+    {
+      "path": "src/solve_pgs.c",
+      "start": 172,
+      "end": 213,
+      "symbol": "s2SolveJoint_Baumgarte"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 54,
+      "end": 111,
+      "symbol": "frictionPersisted"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 112,
+      "end": 164,
+      "symbol": "frictionConfirmed"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 167,
+      "end": 203,
+      "symbol": "contactBaumgarte"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 205,
+      "end": 251,
+      "symbol": "adjustedSeparation"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 253,
+      "end": 308,
+      "symbol": "totalNormalImpulse"
+    },
+    {
+      "path": "src/solve_tgs_sticky.c",
+      "start": 356,
+      "end": 415,
+      "symbol": "s2SolveContacts_TGS_Sticky"
+    },
+    {
+      "path": "src/solve_soft_step.c",
+      "start": 16,
+      "end": 61,
+      "symbol": "s2WarmStartContacts_Fixed"
+    },
+    {
+      "path": "src/solve_soft_step.c",
+      "start": 89,
+      "end": 141,
+      "symbol": "massScale"
+    },
+    {
+      "path": "src/solve_soft_step.c",
+      "start": 144,
+      "end": 175,
+      "symbol": "maxFriction"
+    },
+    {
+      "path": "src/solve_soft_step.c",
+      "start": 212,
+      "end": 261,
+      "symbol": "contactHertz"
+    },
+    {
+      "path": "src/solve_soft_step.c",
+      "start": 264,
+      "end": 310,
+      "symbol": "extraIterations"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 88,
+      "end": 133,
+      "symbol": "baseCompliance"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 134,
+      "end": 161,
+      "symbol": "normalImpulse"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 163,
+      "end": 214,
+      "symbol": "maxLambda"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 249,
+      "end": 283,
+      "symbol": "Cdot"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 285,
+      "end": 330,
+      "symbol": "maxFrictionImpulse"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 342,
+      "end": 401,
+      "symbol": "s2Solve_XPBD"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 408,
+      "end": 462,
+      "symbol": "s2SolveJoint_XPBD"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 464,
+      "end": 493,
+      "symbol": "s2ComputeAngularVelocity"
+    },
+    {
+      "path": "src/solve_xpbd.c",
+      "start": 495,
+      "end": 529,
+      "symbol": "inv_h"
+    }
+  ],
+  "files": [
+    "src/solve_common.c#L10-L45",
+    "src/solve_common.c#L47-L91",
+    "src/solve_common.c#L107-L165",
+    "src/solve_common.c#L219-L272",
+    "src/solve_common.c#L295-L326",
+    "src/solve_common.c#L396-L410",
+    "src/solve_pgs.c#L39-L81",
+    "src/solve_pgs.c#L84-L120",
+    "src/solve_pgs.c#L125-L170",
+    "src/solve_pgs.c#L172-L213",
+    "src/solve_tgs_sticky.c#L54-L111",
+    "src/solve_tgs_sticky.c#L112-L164",
+    "src/solve_tgs_sticky.c#L167-L203",
+    "src/solve_tgs_sticky.c#L205-L251",
+    "src/solve_tgs_sticky.c#L253-L308",
+    "src/solve_tgs_sticky.c#L356-L415",
+    "src/solve_soft_step.c#L16-L61",
+    "src/solve_soft_step.c#L89-L141",
+    "src/solve_soft_step.c#L144-L175",
+    "src/solve_soft_step.c#L212-L261",
+    "src/solve_soft_step.c#L264-L310",
+    "src/solve_xpbd.c#L88-L133",
+    "src/solve_xpbd.c#L134-L161",
+    "src/solve_xpbd.c#L163-L214",
+    "src/solve_xpbd.c#L249-L283",
+    "src/solve_xpbd.c#L285-L330",
+    "src/solve_xpbd.c#L342-L401",
+    "src/solve_xpbd.c#L408-L462",
+    "src/solve_xpbd.c#L464-L493",
+    "src/solve_xpbd.c#L495-L529"
+  ],
+  "blobs": {
+    "src/solve_common.c": "c5ff0345006b6877e35ef30761a0ec5c1d941d19",
+    "src/solve_pgs.c": "c4e6e21743c21d25646c14160fe56475fb57d384",
+    "src/solve_tgs_sticky.c": "8bf929966b45bdc9ef27aeb09402e31f4d53a356",
+    "src/solve_soft_step.c": "aeb82f00e729b8087b9eb81a1c47c686c30ceb92",
+    "src/solve_xpbd.c": "083551ecda60bdc238a9357f31e8d4258430df81"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The supplied manifold normal is a world-space unit vector pointing from A toward B.",
+        "verdict": "unsupported",
+        "note": "The solver uses the normal with rotated anchors, but the supplied lines do not show how manifold generation normalizes or orients it."
+      },
+      {
+        "section": "integration",
+        "claim": "XPBD reconstructs angular velocity specifically by dividing the relative rotation angle by h.",
+        "verdict": "unsupported",
+        "note": "The call passes the old and corrected rotations and inv_h to s2ComputeAngularVelocity, but the supplied lines do not define how that helper measures rotation."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:46:11.598Z"
+  }
+}

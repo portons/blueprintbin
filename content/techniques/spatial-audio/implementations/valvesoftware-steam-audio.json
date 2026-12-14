@@ -1,0 +1,181 @@
+{
+  "id": "spatial-audio--valvesoftware-steam-audio",
+  "technique": "spatial-audio",
+  "variant": "Early Convolution Parametric Tail",
+  "repo": "ValveSoftware/steam-audio",
+  "sha": "b93101c9dc1c80c7489b15755aea3e2b69873077",
+  "tech": "C++",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-13",
+  "summary": "Keep the spatial detail of the simulated early reflections and replace the long decay with a cheaper mono reverb, compensating for their overlap in the convolution kernel.",
+  "needs": "A mono source stream, a sampled spatial impulse response (IR), a sample rate and block size, and per-band RT60 values or a simulated energy histogram from which to fit them.",
+  "mechanism": "Observed: With sample rate F, transition time T, overlap fraction p and IR length N, form the exclusive end E = ceil(TF); if E >= N, set E = N−1 and T = E/F (the implementation subsequently recomputes E). The ramp starts at S = trunc((1−p)E), whereas the live tail delay is D = max(0,floor((1−p)TF)). For S <= i < E, let a = (E−i)/(E−S). Multiply every active IR channel by sqrt(a), then subtract [1−sqrt(1−a)] times the corresponding sample of an undelayed parametric reference response from channel 0 only. Zero all active IR samples from E onward. When S = D and the reference matches the live tail, adding the full live tail leaves sqrt(1−a) of it in the overlap. These weights sum to one in squared amplitude; they do not guarantee constant power for correlated responses. Unequal S and D can prevent cancellation.\nObserved level estimate: With a histogram, use sqrt(4π times channel-0 band energy) at bin ceil((1−p)T/binDuration). Otherwise reset each bandpass, filter the original channel 0, and divide the energy from floor((1−p)TF) onward by full band energy; return zero for zero total or an unmatched cutoff. Divide by the white-noise norm before taking the square root. The three norms are 0.984652, 0.996133 and 1; the octave mode uses ones. RT60 is separate: fit log10 of the normalized reverse cumulative histogram over [−2.5,−0.5], inclusive. The observed forward normalization uses air weights at iΔ and the reverse pass uses (i+1)Δ, where Δ is bin duration. Below 1e−4 total weighted energy or with a degenerate fit the raw result is zero; otherwise extrapolate −6/slope, clamped nonnegative. The hybrid-facing estimator floors results at 0.1 s.\nObserved renderer: The reference is a unit impulse through normalized EQ, scalar gain seeded with 16 times the order-zero SH scalar, then reverb, after EQ and reverb reset. It renders whole frames but retains only E−S samples. Live processing delays the source, then applies normalized EQ, gain seeded with 16, and reverb; it multiplies the result by the order-zero scalar and adds only to channel 0. The underlying reverb uses 16 feedback delays, a Hadamard matrix scaled by 1/4, and output averaging followed by four allpasses and tone correction. Delay lengths are fixed at construction: round each base-prime logarithm of floor(0.15·10·F/16) plus a random integer in [0,100], then raise that prime to the rounded power. Allpass lengths are 225, 341, 441 and 556 samples with coefficient 0.5. Feedback shelves/peaks use band gains max(0.001, exp(−6.91·delay/(F·RT60))); output tone gains are proportional to 1/sqrt(RT60), with maximum normalized to one. Exact band edges, air model, EQ normalization and SH normalization are dependencies not defined by these excerpts.",
+  "contract": "Use planar floating-point IR and output, mono floating-point input, seconds for T, RT60 and histogram bin duration, and integer sample indices for delay and truncation. Spatial data stays in the supplied SH basis through processing; channel 0 is its omnidirectional coefficient. Decode downstream in the same convention. Require N >= 1, F > 0, positive block size, finite nonnegative T and energies, p in [0,1], and enough IR channels for the selected order. Keep the original IR immutable for refits; publish an owned processed kernel and matching tail settings together. The audio instance owns histories until reset or drain.",
+  "steps": [
+    "Validate the input and copy active channels from the original IR. Compute transition indices and band levels before modifying any samples. If no histogram is available, accept RT60 from the caller; a proposed default is 0.5 s per band.",
+    "Build a deterministic reference and live tail from identical settings. Proposed standalone tail: split the input using two 33-tap Hamming-windowed sinc lowpasses at 500 and 4000 Hz, each normalized to unit DC gain. Use lowpass1, lowpass2 minus lowpass1, and the input delayed 16 samples minus lowpass2 as the bands. Require F > 8000 Hz.",
+    "For each band, weight the split input by its level and inject it into every line of a 16-line feedback bank. Proposed lengths in samples are round(F·(0.011+0.00079j)) for j = 0…15. Read all lines first, multiply each read by its feedback gain above, apply the normalized Hadamard transform, add the band input and write all lines. Average the damped reads and sum the bands. This substitutes parallel bands for upstream shelves, allpasses and tone correction.",
+    "Render the proposed tail to a unit impulse using the same output scaling as live playback. Apply the overlap subtraction and truncate the copied IR. Start with direct causal FIR convolution for correctness; replace it with partitioned FFT convolution when needed.",
+    "Process convolution and the delayed tail in parallel, sum late output into channel 0, and send all channels to the spatial decoder."
+  ],
+  "integration": "Proposed starting values: F = 48000 Hz, block = 256, T = 0.12 s, p = 0.25; align D to S and use an SH scalar of one for mono, or apply the target basis scalar identically to reference and live. For an out-of-range histogram cutoff use the IR estimator with unit norms; for a silent IR set tail levels to zero. An empty overlap skips subtraction. Observed FFT path uses block-sized IR partitions and two-block input windows, multiplies each partition by the corresponding historical spectrum, and keeps the second half of the inverse FFT. On IR update it blends old and new convolution outputs at block sample j with new weight j/blockSize; the direct API swaps spectrum storage. Without a spectrum it silences convolution but still runs the tail. Proposed: explicitly zero-pad every partition and swap a complete configuration at a block boundary; for live retuning crossfade two complete renderers rather than mix incompatible corrections and tails. On reset clear all histories. After input stops, zero-feed the FIR for L−1 samples for an L-tap kernel and the late path for at least D+32 samples before counting a proposed decay budget of 2·ceil(maxRT60·F/block) blocks. Observed drain instead runs convolution independently and starts the late chain at its first unfinished stage; completion requires all stages complete.",
+  "cost": "For four channels and the proposed 5760-tap early kernel, direct convolution costs 23,040 real MACs per input sample. With 256-sample partitions, 23 partitions and 257 complex bins, steady-state FFT convolution uses 23,644 complex MACs per block plus one forward and four inverse FFTs. Time preparation, normal callbacks, swap callbacks and drain separately; record peak callback time and allocations against the 5.33 ms block deadline.",
+  "risks": "A notch or bump near transition can indicate a delay or reference mismatch; compare reset reference and delayed live impulse sample by sample. Noise after a partial partition suggests stale padding; compare against direct FIR using an impulse at the last sample of a block. An unexpectedly silent late path can indicate an invalid cutoff or zero-energy input; log the selected bin and band levels.",
+  "fixture": "Inject a reference stub to isolate the splice. Use F = 100 Hz, T = 0.08 s, p = 0.5, N = 10. Then E = 8 and S = D = 4. At sample 7, a = 1/4. With original channel values 4 and 6 and reference sample 2, corrected values are sqrt(3) and 3. Adding the delayed live reference gives channel 0 exactly 2+sqrt(3), while channel 1 stays 3. Both corrected kernels are zero at indices 8 and 9.",
+  "test": "Check the fixture to 1e−6 absolute error. With fixed settings compare FFT output to direct FIR on an impulse at a block's final sample and a kernel ending in a partial partition; require agreement within 1e−5 through the final tap. Check p = 0, p = 1, N = 1, silent input and an overlong transition for finite output and no invalid indexing. Regress rounding with TF = 7.25 and p = 0.5: observed S = 4 and D = 3; the proposed aligned version uses D = 4. Verify that separate reset reference and live renders agree after removing the integer delay and that draining after reset returns silence.",
+  "evidence": [
+    {
+      "path": "core/src/core/hybrid_reverb_estimator.cpp",
+      "start": 50,
+      "end": 108,
+      "symbol": "calcRelativeEDC"
+    },
+    {
+      "path": "core/src/core/hybrid_reverb_estimator.cpp",
+      "start": 121,
+      "end": 180,
+      "symbol": "estimateDelay"
+    },
+    {
+      "path": "core/src/core/hybrid_reverb_estimator.cpp",
+      "start": 188,
+      "end": 243,
+      "symbol": "overallGain"
+    },
+    {
+      "path": "core/src/core/reverb_estimator.cpp",
+      "start": 28,
+      "end": 31,
+      "symbol": "kMinEnergyForLineFit"
+    },
+    {
+      "path": "core/src/core/reverb_estimator.cpp",
+      "start": 61,
+      "end": 69,
+      "symbol": "reverbTimes"
+    },
+    {
+      "path": "core/src/core/reverb_estimator.cpp",
+      "start": 161,
+      "end": 214,
+      "symbol": "reverbTime"
+    },
+    {
+      "path": "core/src/core/hybrid_reverb_effect.cpp",
+      "start": 44,
+      "end": 57,
+      "symbol": "reset"
+    },
+    {
+      "path": "core/src/core/hybrid_reverb_effect.cpp",
+      "start": 66,
+      "end": 120,
+      "symbol": "mReverbTemp"
+    },
+    {
+      "path": "core/src/core/hybrid_reverb_effect.cpp",
+      "start": 202,
+      "end": 256,
+      "symbol": "tail"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 42,
+      "end": 56,
+      "symbol": "mAllpass"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 98,
+      "end": 126,
+      "symbol": "mNumTailFramesRemaining"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 135,
+      "end": 182,
+      "symbol": "calcAbsorptiveGains"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 184,
+      "end": 241,
+      "symbol": "multiplyHadamardMatrix"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 302,
+      "end": 347,
+      "symbol": "calcDelaysForReverbTime"
+    },
+    {
+      "path": "core/src/core/reverb_effect.cpp",
+      "start": 349,
+      "end": 380,
+      "symbol": "nextPowerOfPrime"
+    },
+    {
+      "path": "core/src/core/overlap_save_convolution_effect.cpp",
+      "start": 72,
+      "end": 106,
+      "symbol": "partition"
+    },
+    {
+      "path": "core/src/core/overlap_save_convolution_effect.cpp",
+      "start": 255,
+      "end": 292,
+      "symbol": "mPrevWet"
+    },
+    {
+      "path": "core/src/core/overlap_save_convolution_effect.cpp",
+      "start": 294,
+      "end": 350,
+      "symbol": "fftIRUpdated"
+    },
+    {
+      "path": "core/src/core/overlap_save_convolution_effect.cpp",
+      "start": 378,
+      "end": 401,
+      "symbol": "numBlocks"
+    }
+  ],
+  "files": [
+    "core/src/core/hybrid_reverb_estimator.cpp#L50-L108",
+    "core/src/core/hybrid_reverb_estimator.cpp#L121-L180",
+    "core/src/core/hybrid_reverb_estimator.cpp#L188-L243",
+    "core/src/core/reverb_estimator.cpp#L28-L31",
+    "core/src/core/reverb_estimator.cpp#L61-L69",
+    "core/src/core/reverb_estimator.cpp#L161-L214",
+    "core/src/core/hybrid_reverb_effect.cpp#L44-L57",
+    "core/src/core/hybrid_reverb_effect.cpp#L66-L120",
+    "core/src/core/hybrid_reverb_effect.cpp#L202-L256",
+    "core/src/core/reverb_effect.cpp#L42-L56",
+    "core/src/core/reverb_effect.cpp#L98-L126",
+    "core/src/core/reverb_effect.cpp#L135-L182",
+    "core/src/core/reverb_effect.cpp#L184-L241",
+    "core/src/core/reverb_effect.cpp#L302-L347",
+    "core/src/core/reverb_effect.cpp#L349-L380",
+    "core/src/core/overlap_save_convolution_effect.cpp#L72-L106",
+    "core/src/core/overlap_save_convolution_effect.cpp#L255-L292",
+    "core/src/core/overlap_save_convolution_effect.cpp#L294-L350",
+    "core/src/core/overlap_save_convolution_effect.cpp#L378-L401"
+  ],
+  "blobs": {
+    "core/src/core/hybrid_reverb_estimator.cpp": "c7848812be4597dd7fce123fa4ab61c4f4083ff0",
+    "core/src/core/reverb_estimator.cpp": "41e9603219e15ffc16a327564d86369a1ce8f6f2",
+    "core/src/core/hybrid_reverb_effect.cpp": "97f23eb8ef4b0b7000af946c4d79c7d077450935",
+    "core/src/core/reverb_effect.cpp": "34e620f03da6e0c59af0e50b853dec213659b7e0",
+    "core/src/core/overlap_save_convolution_effect.cpp": "8f9693e5550fe29f823ff6bce3fa3095bc30612b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-13T22:50:55.239Z"
+  }
+}
