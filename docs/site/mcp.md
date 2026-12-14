@@ -6,7 +6,31 @@ Reading is open to everyone. The address is:
 
 ## Connect
 
+Each app keeps its own list of servers, so connect every app you want to use it from. Adding it to Claude Code does not add it to the Claude app, and the other way round.
+
+- **Claude and ChatGPT, the chat apps,** draw cards in the chat that you can act on. They are connected in the app's settings, not from a terminal.
+- **Claude Code, Codex, Cursor and VS Code** get every tool and answer in text. They do not draw cards.
+
+### Claude, on the web and the desktop app
+
+1. Open **Settings**, then **Connectors**.
+2. Press **Add custom connector**, name it Blueprint Bin and paste the address above.
+3. Press **Add**.
+4. In a new chat, press **+**, open **Connectors** and switch Blueprint Bin on.
+
+Then ask for a technique, such as "show me Blueprint Bin techniques for ocean waves", and the answer comes as cards. On a Team or Enterprise plan an owner adds the connector first, under Organization settings.
+
+### ChatGPT
+
+1. Open **Settings**, then **Apps**, then **Advanced settings**, and switch **Developer mode** on.
+2. Press **Create app** and paste the address above as the MCP server URL. No authentication is needed to read.
+3. In a new chat, pick Blueprint Bin from the tools menu.
+
+Developer mode needs a paid plan.
+
 ### Claude Code
+
+Text answers, no cards.
 
 ```sh
 claude mcp add --transport http blueprintbin {{mcp}}
@@ -45,10 +69,6 @@ Or put this in `.vscode/mcp.json` in your project.
   }
 }
 ```
-
-### Claude on the web and desktop
-
-Open Settings, then Connectors, add a custom connector, and paste the address.
 
 ### Anything else
 
@@ -100,6 +120,8 @@ For Codex, which reads the token from an environment variable:
 export BLUEPRINTBIN_TOKEN=pb_your_token
 codex mcp add blueprintbin --url {{mcp}} --bearer-token-env-var BLUEPRINTBIN_TOKEN
 ```
+
+For the Claude app, remove the connector and add it again, and in the **Request headers** part of the dialog add a header named `Authorization` with the value `Bearer pb_your_token`. The cards then show their vote and save buttons.
 
 For Cursor and VS Code, add a `headers` object next to `url`:
 

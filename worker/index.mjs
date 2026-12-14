@@ -142,7 +142,7 @@ export async function handle(request, env, { store, fetch }) {
       (request.headers.get('Accept') || '').includes('text/html')
     )
       return new Response(
-        'This is the Blueprint Bin MCP endpoint, for coding agents.\n\n  claude mcp add --transport http blueprintbin ' +
+        'This is the Blueprint Bin MCP endpoint, for agents.\n\nClaude app, with cards in the chat: Settings, Connectors, Add custom connector, and paste the address of this page.\n\nCoding agents, text only:\n\n  claude mcp add --transport http blueprintbin ' +
           url.origin +
           '/api/mcp\n  codex mcp add blueprintbin --url ' +
           url.origin +

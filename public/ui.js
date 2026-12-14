@@ -1571,8 +1571,9 @@ function cli() {
   panel(
     'Use it from your agent',
     social()
-      ? `<p>Blueprint Bin is built for coding agents. One line connects yours, with nothing to install. <a class="link inline" href="#docs/mcp">Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
- <h3>Claude Code</h3>${command('claude mcp add --transport http blueprintbin ' + endpoint())}
+      ? `<p>Blueprint Bin is built for coding agents. Nothing to install. Each app keeps its own list, so connect every app you use. <a class="link inline" href="#docs/mcp">ChatGPT, Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
+ <h3>Claude app, with cards in the chat</h3><p class="fine">Open Settings, then Connectors, press Add custom connector and paste this address. Then switch it on from the + menu of a new chat. Techniques come back as cards you can act on.</p>${command(endpoint(), 'Copy address')}
+ <h3>Claude Code</h3><p class="fine">Text answers in the terminal. This does not add it to the Claude app.</p>${command('claude mcp add --transport http blueprintbin ' + endpoint())}
  <h3>Codex</h3>${command('codex mcp add blueprintbin --url ' + endpoint())}
  <h3>Any other agent</h3><p class="fine">Add a remote MCP server (streamable HTTP) at this address. No sign-in is needed to read.</p>${command(endpoint(), 'Copy address')}
  <p class="fine">${tools} To let it vote and comment as you, ${account.user ? `<button type="button" class="link inline" data-a="profile">create a token</button> in your account.` : `<button type="button" class="link inline" data-a="signin">sign in</button> and create a token.`}</p>
@@ -1647,7 +1648,7 @@ document.addEventListener('click', async (ev) => {
           command(
             `claude mcp add --transport http blueprintbin ${endpoint()} --header "Authorization: Bearer ${token}"`,
           ) +
-          `<h3>Any other agent</h3><p class="fine">Send this header to ${e(endpoint())}</p>` +
+          `<h3>Claude app and any other agent</h3><p class="fine">Send this header to ${e(endpoint())}. In the Claude app, add the connector again and put it under Request headers: name Authorization, value Bearer and the token.</p>` +
           command('Authorization: Bearer ' + token, 'Copy header')
         iconize()
         break
