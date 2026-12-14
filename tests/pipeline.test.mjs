@@ -1508,6 +1508,51 @@ test('The daily check brings guides up to date in place, and lists what it canno
   fs.rmSync(join(base, 'upstream.json'))
   invalidate()
 })
+test('The daily check follows a file too large for a model, and marks the guide when that file changes', async () => {
+  const base = process.env.BLUEPRINTBIN_CONTENT
+  const file = join(
+    base,
+    'techniques/gerstner-swell-bank/implementations/team-ocean.json',
+  )
+  const guide = () => JSON.parse(fs.readFileSync(file, 'utf8'))
+  const first = guide()
+  const log = join(home, 'changes-large.json')
+  fs.writeFileSync(log, '[]\n')
+  const big = '// header\n' + source + '\n' + '// filler\n'.repeat(45000)
+  const repos = {
+    'team/ocean': ocean({
+      head: 'd'.repeat(40),
+      files: { 'src/swell.wgsl': big },
+      at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
+    }),
+  }
+  const { ctx, asked } = context({ repos, script: () => ({}) })
+  const run = async () =>
+    (await keep(ctx, { write: true, only: ['team/ocean'], log, drafts: 1 }))
+      .report
+  let r = await run()
+  assert.equal(r.repinned.length, 1)
+  assert.deepEqual(guide().files, [
+    'src/swell.wgsl#L3-L8',
+    'src/swell.wgsl#L9-L12',
+  ])
+  repos['team/ocean'] = ocean({
+    head: 'e'.repeat(40),
+    files: {
+      'src/swell.wgsl': big.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 9'),
+    },
+    at: { ['d'.repeat(40)]: { 'src/swell.wgsl': big } },
+  })
+  r = await run()
+  assert.deepEqual(asked, [])
+  assert.equal(guide().upstream, 'changed')
+  assert.equal(guide().sha, 'd'.repeat(40))
+  assert.match(r.held[0].reason, /not readable source text/)
+  assert.equal(r.waiting.length, 0)
+  fs.writeFileSync(file, JSON.stringify(first, null, 2) + '\n')
+  fs.rmSync(join(base, 'upstream.json'))
+  invalidate()
+})
 test('Moved blocks are found by content, nearest first', () => {
   const lines = ['a', 'b', 'x', 'a', 'b', 'y']
   assert.equal(locate(['a', 'b'], lines, 5), 4)

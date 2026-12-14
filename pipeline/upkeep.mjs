@@ -208,8 +208,12 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
           const texts = {}
           for (const p of changed)
             texts[p] = {
-              old: (await ctx.gh.raw(s.repo, s.sha, p)).split(/\r?\n/),
-              new: (await ctx.gh.raw(meta.full_name, head, p)).split(/\r?\n/),
+              old: (await ctx.gh.raw(s.repo, s.sha, p, Infinity)).split(
+                /\r?\n/,
+              ),
+              new: (await ctx.gh.raw(meta.full_name, head, p, Infinity)).split(
+                /\r?\n/,
+              ),
             }
           moved = s.evidence.map((e) => {
             if (!texts[e.path]) return e
@@ -333,12 +337,16 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       })
       continue
     }
+    // A try that never reached a model does not use up the run's limit.
+    if (!made.cost?.calls) done--
     // A guide that came back incomplete or failed its audit is a real
-    // answer about this code. Anything else is a fault to try again.
+    // answer about this code, and so is a cited file too large to hand to
+    // a model. Anything else is a fault to try again.
     const reason = made.reason || 'the rewrite did not finish'
     if (
       made.verify ||
-      /^(Guide incomplete|Draft kept repeating)/.test(reason)
+      /^(Guide incomplete|Draft kept repeating)/.test(reason) ||
+      /is not readable source text$/.test(reason)
     ) {
       next.held[s.id] = { code, reason, at: today }
       flag(s, 'changed')
