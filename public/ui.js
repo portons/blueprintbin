@@ -1929,6 +1929,18 @@ if (site.hosted) {
   agents.querySelector('.lbl').textContent = 'Agents'
   agents.setAttribute('aria-label', 'Agents')
 }
+// Blueprint Bin is open source: the header and the foot of every page link
+// to its repository.
+if (site.repo) {
+  const home = 'https://github.com/' + e(site.repo)
+  $('header .right').insertAdjacentHTML(
+    'afterbegin',
+    `<a id="source" target="_blank" rel="noreferrer" href="${home}" title="Source on GitHub" aria-label="Source on GitHub">${github}</a>`,
+  )
+  const foot = $('#foot')
+  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a><a href="#docs">Docs</a><a href="#changelog">Changelog</a></div></div>`
+  foot.hidden = false
+}
 // Warm a guide while the pointer is on its way to the click.
 for (const kind of ['pointerover', 'touchstart', 'focusin'])
   document.addEventListener(
