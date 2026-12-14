@@ -132,7 +132,7 @@ test('Every command the docs show exists, with ids from the catalog', () => {
 
 test('The tool reference is read from the tools themselves', () => {
   const list = tools()
-  assert.equal(list.length, 12)
+  assert.equal(list.length, 13)
   const mcp = all.find((p) => p.id === 'mcp').body
   for (const t of list) {
     assert.ok(mcp.includes('### `' + t.name + '`'), t.name)

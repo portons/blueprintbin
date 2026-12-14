@@ -8,6 +8,8 @@
 //   social.png          the picture shown when a link to the site is shared
 //   docs.json           the Docs pages, fetched when Docs is opened
 //   docs/<page>.md      the same pages as Markdown, and llms.txt, for agents
+//   changelog.json      everything added and removed, fetched when Changelog is opened
+//   changelog.md        the same list as Markdown, for agents
 //   catalog.json        the whole catalog, for the pipeline
 //
 //   BLUEPRINTBIN_REPO=owner/name BLUEPRINTBIN_API=/api node scripts/build-site.mjs
@@ -23,6 +25,7 @@ import {
 } from '../lib/catalog.mjs'
 import { interfaceIcons } from '../lib/icons.mjs'
 import { docsFile, plain, llms } from '../lib/docs.mjs'
+import { changelog, plain as changes } from '../lib/changelog.mjs'
 const out = path.join(root, 'dist')
 fs.rmSync(out, { recursive: true, force: true })
 for (const d of ['thumbs', 'guides', 'docs'])
@@ -31,6 +34,7 @@ const copy = (from, to) =>
   fs.copyFileSync(path.join(root, from), path.join(out, to))
 copy('public/ui.js', 'ui.js')
 copy('public/docs.js', 'docs.js')
+copy('public/changelog.js', 'changelog.js')
 copy('public/style.css', 'style.css')
 for (const f of [
   'icon.svg',
@@ -155,6 +159,17 @@ fs.writeFileSync(
       .description,
   ),
 )
+// The changelog. Its catalog half is read from the repository's history, so
+// a published build needs all of it (fetch-depth: 0 in the workflow).
+const log = changelog()
+if (!log.complete) {
+  const why =
+    'The repository history is not here to read, so the changelog cannot list guides, techniques and packs.'
+  if (process.env.CI) throw Error(why + ' Check out with fetch-depth: 0.')
+  console.warn(why)
+}
+fs.writeFileSync(path.join(out, 'changelog.json'), JSON.stringify(log))
+fs.writeFileSync(path.join(out, 'changelog.md'), changes(log))
 // Cited lines are read straight from GitHub at the pinned revision.
 fs.writeFileSync(
   path.join(out, '_headers'),

@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { library, miss, root, siteConfig } from './lib/catalog.mjs'
 import { register, instructions } from './lib/mcp-tools.mjs'
+import { changelog } from './lib/changelog.mjs'
 const { version } = JSON.parse(
   fs.readFileSync(path.join(root, 'package.json'), 'utf8'),
 )
@@ -64,6 +65,7 @@ const api = {
       ? (await hosted('/me')).user
       : null,
   site: siteConfig().site,
+  changes: async () => changelog(),
   view: async () =>
     fs.readFileSync(path.join(root, 'lib/mcp-app.html'), 'utf8'),
 }

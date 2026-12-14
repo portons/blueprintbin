@@ -735,6 +735,8 @@ function chrome() {
   document
     .querySelectorAll('nav a')
     .forEach((a) => a.classList.toggle('on', a.hash === '#' + tab))
+  // On a narrow screen the links scroll sideways. Keep the open one in view.
+  $('nav a.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 function review() {
   const kinds = {
@@ -874,9 +876,39 @@ async function docsPage(id) {
   ).html
   scrollTo(0, 0)
 }
+// The changelog is its own script and file too.
+let changes,
+  logArea = ''
+async function changelogPage() {
+  tab = 'changelog'
+  chrome()
+  changes ||= Promise.all([
+    import('/changelog.js'),
+    fetch('/changelog.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ])
+  let page, log
+  try {
+    ;[page, log] = await changes
+  } catch {
+    changes = null
+    main.innerHTML = `<div class="wrap"><div class="empty"><h3>The changelog did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
+    return
+  }
+  if (location.hash !== '#changelog') return
+  main.innerHTML = page.view(
+    log,
+    logArea,
+    { e, ic, button },
+    { has: (id) => !!item(id), repo: site.repo, hosted: site.hosted },
+  )
+}
 async function route() {
   const page = decodeURIComponent(location.hash.slice(1))
   if (modal.open) modal.close()
+  if (page === 'changelog') {
+    await changelogPage()
+    return scrollTo(0, 0)
+  }
   if (page === 'docs' || page.startsWith('docs/'))
     return docsPage(page.slice(5))
   if (page.startsWith('goal/') && goal(page.slice(5)))
@@ -1607,6 +1639,10 @@ document.addEventListener('click', async (ev) => {
         break
       case 'docs':
         route()
+        break
+      case 'logarea':
+        logArea = id
+        changelogPage()
         break
       case 'copycmd':
         await copy(b.closest('.cmd').querySelector('.code').textContent)

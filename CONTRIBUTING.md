@@ -90,6 +90,10 @@ Pipeline pull requests carry a report: how notable the subsystem is, what the au
 
 Plain ES modules, no build step for the local app. `npm run format` applies the house style. Everything in `pipeline/` except `node.mjs` must run without Node APIs, because the same code runs on Cloudflare Workers. `npm test` runs offline. `npm run smoke` drives the app in a browser.
 
+## The changelog
+
+The site's Changelog page lists everything added and removed. Guides, techniques and packs get there by themselves: the build reads the repository's history, so a file that reaches or leaves `main` is listed on that day. A change to the site, the MCP server, the command line or the pipeline needs one line of its own, added at the top of `docs/site/changes.json` in the same pull request: the day, `added`, `removed`, `changed` or `fixed`, the part it belongs to, and one sentence for the person using it.
+
 ## For whoever runs a copy
 
 Issue forms and the pipeline rely on labels that a new repository does not have. Create them once:

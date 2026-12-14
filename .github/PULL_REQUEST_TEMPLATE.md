@@ -20,5 +20,6 @@ A check reads the content you changed and writes a summary here for the reviewer
 - The issue it answers, if there is one:
 
 - [ ] `npm test` passes
+- [ ] A line in `docs/site/changes.json` says what was added, removed, changed or fixed
 - [ ] I saw it working, and say where: in a browser, in a terminal, or from an agent
 - [ ] Nothing in `pipeline/` except `node.mjs` uses a Node API

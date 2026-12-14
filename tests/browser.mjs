@@ -263,8 +263,19 @@ try {
   await click('.steps .next')
   await check('.doc h1:text("Command line")')
   await shot('docs')
+  // Changelog: the written lines, and one part at a time.
+  await click('nav a[href="#changelog"]')
+  await check('.log h1:text("Changelog")')
+  assert.ok((await p.locator('.logrows li').count()) >= 10)
+  await click(act('logarea') + '[data-id="MCP"]')
+  await check('.filters .on:text("MCP")')
+  assert.deepEqual(
+    [...new Set(await p.locator('.logrows .tag').allInnerTexts())],
+    ['MCP'],
+  )
+  await shot('changelog')
   console.log(
-    'Gallery, filters, entry page, prompt preview, save, pack persistence, two-guide export, review and accept, offline lookup, docs passed',
+    'Gallery, filters, entry page, prompt preview, save, pack persistence, two-guide export, review and accept, offline lookup, docs, changelog passed',
   )
   if (process.env.LIVE) {
     await click(act('research'))

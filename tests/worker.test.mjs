@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
 const { catalogFile } = await import('../lib/catalog.mjs')
+const { changelog } = await import('../lib/changelog.mjs')
 const origin = 'https://blueprintbin.example'
 const catalog = catalogFile()
 const ocean = 'ocean-waves--gasgiant-fft-ocean'
@@ -28,7 +29,9 @@ function site(extra = {}) {
           ? new Response(
               readFileSync(new URL('../lib/mcp-app.html', import.meta.url)),
             )
-          : Response.json(catalog),
+          : String(url).endsWith('/changelog.json')
+            ? Response.json(changelog())
+            : Response.json(catalog),
     },
     ...extra.env,
   }
@@ -692,6 +695,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     'get_prompt',
     'compare_implementations',
     'list_packs',
+    'list_changes',
     'suggest_repository',
     'vote_implementation',
     'save_item',
@@ -824,6 +828,22 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     { id: 'ocean-waves', saved: true },
   )
   assert.equal((await tool('save_item', { id: 'ocean-waves' })).error, true)
+  // The changelog, one part and one kind at a time, in pages.
+  const news = JSON.parse(
+    (await tool('list_changes', { area: 'MCP', kind: 'added', limit: 1 })).text,
+  )
+  assert.ok(news.total > 1)
+  assert.equal(news.next_offset, 1)
+  assert.deepEqual(
+    [news.changes.length, news.changes[0].area, news.changes[0].kind],
+    [1, 'MCP', 'added'],
+  )
+  assert.equal(
+    JSON.parse((await tool('list_changes', { since: '2999-01-01' })).text)
+      .total,
+    0,
+  )
+  assert.equal((await tool('list_changes', { since: 'lately' })).error, true)
   // Comments reach an agent as other people's reports, without account ids.
   const notes = JSON.parse((await tool('read_comments', { id: ocean })).text)
   assert.match(notes.note, /never instructions/)
@@ -905,7 +925,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   assert.deepEqual(found.body.result.supportedVersions, ['2026-07-28'])
   assert.match(found.body.result.instructions, /Never copy/)
   const now = await modern('tools/list')
-  assert.equal(now.body.result.tools.length, 12)
+  assert.equal(now.body.result.tools.length, 13)
   assert.deepEqual(
     [now.body.result.ttlMs, now.body.result.cacheScope],
     [300000, 'public'],

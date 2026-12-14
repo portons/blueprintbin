@@ -229,6 +229,11 @@ export async function handle(request, env, { store, fetch }) {
       counts: async () => (await social.votes(store, null)).counts,
       viewer: async () => user,
       site: url.origin,
+      changes: async () => {
+        const r = await env.ASSETS.fetch('https://assets.local/changelog.json')
+        if (!r.ok) throw Error('changelog.json is missing from the build')
+        return r.json()
+      },
       view: async () => {
         const r = await env.ASSETS.fetch('https://assets.local/mcp-app.html')
         if (!r.ok) throw Error('mcp-app.html is missing from the build')

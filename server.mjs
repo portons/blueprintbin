@@ -22,12 +22,14 @@ import {
 import { inspect, generate, excerpts } from './lib/research.mjs'
 import { interfaceIcons } from './lib/icons.mjs'
 import { docsFile } from './lib/docs.mjs'
+import { changelog } from './lib/changelog.mjs'
 let icons
 const assets = {
   '/': ['public/index.html', 'text/html'],
   '/format.mjs': ['lib/format.mjs', 'text/javascript'],
   '/ui.js': ['public/ui.js', 'text/javascript'],
   '/docs.js': ['public/docs.js', 'text/javascript'],
+  '/changelog.js': ['public/changelog.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
   '/icon.svg': ['public/icon.svg', 'image/svg+xml'],
   '/favicon.ico': ['public/favicon.ico', 'image/x-icon'],
@@ -93,6 +95,7 @@ export function server() {
           return send((icons ||= interfaceIcons()), 200, 'text/javascript')
         }
         if (route === '/docs.json') return send(docsFile())
+        if (route === '/changelog.json') return send(changelog())
         if (route === '/config.js')
           return send(
             'window.BLUEPRINTBIN = ' + JSON.stringify(siteConfig()),
