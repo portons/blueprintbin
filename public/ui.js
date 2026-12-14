@@ -508,7 +508,7 @@ function card(x) {
          .map((k) => '<span>' + e(k) + '</span>')
          .join(
            '',
-         )}<span class="${s.license ? '' : 'warn'}">${e(s.license || 'No license')}</span></div>`
+         )}<span class="${s.license ? '' : 'warn'}"${s.license ? '' : ' title="GitHub names no standard license for this repository. Read its license file before you rely on it."'}>${e(s.license || 'License unclear')}</span></div>`
      : ''
  }<div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
 }
@@ -1090,7 +1090,7 @@ function entry(id) {
      ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
          .map((x, n) => {
            const i = spec(x)
-           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'no license')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
+           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'license unclear')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
          })
          .join('')}</div>`
      : ''
