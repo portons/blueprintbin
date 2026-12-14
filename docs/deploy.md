@@ -39,14 +39,16 @@ npx wrangler secret put X_CLIENT_SECRET
 | Provider | Where to create the app                                                                      | Callback URL                              | Scopes                  |
 | -------- | -------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------- |
 | GitHub   | Settings → Developer settings → OAuth Apps                                                   | `https://<site>/api/auth/github/callback` | `read:user`             |
-| Google   | Google Cloud console → APIs & Services → Credentials → OAuth client, type Web                | `https://<site>/api/auth/google/callback` | `openid profile`        |
+| Google   | Google Cloud console → Google Auth Platform → Clients → OAuth client, type Web application   | `https://<site>/api/auth/google/callback` | `openid profile`        |
 | X        | console.x.com → Apps → your app → User authentication settings, type "Web app", confidential | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
+
+Google only lets the app be published, so that anyone can sign in, once the Branding page of the Auth Platform has a home page, a privacy policy link and the site as an authorised domain. The privacy link can be the site's own Accounts and privacy page, `https://<site>/#docs/accounts`. Leave the logo empty: an app with a logo has to pass Google's verification first.
 
 X bills its API by use, from credits bought in its console. Each sign-in reads one profile, which X prices at $0.01 (December 2026, [X API pricing](https://docs.x.com/x-api/getting-started/pricing)). GitHub and Google charge nothing for a sign-in.
 
 Name the moderators in `wrangler.jsonc` under `vars`, as `BLUEPRINTBIN_ADMINS`: `"github:someone,x:someone"`. A moderator can hide any comment.
 
-The three sign-in flows are covered by tests against stand-in providers. Against the real providers, GitHub has been run end to end and X as far as its consent page. Google has not been run yet. For a local trial without the apps above, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
+The three sign-in flows are covered by tests against stand-in providers. Against the real providers, GitHub and X have been run end to end and Google as far as its consent page. For a local trial without the apps above, put `SESSION_SECRET` and `DEV_LOGIN=1` in `.dev.vars`: the site then offers a test account. Never set `DEV_LOGIN` on the deployed Worker.
 
 Create the labels the issue forms and the pipeline rely on. GitHub drops a label a form names when the repository does not have it:
 
