@@ -1118,6 +1118,16 @@ async function talk(id) {
 // intent: what the person was doing when sign-in came up, such as
 // { a: 'vote', id } or { a: 'comment', id, text }. It is finished for them
 // when they come back, on the page and at the scroll position they left.
+const brand = (id) =>
+  id === 'github'
+    ? github
+    : ic(
+        id === 'x'
+          ? 'at-sign'
+          : id === 'google'
+            ? 'circle-user'
+            : 'flask-conical',
+      )
 function signin(intent = null) {
   sessionStorage.setItem(
     'pb-resume',
@@ -1134,7 +1144,7 @@ function signin(intent = null) {
     }</p>${account.providers
       .map(
         (p) =>
-          `<a class="choice" href="${site.api}/auth/${p.id}/start?next=${encodeURIComponent('/' + location.hash)}">${p.id === 'github' ? github : ic(p.id === 'x' ? 'at-sign' : p.id === 'google' ? 'circle-user' : 'flask-conical')}<span><strong>Continue with ${e(p.name)}</strong></span>${ic('arrow-right')}</a>`,
+          `<a class="choice" href="${site.api}/auth/${p.id}/start?next=${encodeURIComponent('/' + location.hash)}">${brand(p.id)}<span><strong>Continue with ${e(p.name)}</strong></span>${ic('arrow-right')}</a>`,
       )
       .join(
         '',
@@ -1191,11 +1201,13 @@ async function resume(failed) {
 }
 function profile() {
   const u = account.user
+  const via =
+    account.providers.find((p) => p.id === u.provider)?.name || u.provider
   panel(
     u.name,
-    `<p>${u.handle ? '@' + e(u.handle) + ' · ' : ''}signed in with ${e(u.provider)}${account.admin ? ' · moderator' : ''}</p>
+    `<p class="signed">${brand(u.provider)}<span>Signed in with ${e(via)}${u.handle ? ' · @' + e(u.handle) : ''}${account.admin ? ' · moderator' : ''}</span></p>
  <h3>A token for your agent</h3><p class="fine">With it, your agent can vote and comment as you over MCP. Creating a new one retires the old one.</p><div id="minted">${button('token', 'Create a token', 'key-round')}</div>
- <div class="spacer">${button('signout', 'Sign out', 'log-out', '', 'plain')}</div>`,
+ <div class="leave">${button('signout', 'Sign out', 'log-out')}</div>`,
   )
 }
 // The header shows who is signed in, or offers to.
