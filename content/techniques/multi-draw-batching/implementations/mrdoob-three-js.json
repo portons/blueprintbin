@@ -1,0 +1,233 @@
+{
+  "id": "multi-draw-batching--mrdoob-three-js",
+  "technique": "multi-draw-batching",
+  "variant": "Packed heterogeneous mesh batches",
+  "repo": "mrdoob/three.js",
+  "sha": "61de141e9c36721b1a339eb497f3b9f6a9d68bdb",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-14",
+  "summary": "Store each unique mesh once in shared buffers, then build an ordered draw list that maps each surviving draw to its instance transform and optional color.",
+  "needs": "A shared material and primitive topology, typed vertex/index buffers, 4×4 matrix math, camera clip planes, and either vertex-stage texture loads or an equivalent buffer lookup; ordinary draw calls suffice for the first implementation.",
+  "mechanism": "Observed: The first mesh fixes the packed attribute names, storage types, component counts, normalization, and indexed status. Later meshes must match indexed status and supply the required attributes with matching component counts and normalization; extras are ignored. Copy compatible arrays directly and use component conversion for interleaved or differently typed inputs. Append reservations independently in vertex and index space; omitted reservations equal source counts. Rebase every local index by the packed vertex start. Pad unused attribute components with zero and unused index entries with the packed vertex start, but draw only the actual count. In-place replacement within the reservation updates every referencing instance and replaces or invalidates cached geometry bounds.\n\nInstance IDs index persistent matrix and color data, not draw order. Deletion makes an ID reusable; deleting geometry also deletes its instances. Reusing a geometry ID still appends its storage. Compaction walks live reservations by old vertex start, moves them toward the front, and adjusts packed indices by the vertex displacement when moving index ranges. On each relevant camera pass, active, visible instances survive a sphere test, then optionally sort by projected center depth. Keeping the draw-to-instance map in the same order as the ranges lets the shader recover the right transform without moving payloads. The supplied WebGL renderer shows dispatch and the fallback loop, but not the implementation of the multi-draw wrapper. The node file shows merged-range preparation and shader lookup selection, not the WebGPU submission loop.",
+  "contract": "The batch owns packed buffers, geometry records, instance slots, and lookup resources; input mesh arrays are copied. Each geometry record stores vertex and index starts, actual counts, reserved counts, and local bounds. Each instance slot stores an active flag, a visible flag, a geometry ID, and a geometry-to-batch transform. IDs are stable until deletion and may then be reused. Ranges are half-open; counts are indices or vertices, never triangles. Indexed submission offsets are bytes in the observed draw arrays; nonindexed starts are vertex numbers. A pass outputs a valid command prefix and one unsigned instance ID per surviving draw or merged instance. Keep both alive until consumed.",
+  "steps": [
+    "1. Set explicit capacities for instances and unique vertices. Default index capacity to twice vertex capacity. Allocate attributes from the first layout; use 16-bit indices through a vertex capacity of 65,535 and 32-bit above it.",
+    "2. Validate and pack each mesh. Proposed guardrails: before committing, reject nonintegral or out-of-range indices, mismatched attribute lengths, and reservations smaller than the payload or larger than remaining capacity. Publish a range only after copying and rebasing; track changed slices for upload.",
+    "3. Create instances active and visible with identity transforms; reuse the smallest free slot first. Allocate optional color storage on first use with white RGBA defaults. For the port, explicitly reset all four channels on reuse. Invalidate command caches on visibility, membership, geometry assignment, or range changes.",
+    "4. Cache a sphere per geometry: if no source bound is supplied, find the AABB of drawn positions, including index dereferencing, then use its midpoint and the maximum distance to a drawn position. Copy the bound before transforming it for an instance.",
+    "5. Generate pass commands and the ID map together, upload dirty slices, bind the shared material and buffers, and submit. Start with the ordinary-draw fallback, then add multi-draw and compare outputs before enabling adjacent-range merging."
+  ],
+  "integration": "Observed defaults: culling and sorting are on; custom sort is absent. For one camera, form batch-local clip matrix P·V·W, including the camera's clip convention and reversed-depth setting, where W maps batch to world. Proposed minimal culler: transform each sphere center by its instance matrix, scale radius by the largest linear column length for rotation plus positive scale, and reject when any inward normalized plane has signed distance less than minus radius. Derive planes by applying the clip inequalities to P·V·W; keep tangent spheres. Compute depth as dot(transformed center minus batch-local camera position, normalized batch-local camera forward), using camera local −Z as forward. Sort ascending for opaque or descending for transparent; without sorting, scan in slot order. Emit indexed start = element start × index width; leave the count in elements. Observed wireframe doubles start in element units and count and uses an assumed index width; omit wireframe, array cameras, and motion history in the minimal port.\n\nFor capacity N, observed ID and color textures have side ceil(sqrt(N)); the matrix texture side is max(4, 4·ceil(sqrt(4N)/4)). Look up linear texel j at (j mod width, floor(j/width)): draw ordinal selects the unsigned ID, and 4×ID selects four adjacent RGBA32F matrix columns. Apply the instance matrix before W, V, and P. Color is one RGBA float texel per ID. The node path also transforms normals by dividing their components by squared column lengths before applying the matrix's linear part. With no multi-draw, set the ordinal explicitly per ordinary draw and convert byte offsets back to elements if the API takes elements. For merged mode combine only consecutive identical start/count pairs; proposed binding uses the run's prefix sum plus local instance number to address the same map. Maintain separate pass data when execution is deferred. Start by rebuilding every pass; the observed fast path skips a clean list when both camera-dependent options are off. Tune capacities from high-water marks and disable either option only after profiling.",
+  "cost": "For capacities V vertices, I indices, N instances, summed vertex attribute width A, index width b, and matrix/ID texture sides M and D, CPU typed payload is V×A + I×b + 20N + 16M² + 4D² bytes, plus 16D² with colors. Excludes metadata, GPU copies, and additional passes. With cached bounds, scan S allocated slots, perform at most six plane tests per candidate, and budget O(K log K) comparisons for a comparison sort of K survivors. Profile scan, sort, bytes uploaded, submissions, and GPU time separately while sweeping visibility and repeated-range ratios.",
+  "risks": "Wrong meshes or colors after sorting: log range, ordinal, and mapped slot together. Torn triangles: inspect rebasing and byte-versus-element conversion. False culls: visualize spheres and planes and check for stale aggregate bounds; omit coarse batch culling until bounds maintenance is wired. Reject shear, mirrored or singular instance transforms in the minimal port. For transparent intersections, center-depth sorting cannot guarantee correct blending.",
+  "fixture": "Use capacities N=4, V=8, I=12 with 16-bit indices. A has positions (−1,−1,0), (1,−1,0), (0,1,0), indices [0,1,2], and reservations (4,6). B is a square with corners (−1,−1,0), (1,−1,0), (1,1,0), (−1,1,0) and indices [0,1,2,0,2,3]. B starts at vertex 4 and index 6, so its packed indices are [4,5,6,4,6,7]. Both spheres have center zero and radius sqrt(2). Use identity batch transform and a camera at the origin facing −Z with clip volume |x|,|y|≤10 and −12≤z≤−1. Translate slots 0:A, 1:B, 2:B by z=−8,−4,−6 respectively; slot 3:A by (20,0,−5). Slot 3 is outside by 10 at the right plane. Opaque depths 4,6,8 give map [1,2,0], byte starts [12,12,0], counts [6,6,3]; merged triples (start,count,instances) are (12,6,2) and (0,3,1).",
+  "test": "Assert exact fixture arrays in both formats and fallback submission order. For transparent material require map [0,2,1]. Put a sphere exactly tangent to a normalized plane and require inclusion; move it entirely outside and require exclusion. Fill each capacity exactly, then require a further allocation to fail without changing valid ranges. Delete A and compact: only B instances remain, B starts at zero in both buffers, and its indices equal its original local indices. Hide every instance and require no submitted draws. Compare a batched opaque image against separate draws with the same transforms and colors, allowing only the target renderer's declared readback tolerance. These checks are proposed, not executed.",
+  "evidence": [
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 198,
+      "end": 227,
+      "symbol": "perObjectFrustumCulled"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 255,
+      "end": 300,
+      "symbol": "_mergedDrawInstanceCounts"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 361,
+      "end": 420,
+      "symbol": "_initMatricesTexture"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 424,
+      "end": 481,
+      "symbol": "_validateGeometry"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 96,
+      "end": 123,
+      "symbol": "copyAttributeData"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 604,
+      "end": 649,
+      "symbol": "addInstance"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 668,
+      "end": 725,
+      "symbol": "addGeometry"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 733,
+      "end": 788,
+      "symbol": "setGeometryAt"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 791,
+      "end": 850,
+      "symbol": "reservedIndexCount"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 865,
+      "end": 908,
+      "symbol": "deleteGeometry"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 918,
+      "end": 960,
+      "symbol": "optimize"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 958,
+      "end": 1005,
+      "symbol": "elementDelta"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1016,
+      "end": 1052,
+      "symbol": "getBoundingBoxAt"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1061,
+      "end": 1104,
+      "symbol": "getBoundingSphereAt"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1114,
+      "end": 1163,
+      "symbol": "setColorAt"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1202,
+      "end": 1249,
+      "symbol": "setGeometryIdAt"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1628,
+      "end": 1687,
+      "symbol": "_updateDrawParameters"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1689,
+      "end": 1740,
+      "symbol": "customSort"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 22,
+      "end": 32,
+      "symbol": "sortTransparent"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1742,
+      "end": 1775,
+      "symbol": "indirectArray"
+    },
+    {
+      "path": "src/objects/BatchedMesh.js",
+      "start": 1780,
+      "end": 1839,
+      "symbol": "_multiDrawCount"
+    },
+    {
+      "path": "src/nodes/accessors/Batch.js",
+      "start": 138,
+      "end": 164,
+      "symbol": "batchIndirectIndex"
+    },
+    {
+      "path": "src/nodes/accessors/Batch.js",
+      "start": 188,
+      "end": 210,
+      "symbol": "drawFormat"
+    },
+    {
+      "path": "src/renderers/shaders/ShaderChunk/batching_pars_vertex.glsl.js",
+      "start": 2,
+      "end": 46,
+      "symbol": "getBatchingMatrix"
+    },
+    {
+      "path": "src/renderers/WebGLRenderer.js",
+      "start": 1330,
+      "end": 1350,
+      "symbol": "renderMultiDraw"
+    }
+  ],
+  "files": [
+    "src/objects/BatchedMesh.js#L198-L227",
+    "src/objects/BatchedMesh.js#L255-L300",
+    "src/objects/BatchedMesh.js#L361-L420",
+    "src/objects/BatchedMesh.js#L424-L481",
+    "src/objects/BatchedMesh.js#L96-L123",
+    "src/objects/BatchedMesh.js#L604-L649",
+    "src/objects/BatchedMesh.js#L668-L725",
+    "src/objects/BatchedMesh.js#L733-L788",
+    "src/objects/BatchedMesh.js#L791-L850",
+    "src/objects/BatchedMesh.js#L865-L908",
+    "src/objects/BatchedMesh.js#L918-L960",
+    "src/objects/BatchedMesh.js#L958-L1005",
+    "src/objects/BatchedMesh.js#L1016-L1052",
+    "src/objects/BatchedMesh.js#L1061-L1104",
+    "src/objects/BatchedMesh.js#L1114-L1163",
+    "src/objects/BatchedMesh.js#L1202-L1249",
+    "src/objects/BatchedMesh.js#L1628-L1687",
+    "src/objects/BatchedMesh.js#L1689-L1740",
+    "src/objects/BatchedMesh.js#L22-L32",
+    "src/objects/BatchedMesh.js#L1742-L1775",
+    "src/objects/BatchedMesh.js#L1780-L1839",
+    "src/nodes/accessors/Batch.js#L138-L164",
+    "src/nodes/accessors/Batch.js#L188-L210",
+    "src/renderers/shaders/ShaderChunk/batching_pars_vertex.glsl.js#L2-L46",
+    "src/renderers/WebGLRenderer.js#L1330-L1350"
+  ],
+  "excerpted": [
+    "src/renderers/WebGLRenderer.js"
+  ],
+  "blobs": {
+    "src/objects/BatchedMesh.js": "847be3816fd376f86a48c9bcbd4e369fac14be2b",
+    "src/nodes/accessors/Batch.js": "b233a51283829dc7caf06a04273c817a4f17446c",
+    "src/renderers/shaders/ShaderChunk/batching_pars_vertex.glsl.js": "06cfbde52ea86f19c2ad654fabd04e7d3d284eb4",
+    "src/renderers/WebGLRenderer.js": "566539b67da908efabca66ffe63378e4387f66b1"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The shader applies the instance matrix before the batch world, view, and projection transforms.",
+        "verdict": "unsupported",
+        "note": "The node code shows multiplication of positionLocal by the instance matrix, but the supplied shader lines do not show the complete downstream transform chain."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@medium",
+    "at": "2026-12-14T00:41:36.735Z"
+  },
+  "brief": "Show one in-engine grove of trees, with repeated silhouettes in distinct scales, tilts, and tints. Beneath the grove, draw a thin technical overlay: a continuous strip of packed mesh ranges and a separate row of fixed transform-and-color tiles. A single fan of draw lines branches to several mesh ranges; each branch also links to its corresponding instance tile. Keep the grove dominant and the overlay spare, with no text, numbers, logos, or interface."
+}
