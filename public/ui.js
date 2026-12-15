@@ -923,7 +923,13 @@ function crewShow() {
   box.hidden = onCrew()
   document.body.classList.toggle('crewed', !box.hidden)
   if (!box.hidden) {
-    const html = crewKit.widget(crewData, crewOpen, crewTurn, { e, ic })
+    const html = crewKit.widget(
+      crewData,
+      crewOpen,
+      crewTurn,
+      { e, ic },
+      { has: (id) => !!item(id) },
+    )
     if (box.dataset.html !== html) {
       box.dataset.html = html
       box.innerHTML = html
@@ -1728,6 +1734,11 @@ function cli() {
 // Re-render whatever is on screen after data changed.
 const refresh = () => route()
 document.addEventListener('click', async (ev) => {
+  // A crew card's box of text opens to show every line whole, and shuts.
+  // Its links stay links, and selecting text does not shut it.
+  const box = ev.target.closest('.nowbox')
+  if (box && !ev.target.closest('a') && !String(getSelection()))
+    box.closest('.agent').classList.toggle('full')
   const b = ev.target.closest('[data-a]')
   if (!b) return
   ev.preventDefault()

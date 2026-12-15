@@ -76,9 +76,13 @@ export function reporter({
   return {
     on,
     start: (agent, text = '') => send({ agent, event: 'start', text }),
-    async say(agent, text) {
+    // about: { repo, id, title }, what the line is about, for its links.
+    async say(agent, text, about) {
       if (!on) return
-      waiting.set(agent, [...(waiting.get(agent) || []), text])
+      waiting.set(agent, [
+        ...(waiting.get(agent) || []),
+        about ? { text, ...about } : text,
+      ])
       if (now() - sent >= pace) await flush()
     },
     async finish(agent, result = {}) {

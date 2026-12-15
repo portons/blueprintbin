@@ -571,7 +571,7 @@ export async function cli(args) {
     case 'upkeep': {
       // On GitHub Actions the Night Watch says what it is doing as it goes.
       const crew = reporter()
-      ctx.say = (_agent, text) => crew.say('watch', text)
+      ctx.say = (_agent, text, about) => crew.say('watch', text, about)
       const result = await keep(ctx, {
         write: flag('write') === 'yes',
         drafts: flag('drafts') === '' ? undefined : Number(flag('drafts')),

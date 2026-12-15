@@ -60,6 +60,34 @@ const touched = (list, h, ctx) =>
         )
         .join('')}</div>`
     : ''
+// A line of text with what it names turned into links: a guide that is in
+// the catalog opens on the site, a repository or a pull request on GitHub.
+//   refs   [{ title, id?, url? }], each linked where the text says its title
+export function rich(text, refs, h, ctx) {
+  let out = h.e(text)
+  const made = []
+  for (const r of refs || []) {
+    const name = h.e(r?.title || '')
+    const to =
+      r?.id && ctx.has(r.id)
+        ? `<a href="/${h.e(r.id)}">`
+        : r?.url
+          ? `<a target="_blank" rel="noreferrer" href="${h.e(r.url)}">`
+          : ''
+    if (!name || !to || !out.includes(name)) continue
+    // A mark stands in until every name is found, so no link lands inside
+    // another.
+    out = out.replace(name, '\u0000' + made.length + '\u0000')
+    made.push(to + name + '</a>')
+  }
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => made[i])
+}
+// What one line of a run is about.
+const about = (s) => [
+  { title: s.title, id: s.id },
+  { title: s.repo, url: s.repo ? 'https://github.com/' + s.repo : '' },
+]
+const line = (s, h, ctx) => rich(s.text, about(s), h, ctx)
 const log = (url, h, text = 'Run log') =>
   url
     ? `<a class="runlog" target="_blank" rel="noreferrer" href="${h.e(url)}">${text}${h.ic('arrow-up-right')}</a>`
@@ -76,13 +104,13 @@ function spark(days, h) {
     )
     .join('')}</div>`
 }
-const steps = (run, h) =>
+const steps = (run, h, ctx) =>
   run.steps?.length
-    ? `<ol class="csteps">${run.steps.map((s) => `<li><time>${hour(s.at)}</time><span>${h.e(s.text)}</span></li>`).join('')}</ol>`
+    ? `<ol class="csteps">${run.steps.map((s) => `<li><time>${hour(s.at)}</time><span>${line(s, h, ctx)}</span></li>`).join('')}</ol>`
     : ''
 // One finished run, replayed: when, how long, what it said along the way.
 const replay = (run, now, h, ctx) =>
-  `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${h.e(run.ok ? run.summary : run.error)}</p>${steps(run, h)}${touched(run.touched, h, ctx)}</div>`
+  `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${rich(run.ok ? run.summary : run.error, run.touched, h, ctx)}</p>${steps(run, h, ctx)}${touched(run.touched, h, ctx)}</div>`
 // Which model does the thinking: "gpt-6.2-sol@high" reads as the model and
 // its reasoning effort.
 function brain(a, h) {
@@ -97,14 +125,14 @@ function card(a, now, h, ctx) {
   let box
   if (a.state === 'running') {
     const said = run.steps || []
-    box = `<div class="ticker" aria-live="polite"><span>${h.e(said.at(-1)?.text || 'Getting started')}</span></div>
+    box = `<div class="ticker" aria-live="polite"><span>${said.length ? line(said.at(-1), h, ctx) : 'Getting started'}</span></div>
  <ol class="trail">${said
    .slice(-3, -1)
    .reverse()
-   .map((s) => `<li>${h.e(s.text)}</li>`)
+   .map((s) => `<li title="${h.e(s.text)}">${line(s, h, ctx)}</li>`)
    .join('')}</ol>`
   } else if (last)
-    box = `<p class="label">Last job · ${ago(last.ended, now)}</p><p class="last ${last.ok ? '' : 'bad'}">${h.e(last.ok ? last.summary : last.error)}</p>${touched(last.touched, h, ctx)}`
+    box = `<p class="label">Last job · ${ago(last.ended, now)}</p><p class="last ${last.ok ? '' : 'bad'}">${rich(last.ok ? last.summary : last.error, last.touched, h, ctx)}</p>${touched(last.touched, h, ctx)}`
   else
     box = `<p class="label">Last job</p><p class="last none">${a.checked?.note ? h.e(a.checked.note) : 'None yet.'}</p>`
   const next =
@@ -119,7 +147,7 @@ function card(a, now, h, ctx) {
   return `<div class="chead">${face(a, h)}<h3>${h.e(a.name)}</h3><span class="light" title="${words[a.state]}"><i></i>${words[a.state]}</span></div>
  <p class="duty">${h.e(a.duty)}</p>
  <div class="ctags">${brain(a, h)}<span class="ctag">${h.ic('repeat')}${h.e(a.when)}</span></div>
- <div class="nowbox">${box}</div>
+ <div class="nowbox" title="Click to read it all">${box}</div>
  <div class="base"><span class="cnote">${next}</span>${spark(a.days || [], h)}</div>
  ${
    past.length
@@ -128,13 +156,15 @@ function card(a, now, h, ctx) {
  }`
 }
 // A job that runs on plain code, as one line of the clockwork.
-function job(a, now, h) {
+function job(a, now, h, ctx) {
   const last = a.last
   const said =
     a.state === 'running'
-      ? h.e(a.run.steps?.at(-1)?.text || 'Running')
+      ? a.run.steps?.length
+        ? line(a.run.steps.at(-1), h, ctx)
+        : 'Running'
       : last
-        ? h.e(last.ok ? last.summary : last.error)
+        ? rich(last.ok ? last.summary : last.error, last.touched, h, ctx)
         : a.checked?.note
           ? h.e(a.checked.note)
           : 'Has not run since this page opened.'
@@ -161,13 +191,13 @@ export function parts(data, h, ctx) {
   const out = {
     head: `<span class="onduty ${data.working ? 'live' : ''}"><i></i>${headline(data)}</span>`,
     jobs: jobsOf(data)
-      .map((a) => job(a, now, h))
+      .map((a) => job(a, now, h, ctx))
       .join(''),
     feed: data.feed?.length
       ? data.feed
           .map((x) => {
             const a = by.get(x.agent)
-            return `<li class="${x.ok ? '' : 'bad'}">${a?.kind === 'agent' ? face(a, h) : `<span class="cog">${h.ic(a?.icon || 'cog')}</span>`}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${h.e(x.text)}</p>${touched(x.touched, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
+            return `<li class="${x.ok ? '' : 'bad'}">${a?.kind === 'agent' ? face(a, h) : `<span class="cog">${h.ic(a?.icon || 'cog')}</span>`}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${rich(x.text, x.touched, h, ctx)}</p>${touched(x.touched, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
           })
           .join('')
       : '<li class="none">Nothing yet. The first jobs will show up here as they finish.</li>',
@@ -217,7 +247,7 @@ export function tick(root = document) {
 // The widget: a pill in the corner of every page that says who is working,
 // and opens into the whole crew at a glance.
 //   turn   which working agent the pill names, for when there are several
-export function widget(data, open, turn, h) {
+export function widget(data, open, turn, h, ctx = { has: () => false }) {
   const now = Date.parse(data.now)
   const agents = agentsOf(data)
   const busy = agents.filter((a) => a.state === 'running')
@@ -231,16 +261,17 @@ export function widget(data, open, turn, h) {
     )
     .join('')}</span>`
   const pill = lead
-    ? `<span class="csay"><strong>${h.e(lead.name)}</strong><span>${h.e(lead.run.steps?.at(-1)?.text || 'Working')}</span></span>`
+    ? `<span class="csay"><strong>${h.e(lead.name)}</strong><span title="${h.e(lead.run.steps?.at(-1)?.text || '')}">${h.e(lead.run.steps?.at(-1)?.text || 'Working')}</span></span>`
     : `<span class="csay"><strong>${failed.length ? plural(failed.length, 'agent') + ' hit a problem' : 'All caught up'}</strong></span>`
-  const line = (a) => {
+  // In the panel a line is whole, with its links.
+  const told = (a) => {
     if (a.state === 'running')
-      return h.e(a.run.steps?.at(-1)?.text || 'Working')
+      return a.run.steps?.length ? line(a.run.steps.at(-1), h, ctx) : 'Working'
     if (a.last)
       return (
         ago(a.last.ended, now) +
         ' · ' +
-        h.e(a.last.ok ? a.last.summary : a.last.error)
+        rich(a.last.ok ? a.last.summary : a.last.error, a.last.touched, h, ctx)
       )
     if (a.next) return 'Next round ' + within(a.next, now)
     return h.e(a.when)
@@ -250,7 +281,7 @@ export function widget(data, open, turn, h) {
       ? `<div class="cpanel"><p class="ctop">${headline(data)}</p><ul>${agents
           .map(
             (a) =>
-              `<li data-state="${a.state}" style="--hue:${Number(a.hue) || 150}">${face(a, h)}<div><strong>${h.e(a.name)}<small>${h.e(String(a.model || '').split('@')[0])}</small></strong><span>${line(a)}</span></div><i class="dot" title="${words[a.state]}"></i></li>`,
+              `<li data-state="${a.state}" style="--hue:${Number(a.hue) || 150}">${face(a, h)}<div><strong>${h.e(a.name)}<small>${h.e(String(a.model || '').split('@')[0])}</small></strong><span>${told(a)}</span></div><i class="dot" title="${words[a.state]}"></i></li>`,
           )
           .join(
             '',

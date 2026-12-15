@@ -110,6 +110,13 @@ const touched = (list) =>
       ...(link(t?.url) ? { url: link(t.url) } : {}),
     }))
     .filter((t) => t.title)
+// What one line is about: a repository on GitHub, a guide on the site.
+const subject = (a) => ({
+  ...(/^[A-Za-z0-9-]+\/[\w.-]+$/.test(a?.repo || '') ? { repo: a.repo } : {}),
+  ...(/^[a-z0-9-]{3,160}$/.test(a?.id || '') && clip(a.title, 120)
+    ? { id: a.id, title: clip(a.title, 120) }
+    : {}),
+})
 // When an agent with a schedule runs next, in UTC like the schedules.
 export function next(agent, now) {
   const d = new Date(now)
@@ -158,17 +165,23 @@ export function recorder(store, { now = Date.now, pace = 1500 } = {}) {
       if (!known.has(id)) return
       const d = await doc(id)
       d.run = { started: iso(now()), steps: [], url: link(url) }
-      if (text) d.run.steps.push({ at: d.run.started, text: clip(text, 160) })
+      if (text) d.run.steps.push({ at: d.run.started, text: clip(text, 240) })
       await save(id, true)
     },
     // One line of what the agent is doing now. An agent that was not
     // running starts.
-    async say(id, text, { force = false } = {}) {
-      if (!known.has(id) || !clip(text, 160)) return
+    // about: { repo, id, title } names the repository and the guide the line
+    // is about, so the page can link them where the line mentions them.
+    async say(id, text, { force = false, ...about } = {}) {
+      if (!known.has(id) || !clip(text, 240)) return
       const d = await doc(id)
       const fresh = !d.run
       d.run ||= { started: iso(now()), steps: [], url: '' }
-      d.run.steps.push({ at: iso(now()), text: clip(text, 160) })
+      d.run.steps.push({
+        at: iso(now()),
+        text: clip(text, 240),
+        ...subject(about),
+      })
       d.run.steps = d.run.steps.slice(-STEPS)
       await save(id, fresh || force)
     },
@@ -370,8 +383,12 @@ export async function report(store, who, body, now = Date.now) {
   if (body.event === 'start')
     await rec.start(id, { url: body.url, text: steps[0] })
   else if (body.event === 'step') {
-    for (const [i, text] of steps.entries())
-      await rec.say(id, text, { force: i === steps.length - 1 })
+    // A line is its text, or { text, repo, id, title }.
+    for (const [i, s] of steps.entries())
+      await rec.say(id, s?.text ?? s, {
+        ...(typeof s === 'object' ? s : {}),
+        force: i === steps.length - 1,
+      })
   } else if (body.event === 'finish')
     await rec.finish(id, {
       ok: body.ok !== false,

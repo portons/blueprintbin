@@ -82,6 +82,12 @@ const used = (ctx, name) =>
 // Draft, audit, and once more with the auditor's notes if the first try fails.
 export async function author(ctx, sub) {
   const key = subKey(sub.repo, sub.slug)
+  // What the crew's lines about this guide link to.
+  const about = {
+    repo: sub.repo,
+    title: sub.title,
+    id: sub.technique ? sub.technique + '--' + sub.slug : '',
+  }
   const cost = { ...(sub.cost || { in: 0, out: 0, calls: 0 }) }
   const add = (s) => {
     if (!s) return
@@ -106,6 +112,7 @@ export async function author(ctx, sub) {
         sub.title +
         ' from ' +
         sub.repo,
+      about,
     )
     try {
       made = await draft(ctx, sub, feedback)
@@ -119,10 +126,15 @@ export async function author(ctx, sub) {
     await ctx.say(
       'auditor',
       'Checking every claim in ' + sub.title + ' against ' + sub.repo,
+      about,
     )
     result = await verify(ctx, sub, made.guide)
     add(result.spent)
     await ctx.done('auditor', {
+      touched: [
+        { title: sub.title, id: about.id },
+        { title: sub.repo, url: 'https://github.com/' + sub.repo },
+      ],
       summary:
         (result.pass ? 'Passed ' : 'Sent back ') +
         sub.title +
@@ -195,6 +207,7 @@ export async function tick(
         await ctx.say(
           'librarian',
           'Reading ' + next.repo + ' to map what is in it',
+          { repo: next.repo },
         )
         await map(ctx, next)
         report.mapped++

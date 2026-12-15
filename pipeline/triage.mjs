@@ -83,7 +83,7 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
   let lookups = 40
   for (const { key, value } of rows) {
     let meta
-    await ctx.say('scout', 'Sizing up ' + value.repo)
+    await ctx.say('scout', 'Sizing up ' + value.repo, { repo: value.repo })
     try {
       meta = await ctx.gh.repo(value.repo)
     } catch (e) {

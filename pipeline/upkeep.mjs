@@ -150,6 +150,10 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
         group[0].repo +
         ' with ' +
         (group.length === 1 ? 'its guide' : 'its ' + group.length + ' guides'),
+      // One guide can be linked by name. Several are reached by the repository.
+      group.length === 1
+        ? { repo: group[0].repo, id: group[0].id, title: 'its guide' }
+        : { repo: group[0].repo },
     )
     try {
       seen = await look(ctx, group[0].repo, group, next.repos[key])
@@ -287,7 +291,11 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       continue
     }
     done++
-    await ctx.say('watch', 'Rewriting ' + label(s) + ' against the new code')
+    await ctx.say('watch', 'Rewriting ' + label(s) + ' against the new code', {
+      repo: s.repo,
+      id: s.id,
+      title: naming(s),
+    })
     const slug = s.id.slice(s.technique.length + 2)
     const at = new Date(ctx.now()).toISOString()
     const sub = {

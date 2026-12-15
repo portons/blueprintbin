@@ -7,7 +7,7 @@ const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
 const { crew, recorder, roster, next } = await import('../worker/crew.mjs')
 const { reporter } = await import('../pipeline/crew.mjs')
-const { parts, widget, span, clock } = await import('../public/crew.js')
+const { parts, widget, rich, span, clock } = await import('../public/crew.js')
 const origin = 'https://blueprintbin.example'
 const h = {
   e: (v) =>
@@ -276,14 +276,14 @@ test('the reporter signs with the run token, batches lines and never throws', as
   t = 3000
   await r.say('watch', 'one')
   await r.say('watch', 'two')
-  await r.say('watch', 'three')
+  await r.say('watch', 'three', { repo: 'a/b' })
   await r.finish('watch', { summary: 'Done.' })
   assert.deepEqual(
     sent.map((s) => [s.event, s.steps || s.text || s.summary]),
     [
       ['start', 'Starting'],
       ['step', ['one']],
-      ['step', ['two', 'three']],
+      ['step', ['two', { text: 'three', repo: 'a/b' }]],
       ['finish', 'Done.'],
     ],
   )
@@ -377,4 +377,71 @@ test('the page and the widget are drawn from the roster, escaped', async () => {
   assert.equal(span(4 * 6e4), '4 min')
   assert.equal(span(26 * 36e5), '1 day')
   assert.equal(clock(187e3), '3m 07s')
+})
+test('a line links the guide and the repository it names, and nothing else', async () => {
+  const store = memoryStore()
+  const t = Date.parse('2026-12-15T10:00:00Z')
+  const rec = recorder(store, { now: () => t })
+  await rec.say('watch', 'Rewriting Fog <b> (a/b) against the new code', {
+    repo: 'a/b',
+    id: 'fog--a-b',
+    title: 'Fog <b>',
+  })
+  // What is not a repository or a guide id is dropped, not linked.
+  await rec.say('auditor', 'Checking x', {
+    repo: 'javascript:alert(1)',
+    id: 'Bad Id',
+    title: 'x',
+  })
+  await rec.finish('illustrator', {
+    summary: 'Drew the picture for Fog <b> (a/b).',
+    touched: [
+      { title: 'Fog <b>', id: 'fog--a-b' },
+      { title: 'a/b', url: 'https://github.com/a/b' },
+    ],
+  })
+  const board = await roster(store, { now: t })
+  const of = (id) => board.agents.find((a) => a.id === id)
+  assert.deepEqual(
+    [of('watch').run.steps[0].repo, of('watch').run.steps[0].id],
+    ['a/b', 'fog--a-b'],
+  )
+  assert.deepEqual(Object.keys(of('auditor').run.steps[0]), ['at', 'text'])
+  const ctx = { has: (id) => id === 'fog--a-b' }
+  const page = parts(board, h, ctx)
+  const guide = '<a href="/fog--a-b">Fog &#60;b&#62;</a>'
+  const repo =
+    '<a target="_blank" rel="noreferrer" href="https://github.com/a/b">a/b</a>'
+  assert.ok(
+    page['agent-watch'].includes(
+      'Rewriting ' + guide + ' (' + repo + ') against the new code',
+    ),
+  )
+  assert.ok(
+    page['agent-illustrator'].includes(
+      'Drew the picture for ' + guide + ' (' + repo + ').',
+    ),
+  )
+  // The widget's panel carries the same links. The pill, a button, has none.
+  const open = widget(board, true, 0, h, ctx)
+  assert.ok(open.includes('Rewriting ' + guide + ' (' + repo + ')'))
+  assert.doesNotMatch(widget(board, false, 0, h, ctx), /<a /)
+  // A guide that is not in the catalog is plain text, and a name is linked
+  // once, never inside another link.
+  assert.equal(
+    rich('Wrote New from a/b', [{ title: 'New', id: 'new--a-b' }], h, ctx),
+    'Wrote New from a/b',
+  )
+  assert.equal(
+    rich(
+      'a/b and a/b',
+      [
+        { title: 'a/b', url: 'https://github.com/a/b' },
+        { title: 'a', url: 'https://github.com/a' },
+      ],
+      h,
+      ctx,
+    ).match(/<a /g).length,
+    2,
+  )
 })
