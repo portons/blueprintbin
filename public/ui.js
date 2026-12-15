@@ -1737,7 +1737,7 @@ document.addEventListener('click', async (ev) => {
   // A crew card's box of text opens to show every line whole, and shuts.
   // Its links stay links, and selecting text does not shut it.
   const box = ev.target.closest('.nowbox')
-  if (box && !ev.target.closest('a') && !String(getSelection()))
+  if (box && !ev.target.closest('a, summary') && !String(getSelection()))
     box.closest('.agent').classList.toggle('full')
   const b = ev.target.closest('[data-a]')
   if (!b) return

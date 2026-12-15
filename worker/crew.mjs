@@ -103,7 +103,7 @@ const link = (v) =>
 // What a run touched: a guide on the site (id), or a pull request (url).
 const touched = (list) =>
   (Array.isArray(list) ? list : [])
-    .slice(0, 12)
+    .slice(0, 40)
     .map((t) => ({
       title: clip(t?.title, 120),
       ...(/^[a-z0-9-]{3,160}$/.test(t?.id || '') ? { id: t.id } : {}),

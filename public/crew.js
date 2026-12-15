@@ -47,24 +47,32 @@ const words = {
   failed: 'Problem',
   new: 'Standing by',
 }
-// What a run touched: a guide on the site, or a pull request on GitHub.
-const touched = (list, h, ctx) =>
-  list?.length
-    ? `<div class="touched">${list
-        .map((t) => {
-          const name =
-            t.id && ctx.has(t.id)
-              ? `<a href="/${h.e(t.id)}">${h.e(t.title)}</a>`
-              : t.url
-                ? `<a target="_blank" rel="noreferrer" href="${h.e(t.url)}">${h.e(t.title)}</a>`
-                : `<span>${h.e(t.title)}</span>`
-          // Beside a guide, the upstream commits that changed it.
-          return t.cause
-            ? `<span class="pair">${name}<a class="why" target="_blank" rel="noreferrer" href="${h.e(t.cause)}" title="The upstream commits that caused this">${h.ic('git-compare')}</a></span>`
-            : name
-        })
-        .join('')}</div>`
-    : ''
+// What a run touched, as a list of whole names: a guide on the site, or a
+// pull request on GitHub, with the upstream commits that caused it beside
+// it. Names the summary already says, and links, are left out. Past six,
+// the rest wait behind "+N more".
+//   said   the summary shown above the list
+//   key    a name for the list, so it stays open across repaints
+const SHOWN = 6
+function touched(list, said, key, h, ctx) {
+  const rest = (list || []).filter((t) => !String(said || '').includes(t.title))
+  if (!rest.length) return ''
+  const row = (t) => {
+    const name =
+      t.id && ctx.has(t.id)
+        ? `<a href="/${h.e(t.id)}">${h.e(t.title)}</a>`
+        : t.url
+          ? `<a target="_blank" rel="noreferrer" href="${h.e(t.url)}">${h.e(t.title)}</a>`
+          : `<span>${h.e(t.title)}</span>`
+    return `<li>${name}${t.cause ? `<a class="why" target="_blank" rel="noreferrer" href="${h.e(t.cause)}" title="The upstream commits that caused this">${h.ic('git-compare')}what changed</a>` : ''}</li>`
+  }
+  const more = rest.slice(SHOWN)
+  return `<div class="touched" data-count="${rest.length}"><ul>${rest.slice(0, SHOWN).map(row).join('')}</ul>${
+    more.length
+      ? `<details data-keep="more-${h.e(key)}"><summary>+${more.length} more</summary><ul>${more.map(row).join('')}</ul></details>`
+      : ''
+  }</div>`
+}
 // A line of text with what it names turned into links: a guide that is in
 // the catalog opens on the site, a repository or a pull request on GitHub.
 //   refs   [{ title, id?, url? }], each linked where the text says its title
@@ -121,12 +129,21 @@ const steps = (run, h, ctx) =>
     : ''
 // One finished run, replayed: when, how long, what it said along the way.
 const replay = (run, now, h, ctx) =>
-  `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${rich(run.ok ? run.summary : run.error, run.touched, h, ctx)}</p>${steps(run, h, ctx)}${touched(run.touched, h, ctx)}</div>`
+  `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${rich(run.ok ? run.summary : run.error, run.touched, h, ctx)}</p>${steps(run, h, ctx)}${touched(run.touched, run.ok ? run.summary : run.error, 'run-' + run.ended, h, ctx)}</div>`
 // Which model does the thinking: "gpt-6.2-sol@high" reads as the model and
 // its reasoning effort.
 function brain(a, h) {
   const [name, effort] = String(a.model || '').split('@')
   return `<span class="ctag model">${h.ic('cpu')}${h.e(name)}${effort ? `<small>${h.e(effort)}</small>` : ''}</span>`
+}
+// A shut card has no room for a list, so it says how long the list is. The
+// card opens on a click and shows it whole.
+function glance(last, h) {
+  const said = last.ok ? last.summary : last.error
+  const n = (last.touched || []).filter((t) => !said.includes(t.title)).length
+  return n
+    ? `<p class="glance">${h.ic('list')}${n === 1 ? 'See what it touched' : 'See the ' + n + ' it touched'}${h.ic('chevron-down')}</p>`
+    : ''
 }
 // Every card has the same five rows, so a row of cards reads as a table:
 // who, what for, on what and how often, what now, and what next.
@@ -143,7 +160,7 @@ function card(a, now, h, ctx) {
    .map((s) => `<li title="${h.e(s.text)}">${line(s, h, ctx)}</li>`)
    .join('')}</ol>`
   } else if (last)
-    box = `<p class="label">Last job · ${ago(last.ended, now)}</p><p class="last ${last.ok ? '' : 'bad'}">${rich(last.ok ? last.summary : last.error, last.touched, h, ctx)}</p>${touched(last.touched, h, ctx)}`
+    box = `<p class="label">Last job · ${ago(last.ended, now)}</p><p class="last ${last.ok ? '' : 'bad'}">${rich(last.ok ? last.summary : last.error, last.touched, h, ctx)}</p>${glance(last, h)}${touched(last.touched, last.ok ? last.summary : last.error, 'last-' + a.id, h, ctx)}`
   else
     box = `<p class="label">Last job</p><p class="last none">${a.checked?.note ? h.e(a.checked.note) : 'None yet.'}</p>`
   const next =
@@ -208,7 +225,7 @@ export function parts(data, h, ctx) {
       ? data.feed
           .map((x) => {
             const a = by.get(x.agent)
-            return `<li class="${x.ok ? '' : 'bad'}">${a?.kind === 'agent' ? face(a, h) : `<span class="cog">${h.ic(a?.icon || 'cog')}</span>`}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${rich(x.text, x.touched, h, ctx)}</p>${touched(x.touched, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
+            return `<li class="${x.ok ? '' : 'bad'}">${a?.kind === 'agent' ? face(a, h) : `<span class="cog">${h.ic(a?.icon || 'cog')}</span>`}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${rich(x.text, x.touched, h, ctx)}</p>${touched(x.touched, x.text, 'feed-' + x.at + x.agent, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
           })
           .join('')
       : '<li class="none">Nothing yet. The first jobs will show up here as they finish.</li>',
