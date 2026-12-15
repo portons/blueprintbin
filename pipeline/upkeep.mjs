@@ -144,6 +144,13 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
     if (report.stopped) return
     const group = groups.get(key)
     let seen
+    await ctx.say(
+      'watch',
+      'Comparing ' +
+        group[0].repo +
+        ' with ' +
+        (group.length === 1 ? 'its guide' : 'its ' + group.length + ' guides'),
+    )
     try {
       seen = await look(ctx, group[0].repo, group, next.repos[key])
     } catch (e) {
@@ -280,6 +287,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       continue
     }
     done++
+    await ctx.say('watch', 'Rewriting ' + label(s) + ' against the new code')
     const slug = s.id.slice(s.technique.length + 2)
     const at = new Date(ctx.now()).toISOString()
     const sub = {

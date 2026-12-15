@@ -26,6 +26,10 @@ export function createContext({
   proposer,
   fetch = globalThis.fetch,
   log = () => {},
+  // say(agent, text): what an agent of the crew is doing right now.
+  // done(agent, { ok, summary, touched }): it finished. See worker/crew.mjs.
+  say = async () => {},
+  done = async () => {},
   now = Date.now,
 }) {
   const cfg = configure(env, file)
@@ -39,6 +43,8 @@ export function createContext({
     // a method of another object, which ctx.fetch(...) would make it.
     fetch: (...a) => fetch(...a),
     log,
+    say,
+    done,
     now,
     cache: new Map(),
   }
@@ -94,6 +100,13 @@ export async function author(ctx, sub) {
     result
   for (let attempt = 1; attempt <= 2; attempt++) {
     let made
+    await ctx.say(
+      'librarian',
+      (attempt > 1 ? 'Rewriting ' : 'Writing ') +
+        sub.title +
+        ' from ' +
+        sub.repo,
+    )
     try {
       made = await draft(ctx, sub, feedback)
     } catch (e) {
@@ -103,8 +116,26 @@ export async function author(ctx, sub) {
       return save({ state: 'backlog', reason: e.message, attempts: attempt })
     }
     add(made.spent)
+    await ctx.say(
+      'auditor',
+      'Checking every claim in ' + sub.title + ' against ' + sub.repo,
+    )
     result = await verify(ctx, sub, made.guide)
     add(result.spent)
+    await ctx.done('auditor', {
+      summary:
+        (result.pass ? 'Passed ' : 'Sent back ') +
+        sub.title +
+        ' (' +
+        sub.repo +
+        '): ' +
+        (result.report
+          ? Math.round(result.report.score * 100) +
+            '% of claims supported, ' +
+            result.report.contradicted +
+            ' contradicted.'
+          : 'it repeated upstream text.'),
+    })
     ctx.log(
       'verify ' +
         sub.repo +
@@ -161,6 +192,10 @@ export async function tick(
           .sort((a, b) => b.score - a.score)[0]
         if (!next) break
         await used(ctx, 'maps')
+        await ctx.say(
+          'librarian',
+          'Reading ' + next.repo + ' to map what is in it',
+        )
         await map(ctx, next)
         report.mapped++
       }

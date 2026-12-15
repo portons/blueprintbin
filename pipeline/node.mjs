@@ -22,6 +22,7 @@ import { upkeep, markdown as upkeepReport } from './upkeep.mjs'
 import { digest } from './digest.mjs'
 import { settleProposal, illustration, implPath } from './propose.mjs'
 import { removal } from './optout.mjs'
+import { reporter } from './crew.mjs'
 const safe = (key) =>
   key
     .split('/')
@@ -295,6 +296,7 @@ blueprintbin pipeline tick [--stages a,b,c] [--maps n] [--drafts n]   discover, 
 blueprintbin pipeline discover [feed ...]         run the feeds only
 blueprintbin pipeline refresh                     compare cited files with upstream, as proposals
 blueprintbin pipeline upkeep [owner/repo ...] [--write yes] [--drafts n] [--report file]   the daily check: bring every guide up to date with its repository, in place
+blueprintbin pipeline crew <agent> start|step|finish [--text "..."] [--ok no] [--file run.json]   from a workflow: tell the crew page what its agent is doing
 blueprintbin pipeline illustrate [guide id ...]   draw the picture of every guide that has none
 blueprintbin pipeline review                      proposals waiting for you
 blueprintbin pipeline show <id>                   one proposal with its report
@@ -536,14 +538,79 @@ export async function cli(args) {
           flag('force') === 'yes' ? 0 : 24,
         ),
       )
+    // One line from a workflow about its agent, for the crew page.
+    case 'crew': {
+      const [agent, event] = words
+      const crew = reporter()
+      const file = flag('file')
+      const more =
+        file && fs.existsSync(path.resolve(file))
+          ? JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'))
+          : {}
+      const ok =
+        event === 'start'
+          ? await crew.start(agent, flag('text'))
+          : event === 'step'
+            ? (await crew.say(agent, flag('text')), await crew.flush(), true)
+            : await crew.finish(agent, {
+                ...more,
+                ok: flag('ok') !== 'no',
+                ...(flag('summary') ? { summary: flag('summary') } : {}),
+                ...(flag('ok') === 'no'
+                  ? { error: flag('error') || more.error || '' }
+                  : {}),
+              })
+      return out(
+        crew.on
+          ? ok
+            ? 'Reported.'
+            : 'Not reported.'
+          : 'Not on GitHub Actions: nothing to report.',
+      )
+    }
     case 'upkeep': {
+      // On GitHub Actions the Night Watch says what it is doing as it goes.
+      const crew = reporter()
+      ctx.say = (_agent, text) => crew.say('watch', text)
       const result = await keep(ctx, {
         write: flag('write') === 'yes',
         drafts: flag('drafts') === '' ? undefined : Number(flag('drafts')),
         only: words,
       })
+      await crew.flush()
       const text = upkeepReport(result.report)
       if (flag('report')) fs.writeFileSync(path.resolve(flag('report')), text)
+      // What the run came to, for the workflow's last word to the crew page.
+      if (flag('crew')) {
+        const r = result.report
+        const n = (k) => r[k].length
+        fs.writeFileSync(
+          path.resolve(flag('crew')),
+          JSON.stringify({
+            summary:
+              'Checked ' +
+              r.guides +
+              ' guides in ' +
+              r.repos +
+              ' repositories: ' +
+              ([
+                n('rewritten') && n('rewritten') + ' rewritten',
+                n('repinned') && n('repinned') + ' moved to a newer revision',
+                n('flagged') && n('flagged') + ' flagged',
+                n('cleared') && n('cleared') + ' cleared',
+                r.removed && "one repository removed at its owner's request",
+              ]
+                .filter(Boolean)
+                .join(', ') || 'all up to date') +
+              '.' +
+              (r.stopped ? ' Stopped early: ' + r.stopped : ''),
+            touched: [...r.rewritten, ...r.repinned, ...r.flagged].map((g) => ({
+              id: g.id,
+              title: g.name,
+            })),
+          }),
+        )
+      }
       // The standing issue is for the whole catalog, written with the run.
       if (flag('write') === 'yes' && flag('issue') === 'yes' && !words.length)
         await report(ctx, text).catch((e) =>

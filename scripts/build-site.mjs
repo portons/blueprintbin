@@ -35,6 +35,7 @@ const copy = (from, to) =>
 copy('public/ui.js', 'ui.js')
 copy('public/docs.js', 'docs.js')
 copy('public/changelog.js', 'changelog.js')
+copy('public/crew.js', 'crew.js')
 copy('public/style.css', 'style.css')
 for (const f of [
   'icon.svg',

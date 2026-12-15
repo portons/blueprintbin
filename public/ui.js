@@ -904,9 +904,90 @@ async function changelogPage() {
     { has: (id) => !!item(id), repo: site.repo, hosted: site.hosted },
   )
 }
+// The crew: the automated jobs behind the site, live. The page and the
+// widget in the corner are one script, fetched with the first answer from
+// /api/agents, and both are fed by the same poll: every few seconds while
+// someone is working or the page is open, once a minute otherwise.
+let crewKit,
+  crewData,
+  crewTimer,
+  crewTurn = 0,
+  crewBeat = 0,
+  crewOpen = sessionStorage.getItem('pb-crew') === 'open'
+const onCrew = () => location.hash === '#crew'
+function crewShow() {
+  if (!crewData || !crewKit) return
+  $('#crew-link').classList.toggle('live', crewData.working > 0)
+  const box = $('#crew')
+  // On its own page the crew needs no widget.
+  box.hidden = onCrew()
+  document.body.classList.toggle('crewed', !box.hidden)
+  if (!box.hidden) {
+    const html = crewKit.widget(crewData, crewOpen, crewTurn, { e, ic })
+    if (box.dataset.html !== html) {
+      box.dataset.html = html
+      box.innerHTML = html
+    }
+    box.classList.toggle('open', crewOpen)
+  }
+  if (onCrew() && crewData.feed)
+    crewKit.paint(main, crewData, { e, ic }, { has: (id) => !!item(id) })
+}
+async function crewPoll() {
+  clearTimeout(crewTimer)
+  if (!social()) return
+  const full = onCrew()
+  if (!document.hidden)
+    try {
+      const [kit, data] = await Promise.all([
+        (crewKit ||= import('/crew.js')),
+        remote('/agents' + (full ? '' : '?brief')),
+      ])
+      crewKit = kit
+      // Someone who moved on while it loaded gets the page they asked for.
+      if (full === onCrew()) crewData = data
+      crewShow()
+    } catch {
+      if (full && !$('.crew'))
+        main.innerHTML = `<div class="wrap"><div class="empty"><h3>The crew did not answer</h3><p>Check the connection. This page tries again by itself.</p></div></div>`
+    }
+  const busy = crewData?.working > 0
+  clearTimeout(crewTimer)
+  crewTimer = setTimeout(
+    crewPoll,
+    full ? (busy ? 4000 : 12000) : busy ? 6000 : crewOpen ? 20000 : 60000,
+  )
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) crewPoll()
+})
+// Between two answers: stopwatches run, and the pill takes turns when
+// several agents work at once.
+setInterval(() => {
+  if (!crewKit?.tick || document.hidden) return
+  crewKit.tick()
+  if (++crewBeat % 4 === 0 && crewData?.working > 1) {
+    crewTurn++
+    crewShow()
+  }
+}, 1000)
+async function crewPage() {
+  tab = 'crew'
+  chrome()
+  // What is already known is shown at once, and the fresh answer follows.
+  if (crewData?.feed && crewKit?.paint) crewShow()
+  else
+    main.innerHTML = `<div class="wrap"><div class="empty"><h3>Calling the crew…</h3></div></div>`
+  await crewPoll()
+}
 async function route() {
   const page = decodeURIComponent(location.hash.slice(1))
   if (modal.open) modal.close()
+  if (page === 'crew' && social()) {
+    await crewPage()
+    return scrollTo(0, 0)
+  }
+  if (crewData) crewShow()
   if (page === 'changelog') {
     await changelogPage()
     return scrollTo(0, 0)
@@ -1647,6 +1728,11 @@ document.addEventListener('click', async (ev) => {
         logPage = 0
         changelogPage()
         break
+      case 'crewtoggle':
+        crewOpen = !crewOpen
+        sessionStorage.setItem('pb-crew', crewOpen ? 'open' : '')
+        crewShow()
+        break
       case 'logdays':
         logPage = Math.max(0, logPage + Number(id))
         await changelogPage()
@@ -1928,6 +2014,11 @@ if (site.hosted) {
   const agents = $('header [data-a=cli]')
   agents.querySelector('.lbl').textContent = 'Agents'
   agents.setAttribute('aria-label', 'Agents')
+}
+// The crew is only there to see where the jobs run: on the published site.
+if (social()) {
+  $('#crew-link').hidden = false
+  crewPoll()
 }
 // Blueprint Bin is open source: the header and the foot of every page link
 // to its repository.

@@ -20,10 +20,12 @@ import { d1Store } from './store.mjs'
 import * as auth from './auth.mjs'
 import * as social from './social.mjs'
 import { serve as mcp } from './mcp.mjs'
+import * as crew from './crew.mjs'
 import settings from '../pipeline.config.json' with { type: 'json' }
-function context(env, store, fetch = globalThis.fetch) {
+function context(env, store, fetch = globalThis.fetch, hooks = {}) {
   let catalog
   return createContext({
+    ...hooks,
     env,
     file: settings,
     store,
@@ -95,13 +97,116 @@ const jobs = {
     return report
   },
 }
+// Each job belongs to one of the crew, who opens it with a line and closes it
+// with what came of it. A run that found nothing to do is a quiet check-in.
+const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
+const duty = {
+  hourly: {
+    agent: 'scout',
+    opening: 'Making the rounds of the feeds',
+    closing(r) {
+      const feeds = Object.values(r.discover || {})
+      const added = feeds.reduce((n, f) => n + (f.added || 0), 0)
+      const down = feeds.filter((f) => f.error).length
+      const { triaged = 0, rejected = 0 } = r.triage || {}
+      const settled = r.settled || 0
+      if (!added && !triaged && !rejected && !settled)
+        return {
+          quiet: true,
+          summary:
+            'Read ' + plural(feeds.length, 'feed') + ', nothing new to report.',
+        }
+      return {
+        summary:
+          [
+            'Read ' + plural(feeds.length, 'feed'),
+            added &&
+              'spotted ' +
+                added +
+                (added === 1 ? ' new repository' : ' new repositories'),
+            triaged && 'queued ' + triaged + ' for a guide',
+            rejected && 'turned ' + rejected + ' away',
+            settled && 'filed ' + plural(settled, 'review decision'),
+            down && plural(down, 'feed') + ' did not answer',
+          ]
+            .filter(Boolean)
+            .join(', ') + '.',
+      }
+    },
+  },
+  work: {
+    agent: 'librarian',
+    opening: 'Checking the queue',
+    closing(r, made) {
+      if (r.skipped)
+        return { quiet: true, summary: 'Waiting: ' + r.skipped + '.' }
+      if (made.proposals.length)
+        return {
+          summary:
+            'Wrote ' +
+            made.proposals.map((p) => p.title).join(', ') +
+            ' and opened it for review.',
+          touched: made.proposals,
+        }
+      if (r.drafted)
+        return {
+          summary:
+            'Drafted a guide that did not pass its audit. It waits in the backlog.',
+        }
+      if (r.mapped && made.maps.length)
+        return { summary: 'Mapped ' + made.maps.join('; ') + '.' }
+      return {
+        quiet: true,
+        summary: r.stopped || 'The queue is empty.',
+      }
+    },
+  },
+  daily: {
+    agent: 'bookkeeper',
+    opening: 'Tidying the ledger and writing the digest',
+    closing: (r) => ({
+      summary:
+        'Posted the daily digest' +
+        (r.forgotten
+          ? ' and cleared ' + plural(r.forgotten, 'stale record') + '.'
+          : '.'),
+    }),
+  },
+}
+// Keeping the record never gets in the way of the work.
+const gently = (rec) =>
+  Object.fromEntries(
+    Object.entries(rec).map(([k, f]) => [
+      k,
+      (...a) => f(...a).catch((e) => console.log('crew', e.message)),
+    ]),
+  )
 async function run(name, env, store, fetch) {
-  const ctx = context(env, store, fetch)
   // A draft can take minutes; an overlapping run would redo the same work.
   if (store.lease && !(await store.lease(name, 14 * 60 * 1000)))
     return { skipped: 'already running' }
+  const rec = gently(crew.recorder(store))
+  const made = { proposals: [], maps: [] }
+  const ctx = context(env, store, fetch, { say: rec.say, done: rec.finish })
+  // What the stages log on their way out names what was made.
+  const log = ctx.log
+  ctx.log = (m) => {
+    log(m)
+    const p = String(m).match(/^propose (.+?)(?: → (\S+))?$/)
+    if (p) made.proposals.push({ title: p[1], url: p[2] || '' })
+    const mapped = String(m).match(/^map (.+)$/)
+    if (mapped) made.maps.push(mapped[1])
+  }
+  const { agent, opening, closing } = duty[name]
   try {
-    return await jobs[name](ctx)
+    await rec.start(agent, { text: opening })
+    const result = await jobs[name](ctx)
+    await rec.finish(agent, closing(result, made))
+    await rec.close()
+    return result
+  } catch (e) {
+    await rec.close({ ok: false, error: e.message })
+    throw e
   } finally {
     await store.release?.(name)
   }
@@ -143,6 +248,30 @@ export async function handle(request, env, { store, fetch }) {
   const path = url.pathname
   const is = (method, route) => request.method === method && path === route
   const body = () => request.json().catch(() => ({}))
+  // The crew's page has an address that is easy to say.
+  if (is('GET', '/agents') || is('GET', '/crew'))
+    return Response.redirect(url.origin + '/#crew', 302)
+  // Who is on duty and what they are doing. Public, and read often.
+  if (is('GET', '/api/agents'))
+    return json(
+      await crew.roster(store, { brief: url.searchParams.has('brief') }),
+      200,
+      { 'Cache-Control': 'no-store' },
+    )
+  // A workflow on GitHub Actions says what its agent is doing. The token is
+  // one GitHub signed for that run, made out to this site.
+  if (is('POST', '/api/agents/report')) {
+    const who = await crew
+      .verify((request.headers.get('Authorization') || '').slice(7), {
+        repo: env.BLUEPRINTBIN_REPO,
+        audience: url.origin,
+        fetch,
+      })
+      .catch(() => null)
+    if (!who) return json({ error: 'Unauthorized' }, 401)
+    const done = await crew.report(store, who, await body())
+    return json(done, done.status || 200)
+  }
   // Agents: the catalog's tools over MCP. A token, never a cookie, says who.
   if (path === '/api/mcp') {
     // Someone opened the address in a browser.

@@ -217,11 +217,19 @@ export async function propose(ctx, sub) {
   if (!sub.replaces) {
     if (ctx.models.canIllustrate())
       try {
+        await ctx.say('illustrator', 'Drawing the picture for ' + sub.title)
         const art = await illustration(ctx, sub, style || '', specs)
         guide.brief = art.brief
         files.push({ path: stem + '.' + art.ext, base64: art.base64 })
+        await ctx.done('illustrator', {
+          summary: 'Drew the picture for ' + sub.title + ' (' + sub.repo + ').',
+        })
       } catch (e) {
         notes.push('No illustration: ' + e.message)
+        await ctx.done('illustrator', {
+          ok: false,
+          error: 'No picture for ' + sub.title + ': ' + e.message,
+        })
       }
     else
       notes.push(

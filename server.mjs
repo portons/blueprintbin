@@ -30,6 +30,7 @@ const assets = {
   '/ui.js': ['public/ui.js', 'text/javascript'],
   '/docs.js': ['public/docs.js', 'text/javascript'],
   '/changelog.js': ['public/changelog.js', 'text/javascript'],
+  '/crew.js': ['public/crew.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
   '/icon.svg': ['public/icon.svg', 'image/svg+xml'],
   '/favicon.ico': ['public/favicon.ico', 'image/x-icon'],

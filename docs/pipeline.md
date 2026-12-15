@@ -141,6 +141,10 @@ Drafting and auditing with different model families is deliberate: the auditor d
 
 Measured on two real runs through the Codex CLI, with tokens estimated from text length: about 10,000 tokens to map a repository and about 55,000 to draft and audit one guide. A redraft adds roughly half again. The default caps are 4 maps, 5 drafts and 3,000,000 tokens a day.
 
+## The crew
+
+Every scheduled job belongs to a named agent, and the site shows them at `/agents`: what each is doing now, what it did last and when it works next. The Worker's own jobs (the Scout, the Librarian, the Auditor, the Illustrator, the Bookkeeper) write their lines to the ledger as they run, under `agent/` and `agentlog/`. The jobs on GitHub Actions (the Night Watch, the Inspector, the Courier) report with `blueprintbin pipeline crew <agent> start|step|finish`, which posts to `/api/agents/report` with the token GitHub signs for that workflow run. The site checks the signature, the repository, the workflow file and that it ran from `main`, so no key is shared and a fork cannot speak for an agent. A report that fails is dropped and never fails the job. See `worker/crew.mjs` and `pipeline/crew.mjs`.
+
 ## Ledger
 
 Everything the pipeline knows is in a key to JSON store: files under `.local/pipeline/` locally, a D1 table on Cloudflare. `pipeline status` prints the digest: what is queued, what waits for review, what was turned away and why, how each feed is doing and what was spent.

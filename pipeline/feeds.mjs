@@ -415,6 +415,7 @@ export async function discover(ctx, only) {
   for (const [name, feed] of Object.entries(feeds)) {
     if (only && !only.includes(name)) continue
     const entry = { at: iso(ctx), found: 0, added: 0 }
+    await ctx.say('scout', 'Reading the ' + name + ' feed')
     try {
       const found = await feed(ctx)
       entry.found = found.length
