@@ -10,16 +10,16 @@
   "verified_at": "2026-12-15",
   "summary": "Build a floor-indexed room map from polygons and walls, then update room irradiance from the sky and sun admitted by each opening without rebuilding the map.",
   "needs": "Metre-scale, Y-up geometry; assembled floor heights and building IDs; room polygons with optional holes, open-air flags and open-plan group IDs; structural wall footprints and ray-testable wall and cover geometry; tagged glass or explicit apertures; and a linear RGB sky sampler plus a unit direction toward the sun, sun RGB and irradiance.",
-  "mechanism": "The room map answers where light belongs; portals answer where it enters. Raster growth bridges small gaps at room outlines but cannot propagate from a marked wall cell into unmarked space. Each exterior portal contributes sky, ground and direct-sun flux; distributing that flux over the group's interior surface area produces a room-wide estimate and a reflected RGB term. Interior portals read the neighbour's completed estimate and do not feed it back into the flux calculation. The supplied source shows the opening probes and their consumers, but omits the final hit filtering, clustering and diffuse shading implementation. The exact document-wall predicates are also unavailable; the replacement rules below are explicit choices, not recovered behavior.",
+  "mechanism": "The room map answers where light belongs; portals answer where it enters. Raster growth bridges small gaps at room outlines but cannot propagate from a marked wall cell into unmarked space. Each exterior portal contributes sky, ground and direct-sun flux; distributing that flux over the group's interior surface area produces a room-wide estimate and a reflected RGB term. Interior portals read the neighbour's completed estimate and do not feed it back into the flux calculation. Upstream also holds the hit filter, the opening clustering and the per-fragment portal shading; only the graph-backed (document) wall predicates live in a file not cited here, so the rule given for those walls is a stated choice, not recovered behaviour.",
   "contract": "Build inputs use assembled world coordinates; raster coordinates are XZ in each building's rotated frame. A cell stores a 16-bit room index plus one, with zero empty; the public query returns a zero-based index or −1. IDs belong to one build. CPU queries use assembled floor heights; the observed GPU query uses live heights with presentation offsets. Portals belong to their receiving room and store a world centre, inward horizontal unit normal, full width and height in metres, kind, optional neighbour and door ID, and gain. Publish the map and its matching room/portal records together. Keep RGB linear; the meter is relative irradiance, not lux.",
   "steps": [
     "1. Snapshot assembled geometry without animated leaf poses. Compute room area from the absolute outer area minus absolute hole areas, clamped at zero. Probe upward from the room's interior point at floor + 1.2 m for 30 m. Use the polygon centroid if valid, otherwise scan the bounding box on 4, 8, 16 and 32 divisions, falling back to the centroid. A hit encloses the room unless flagged open. Take the nearest hit as ceiling; otherwise take the next higher floor in the same building or floor + 2.7 m. Set surface area S = 2 max(area, 2) + outer perimeter × max(ceiling height above floor, 2.2).",
     "2. Rotate each building's plan by the inverse of one quarter of the argument of the sum of length-weighted edge vectors at four times their heading, including hole edges; use the identity if the sum's magnitude is below 1e−9. Rasterize 0.10 m cell centres by even–odd fill, largest outer ring area first, so smaller overlapping rooms overwrite larger ones. Visit 16×16 tiles covering room bounds padded by 0.35 m; use a three-cell halo.",
     "3. Mark a cell if its centre's axis-aligned ±0.025 m square meets a wall footprint triangle. Run two synchronous growth passes into empty cells, checking left, right, negative Z, then positive Z. Take the first labelled neighbour unless it is marked wall and the destination is not. Store uniform tiles as one ID and mixed tiles as low/high ID bytes; the observed atlas falls back to the modal core ID on overflow. For a minimal port, use sparse tile keys instead of an atlas. In each candidate building, query only the highest floor at or below Y − 0.12 m, or the lowest floor if none qualifies; return the first nonempty result.",
-    "4. While halo cells are available, inspect adjacent unequal IDs along both grid axes, sampling every second cell along each edge. Skip room–outside edges if the room is unenclosed. At each boundary midpoint test a 0.90 m segment centred across the edge at floor + 0.35 m and + 1.60 m. Proposed replacement: require both segments clear of structural wall triangles, excluding leaves and trim. For each room pair, chain consecutive 0.20 m samples on the same grid line; use their mean XZ, centre Y = floor + 1.05 m, height 2.10 m and width 0.20 m per sample. Associate an authored door ID if its bounds contain the resulting centre.",
+    "4. While halo cells are available, inspect adjacent unequal IDs along both grid axes, sampling every second cell along each edge. Skip room–outside edges if the room is unenclosed. At each boundary midpoint test a 0.90 m segment centred across the edge at floor + 0.35 m and + 1.60 m. A segment is blocked by any wall-mesh hit unless the hit lies inside an authored door's bounds grown by 0.05 m (opening meshes are not in the wall set); both heights must be clear. Graph-backed walls use a predicate that is not in the cited source; testing their footprint triangles with the same door-hole exception is a stated choice. Per room pair, join samples whose XZ distance is at most 0.45 m and drop clusters of fewer than 3 samples. From the cluster's 2×2 XZ covariance take its principal axis; move the mean along that axis to the midpoint of the samples' extent, and set width to that extent plus 0.20 m. The normal is the horizontal perpendicular, turned to agree with the summed sample directions so it points into the second room of the pair or outside. A door matches if its bounds grown by 0.25 m contain the centre at floor + 1 m; then height = min(door top, lower ceiling) − floor and width is capped at the door box's diagonal. Otherwise height = max(1.9 m, lower ceiling − floor). Centre Y = floor + height/2.",
     "5. For glass, union tagged mesh bounds in the opening's local frame. The thinner horizontal axis gives the normal, the other gives width, and local Y gives height. Transform the centre and flatten and normalize the transformed normal; reject squared horizontal length below 1e−6 or pane area below 0.08 m². Probe ±0.45 m from the centre. Assign glass only to an enclosed room facing outside or an unenclosed neighbour. For walkable gaps, create inward-facing portals on both enclosed sides unless they share an explicit group, or on the sole enclosed side as an exterior opening. Suppress that exterior portal if a glass portal in the room is closer than 0.90 m."
   ],
-  "integration": "Update order: build off-screen, apply current door gains, publish matching records, and recompute from the latest sky before drawing. Initialize gains to 1; clamp openness to [0,1], floor interior doors at 0.06, and ignore gain changes under 0.01. Let Lsky(d) sample normalized direction d, I be sun irradiance and C sun RGB. Ground radiance G = 0.3(1,0.95,0.85) ⊙ [CI max(sunY,0)/π + 0.8 Lsky(up)]. For outward direction −normal, replace Y with 0.5 and 0.08 for the two sky samples; portal radiance is T times their weighted sum (0.30 and 0.25) plus T×0.45G. T is 0.8 for glass and 1 for exterior gaps. Effective area A is width × height, multiplied by door gain and the soft-room setting for exterior gaps only; that setting defaults to 1. Add πAL plus, only when sunY > 0, CIAT max(0, outward·sunDir). Sum flux F and surface area S by group or individual room. With reflectance 0.5, dayE = 2 meanRGB(F)/S and bounce RGB = (F/S) ⊙ (1,0.93,0.84). Interior portal daylight radiance is neighbour dayE × (1,0.95,0.88) × 0.5/π; upstream also adds a lamp term. Proposed minimal renderer: omit lamps, add bounce × 1.5 to diffuse irradiance, and scale ambient sky by 0.1 in enclosed rooms; leave outside ambient unchanged. Expose the lamp-free meter separately as 2 dayE + 0.1 skyE with the observed default gains. Start with black sky and zero sun until inputs arrive.",
+  "integration": "Update order: build off-screen, apply current door gains, publish matching records, and recompute from the latest sky before drawing. Initialize gains to 1; clamp openness to [0,1], floor interior doors at 0.06, and ignore gain changes under 0.01. Let Lsky(d) sample normalized direction d, I be sun irradiance and C sun RGB. Ground radiance G = 0.3(1,0.95,0.85) ⊙ [CI max(sunY,0)/π + 0.8 Lsky(up)]. For outward direction −normal, replace Y with 0.5 and 0.08 for the two sky samples; portal radiance is T times their weighted sum (0.30 and 0.25) plus T×0.45G. T is 0.8 for glass and 1 for exterior gaps. Effective area A is width × height, multiplied by door gain and the soft-room setting for exterior gaps only; that setting defaults to 1. Add πAL plus, only when sunY > 0, CIAT max(0, outward·sunDir). Sum flux F and surface area S by group or individual room. With reflectance 0.5, dayE = 2 meanRGB(F)/S and bounce RGB = (F/S) ⊙ (1,0.93,0.84). Interior portal daylight radiance is neighbour dayE × (1,0.95,0.88) × 0.5/π; upstream also adds a lamp term. Each fragment finds its room by querying the map at its position offset along its normal by (0.3, 0.18, 0.3) m, and shades in assembled space. Observed per-fragment daylight (lamps omitted): for each of the room's portals, clamp the fragment onto the portal rectangle to get q, let d = |P − q|, and add 2.5π · g · L · A · cosE · max(0, 0.8 cosR + 0.2) / (π d² + A). Here cosE is the portal's inward normal against the direction from q to P, cosR is the surface normal against the direction from P to q, and g is the portal's door state, times the soft-room setting for openings. Then add bounce × 1.5 × (1 − 0.2 Ny), and scale ambient sky by 0.1 in enclosed rooms (1 outside). Upstream also adds a window sky patch and a 0.6 m crossfade toward the neighbour's room-wide terms at interior openings; both may be omitted in a first port. The meter 2 dayE + 0.1 skyE matches this renderer; if the portal term is omitted, use 0.75 dayE + 0.1 skyE. With no openness source, treat every door as open. Start with black sky and zero sun until inputs arrive.",
   "cost": "A 22×22 patch needs 2,420 scratch bytes for two 16-bit label grids and one byte mask. A retained label patch adds 968 bytes; each detailed tile adds 512 atlas bytes before padding. Give portals stable array offsets within a build: sky transfer then takes O(rooms + portals) without lamps, rather than searching for each portal's index in the flux pass. Profile raster work, boundary ray counts, tile and portal counts, sky-update time and peak memory with both generations resident.",
   "risks": "Far-side light suggests a missing footprint or reversed normal: inspect the wall mask and side probes. Missing door light suggests a leaf in the structural ray set or a failed probe at one height. Seams across open-plan rooms warrant comparing group IDs and pooled surfaces. Wrong rooms after floor separation warrant logging live and assembled Y separately.",
   "fixture": "Use one enclosed 4×3 m room at Y=0, ceiling at Y=3, and one 2×1 m glass portal on x=0 facing +X; supply no walkable gaps or lamps. The ±0.45 m probes at the pane centre identify room 0 and outside. S=24+42=66 m². Use a white unit sky, white sun, direction (−0.6,0.8,0), and I=π. Ground RGB is (0.48,0.456,0.408); portal RGB is (0.6128,0.60416,0.58688). Direct sun adds 2π×0.48 per channel, so F=2π×(1.0928,1.08416,1.06688). Expect dayE=4.32512π/66 and, for skyE=1, meter=8.65024π/66+0.1.",
@@ -198,6 +198,48 @@
       "start": 1275,
       "end": 1292,
       "symbol": "writeInteriorPortals"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1506,
+      "end": 1511,
+      "symbol": "blocksOpening"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1560,
+      "end": 1613,
+      "symbol": "gap"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1633,
+      "end": 1689,
+      "symbol": "openingFromRun"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1693,
+      "end": 1704,
+      "symbol": "probeRoomNode"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1767,
+      "end": 1795,
+      "symbol": "portalIrr"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1856,
+      "end": 1868,
+      "symbol": "bounceGain"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 2062,
+      "end": 2088,
+      "symbol": "blocksOpening"
     }
   ],
   "files": [
@@ -229,7 +271,14 @@
     "packages/viewer/src/lib/daylight/rooms.ts#L994-L1044",
     "packages/viewer/src/lib/daylight/rooms.ts#L1068-L1097",
     "packages/viewer/src/lib/daylight/rooms.ts#L1101-L1144",
-    "packages/viewer/src/lib/daylight/rooms.ts#L1275-L1292"
+    "packages/viewer/src/lib/daylight/rooms.ts#L1275-L1292",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1506-L1511",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1560-L1613",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1633-L1689",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1693-L1704",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1767-L1795",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1856-L1868",
+    "packages/viewer/src/lib/daylight/rooms.ts#L2062-L2088"
   ],
   "excerpted": [
     "packages/viewer/src/lib/daylight/rooms.ts"
