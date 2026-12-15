@@ -1,0 +1,268 @@
+{
+  "id": "room-daylight-estimation--pascalorg-editor",
+  "technique": "room-daylight-estimation",
+  "variant": "Opening Aware Room Maps",
+  "repo": "pascalorg/editor",
+  "sha": "d1b6ab781218f73050a9439492c125f069ca9118",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-15",
+  "summary": "Build a floor-indexed room map from polygons and walls, then update room irradiance from the sky and sun admitted by each opening without rebuilding the map.",
+  "needs": "Metre-scale, Y-up geometry; assembled floor heights and building IDs; room polygons with optional holes, open-air flags and open-plan group IDs; structural wall footprints and ray-testable wall and cover geometry; tagged glass or explicit apertures; and a linear RGB sky sampler plus a unit direction toward the sun, sun RGB and irradiance.",
+  "mechanism": "The room map answers where light belongs; portals answer where it enters. Raster growth bridges small gaps at room outlines but cannot propagate from a marked wall cell into unmarked space. Each exterior portal contributes sky, ground and direct-sun flux; distributing that flux over the group's interior surface area produces a room-wide estimate and a reflected RGB term. Interior portals read the neighbour's completed estimate and do not feed it back into the flux calculation. The supplied source shows the opening probes and their consumers, but omits the final hit filtering, clustering and diffuse shading implementation. The exact document-wall predicates are also unavailable; the replacement rules below are explicit choices, not recovered behavior.",
+  "contract": "Build inputs use assembled world coordinates; raster coordinates are XZ in each building's rotated frame. A cell stores a 16-bit room index plus one, with zero empty; the public query returns a zero-based index or −1. IDs belong to one build. CPU queries use assembled floor heights; the observed GPU query uses live heights with presentation offsets. Portals belong to their receiving room and store a world centre, inward horizontal unit normal, full width and height in metres, kind, optional neighbour and door ID, and gain. Publish the map and its matching room/portal records together. Keep RGB linear; the meter is relative irradiance, not lux.",
+  "steps": [
+    "1. Snapshot assembled geometry without animated leaf poses. Compute room area from the absolute outer area minus absolute hole areas, clamped at zero. Probe upward from the room's interior point at floor + 1.2 m for 30 m. Use the polygon centroid if valid, otherwise scan the bounding box on 4, 8, 16 and 32 divisions, falling back to the centroid. A hit encloses the room unless flagged open. Take the nearest hit as ceiling; otherwise take the next higher floor in the same building or floor + 2.7 m. Set surface area S = 2 max(area, 2) + outer perimeter × max(ceiling height above floor, 2.2).",
+    "2. Rotate each building's plan by the inverse of one quarter of the argument of the sum of length-weighted edge vectors at four times their heading, including hole edges; use the identity if the sum's magnitude is below 1e−9. Rasterize 0.10 m cell centres by even–odd fill, largest outer ring area first, so smaller overlapping rooms overwrite larger ones. Visit 16×16 tiles covering room bounds padded by 0.35 m; use a three-cell halo.",
+    "3. Mark a cell if its centre's axis-aligned ±0.025 m square meets a wall footprint triangle. Run two synchronous growth passes into empty cells, checking left, right, negative Z, then positive Z. Take the first labelled neighbour unless it is marked wall and the destination is not. Store uniform tiles as one ID and mixed tiles as low/high ID bytes; the observed atlas falls back to the modal core ID on overflow. For a minimal port, use sparse tile keys instead of an atlas. In each candidate building, query only the highest floor at or below Y − 0.12 m, or the lowest floor if none qualifies; return the first nonempty result.",
+    "4. While halo cells are available, inspect adjacent unequal IDs along both grid axes, sampling every second cell along each edge. Skip room–outside edges if the room is unenclosed. At each boundary midpoint test a 0.90 m segment centred across the edge at floor + 0.35 m and + 1.60 m. Proposed replacement: require both segments clear of structural wall triangles, excluding leaves and trim. For each room pair, chain consecutive 0.20 m samples on the same grid line; use their mean XZ, centre Y = floor + 1.05 m, height 2.10 m and width 0.20 m per sample. Associate an authored door ID if its bounds contain the resulting centre.",
+    "5. For glass, union tagged mesh bounds in the opening's local frame. The thinner horizontal axis gives the normal, the other gives width, and local Y gives height. Transform the centre and flatten and normalize the transformed normal; reject squared horizontal length below 1e−6 or pane area below 0.08 m². Probe ±0.45 m from the centre. Assign glass only to an enclosed room facing outside or an unenclosed neighbour. For walkable gaps, create inward-facing portals on both enclosed sides unless they share an explicit group, or on the sole enclosed side as an exterior opening. Suppress that exterior portal if a glass portal in the room is closer than 0.90 m."
+  ],
+  "integration": "Update order: build off-screen, apply current door gains, publish matching records, and recompute from the latest sky before drawing. Initialize gains to 1; clamp openness to [0,1], floor interior doors at 0.06, and ignore gain changes under 0.01. Let Lsky(d) sample normalized direction d, I be sun irradiance and C sun RGB. Ground radiance G = 0.3(1,0.95,0.85) ⊙ [CI max(sunY,0)/π + 0.8 Lsky(up)]. For outward direction −normal, replace Y with 0.5 and 0.08 for the two sky samples; portal radiance is T times their weighted sum (0.30 and 0.25) plus T×0.45G. T is 0.8 for glass and 1 for exterior gaps. Effective area A is width × height, multiplied by door gain and the soft-room setting for exterior gaps only; that setting defaults to 1. Add πAL plus, only when sunY > 0, CIAT max(0, outward·sunDir). Sum flux F and surface area S by group or individual room. With reflectance 0.5, dayE = 2 meanRGB(F)/S and bounce RGB = (F/S) ⊙ (1,0.93,0.84). Interior portal daylight radiance is neighbour dayE × (1,0.95,0.88) × 0.5/π; upstream also adds a lamp term. Proposed minimal renderer: omit lamps, add bounce × 1.5 to diffuse irradiance, and scale ambient sky by 0.1 in enclosed rooms; leave outside ambient unchanged. Expose the lamp-free meter separately as 2 dayE + 0.1 skyE with the observed default gains. Start with black sky and zero sun until inputs arrive.",
+  "cost": "A 22×22 patch needs 2,420 scratch bytes for two 16-bit label grids and one byte mask. A retained label patch adds 968 bytes; each detailed tile adds 512 atlas bytes before padding. Give portals stable array offsets within a build: sky transfer then takes O(rooms + portals) without lamps, rather than searching for each portal's index in the flux pass. Profile raster work, boundary ray counts, tile and portal counts, sky-update time and peak memory with both generations resident.",
+  "risks": "Far-side light suggests a missing footprint or reversed normal: inspect the wall mask and side probes. Missing door light suggests a leaf in the structural ray set or a failed probe at one height. Seams across open-plan rooms warrant comparing group IDs and pooled surfaces. Wrong rooms after floor separation warrant logging live and assembled Y separately.",
+  "fixture": "Use one enclosed 4×3 m room at Y=0, ceiling at Y=3, and one 2×1 m glass portal on x=0 facing +X; supply no walkable gaps or lamps. The ±0.45 m probes at the pane centre identify room 0 and outside. S=24+42=66 m². Use a white unit sky, white sun, direction (−0.6,0.8,0), and I=π. Ground RGB is (0.48,0.456,0.408); portal RGB is (0.6128,0.60416,0.58688). Direct sun adds 2π×0.48 per channel, so F=2π×(1.0928,1.08416,1.06688). Expect dayE=4.32512π/66 and, for skyE=1, meter=8.65024π/66+0.1.",
+  "test": "Match the fixture RGB and meter within 1e−5. For a straight wall occupying x=[0,0.10] with a seeded interior column centred at x=−0.05, require x=0.05 to acquire the ID and x=0.15 to remain empty; remove the wall and require both to acquire it. For overlapping floor plans at heights 0 and 3 m, query Y=3.11 and 3.13 m and require the lower and upper IDs respectively. Close an unglazed exterior door and require zero flux through it without changing map IDs; a closed interior door retains gain 0.06. Resample with a black sky and a below-horizon sun and require zero daylight and bounce.",
+  "evidence": [
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 108,
+      "end": 164,
+      "symbol": "RoomSceneInput"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-scene.ts",
+      "start": 315,
+      "end": 373,
+      "symbol": "restRoomOpening"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 386,
+      "end": 432,
+      "symbol": "prepare"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 435,
+      "end": 472,
+      "symbol": "adopt"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 543,
+      "end": 557,
+      "symbol": "above"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 592,
+      "end": 637,
+      "symbol": "ceilingY"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 2266,
+      "end": 2289,
+      "symbol": "interiorPoint"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 652,
+      "end": 672,
+      "symbol": "documentWallFootprints"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 35,
+      "end": 56,
+      "symbol": "CELL"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 297,
+      "end": 332,
+      "symbol": "turns"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 349,
+      "end": 374,
+      "symbol": "tileScratch"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 439,
+      "end": 479,
+      "symbol": "byLevel"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 560,
+      "end": 612,
+      "symbol": "detailBytes"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 701,
+      "end": 746,
+      "symbol": "roomAt"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 763,
+      "end": 788,
+      "symbol": "setPresentation"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 916,
+      "end": 950,
+      "symbol": "levelTexel0"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 1033,
+      "end": 1070,
+      "symbol": "rasterize"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 1073,
+      "end": 1113,
+      "symbol": "markWall"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/room-map.ts",
+      "start": 1120,
+      "end": 1144,
+      "symbol": "dilate"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1345,
+      "end": 1354,
+      "symbol": "DocumentWallGrid"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1479,
+      "end": 1505,
+      "symbol": "visit"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 735,
+      "end": 772,
+      "symbol": "thinAxis"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 773,
+      "end": 800,
+      "symbol": "bRoom"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 802,
+      "end": 845,
+      "symbol": "addOpening"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 348,
+      "end": 366,
+      "symbol": "portalGain"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 994,
+      "end": 1044,
+      "symbol": "updateDoors"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1068,
+      "end": 1097,
+      "symbol": "updateSky"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1101,
+      "end": 1144,
+      "symbol": "roomFlux"
+    },
+    {
+      "path": "packages/viewer/src/lib/daylight/rooms.ts",
+      "start": 1275,
+      "end": 1292,
+      "symbol": "writeInteriorPortals"
+    }
+  ],
+  "files": [
+    "packages/viewer/src/lib/daylight/rooms.ts#L108-L164",
+    "packages/viewer/src/lib/daylight/room-scene.ts#L315-L373",
+    "packages/viewer/src/lib/daylight/rooms.ts#L386-L432",
+    "packages/viewer/src/lib/daylight/rooms.ts#L435-L472",
+    "packages/viewer/src/lib/daylight/rooms.ts#L543-L557",
+    "packages/viewer/src/lib/daylight/rooms.ts#L592-L637",
+    "packages/viewer/src/lib/daylight/rooms.ts#L2266-L2289",
+    "packages/viewer/src/lib/daylight/rooms.ts#L652-L672",
+    "packages/viewer/src/lib/daylight/room-map.ts#L35-L56",
+    "packages/viewer/src/lib/daylight/room-map.ts#L297-L332",
+    "packages/viewer/src/lib/daylight/room-map.ts#L349-L374",
+    "packages/viewer/src/lib/daylight/room-map.ts#L439-L479",
+    "packages/viewer/src/lib/daylight/room-map.ts#L560-L612",
+    "packages/viewer/src/lib/daylight/room-map.ts#L701-L746",
+    "packages/viewer/src/lib/daylight/room-map.ts#L763-L788",
+    "packages/viewer/src/lib/daylight/room-map.ts#L916-L950",
+    "packages/viewer/src/lib/daylight/room-map.ts#L1033-L1070",
+    "packages/viewer/src/lib/daylight/room-map.ts#L1073-L1113",
+    "packages/viewer/src/lib/daylight/room-map.ts#L1120-L1144",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1345-L1354",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1479-L1505",
+    "packages/viewer/src/lib/daylight/rooms.ts#L735-L772",
+    "packages/viewer/src/lib/daylight/rooms.ts#L773-L800",
+    "packages/viewer/src/lib/daylight/rooms.ts#L802-L845",
+    "packages/viewer/src/lib/daylight/rooms.ts#L348-L366",
+    "packages/viewer/src/lib/daylight/rooms.ts#L994-L1044",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1068-L1097",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1101-L1144",
+    "packages/viewer/src/lib/daylight/rooms.ts#L1275-L1292"
+  ],
+  "excerpted": [
+    "packages/viewer/src/lib/daylight/rooms.ts"
+  ],
+  "blobs": {
+    "packages/viewer/src/lib/daylight/rooms.ts": "68ade2a53192dba247e869d8aaea03b46431d11c",
+    "packages/viewer/src/lib/daylight/room-map.ts": "62aa3b7a5c0d92ff871658b908201d991b39f80c",
+    "packages/viewer/src/lib/daylight/room-scene.ts": "1cdba93b60aba6289472fb35d653a97a80ed51e8",
+    "packages/viewer/src/lib/daylight/solar.ts": "532d85ebb7390837b5652d941a2618155d2eca23",
+    "packages/viewer/src/lib/daylight/material-hooks.ts": "765fd08e5ca235010c964f62b0bca01bc17d18fb"
+  },
+  "verify": {
+    "score": 0.935,
+    "supported": 29,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "The ceiling is taken from the nearest cover hit.",
+        "verdict": "unsupported",
+        "note": "The caller takes the first hit, but the supplied lines do not establish that intersectGeometrySteps returns hits in distance order."
+      },
+      {
+        "section": "steps",
+        "claim": "For each room pair, the opening finalizer chains consecutive 0.20 m samples on the same grid line, uses their mean XZ with centre Y at floor + 1.05 m, sets height to 2.10 m and width to 0.20 m per sample, and assigns an authored door ID if ",
+        "verdict": "unsupported",
+        "note": "The supplied lines show sample and door-bound preparation but not the final clustering, dimension or door-matching rules."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-15T00:33:09.600Z"
+  },
+  "brief": "Show one cutaway room rendered in-engine, with a bright exterior window and a doorway into a dimmer neighbor. Trace the room with a thin grid outline that bridges a tiny seam but stops at a hatched wall cell. Three fine arrows carry blue skylight, warm ground bounce, and direct sun through the window. A soft colored wash coats the interior surfaces. A separate arrow from the neighbor ends at the threshold. No text, numbers, logos, or interface."
+}
