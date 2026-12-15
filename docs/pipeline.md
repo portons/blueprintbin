@@ -85,7 +85,7 @@ A scheduled job, `.github/workflows/upkeep.yml`, runs `blueprintbin pipeline upk
 
 A badge comes off by itself when its reason goes away. Every change is a line in the changelog. `content/upstream.json` holds what the job knows between runs: for each repository the day it was last checked, the newest commit seen and the license GitHub reported, and for each failed rewrite the code it failed on. At most `caps.drafts` guides are rewritten in one run, and the rest wait for the next.
 
-The job needs two Actions secrets: `OPENAI_API_KEY` for rewrites, and `BLUEPRINTBIN_GITHUB_TOKEN`, a maintainer's token, to push to a protected `main`. Without the first, changed guides wait and everything else still happens.
+The job needs two secrets in the repository's `production` environment: `OPENAI_API_KEY` for rewrites, and `BLUEPRINTBIN_GITHUB_TOKEN`, a maintainer's token, to push to a protected `main`. Without the first, changed guides wait and everything else still happens.
 
 `blueprintbin pipeline upkeep` with no `--write yes` only reports. `blueprintbin pipeline refresh` is the older form of the same check, which ends in proposals.
 

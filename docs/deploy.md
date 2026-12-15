@@ -58,7 +58,9 @@ node scripts/labels.mjs owner/name
 
 ## Each release
 
-Every update to `main` deploys itself. The `deploy` job in `.github/workflows/ci.yml` runs once the tests pass, so the site and the pipeline's view of the catalog match the repository. It needs two Actions secrets in the repository: `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_API_TOKEN` from Cloudflare's "Edit Cloudflare Workers" token template. Pull requests never reach that job.
+Every update to `main` deploys itself. The `deploy` job in `.github/workflows/ci.yml` runs once the tests pass, so the site and the pipeline's view of the catalog match the repository. It needs two secrets, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` from Cloudflare's "Edit Cloudflare Workers" token template. Pull requests never reach that job.
+
+Actions secrets are kept in an environment named `production` (Settings, Environments), limited to the `main` branch, and the repository itself holds none. A workflow pushed to any other branch therefore gets no keys. `main` takes changes only through a pull request approved by a code owner (`.github/CODEOWNERS`), so the workflows that do get the keys cannot change without that review.
 
 By hand it is one command, which builds `dist/` and deploys:
 
