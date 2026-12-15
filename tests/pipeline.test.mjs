@@ -637,6 +637,7 @@ test('A map answer is placed in the taxonomy and cut down to what the tree backs
           variant: 'Six-sine swell sum',
           goal: 'add-water',
           files: ['src/swell.wgsl', 'src/invented.wgsl'],
+          symbols: ['swell_height@L3', 'swell_normal', 'amp()', 'not a name'],
         }),
         sub({
           title: 'Whatever',
@@ -665,6 +666,8 @@ test('A map answer is placed in the taxonomy and cut down to what the tree backs
     seed.goals.map((g) => g.id),
     seed.techniques.map((t) => t.id),
   )
+  // Identifiers are kept as bare names, however the model wrote them.
+  assert.deepEqual(out[0].symbols, ['swell_height', 'swell_normal', 'amp'])
   assert.deepEqual(
     out.map((s) => [s.slug, s.technique, s.goal, s.verdict, s.files.length]),
     [
