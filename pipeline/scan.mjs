@@ -71,10 +71,6 @@ export const categories = [
   'Engine',
   'Engineering',
 ]
-// The largest file, in bytes, that is read as source. Larger ones are
-// generated or bundled far more often than written, and cost a model more
-// than they teach it. Whoever leaves one out says so.
-export const MAX_SOURCE = 400000
 export const isSource = (path) =>
   (ext.test(path) ||
     (!nonSource.test(path) && /\.[a-zA-Z][\w+-]{0,17}$/.test(path))) &&
@@ -82,10 +78,39 @@ export const isSource = (path) =>
 // Best-effort category from any text: a path, a description, a topic list.
 export const guess = (text) =>
   types.find((t) => new RegExp(t[2], 'i').test(text))?.[0] || ''
-export function facts({ path, text }) {
+// Why a file's text is not source someone wrote, or '' when it is. Size is
+// never the reason: a long file a person wrote is read like any other, in
+// parts (see excerpt in lib/guide.mjs).
+//   binary     bytes that are not text
+//   generated  says so in its opening lines
+//   minified   packed onto lines no one would write
+export function unwritten(text) {
+  if (text.includes('\u0000') || text.includes('\ufffd')) return 'binary'
   const lines = text.split('\n')
-  const names = [],
-    deps = []
+  if (
+    /@generated\b|\bauto-?generated\b|\bautomatically generated\b|\bgenerated (?:by|from|with|file)\b|\bdo not (?:edit|modify)\b|\bthis file (?:is|was) generated\b/i.test(
+      lines.slice(0, 40).join('\n').slice(0, 6000),
+    )
+  )
+    return 'generated'
+  const long = lines.filter((l) => l.length > 1000)
+  if (
+    text.length > 3000 &&
+    (text.length / lines.length > 300 ||
+      long.reduce((n, l) => n + l.length, 0) > text.length / 2)
+  )
+    return 'minified'
+  return ''
+}
+// every: all declarations, for cutting a file into parts. Otherwise the list
+// is kept short enough to hand to a model: 40 names, and for a long file one
+// more for every 40 lines, spread over the whole file so its end is on the
+// map as well as its start.
+export function facts({ path, text }, every = false) {
+  const lines = text.split('\n')
+  let names = []
+  const deps = []
+  const most = every ? Infinity : Math.max(40, Math.floor(lines.length / 40))
   for (const [i, line] of lines.entries()) {
     let m = line.match(
       /^\s*(?:(?:pub(?:\([^)]*\))?|async|export|default|static|public|private|protected|virtual|override|inline|unsafe|abstract|const|extern)\s+)*(?:(?:fn|func|def|fun|proc|sub|fnc|function|class|struct|enum|trait|interface|kernel|module|protocol|type)\s+([A-Za-z_]\w*)|(?:void|int|bool|float\d?|double|vec\d|[A-Z][\w:<>]+)\s+(?:\w+::)?(\w+)\s*\(|(\w+)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)/,
@@ -93,12 +118,19 @@ export function facts({ path, text }) {
     const fallback = line.match(
       /^\s*([a-zA-Z_]\w*)\s*::\s*(?:proc|struct|enum|\()/,
     )
-    if ((m || fallback) && names.length < 40)
+    if (m || fallback)
       names.push({ name: m ? m[1] || m[2] || m[3] : fallback[1], line: i + 1 })
     let dep = line.match(
       /^\s*(?:import\s+.*?from\s+|#include\s+|use\s+|from\s+|import\s+)["'<]?([\w@.\/:-]+)/,
     )
     if (dep && deps.length < 8) deps.push(dep[1])
+  }
+  if (names.length > most) {
+    const all = names
+    names = Array.from(
+      { length: most },
+      (_, i) => all[Math.floor((i * all.length) / most)],
+    )
   }
   return { path, names, deps, lines: lines.length }
 }

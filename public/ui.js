@@ -1632,7 +1632,7 @@ async function inspect(live) {
     scan = r
     results.innerHTML =
       (r.groups
-        ? `<h3>${e(r.repo)}</h3><small>${r.total} source files · ${r.sha.slice(0, 8)} · ${r.truncated ? 'Partial tree · ' : ''}${r.oversized ? r.oversized + ' too large to read · ' : ''}Suggested from file paths. Select a group to inspect its files.</small>
+        ? `<h3>${e(r.repo)}</h3><small>${r.total} source files · ${r.sha.slice(0, 8)} · ${r.truncated ? 'Partial tree · ' : ''}Suggested from file paths. Select a group to inspect its files.</small>
    <div class="picklist">${r.groups.map((g, i) => `<button class="choice" data-a="group" data-id="${i}">${ic(icons[g.category])}<span><strong>${e(g.title)}</strong><small>${g.count} files · ${e(g.files[0])}</small></span>${ic('chevron-right')}</button>`).join('')}</div>`
         : '') +
       (r.matches?.length

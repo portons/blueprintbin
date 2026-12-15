@@ -236,12 +236,8 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
           const texts = {}
           for (const p of changed)
             texts[p] = {
-              old: (await ctx.gh.raw(s.repo, s.sha, p, Infinity)).split(
-                /\r?\n/,
-              ),
-              new: (await ctx.gh.raw(meta.full_name, head, p, Infinity)).split(
-                /\r?\n/,
-              ),
+              old: (await ctx.gh.raw(s.repo, s.sha, p)).split(/\r?\n/),
+              new: (await ctx.gh.raw(meta.full_name, head, p)).split(/\r?\n/),
             }
           moved = s.evidence.map((e) => {
             if (!texts[e.path]) return e
@@ -331,6 +327,8 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       category: s.category,
       summary: s.summary,
       files: paths(s),
+      // What the guide cites today says where to look in a long file.
+      symbols: [...new Set(s.evidence.map((e) => e.symbol).filter(Boolean))],
       technique: s.technique,
       verdict: 'new_implementation',
       notability: 10,
@@ -380,8 +378,9 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
     // A try that never reached a model does not use up the run's limit.
     if (!made.cost?.calls) done--
     // A guide that came back incomplete or failed its audit is a real
-    // answer about this code, and so is a cited file too large to hand to
-    // a model. Anything else is a fault to try again.
+    // answer about this code, and so is a cited file that turned into
+    // generated, minified or binary content. Anything else is a fault to
+    // try again.
     const reason = made.reason || 'the rewrite did not finish'
     if (
       made.verify ||

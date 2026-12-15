@@ -1,9 +1,15 @@
 // Draft. Turns one mapped subsystem into a guide with the same schema,
 // directions and validation the hand-reviewed guides went through.
-import { schema, directions, excerpt, validateGuide } from '../lib/guide.mjs'
+import {
+  schema,
+  directions,
+  excerpt,
+  validateGuide,
+  BUDGET,
+} from '../lib/guide.mjs'
 import { NO_COPY } from '../lib/format.mjs'
 import { pool } from './map.mjs'
-import { facts } from './scan.mjs'
+import { facts, unwritten } from './scan.mjs'
 const extra = [
   'Describe the mechanism in prose and formulas. Identifiers, constants and short expressions are fine. Never reproduce source lines or comments.',
   'The guide is for agents that will read it and then write their own code. ' +
@@ -93,9 +99,27 @@ export async function sources(ctx, sub) {
     const id = key + '/' + path
     if (!ctx.cache.has(id))
       ctx.cache.set(id, await ctx.gh.raw(sub.repo, sub.sha, path))
-    return { path, text: ctx.cache.get(id) }
+    const text = ctx.cache.get(id)
+    const why = unwritten(text)
+    if (why)
+      throw Object.assign(
+        Error(path + ' is ' + why + ', so it is not readable source text'),
+        { status: 415 },
+      )
+    return { path, text }
   })
-  return { files, excerpts: files.map((f) => excerpt(f, sub.title)) }
+  // A subsystem in one long file may read four times as much of it as one
+  // spread over four files reads of each.
+  const budget = Math.max(BUDGET, Math.floor((4 * BUDGET) / files.length))
+  return {
+    files,
+    excerpts: files.map((f) =>
+      excerpt(f, sub.title + ' ' + (sub.variant || ''), {
+        symbols: sub.symbols || [],
+        budget,
+      }),
+    ),
+  }
 }
 // feedback: notes from a failed validation or review of an earlier attempt.
 export async function draft(ctx, sub, feedback = '') {

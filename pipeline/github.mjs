@@ -37,9 +37,10 @@ export function github({ token = '', fetch = globalThis.fetch } = {}) {
     }
     return r.status === 204 ? null : r.json()
   }
-  // File text at a pinned revision. raw.githubusercontent.com does not count
-  // against the API limit. limit: the most characters a model can be handed.
-  async function raw(repo, sha, file, limit = 410000) {
+  // File text at a pinned revision, whatever its length. Only bytes that are
+  // not text are turned away. raw.githubusercontent.com does not count
+  // against the API limit.
+  async function raw(repo, sha, file) {
     const r = await fetch(
       'https://raw.githubusercontent.com/' +
         repo +
@@ -51,7 +52,7 @@ export function github({ token = '', fetch = globalThis.fetch } = {}) {
     )
     if (!r.ok) throw new GitHubError('Unable to read ' + file, r.status)
     const text = await r.text()
-    if (text.includes('\u0000') || text.length > limit)
+    if (text.includes('\u0000'))
       throw new GitHubError(file + ' is not readable source text', 415)
     return text
   }

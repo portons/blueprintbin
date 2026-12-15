@@ -15,7 +15,9 @@ const { memoryStore, repoKey, subKey } = await import('../pipeline/store.mjs')
 const { createContext, tick, runRepo } = await import('../pipeline/run.mjs')
 const { discover, sight, answer } = await import('../pipeline/feeds.mjs')
 const { triage } = await import('../pipeline/triage.mjs')
-const { settle, taxonomy } = await import('../pipeline/map.mjs')
+const { settle, taxonomy, survey } = await import('../pipeline/map.mjs')
+const { unwritten } = await import('../pipeline/scan.mjs')
+const { excerpt } = await import('../lib/guide.mjs')
 const { overlap, tally } = await import('../pipeline/verify.mjs')
 const { mend } = await import('../pipeline/draft.mjs')
 const { refresh, locate } = await import('../pipeline/refresh.mjs')
@@ -1543,7 +1545,7 @@ test('The daily check brings guides up to date in place, and lists what it canno
   fs.rmSync(join(base, 'upstream.json'))
   invalidate()
 })
-test('The daily check follows a file too large for a model, and marks the guide when that file changes', async () => {
+test('The daily check rewrites a guide to a very long file from the part that matters, and holds one whose file stopped being source', async () => {
   const base = process.env.BLUEPRINTBIN_CONTENT
   const file = join(
     base,
@@ -1553,7 +1555,13 @@ test('The daily check follows a file too large for a model, and marks the guide 
   const first = guide()
   const log = join(home, 'changes-large.json')
   fs.writeFileSync(log, '[]\n')
-  const big = '// header\n' + source + '\n' + '// filler\n'.repeat(45000)
+  // Half a megabyte of other code, and the cited functions at the far end.
+  const other = Array.from({ length: 45000 }, (_, i) =>
+    i % 50 ? '  // body' : 'fn other_' + i + '() {',
+  ).join('\n')
+  const big = '// header\n' + other + '\n' + source
+  assert.ok(big.length > 450000)
+  const at = 45001
   const repos = {
     'team/ocean': ocean({
       head: 'd'.repeat(40),
@@ -1561,32 +1569,129 @@ test('The daily check follows a file too large for a model, and marks the guide 
       at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
     }),
   }
-  const { ctx, asked } = context({ repos, script: () => ({}) })
+  const inputs = []
+  const { ctx, asked } = context({
+    repos,
+    script: ({ name, input }) => {
+      inputs.push(input)
+      return name === 'engineering_guide'
+        ? guideFor('src/swell.wgsl', {
+            evidence: [
+              {
+                path: 'src/swell.wgsl',
+                start: at + 2,
+                end: at + 7,
+                symbol: 'swell_height',
+              },
+              {
+                path: 'src/swell.wgsl',
+                start: at + 8,
+                end: at + 11,
+                symbol: 'swell_normal',
+              },
+            ],
+          })
+        : {
+            claims: claims(9).map((c) => ({
+              ...c,
+              start: at + 3,
+              end: at + 6,
+            })),
+          }
+    },
+  })
   const run = async () =>
     (await keep(ctx, { write: true, only: ['team/ocean'], log, drafts: 1 }))
       .report
   let r = await run()
   assert.equal(r.repinned.length, 1)
   assert.deepEqual(guide().files, [
-    'src/swell.wgsl#L3-L8',
-    'src/swell.wgsl#L9-L12',
+    'src/swell.wgsl#L' + (at + 2) + '-L' + (at + 7),
+    'src/swell.wgsl#L' + (at + 8) + '-L' + (at + 11),
   ])
+  // The cited logic changes. The file is far longer than a model is handed,
+  // so the writer and the auditor get the part the guide is about.
+  const changed = big.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 9')
   repos['team/ocean'] = ocean({
     head: 'e'.repeat(40),
-    files: {
-      'src/swell.wgsl': big.replace('WAVE_COUNT = 6', 'WAVE_COUNT = 9'),
-    },
+    files: { 'src/swell.wgsl': changed },
     at: { ['d'.repeat(40)]: { 'src/swell.wgsl': big } },
   })
   r = await run()
-  assert.deepEqual(asked, [])
+  assert.deepEqual(asked, ['engineering_guide', 'claim_audit'])
+  assert.equal(r.rewritten.length, 1)
+  assert.equal(r.held.length, 0)
+  assert.equal(guide().sha, 'e'.repeat(40))
+  assert.equal(guide().upstream, undefined)
+  assert.deepEqual(guide().excerpted, ['src/swell.wgsl'])
+  for (const input of inputs) {
+    assert.match(input, /WAVE_COUNT = 9/)
+    assert.ok(input.length < changed.length)
+    assert.doesNotMatch(input, /other_30000\b/)
+  }
+  // The file is replaced by a packed build of itself: that is not source,
+  // and the guide says upstream changed.
+  repos['team/ocean'] = ocean({
+    head: 'f'.repeat(40),
+    files: { 'src/swell.wgsl': changed.replace(/\n/g, ' ') },
+    at: { ['e'.repeat(40)]: { 'src/swell.wgsl': changed } },
+  })
+  r = await run()
+  assert.equal(asked.length, 2)
   assert.equal(guide().upstream, 'changed')
-  assert.equal(guide().sha, 'd'.repeat(40))
-  assert.match(r.held[0].reason, /not readable source text/)
+  assert.equal(guide().sha, 'e'.repeat(40))
+  assert.match(r.held[0].reason, /is minified.*not readable source text$/)
   assert.equal(r.waiting.length, 0)
   fs.writeFileSync(file, JSON.stringify(first, null, 2) + '\n')
   fs.rmSync(join(base, 'upstream.json'))
   invalidate()
+})
+test('A file is left out for what it is, never for its size, and a long one is mapped and read in parts', async () => {
+  assert.equal(unwritten(source), '')
+  assert.equal(
+    unwritten('// Code generated by protoc. DO NOT EDIT.\n' + source),
+    'generated',
+  )
+  assert.equal(unwritten('var a=1;'.repeat(2000)), 'minified')
+  assert.equal(unwritten('a\u0000b'), 'binary')
+  // Half a megabyte that a person wrote, with the swell at its far end.
+  const long =
+    Array.from({ length: 45000 }, (_, i) =>
+      i % 50 ? '  // body' : 'fn other_' + i + '() {',
+    ).join('\n') +
+    '\n' +
+    source
+  assert.ok(long.length > 450000)
+  const { ctx } = context({
+    repos: {
+      'team/long': ocean({
+        files: {
+          'src/world.wgsl': long,
+          'src/bundle.js': 'var a=1;'.repeat(2000),
+        },
+      }),
+    },
+    script: () => ({}),
+  })
+  const view = await survey(ctx, 'team/long', 'main')
+  assert.deepEqual(
+    view.files.map((f) => f.path),
+    ['src/world.wgsl'],
+  )
+  assert.deepEqual(view.unread, ['src/bundle.js: minified'])
+  assert.deepEqual(view.listing, ['src/world.wgsl (' + long.length + ')'])
+  // The index covers the whole file, its last declarations included.
+  const { declares } = view.index[0]
+  assert.ok(declares.length > 500)
+  assert.equal(declares.at(-1), 'swell_normal@L45008')
+  // Named identifiers bring their part of the file, wherever it is.
+  const part = excerpt({ path: 'src/world.wgsl', text: long }, 'Anything', {
+    symbols: ['swell_normal'],
+  })
+  assert.equal(part.partial, true)
+  assert.ok(part.rows.length < 200)
+  assert.deepEqual(part.rows.at(-1), [45011, '}'])
+  assert.ok(part.rows.some(([, line]) => line.includes('fn swell_height')))
 })
 test('Moved blocks are found by content, nearest first', () => {
   const lines = ['a', 'b', 'x', 'a', 'b', 'y']
