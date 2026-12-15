@@ -5,6 +5,7 @@
 //
 //   npm run smoke:app            checks only
 //   SHOTS=/some/folder npm run smoke:app    also saves pictures of each state
+import './fixture.mjs'
 import { chromium } from 'playwright'
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
@@ -162,13 +163,8 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
 // 1. Several cards, then one opened and used.
 {
   const { p, view, log, shot, fits, close } = await open({
-    ids: [
-      'ocean-waves',
-      'rollback-netcode',
-      'realtime-lighting',
-      'not-a-thing',
-    ],
-    note: 'Water first, then the netcode to share it.',
+    ids: ['ocean-waves', 'terrain-lod', 'rivers-coasts', 'not-a-thing'],
+    note: 'Water first, then the terrain under it.',
   })
   // The resource is what the spec says a host may draw.
   const seen = await p.evaluate(() => window.hostView)
@@ -252,7 +248,7 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
   // Nobody is signed in, so nothing offers to vote or save.
   assert.equal(await view.locator('[data-act="vote"]').count(), 0)
   await view.locator('[data-act="back"]').click()
-  await view.locator('.card', { hasText: 'lighting' }).click()
+  await view.locator('.card', { hasText: 'Rivers' }).click()
   await view.locator('.steps li').first().waitFor()
   await fits()
   await shot('5-pack-dark')
@@ -261,7 +257,7 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
 // 2. One id opens straight on its technique, in a light chat, with a token.
 {
   const { view, shot, fits, close } = await open(
-    { ids: ['rollback-netcode'] },
+    { ids: ['terrain-lod'] },
     { theme: 'light', token: 'pb_' + 'x'.repeat(30), named: 1 },
   )
   await view.locator('.impl').first().waitFor()
@@ -273,7 +269,7 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
   assert.match(await view.locator('.impl .votes').first().innerText(), /1/)
   await view.locator('[data-act="save"]').click()
   await view.locator('.btn.on', { hasText: 'Saved' }).waitFor()
-  assert.ok(saves.has('rollback-netcode'))
+  assert.ok(saves.has('terrain-lod'))
   await fits()
   await shot('6-technique-light-signed-in')
   await close()
@@ -281,7 +277,7 @@ async function open(args, { theme = 'dark', width = 820, ...more } = {}) {
 // 3. A phone-wide chat.
 {
   const { view, shot, fits, close } = await open(
-    { ids: ['ocean-waves', 'volumetric-clouds', 'big-scenes-fast'] },
+    { ids: ['ocean-waves', 'volumetric-clouds', 'rivers-coasts'] },
     { width: 390, theme: 'light' },
   )
   await view.locator('.card').first().waitFor()

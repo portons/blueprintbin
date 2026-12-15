@@ -1,5 +1,6 @@
 // The changelog: what the repository's history says entered and left the
 // catalog, the lines written by hand, and the page that shows both.
+import './fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

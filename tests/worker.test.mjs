@@ -1,4 +1,5 @@
 // The hosted Worker's API with a memory ledger and scripted providers.
+import './fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -492,7 +493,7 @@ test('A repository owner signed in with GitHub takes their repository out, and n
     (
       await member.call('/api/removal', {
         method: 'POST',
-        body: { repo: 'EmbarkStudios/kajiya' },
+        body: { repo: 'wave-harmonic/crest' },
         cookie: m.cookie,
       })
     ).status,
@@ -726,8 +727,8 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   // A long list comes a page at a time, and says where the next one starts.
   const first = JSON.parse((await tool('search_techniques', { limit: 5 })).text)
   assert.deepEqual(
-    [first.techniques.length, first.next_offset, first.total > 100],
-    [5, 5, true],
+    [first.techniques.length, first.next_offset, first.total],
+    [5, 5, catalog.techniques.length],
   )
   const second = JSON.parse(
     (await tool('search_techniques', { limit: 5, offset: 5 })).text,
@@ -737,14 +738,14 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   const lost = await tool('search_techniques', { category: 'Wetness' })
   assert.deepEqual([lost.error, /Water/.test(lost.text)], [true, true])
   // A pack is its order and a line per guide, never every guide at once.
-  const pack = (await tool('get_guide', { id: 'realtime-lighting' })).text
+  const pack = (await tool('get_guide', { id: 'rivers-coasts' })).text
   assert.match(pack, /## Integration sequence/)
   assert.ok(pack.length < 6000)
   assert.ok(
-    (await tool('get_prompt', { id: 'realtime-lighting' })).text.length < 8000,
+    (await tool('get_prompt', { id: 'rivers-coasts' })).text.length < 8000,
   )
   assert.ok(
-    (await tool('compare_implementations', { technique: 'rollback-netcode' }))
+    (await tool('compare_implementations', { technique: 'volumetric-clouds' }))
       .text.length < 12000,
   )
   assert.match(
@@ -781,7 +782,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
   const shown = (
     await rpc('tools/call', {
       name: 'show_techniques',
-      arguments: { ids: [ocean, 'realtime-lighting', 'no-such-thing'] },
+      arguments: { ids: [ocean, 'rivers-coasts', 'no-such-thing'] },
     })
   ).body.result
   assert.match(shown.content[0].text, /Not in the catalog.*no-such-thing/)
@@ -789,7 +790,7 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     shown.structuredContent.cards.map((c) => [c.kind, c.id, c.focus]),
     [
       ['technique', 'ocean-waves', ocean],
-      ['pack', 'realtime-lighting', undefined],
+      ['pack', 'rivers-coasts', undefined],
     ],
   )
   assert.equal(shown.structuredContent.signedIn, false)

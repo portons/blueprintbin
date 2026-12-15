@@ -1,0 +1,99 @@
+{
+  "id": "volumetric-clouds--corporateshark-lightweightvk-ai",
+  "technique": "volumetric-clouds",
+  "variant": "Two-speed march with fitted multiple scattering",
+  "repo": "corporateshark/lightweightvk_ai",
+  "sha": "7be7c9468a537303d9009602e60477f4c388cf4a",
+  "tech": "C++ / Vulkan / GLSL",
+  "license": "MIT",
+  "origin": "curated",
+  "verified_at": "2026-12-15",
+  "needs": "Compute shaders, two tiling 3D noise textures, an atmosphere transmittance lookup for the color of sunlight at altitude, the average sky radiance from above and below, the camera matrices of this frame and the previous one, and two half-resolution history targets. Distances are in meters, the planet radius is 6,360 km, and extinction is per meter.",
+  "mechanism": "Density is built in layers. Two noise volumes are generated once on the GPU: a 128³ shape volume whose first channel is Perlin noise combined with cellular noise and whose other three are cellular noise at frequencies 6, 12 and 24, and a 32³ detail volume with cellular noise at 4, 8 and 16. A weather value is read from two flat slices of the shape volume stretched over 110 km: it gives local coverage, the global coverage setting plus (noise − 0.5) × 1.1, and a tallness value. Height in the layer, h from 0 at the base to 1 at the top, goes through a profile: a quick ramp over the first 2.5% for a flat base, times 1 − (h / top)^2.5 for a rounded dome, where top runs from 0.5 to 1 with tallness. The shape noise, repeating every 10 km, is remapped by its own cellular channels, multiplied by the profile, then remapped again so that only values above 1 − coverage survive, and scaled by coverage. Detail erodes that shape: near the base a wispy pattern from the 800 m detail noise, higher up round billows from the shape volume reused at a 3 km period, and the result is multiplied by 6 and clamped so density rises steeply at the edge. The march intersects the eye ray with two spheres, the layer’s bottom and top, to get an interval, capped at 100 km. It advances with a coarse step, the largest of 60 m, 1.2% of the distance, and 1/150 of the interval. When a coarse sample finds shape, the march steps back once and switches to a fine step, the larger of 12 m and 0.25% of the distance; after seven consecutive empty fine samples it returns to coarse steps. The start of each step is offset by a per-pixel value that changes every frame over a 64-frame cycle. At each sample inside cloud, the optical depth toward the sun is summed over six steps that start at 30 m and grow by 1.9 each time, the first three with detail. Two more optical depths are measured straight up and straight down from four coarse samples each. Sunlight at the sample is single scattering, a three-lobe phase function times exp(−depth toward the sun), plus a fitted multiple-scattering term that depends on those three depths and the sun’s elevation. Sky light from above and below is added through a second fitted function of the up and down depths. Each step is integrated analytically: with extinction σ, step transmittance Ts = exp(−σ · dt), and source S, the pixel gains T × S × (1 − Ts) / σ and T is multiplied by Ts; the march stops when T falls below 0.004. The pass stores scattered light and transmittance, and a transmittance-weighted mean distance in kilometers. A second pass reprojects last frame’s result using that distance, clamps it to the minimum and maximum of the new 3 × 3 neighborhood, and blends it with a history weight of 0.9.",
+  "contract": "Cloud settings: layer base and top altitude in meters (3,300 and 6,000 in the source), coverage from 0 to 1, peak extinction per meter, a 2D drift offset plus a vertical one that makes the clouds evolve, and an on flag. Output of the march: a half-resolution 16-bit float target with scattered radiance in RGB and transmittance in alpha, and a single-channel target with cloud distance in kilometers. The compositing rule for the scene behind is background × transmittance + scattered light. Positions fed to the noise are world meters plus drift; altitude is measured from the planet’s center minus its radius, so the layer curves down toward the horizon. The same march, with coarser steps and no detail in the sun samples, renders a full-sphere panorama that feeds sky lighting. A separate top-down map of optical depth toward the sun gives cloud shadows on the ground. Density fades in over the first 60 m from the camera and out between 60 and 100 km.",
+  "steps": [
+    "Generate the two tiling noise volumes and verify they wrap without seams. Pack them as 8-bit four-channel textures with repeat sampling.",
+    "Write the density function in two parts, a cheap shape (weather, profile, shape noise) and the full version with detail erosion, and a no-detail variant that applies the average erosion of 0.2 so both agree on where the cloud is.",
+    "Write the march with the two step sizes, the step-back on first contact, the empty-sample counter and the per-frame jitter. Reconstruct each sample’s altitude from the planet-centered position.",
+    "Add lighting: the six-step sun depth, the two vertical depths, the phase function (three Henyey-Greenstein lobes with weights 0.5, 0.4, 0.1 and asymmetry 0.8, −0.25, 0.97), then the fitted multiple-scattering and sky terms. Integrate each step analytically.",
+    "Write radiance, transmittance and mean distance. Add the temporal pass: neighborhood bounds, reprojection at cloud distance including camera translation, clamp, blend.",
+    "Upsample and composite over the scene, applying the atmosphere’s haze at the cloud distance."
+  ],
+  "integration": "Observed values: coverage 0.45, peak extinction 0.04 per meter, layer 2,700 m thick, at most 400 march iterations, history weight 0.9, shape period 10 km, billow period 3 km, detail period 800 m, weather period 110 km. The multiple-scattering term is the sum of a low-order part, 0.96 × exp(−0.39 × sun depth) × (1 − exp(−0.72 × (up + down))), and a diffusion part that grows with the sun’s elevation to the power 1.38 and with the depth above, and is reduced where the path to the sun is much longer than the path straight up; the total is divided by 4π. The source says these constants were fitted to a Monte Carlo reference for a cloud slab with the same phase function; that reference is not in the repository. Proposed choices for a port: begin with single scattering and a constant ambient term, confirm the shapes and the march, then add the fitted terms; drop history when the camera teleports; and run the march before opaque shading is composited so the distance target can also drive aerial perspective.",
+  "cost": "At half resolution of a 1920 × 1080 frame the march covers 518,400 pixels. Each sample outside cloud costs three noise fetches (two weather, one shape). Each lit sample adds two more for detail, then six sun steps at three to five fetches each and eight vertical samples at one shape fetch each with shared weather, roughly 40 fetches in total. With 12 m steps and extinction 0.04 the transmittance threshold of 0.004 is reached after about 140 m of dense cloud, around 12 lit samples, so a pixel that hits thick cloud costs on the order of 500 fetches plus the coarse steps that led there. The noise volumes take 128³ × 4 ≈ 8.4 MB and 32³ × 4 ≈ 0.13 MB. Profile by timing the march pass alone while varying coverage, since clear sky and overcast are the two cost extremes.",
+  "risks": "Horizontal bands or rings in the clouds mean the step offset is missing or does not change per frame. Thin clouds vanishing at a distance means the coarse step is jumping over them; reduce the distance-proportional term. Ghost trails behind moving clouds come from reprojecting at the wrong depth or from skipping the neighborhood clamp. Clouds that look like flat gray slabs lack the multiple-scattering term; clouds that glow uniformly have it without the sun-path attenuation. A hard line at the horizon appears if the layer is treated as a flat slab instead of a shell. Noise tiling shows as a repeating pattern every 10 km; the weather map’s much longer period is what hides it.",
+  "fixture": "Shape: take shape noise 0.7 and all three cellular channels 0.5, so their weighted sum is 0.5. The first remap gives (0.7 − (−0.5)) / (1 − (−0.5)) = 0.8. At height fraction 0.3 with tallness 0.5, top = 0.75 and the profile is 1 − 0.4^2.5 = 0.899. Their product is 0.719. With local coverage 0.6 the second remap gives (0.719 − 0.4) / 0.6 = 0.531, times coverage = 0.319. Without detail, density = (0.319 − 0.2) × 6 / 0.8 = 0.891. With peak extinction 0.04 per meter, σ = 0.0357 per meter, and across a 12 m fine step Ts = exp(−0.428) = 0.652, so about 35% of the remaining light is intercepted in that one step. Sun steps: 30, 57, 108.3, 205.8, 391.0 and 742.8 m, reaching about 1,535 m toward the sun.",
+  "test": "Evaluate the density function with the fixture inputs and require 0.319 for shape and 0.891 for density within 2e-3. Set coverage to 0 and require transmittance exactly 1 everywhere; set it to 1 with the camera under the layer and require transmittance below 0.01 at the zenith. Render a still frame for 64 frames and check that the accumulated image converges and that the difference between consecutive frames falls monotonically. Move the camera sideways at constant speed and measure trailing on a cloud edge against a version with history off. Halve both step sizes and confirm that mean transmittance over the image changes by less than 2%, which shows the analytic step integration is doing its job. Compare the panorama and the main view in the same direction and require matching large-scale shapes.",
+  "evidence": [
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 1957,
+      "end": 2005,
+      "symbol": "cloudShape"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2550,
+      "end": 2568,
+      "symbol": "worleyFbm"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2658,
+      "end": 2666,
+      "symbol": "cloudPhase"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2715,
+      "end": 2720,
+      "symbol": "sunMultiple"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2825,
+      "end": 2882,
+      "symbol": "jitter"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2883,
+      "end": 2892,
+      "symbol": "tSum"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2944,
+      "end": 2977,
+      "symbol": "cameraDelta"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 8153,
+      "end": 8154,
+      "symbol": "cloudDensity"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 10003,
+      "end": 10003,
+      "symbol": "cloudHistoryValid"
+    }
+  ],
+  "files": [
+    "samples/001_GrassField.cpp#L1957-L2005",
+    "samples/001_GrassField.cpp#L2550-L2568",
+    "samples/001_GrassField.cpp#L2658-L2666",
+    "samples/001_GrassField.cpp#L2715-L2720",
+    "samples/001_GrassField.cpp#L2825-L2882",
+    "samples/001_GrassField.cpp#L2883-L2892",
+    "samples/001_GrassField.cpp#L2944-L2977",
+    "samples/001_GrassField.cpp#L8153-L8154",
+    "samples/001_GrassField.cpp#L10003-L10003"
+  ],
+  "blobs": {
+    "samples/001_GrassField.cpp": "a9e727f5148de21ffdf9ca432f107e11c090d857"
+  },
+  "brief": "Wide view of towering cumulus clouds over a gently curved horizon in late afternoon light, with bright silver edges and soft grey bases. A thin pale mint ray runs from the lower left camera point through clear air with widely spaced tick marks, then densely spaced ticks inside one cloud; from one tick, a short fan of lengthening white segments points toward the sun. Two thin curved mint arcs mark the bottom and top of the cloud layer.",
+  "summary": "Ray march a cloud layer on a curved planet at half resolution, taking long steps through clear air and short ones inside clouds, and light it with a closed-form estimate of multiple scattering in place of extra light samples."
+}

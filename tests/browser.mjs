@@ -1,5 +1,6 @@
 // Drives the local app in installed Chrome against temporary copies of the
 // library and the catalog. LIVE=1 also scans a public repository.
+import { fixture } from './fixture.mjs'
 import { chromium } from 'playwright'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,13 +9,7 @@ import { join } from 'node:path'
 const home = fs.mkdtempSync(join(os.tmpdir(), 'blueprintbin-ui-'))
 process.env.BLUEPRINTBIN_DATA = join(home, 'data')
 process.env.BLUEPRINTBIN_CONTENT = join(home, 'content')
-fs.cpSync(
-  new URL('../content', import.meta.url),
-  process.env.BLUEPRINTBIN_CONTENT,
-  {
-    recursive: true,
-  },
-)
+fs.cpSync(fixture, process.env.BLUEPRINTBIN_CONTENT, { recursive: true })
 // One proposal waiting for review, shaped like the pipeline writes them.
 const river = JSON.parse(
   fs.readFileSync(
@@ -86,8 +81,7 @@ fs.writeFileSync(
 )
 const { server } = await import('../server.mjs')
 const { readContent } = await import('../lib/catalog.mjs')
-// The catalog grows with every accepted guide, so what the page must show
-// is counted from the catalog, never written down here.
+// What the page must show is counted from the fixture catalog.
 const seed = readContent()
 const published = new Set(seed.techniques.map((t) => t.id))
 const guided = (g) => g.techniques.filter((t) => published.has(t.id))

@@ -1,3 +1,4 @@
+import './fixture.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -27,8 +28,7 @@ const post = (route, data, headers = {}) =>
 const seed = library()
 
 test('Every seed has pinned evidence, valid pack membership and a research handoff', () => {
-  assert.ok(seed.specs.length >= 29)
-  assert.ok(new Set(seed.specs.map((s) => s.repo)).size >= 27)
+  assert.equal(seed.specs.length, 17)
   const ids = new Set(seed.specs.map((s) => s.id))
   assert.equal(ids.size, seed.specs.length)
   for (const s of seed.specs) {

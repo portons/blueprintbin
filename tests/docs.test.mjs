@@ -1,5 +1,6 @@
 // The site's docs: every page is there, every link in them leads somewhere,
 // every command they show exists, and the tool reference is the code's own.
+import './fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'

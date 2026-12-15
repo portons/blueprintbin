@@ -1,6 +1,7 @@
 // The presets a contribution goes through: the scaffold that starts a guide,
 // the check a pull request must pass, the summary a reviewer reads, and the
 // issue forms. GitHub is a stand-in here; nothing leaves the machine.
+import { live } from './fixture.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -82,14 +83,14 @@ const file = (base, id) => {
   )
 }
 const ocean = 'ocean-waves--gasgiant-fft-ocean'
-test('The published catalog passes the check a pull request has to pass', async () => {
+test('A sound catalog passes the check a pull request has to pass', async () => {
   const r = await check({ base: content })
   assert.deepEqual(r.problems, [])
   assert.deepEqual(
     r.items.filter((i) => i.problems.length).map((i) => [i.id, i.problems]),
     [],
   )
-  assert.ok(r.items.length >= 29)
+  assert.equal(r.items.length, 17)
   assert.match(text(r), /No problems\./)
 })
 test('A scaffold starts a guide in the right place and says what is left to write', async (t) => {
@@ -484,7 +485,8 @@ test('Issue forms offer the goals the catalog has, and the site links to forms t
     '6-remove-my-repo.yml',
     'config.yml',
   ])
-  const goals = read(path.join(content, 'goals.json')).map((g) => g.title)
+  // The forms follow the live list of goals, not the frozen one.
+  const goals = read(path.join(live, 'goals.json')).map((g) => g.title)
   // The options listed under a field with this id.
   const options = (name, id) => {
     const body = fs.readFileSync(path.join(forms, name), 'utf8')

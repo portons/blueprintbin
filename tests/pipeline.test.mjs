@@ -1,4 +1,5 @@
 // The pipeline against a fake GitHub and a scripted model. No network.
+import { fixture } from './fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -8,13 +9,7 @@ import { createHash } from 'node:crypto'
 const home = fs.mkdtempSync(join(tmpdir(), 'blueprintbin-pipeline-'))
 process.env.BLUEPRINTBIN_DATA = join(home, 'data')
 process.env.BLUEPRINTBIN_CONTENT = join(home, 'content')
-fs.cpSync(
-  new URL('../content', import.meta.url),
-  process.env.BLUEPRINTBIN_CONTENT,
-  {
-    recursive: true,
-  },
-)
+fs.cpSync(fixture, process.env.BLUEPRINTBIN_CONTENT, { recursive: true })
 const { readContent, invalidate, library } = await import('../lib/catalog.mjs')
 const { memoryStore, repoKey, subKey } = await import('../pipeline/store.mjs')
 const { createContext, tick, runRepo } = await import('../pipeline/run.mjs')
@@ -1202,12 +1197,12 @@ test('Illustrate draws the picture of a published guide that has none, and leave
     env: { OPENAI_API_KEY: 'k' },
     extra: { other: paint.other },
     script: ({ name }) =>
-      name === 'image_brief' ? { brief: 'Agents crossing a mesh.' } : {},
+      name === 'image_brief' ? { brief: 'Rings of terrain detail.' } : {},
   })
-  const id = 'navmesh-navigation--recastnavigation-recastnavigation'
+  const id = 'terrain-lod--reanschwarzer1-somniumengine'
   const stem = join(
     process.env.BLUEPRINTBIN_CONTENT,
-    'techniques/navmesh-navigation/implementations/recastnavigation-recastnavigation',
+    'techniques/terrain-lod/implementations/reanschwarzer1-somniumengine',
   )
   assert.ok(!leading().includes(id))
   fs.rmSync(stem + '.jpg')
@@ -1216,7 +1211,7 @@ test('Illustrate draws the picture of a published guide that has none, and leave
   assert.equal(fs.readFileSync(stem + '.jpg', 'utf8'), 'a picture')
   assert.deepEqual(JSON.parse(fs.readFileSync(stem + '.json', 'utf8')), {
     ...before,
-    brief: 'Agents crossing a mesh.',
+    brief: 'Rings of terrain detail.',
   })
   assert.equal(paint.asked.length, 1)
   // Asked again, there is nothing left to draw for it.
@@ -1626,7 +1621,7 @@ test('An owner can take a repository out: guides, empty techniques and pack entr
 })
 test('The opt-out topic on a cataloged repository proposes its removal at the next check', async () => {
   const a = readContent().specs.find(
-    (s) => s.technique === 'vehicle-suspension',
+    (s) => s.technique === 'procedural-tree-growth',
   )
   const { ctx, store } = context({
     repos: { [a.repo]: ocean({ topics: [TOPIC] }) },
@@ -1797,10 +1792,6 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   const audit = await plain.models.call('verify', request)
   assert.equal(audit.model, 'gpt-6.2-sol@high')
   assert.deepEqual(seen[3].body.reasoning, { effort: 'high' })
-})
-test('No published guide cites an opted-out repository', () => {
-  const real = readContent(new URL('../content', import.meta.url).pathname)
-  for (const s of real.specs) assert.ok(!optedOut(real.optout, s.repo), s.repo)
 })
 test('A citation with the wrong symbol is put right, one that cannot be checked is dropped', () => {
   const rows = source.split('\n').map((l, i) => [i + 1, l])

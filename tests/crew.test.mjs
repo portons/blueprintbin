@@ -1,5 +1,6 @@
 // The crew: the record the agents keep, the signed reports from GitHub
 // Actions, and the page and widget drawn from them.
+import './fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, createSign } from 'node:crypto'
