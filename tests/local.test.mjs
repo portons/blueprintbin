@@ -176,11 +176,10 @@ test('The page is served every icon it links to, and the manifest every icon it 
 })
 test('Cited lines are served for permissive sources only', async (t) => {
   const river = seed.specs.find((s) => s.variant === 'Shallow river flow')
-  const clouds = seed.specs.find(
-    (s) => s.id === 'volumetric-clouds--lovisdotio-cloud-lab',
-  )
+  // The same guide without a license. A real unlicensed guide would stop
+  // fitting on the day its repository adds one.
+  const clouds = { ...river, id: river.id + '--unlicensed', license: null }
   assert.equal(river.license, 'MIT')
-  assert.equal(clouds.license, null)
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => {
     calls++
