@@ -32,6 +32,30 @@ const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
 const kind = (k) => `<span class="kind ${k}">${words[k]}</span>`
 // A written line may name a command or a tool in backticks.
 const inline = (text, h) => h.e(text).replace(/`([^`]+)`/g, '<code>$1</code>')
+// A written line with what it names turned into links: a guide still in the
+// catalog opens on the site, anything else on GitHub.
+function linked(x, h, ctx) {
+  let out = inline(x.text, h)
+  const made = []
+  for (const l of x.links || []) {
+    const name = h.e(l.title || '')
+    const to =
+      l.id && ctx.has(l.id)
+        ? `<a href="/${h.e(l.id)}">`
+        : /^https:\/\/github\.com\//.test(l.url || '')
+          ? `<a target="_blank" rel="noreferrer" href="${h.e(l.url)}">`
+          : ''
+    if (!name || !to || !out.includes(name)) continue
+    out = out.replace(name, '\u0000' + made.length + '\u0000')
+    made.push(to + name + '</a>')
+  }
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => made[i])
+}
+// The commit that made a change, as a small link at the end of its line.
+const commit = (x, h, ctx) =>
+  x.sha && ctx.repo
+    ? `<a class="sha" target="_blank" rel="noreferrer" href="https://github.com/${h.e(ctx.repo)}/commit/${h.e(x.sha)}" title="The commit that made this change">${h.ic('git-commit-horizontal')}${h.e(x.sha.slice(0, 7))}</a>`
+    : ''
 const areas = ['Catalog', 'Site', 'MCP', 'CLI', 'Pipeline', 'Docs']
 const icons = {
   Catalog: 'library',
@@ -65,7 +89,7 @@ function batch(list, what, k, h, ctx) {
         k === 'added' && ctx.has(x.id)
           ? `<a href="/${h.e(x.id)}" title="${h.e(x.title)}">${h.e(x.title)}</a>`
           : `<span title="${h.e(x.title)}">${h.e(x.title)}</span>`
-      return `<li ${i < NAMES ? '' : 'hidden'}>${name}${x.repo ? `<small>${h.e(x.repo)}</small>` : ''}</li>`
+      return `<li ${i < NAMES ? '' : 'hidden'}>${name}${x.repo ? `<small><a target="_blank" rel="noreferrer" href="https://github.com/${h.e(x.repo)}">${h.e(x.repo)}</a></small>` : ''}${commit(x, h, ctx)}</li>`
     })
     .join('')
   // A removal is what a reader comes here to find, so it is never folded.
@@ -118,7 +142,10 @@ export function view(log, area, page, h, ctx) {
           const rows = today
             .filter((x) => x.area === a && !x.what)
             .sort((x, y) => order.indexOf(x.kind) - order.indexOf(y.kind))
-            .map((x) => `<li>${kind(x.kind)}<p>${inline(x.text, h)}</p></li>`)
+            .map(
+              (x) =>
+                `<li>${kind(x.kind)}<p>${linked(x, h, ctx)}${commit(x, h, ctx)}</p></li>`,
+            )
             .join('')
           const lists =
             a === 'Catalog'

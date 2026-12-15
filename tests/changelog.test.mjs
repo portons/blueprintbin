@@ -241,7 +241,7 @@ test('The page divides by day and part, links what is still there, never folds a
   )
   assert.match(
     page,
-    /<li ><span title="Fog">Fog<\/span><small>c\/d<\/small><\/li>/,
+    /<li ><span title="Fog">Fog<\/span><small><a target="_blank" rel="noreferrer" href="https:\/\/github.com\/c\/d">c\/d<\/a><\/small><\/li>/,
   )
   assert.doesNotMatch(page, /1 technique<\/strong>/)
   // Twenty-four guides fold and come twenty at a time. One has been removed
@@ -252,7 +252,7 @@ test('The page divides by day and part, links what is still there, never folds a
   )
   assert.match(
     page,
-    /<li ><a href="\/water--g0" title="Water · G0">Water · G0<\/a><small>o\/g0</,
+    /<li ><a href="\/water--g0" title="Water · G0">Water · G0<\/a><small><a target="_blank" rel="noreferrer" href="https:\/\/github.com\/o\/g0">o\/g0</,
   )
   assert.match(page, /<li ><span title="Water · G3">Water · G3<\/span>/)
   assert.match(page, /<li hidden><a href="\/water--g20" /)
@@ -291,4 +291,85 @@ test('The page divides by day and part, links what is still there, never folds a
   assert.equal(last.match(/class="day"/g).length, 2)
   assert.match(last, /<span>8–9 of 9 days<\/span>/)
   assert.match(last, /data-a="logdays" data-id="1" disabled>/)
+})
+test('A line links what it names and the commit that made the change', () => {
+  const e = (v) => String(v).replace(/</g, '&lt;')
+  const h = {
+    e,
+    ic: (n) => '<i>' + n + '</i>',
+    button: () => '',
+  }
+  const sha = 'a'.repeat(40)
+  const cause = 'https://github.com/o/r1/compare/111...222'
+  const log = {
+    complete: true,
+    entries: [
+      {
+        date: '2026-01-05',
+        kind: 'changed',
+        area: 'Catalog',
+        text: 'Guide rewritten: Water <b> (o/r1). Also Gone (o/r2).',
+        sha,
+        links: [
+          { title: 'Water <b>', id: 'water--r1' },
+          { title: 'o/r1', url: cause },
+          { title: 'Gone', id: 'gone--r2' },
+          { title: 'o/r2', url: 'https://elsewhere.example/o/r2' },
+        ],
+      },
+      {
+        date: '2026-01-05',
+        kind: 'added',
+        area: 'Catalog',
+        what: 'guide',
+        id: 'water--r1',
+        title: 'Water',
+        repo: 'o/r1',
+        sha,
+      },
+    ],
+  }
+  const html = view(log, '', 0, h, {
+    has: (id) => id === 'water--r1',
+    repo: 'me/site',
+    hosted: true,
+  })
+  // The guide in the catalog, and the upstream commits behind the change.
+  assert.ok(
+    html.includes(
+      'Guide rewritten: <a href="/water--r1">Water &lt;b></a> (<a target="_blank" rel="noreferrer" href="' +
+        cause +
+        '">o/r1</a>). Also Gone (o/r2).',
+    ),
+  )
+  // The commit that made each change.
+  assert.equal(
+    html.match(
+      new RegExp(
+        'href="https://github.com/me/site/commit/' +
+          sha +
+          '"[^>]*><i>git-commit-horizontal</i>aaaaaaa</a>',
+        'g',
+      ),
+    ).length,
+    2,
+  )
+  // A site that does not know its repository shows no commit link.
+  assert.doesNotMatch(
+    view(log, '', 0, h, { has: () => false, repo: '', hosted: true }),
+    /class="sha"/,
+  )
+})
+test('The written lines and the catalog both say which commit made them', () => {
+  const log = changelog()
+  if (!log.complete) return
+  const catalog = log.entries.filter((x) => x.what)
+  assert.ok(
+    catalog.length && catalog.every((x) => /^[0-9a-f]{40}$/.test(x.sha)),
+  )
+  const lines = log.entries.filter((x) => !x.what)
+  // Every line but one being written right now has its commit.
+  assert.ok(
+    lines.filter((x) => /^[0-9a-f]{40}$/.test(x.sha)).length > lines.length - 5,
+  )
 })

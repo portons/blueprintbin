@@ -51,13 +51,18 @@ const words = {
 const touched = (list, h, ctx) =>
   list?.length
     ? `<div class="touched">${list
-        .map((t) =>
-          t.id && ctx.has(t.id)
-            ? `<a href="/${h.e(t.id)}">${h.e(t.title)}</a>`
-            : t.url
-              ? `<a target="_blank" rel="noreferrer" href="${h.e(t.url)}">${h.e(t.title)}</a>`
-              : `<span>${h.e(t.title)}</span>`,
-        )
+        .map((t) => {
+          const name =
+            t.id && ctx.has(t.id)
+              ? `<a href="/${h.e(t.id)}">${h.e(t.title)}</a>`
+              : t.url
+                ? `<a target="_blank" rel="noreferrer" href="${h.e(t.url)}">${h.e(t.title)}</a>`
+                : `<span>${h.e(t.title)}</span>`
+          // Beside a guide, the upstream commits that changed it.
+          return t.cause
+            ? `<span class="pair">${name}<a class="why" target="_blank" rel="noreferrer" href="${h.e(t.cause)}" title="The upstream commits that caused this">${h.ic('git-compare')}</a></span>`
+            : name
+        })
         .join('')}</div>`
     : ''
 // A line of text with what it names turned into links: a guide that is in
@@ -87,7 +92,13 @@ const about = (s) => [
   { title: s.title, id: s.id },
   { title: s.repo, url: s.repo ? 'https://github.com/' + s.repo : '' },
 ]
-const line = (s, h, ctx) => rich(s.text, about(s), h, ctx)
+// The upstream commits that set a job off, as a small link of their own.
+const cause = (url, h) =>
+  url
+    ? `<a class="why" target="_blank" rel="noreferrer" href="${h.e(url)}" title="The upstream commits that caused this">${h.ic('git-compare')}what changed</a>`
+    : ''
+const line = (s, h, ctx) =>
+  rich(s.text, about(s), h, ctx) + (s.cause ? ' ' + cause(s.cause, h) : '')
 const log = (url, h, text = 'Run log') =>
   url
     ? `<a class="runlog" target="_blank" rel="noreferrer" href="${h.e(url)}">${text}${h.ic('arrow-up-right')}</a>`

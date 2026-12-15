@@ -112,10 +112,24 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
   const flagOf = (s) =>
     edits.has(s.id) ? edits.get(s.id).upstream : s.upstream
   const label = (s) => naming(s) + ' (' + s.repo + ')'
+  // What a line about a guide links to: the guide, its repository, and,
+  // when upstream commits caused the change, those commits.
+  const about = (s, head) => ({
+    id: s.id,
+    name: label(s),
+    title: naming(s),
+    repo: s.repo,
+    ...(head && head !== s.sha
+      ? {
+          cause:
+            'https://github.com/' + s.repo + '/compare/' + s.sha + '...' + head,
+        }
+      : {}),
+  })
   const flag = (s, upstream) => {
     if (flagOf(s) === upstream) return
     edit(s, { upstream })
-    report.flagged.push({ id: s.id, name: label(s), upstream })
+    report.flagged.push({ ...about(s, heads.get(s.repo)), upstream })
   }
   // A flag that no longer holds comes off.
   const clear = (s, ...flags) => {
@@ -124,8 +138,10 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
     delete now.upstream
     delete now.checked
     edits.set(s.id, now)
-    report.cleared.push({ id: s.id, name: label(s) })
+    report.cleared.push(about(s, heads.get(s.repo)))
   }
+  // The newest commit seen in each repository this run.
+  const heads = new Map()
   const groups = new Map()
   for (const s of specs) {
     if (!s.evidence?.length || !s.repo || !s.sha) continue
@@ -164,6 +180,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
     }
     report.repos++
     report.guides += group.length
+    if (seen.head) heads.set(group[0].repo, seen.head)
     const known = next.repos[key] || {}
     if (seen.gone) {
       // One 404 can be a hiccup. Two days running is a repository that left.
@@ -250,7 +267,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
           })
           clear(s, 'moved on', 'changed')
           delete next.held[s.id]
-          report.repinned.push({ id: s.id, name: label(s) })
+          report.repinned.push(about(s, head))
           continue
         }
         const code = codeKey(s, seen.blobs)
@@ -291,11 +308,11 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       continue
     }
     done++
-    await ctx.say('watch', 'Rewriting ' + label(s) + ' against the new code', {
-      repo: s.repo,
-      id: s.id,
-      title: naming(s),
-    })
+    await ctx.say(
+      'watch',
+      'Rewriting ' + label(s) + ' against the new code',
+      about(s, head),
+    )
     const slug = s.id.slice(s.technique.length + 2)
     const at = new Date(ctx.now()).toISOString()
     const sub = {
@@ -347,8 +364,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       delete next.held[s.id]
       next.repos[job.key] = { ...next.repos[job.key], head }
       report.rewritten.push({
-        id: s.id,
-        name: label(s),
+        ...about(s, head),
         score: made.verify?.score ?? null,
       })
       continue
@@ -432,8 +448,28 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
   }
 }
 // What a run changed, as changelog lines.
+// Each line carries links: the guide it is about, by its name, and its
+// repository, which leads to the upstream commits when they are the cause.
 export function entries(report, date) {
-  const line = (text) => ({ date, kind: 'changed', area: 'Catalog', text })
+  const links = (list) =>
+    list.flatMap((g) =>
+      g.title
+        ? [
+            { title: g.title, id: g.id },
+            {
+              title: g.repo,
+              url: g.cause || 'https://github.com/' + g.repo,
+            },
+          ]
+        : [],
+    )
+  const line = (text, about = []) => ({
+    date,
+    kind: 'changed',
+    area: 'Catalog',
+    text,
+    ...(links(about).length ? { links: links(about) } : {}),
+  })
   const names = (list) => list.map((x) => x.name).join('; ')
   const out = []
   for (const g of report.rewritten)
@@ -442,6 +478,7 @@ export function entries(report, date) {
         'Guide rewritten after its repository changed the code it describes: ' +
           g.name +
           '.',
+        [g],
       ),
     )
   if (report.repinned.length)
@@ -455,6 +492,7 @@ export function entries(report, date) {
           (report.repinned.length <= 6
             ? ': ' + names(report.repinned) + '.'
             : '.'),
+        report.repinned.length <= 6 ? report.repinned : [],
       ),
     )
   for (const g of report.flagged)
@@ -466,6 +504,7 @@ export function entries(report, date) {
           g.name +
           '. ' +
           sentence(why[g.upstream]),
+        [g],
       ),
     )
   for (const g of report.cleared)
@@ -474,11 +513,12 @@ export function entries(report, date) {
         'Guide no longer marked as out of step with its repository: ' +
           g.name +
           '.',
+        [g],
       ),
     )
   for (const l of report.licenses)
-    out.push(
-      line(
+    out.push({
+      ...line(
         l.repo +
           ' changed its license from ' +
           (l.from || 'none GitHub recognises') +
@@ -486,7 +526,8 @@ export function entries(report, date) {
           (l.to || 'none GitHub recognises') +
           '. Its guides now say so.',
       ),
-    )
+      links: [{ title: l.repo, url: 'https://github.com/' + l.repo }],
+    })
   return out
 }
 const sentence = (s) => (s ? s[0].toUpperCase() + s.slice(1) + '.' : '')

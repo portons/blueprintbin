@@ -108,6 +108,8 @@ const touched = (list) =>
       title: clip(t?.title, 120),
       ...(/^[a-z0-9-]{3,160}$/.test(t?.id || '') ? { id: t.id } : {}),
       ...(link(t?.url) ? { url: link(t.url) } : {}),
+      // The upstream commits that caused it.
+      ...(link(t?.cause) ? { cause: link(t.cause) } : {}),
     }))
     .filter((t) => t.title)
 // What one line is about: a repository on GitHub, a guide on the site.
@@ -116,6 +118,7 @@ const subject = (a) => ({
   ...(/^[a-z0-9-]{3,160}$/.test(a?.id || '') && clip(a.title, 120)
     ? { id: a.id, title: clip(a.title, 120) }
     : {}),
+  ...(link(a?.cause) ? { cause: link(a.cause) } : {}),
 })
 // When an agent with a schedule runs next, in UTC like the schedules.
 export function next(agent, now) {

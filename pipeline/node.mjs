@@ -607,6 +607,7 @@ export async function cli(args) {
             touched: [...r.rewritten, ...r.repinned, ...r.flagged].map((g) => ({
               id: g.id,
               title: g.name,
+              cause: g.cause,
             })),
           }),
         )

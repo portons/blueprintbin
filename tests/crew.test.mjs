@@ -445,3 +445,48 @@ test('a line links the guide and the repository it names, and nothing else', asy
     2,
   )
 })
+test('the daily check links each change to its guide and the upstream commits behind it', async () => {
+  const { entries } = await import('../pipeline/upkeep.mjs')
+  const cause = 'https://github.com/a/b/compare/111...222'
+  const g = { id: 'fog--a-b', name: 'Fog (a/b)', title: 'Fog', repo: 'a/b' }
+  const out = entries(
+    {
+      rewritten: [{ ...g, cause }],
+      repinned: [],
+      flagged: [{ ...g, upstream: 'archived' }],
+      cleared: [],
+      licenses: [{ repo: 'c/d', from: 'MIT', to: null }],
+    },
+    '2026-12-15',
+  )
+  assert.deepEqual(out[0].links, [
+    { title: 'Fog', id: 'fog--a-b' },
+    { title: 'a/b', url: cause },
+  ])
+  // With no upstream commits to point at, the repository itself.
+  assert.equal(out[1].links[1].url, 'https://github.com/a/b')
+  assert.deepEqual(out[2].links, [
+    { title: 'c/d', url: 'https://github.com/c/d' },
+  ])
+  // The crew's record keeps the cause beside what a run touched.
+  const store = memoryStore()
+  const rec = recorder(store)
+  await rec.say('watch', 'Rewriting Fog (a/b) against the new code', {
+    ...g,
+    cause,
+  })
+  await rec.finish('watch', {
+    summary: 'Checked 1 guide.',
+    touched: [{ id: g.id, title: g.name, cause }],
+  })
+  const watch = (await roster(store)).agents.find((a) => a.id === 'watch')
+  assert.equal(watch.last.steps[0].cause, cause)
+  assert.equal(watch.last.touched[0].cause, cause)
+  const page = parts(
+    { now: new Date().toISOString(), working: 0, agents: [watch], feed: [] },
+    h,
+    { has: () => true },
+  )
+  assert.ok(page['agent-watch'].includes('class="why"'))
+  assert.ok(page['agent-watch'].includes('href="' + cause + '"'))
+})
