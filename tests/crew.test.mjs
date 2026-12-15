@@ -63,11 +63,11 @@ test('a job is recorded from its first line to its summary', async () => {
   const store = memoryStore()
   let t = Date.parse('2026-12-15T10:00:00Z')
   const rec = recorder(store, { now: () => t })
-  await rec.start('scout', { text: 'Making the rounds of the feeds' })
+  await rec.start('librarian', { text: 'Making the rounds of the feeds' })
   t += 5000
-  await rec.say('scout', 'Reading the hn feed')
+  await rec.say('librarian', 'Reading the hn feed')
   let board = await roster(store, { now: t })
-  const scout = () => board.agents.find((a) => a.id === 'scout')
+  const scout = () => board.agents.find((a) => a.id === 'librarian')
   assert.equal(board.working, 1)
   assert.equal(scout().state, 'running')
   assert.deepEqual(
@@ -75,7 +75,7 @@ test('a job is recorded from its first line to its summary', async () => {
     ['Making the rounds of the feeds', 'Reading the hn feed'],
   )
   t += 5000
-  await rec.finish('scout', {
+  await rec.finish('librarian', {
     summary: 'Read 9 feeds, spotted 2 new repositories.',
     touched: [
       { title: 'A guide', id: 'ocean-waves--x' },
@@ -101,7 +101,7 @@ test('a job is recorded from its first line to its summary', async () => {
   assert.equal(scout().days.at(-1).jobs, 1)
   assert.equal(scout().days.length, 14)
   assert.equal(board.feed.length, 1)
-  assert.equal(board.feed[0].agent, 'scout')
+  assert.equal(board.feed[0].agent, 'librarian')
 })
 test('a round with nothing to do is a check-in, not a job', async () => {
   const store = memoryStore()
@@ -304,39 +304,62 @@ test('the page and the widget are drawn from the roster, escaped', async () => {
       { title: 'Gone', id: 'not-in-catalog' },
     ],
   })
+  await rec.start('courier')
+  await rec.finish('courier', { summary: 'Shipped abc1234.' })
   t += 3 * 36e5
-  await rec.start('scout', { text: 'Reading the <hn> feed' })
+  await rec.start('librarian', { text: 'Reading <a/b> to map what is in it' })
+  await rec.start('scout', { text: 'Reading the hn feed' })
   const board = await roster(store, {
     now: t,
     model: (stage) => (stage === 'draft' ? 'gpt-6.2-sol@high' : ''),
   })
+  // Only what thinks with a model is an agent. A plain job at work does not
+  // count as an agent working.
+  assert.deepEqual(
+    board.agents.filter((a) => a.kind === 'agent').map((a) => a.id),
+    ['librarian', 'auditor', 'illustrator', 'watch'],
+  )
+  assert.equal(board.working, 1)
   const ctx = { has: (id) => id === 'in-catalog' }
   const page = parts(board, h, ctx)
-  assert.match(page.head, /8 agents, 1 working now/)
-  assert.match(page['agent-scout'], /class="ticker"/)
-  assert.match(page['agent-scout'], /Reading the &#60;hn&#62; feed/)
-  assert.match(page['agent-watch'], /<strong>3 h ago<\/strong>/)
+  assert.match(page.head, /4 agents, 1 working now/)
+  assert.equal(page['agent-scout'], undefined)
+  assert.equal(page['agent-courier'], undefined)
+  assert.match(page['agent-librarian'], /class="ticker"/)
+  assert.match(page['agent-librarian'], /Reading &#60;a\/b&#62; to map/)
+  assert.match(page['agent-watch'], /Last job · 3 h ago/)
   assert.match(page['agent-watch'], /Checked &#60;b&#62;186/)
   assert.match(page['agent-watch'], /Next round in 17 h/)
   assert.match(page['agent-watch'], /<a href="#in-catalog">Here<\/a>/)
   assert.match(page['agent-watch'], /<span>Gone<\/span>/)
-  assert.match(page['agent-courier'], /Has not had a job/)
-  // The model behind each agent, and its effort. Plain code says so.
+  assert.match(page['agent-auditor'], /None yet\./)
+  assert.match(page['agent-auditor'], /Nothing to replay yet/)
+  // The model behind each agent, and its effort.
+  assert.match(page['agent-watch'], /gpt-6\.2-sol<small>high<\/small>/)
+  assert.match(page['agent-auditor'], /<\/svg>not set<\/span>/)
+  // The plain jobs are lines of the clockwork.
+  assert.equal(page.jobs.match(/<li /g).length, 4)
   assert.match(
-    page['agent-watch'],
-    /<span>gpt-6\.2-sol<\/span><small>high effort<\/small>/,
+    page.jobs,
+    /Feed reader<\/strong><span class="said">Reading the hn feed/,
   )
-  assert.match(page['agent-auditor'], /<span>not set<\/span>/)
-  assert.match(page['agent-scout'], /No model, plain code/)
+  assert.match(
+    page.jobs,
+    /Deploy<\/strong><span class="said">Shipped abc1234\./,
+  )
   assert.match(page.feed, /The Night Watch/)
-  assert.doesNotMatch(Object.values(page).join(''), /<b>|<hn>/)
+  assert.match(page.feed, /Deploy/)
+  assert.doesNotMatch(Object.values(page).join(''), /<b>|<a\/b>/)
   const shut = widget(board, false, 0, h)
   assert.match(shut, /class="pill live"/)
-  assert.match(shut, /The Scout/)
-  assert.doesNotMatch(shut, /class="cpanel"/)
+  assert.match(shut, /The Librarian/)
+  // Every agent has a seat in the pill, and nothing else does.
+  assert.equal(shut.match(/class="seat"/g).length, 4)
+  assert.doesNotMatch(shut, /Feed reader|class="cpanel"/)
   const open = widget(board, true, 0, h)
   assert.match(open, /Meet the crew/)
-  assert.equal(open.match(/<li /g).length, 8)
+  assert.equal(open.match(/<li /g).length, 4)
+  assert.match(open, /The Night Watch<small>gpt-6\.2-sol<\/small>/)
   assert.equal(span(30e3), 'moments')
   assert.equal(span(4 * 6e4), '4 min')
   assert.equal(span(26 * 36e5), '1 day')

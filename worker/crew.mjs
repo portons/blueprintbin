@@ -1,5 +1,7 @@
-// The crew: every automated job that keeps Blueprint Bin going, as a named
-// agent with a duty, a schedule and a record of what it did. The Worker's own
+// The crew: every automated job that keeps Blueprint Bin going, with a duty,
+// a schedule and a record of what it did. One that thinks with a model (it
+// has a stage) is an agent and has a name. The rest are plain code and are
+// shown apart, as the clockwork. The Worker's own
 // jobs write here as they run. The jobs on GitHub Actions report over
 // /api/agents/report, signed by GitHub itself, so no key is shared.
 //
@@ -8,8 +10,8 @@
 export const crew = [
   {
     id: 'scout',
-    name: 'The Scout',
-    icon: 'binoculars',
+    name: 'Feed reader',
+    icon: 'radar',
     hue: 196,
     duty: 'Reads the feeds and the repositories people suggest, and decides which deserve a guide.',
     when: 'Every hour',
@@ -42,7 +44,7 @@ export const crew = [
     icon: 'palette',
     hue: 322,
     duty: 'Draws the picture for each new guide.',
-    when: 'With every new guide',
+    when: 'With each new guide',
   },
   {
     id: 'watch',
@@ -58,7 +60,7 @@ export const crew = [
   },
   {
     id: 'inspector',
-    name: 'The Inspector',
+    name: 'Pull request check',
     icon: 'clipboard-check',
     hue: 18,
     duty: 'Reads each pull request and reports on its citations, licenses and copied code.',
@@ -66,7 +68,7 @@ export const crew = [
   },
   {
     id: 'courier',
-    name: 'The Courier',
+    name: 'Deploy',
     icon: 'rocket',
     hue: 210,
     duty: 'Tests every change to main and ships it to the live site.',
@@ -74,7 +76,7 @@ export const crew = [
   },
   {
     id: 'bookkeeper',
-    name: 'The Bookkeeper',
+    name: 'Daily digest',
     icon: 'notebook-pen',
     hue: 88,
     duty: 'Tidies the ledger and posts the daily digest of what was found, written and spent.',
@@ -257,7 +259,8 @@ export async function roster(
       hue: a.hue,
       duty: a.duty,
       when: a.when,
-      // An agent with no stage is plain code: it calls no model.
+      kind: a.stage ? 'agent' : 'job',
+      // A job with no stage is plain code: it calls no model.
       model: a.stage ? model(a.stage) || 'not set' : '',
       next: next(a, now),
       state: live
@@ -279,7 +282,9 @@ export async function roster(
   })
   return {
     now: iso(now),
-    working: agents.filter((a) => a.state === 'running').length,
+    // Agents at work. A plain job that is running is not counted.
+    working: agents.filter((a) => a.kind === 'agent' && a.state === 'running')
+      .length,
     agents,
     ...(brief
       ? {}

@@ -9,8 +9,8 @@
 // The page is painted in parts, and a part is only touched when its text
 // changed, so a card that is mid-animation or open stays as it is.
 //
-// The faces the crew wears, named here so the build ships their drawings:
-// 'binoculars' 'book-open-text' 'scan-search' 'palette' 'moon-star'
+// The icons the roster names, listed here so the build ships their drawings:
+// 'radar' 'book-open-text' 'scan-search' 'palette' 'moon-star'
 // 'clipboard-check' 'rocket' 'notebook-pen' 'bot'
 const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's')
 // "4 min", "3 h", "2 days": how far apart two moments are.
@@ -42,9 +42,9 @@ const hour = (iso) =>
 const face = (a, h) =>
   `<span class="face" style="--hue:${Number(a?.hue) || 150}">${h.ic(a?.icon || 'bot')}</span>`
 const words = {
-  running: 'Working now',
+  running: 'Working',
   idle: 'On duty',
-  failed: 'Hit a problem',
+  failed: 'Problem',
   new: 'Standing by',
 }
 // What a run touched: a guide on the site, or a pull request on GitHub.
@@ -64,20 +64,16 @@ const log = (url, h, text = 'Run log') =>
   url
     ? `<a class="runlog" target="_blank" rel="noreferrer" href="${h.e(url)}">${text}${h.ic('arrow-up-right')}</a>`
     : ''
-// Fourteen days at a glance: a bar for the jobs done each day, a low mark for
-// a day it only checked in, red where a job failed.
+// Fourteen days at a glance: one mark a day. A tall one for the jobs done
+// that day, a short one for a day with none, red where a job failed.
 function spark(days, h) {
   const top = Math.max(1, ...days.map((d) => d.jobs))
   const total = days.reduce((n, d) => n + d.jobs, 0)
   return `<div class="spark" role="img" aria-label="${plural(total, 'job')} in the last ${days.length} days">${days
-    .map((d) => {
-      const size = d.jobs
-        ? Math.round(25 + (75 * d.jobs) / top)
-        : d.checks
-          ? 10
-          : 0
-      return `<i class="${d.failed ? 'bad' : d.jobs ? 'did' : d.checks ? 'in' : ''}" style="height:${size}%" title="${h.e(d.date)}: ${d.jobs ? plural(d.jobs, 'job') : d.checks ? 'checked in, nothing to do' : 'nothing'}${d.failed ? ', ' + d.failed + ' failed' : ''}"></i>`
-    })
+    .map(
+      (d) =>
+        `<i class="${d.failed ? 'bad' : d.jobs ? 'did' : d.checks ? 'in' : ''}" style="height:${d.jobs ? Math.round(35 + (65 * d.jobs) / top) : 14}%" title="${h.e(d.date)}: ${d.jobs ? plural(d.jobs, 'job') : d.checks ? 'checked in, nothing to do' : 'nothing'}${d.failed ? ', ' + d.failed + ' failed' : ''}"></i>`,
+    )
     .join('')}</div>`
 }
 const steps = (run, h) =>
@@ -88,53 +84,74 @@ const steps = (run, h) =>
 const replay = (run, now, h, ctx) =>
   `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${h.e(run.ok ? run.summary : run.error)}</p>${steps(run, h)}${touched(run.touched, h, ctx)}</div>`
 // Which model does the thinking: "gpt-6.2-sol@high" reads as the model and
-// its reasoning effort. An agent that calls no model says so.
+// its reasoning effort.
 function brain(a, h) {
   const [name, effort] = String(a.model || '').split('@')
-  return `<p class="brain ${a.model ? '' : 'plain'}">${h.ic(a.model ? 'cpu' : 'cog')}${
-    a.model
-      ? `<span>${h.e(name)}</span>${effort ? `<small>${h.e(effort)} effort</small>` : ''}`
-      : '<span>No model, plain code</span>'
-  }</p>`
+  return `<span class="ctag model">${h.ic('cpu')}${h.e(name)}${effort ? `<small>${h.e(effort)}</small>` : ''}</span>`
 }
+// Every card has the same five rows, so a row of cards reads as a table:
+// who, what for, on what and how often, what now, and what next.
 function card(a, now, h, ctx) {
   const run = a.run
-  let body
+  const last = a.last
+  let box
   if (a.state === 'running') {
     const said = run.steps || []
-    const current = said.at(-1)?.text || 'Getting started'
-    body = `<div class="ticker" aria-live="polite"><span>${h.e(current)}</span></div>
+    box = `<div class="ticker" aria-live="polite"><span>${h.e(said.at(-1)?.text || 'Getting started')}</span></div>
  <ol class="trail">${said
-   .slice(-4, -1)
+   .slice(-3, -1)
    .reverse()
    .map((s) => `<li>${h.e(s.text)}</li>`)
-   .join('')}</ol>
- <p class="cnote">Working for <time data-since="${h.e(run.started)}"></time>${log(run.url, h, 'Watch the run')}</p>`
-  } else {
-    const last = a.last
-    const said = last
-      ? `<p class="last ${last.ok ? '' : 'bad'}"><strong>${ago(last.ended, now)}</strong>${h.e(last.ok ? last.summary : last.error)}</p>${touched(last.touched, h, ctx)}`
-      : `<p class="last none">${a.checked?.note ? h.e(a.checked.note) : 'Has not had a job since the crew page opened.'}</p>`
-    const seen =
-      a.checked && (!last || a.checked.at > last.ended)
-        ? 'Checked in ' + ago(a.checked.at, now)
-        : ''
-    const due = a.next ? 'Next round ' + within(a.next, now) : ''
-    body = `${said}<p class="cnote">${[seen, due].filter(Boolean).join(' · ')}</p>`
-  }
-  const past = [a.last, ...(a.runs || [])].filter(Boolean)
-  return `<div class="chead">${face(a, h)}<h3>${h.e(a.name)}</h3><span class="light" title="${words[a.state]}"><i></i>${words[a.state]}</span><p>${h.e(a.duty)}</p></div>
- ${brain(a, h)}
- ${body}
- <div class="base">${spark(a.days || [], h)}<span class="when">${h.e(a.when)}</span></div>
+   .join('')}</ol>`
+  } else if (last)
+    box = `<p class="label">Last job · ${ago(last.ended, now)}</p><p class="last ${last.ok ? '' : 'bad'}">${h.e(last.ok ? last.summary : last.error)}</p>${touched(last.touched, h, ctx)}`
+  else
+    box = `<p class="label">Last job</p><p class="last none">${a.checked?.note ? h.e(a.checked.note) : 'None yet.'}</p>`
+  const next =
+    a.state === 'running'
+      ? `Working for <time data-since="${h.e(run.started)}"></time>${log(run.url, h, 'Watch')}`
+      : a.next
+        ? 'Next round ' + within(a.next, now)
+        : a.checked && (!last || a.checked.at > last.ended)
+          ? 'Checked in ' + ago(a.checked.at, now)
+          : 'Starts when there is work'
+  const past = [last, ...(a.runs || [])].filter(Boolean)
+  return `<div class="chead">${face(a, h)}<h3>${h.e(a.name)}</h3><span class="light" title="${words[a.state]}"><i></i>${words[a.state]}</span></div>
+ <p class="duty">${h.e(a.duty)}</p>
+ <div class="ctags">${brain(a, h)}<span class="ctag">${h.ic('repeat')}${h.e(a.when)}</span></div>
+ <div class="nowbox">${box}</div>
+ <div class="base"><span class="cnote">${next}</span>${spark(a.days || [], h)}</div>
  ${
    past.length
-     ? `<details class="replay" data-keep="${h.e(a.id)}"><summary>${h.ic('history')}${a.state === 'running' ? 'Earlier jobs' : 'Replay the last ' + (past.length === 1 ? 'job' : plural(past.length, 'job'))}${h.ic('chevron-down')}</summary>${past.map((r) => replay(r, now, h, ctx)).join('')}</details>`
-     : ''
+     ? `<details class="replay" data-keep="${h.e(a.id)}"><summary>${h.ic('history')}Replay ${past.length === 1 ? 'the last job' : 'the last ' + past.length + ' jobs'}${h.ic('chevron-down')}</summary>${past.map((r) => replay(r, now, h, ctx)).join('')}</details>`
+     : `<div class="replay off">${h.ic('history')}Nothing to replay yet</div>`
  }`
 }
+// A job that runs on plain code, as one line of the clockwork.
+function job(a, now, h) {
+  const last = a.last
+  const said =
+    a.state === 'running'
+      ? h.e(a.run.steps?.at(-1)?.text || 'Running')
+      : last
+        ? h.e(last.ok ? last.summary : last.error)
+        : a.checked?.note
+          ? h.e(a.checked.note)
+          : 'Has not run since this page opened.'
+  const at =
+    a.state === 'running'
+      ? `<time data-since="${h.e(a.run.started)}"></time>`
+      : last
+        ? ago(last.ended, now)
+        : a.checked
+          ? ago(a.checked.at, now)
+          : ''
+  return `<li data-state="${a.state}">${h.ic(a.icon)}<strong>${h.e(a.name)}</strong><span class="said">${said}</span><span class="cwhen">${h.e(a.when)}${a.next && a.state !== 'running' ? ' · next ' + within(a.next, now) : ''}</span><span class="at"><i title="${words[a.state]}"></i>${at}${log(a.state === 'running' ? a.run.url : last?.url, h, '')}</span></li>`
+}
+const agentsOf = (data) => data.agents.filter((a) => a.kind === 'agent')
+const jobsOf = (data) => data.agents.filter((a) => a.kind !== 'agent')
 const headline = (data) =>
-  plural(data.agents.length, 'agent') +
+  plural(agentsOf(data).length, 'agent') +
   ', ' +
   (data.working ? data.working + ' working now' : 'all caught up')
 // Every part of the page by name, as HTML.
@@ -143,24 +160,33 @@ export function parts(data, h, ctx) {
   const by = new Map(data.agents.map((a) => [a.id, a]))
   const out = {
     head: `<span class="onduty ${data.working ? 'live' : ''}"><i></i>${headline(data)}</span>`,
+    jobs: jobsOf(data)
+      .map((a) => job(a, now, h))
+      .join(''),
     feed: data.feed?.length
       ? data.feed
           .map((x) => {
             const a = by.get(x.agent)
-            return `<li class="${x.ok ? '' : 'bad'}">${face(a, h)}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${h.e(x.text)}</p>${touched(x.touched, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
+            return `<li class="${x.ok ? '' : 'bad'}">${a?.kind === 'agent' ? face(a, h) : `<span class="cog">${h.ic(a?.icon || 'cog')}</span>`}<div><p><strong>${h.e(a?.name || x.agent)}</strong>${h.e(x.text)}</p>${touched(x.touched, h, ctx)}</div><span class="at"><time title="${h.e(new Date(x.at).toLocaleString())}">${ago(x.at, now)}</time>${log(x.url, h, '')}</span></li>`
           })
           .join('')
       : '<li class="none">Nothing yet. The first jobs will show up here as they finish.</li>',
   }
-  for (const a of data.agents) out['agent-' + a.id] = card(a, now, h, ctx)
+  for (const a of agentsOf(data)) out['agent-' + a.id] = card(a, now, h, ctx)
   return out
 }
 // The page: a frame once, then its parts.
 const painted = new WeakMap()
 export function paint(main, data, h, ctx) {
   if (!main.querySelector('.crew')) {
-    main.innerHTML = `<div class="wrap crew"><div class="subhead"><div><h1>The crew</h1><p>The agents that find repositories, write and audit the guides, and keep every one of them in step with its code. Nobody starts them by hand.</p></div><div data-part="head"></div></div>
- <div class="agents">${data.agents.map((a) => `<article class="agent" data-agent="${h.e(a.id)}" data-part="agent-${h.e(a.id)}" style="--hue:${Number(a.hue) || 150}"></article>`).join('')}</div>
+    main.innerHTML = `<div class="wrap crew"><div class="subhead"><div><h1>The crew</h1><p>The AI agents that write the guides, audit them, draw their pictures and keep every one in step with its code. Nobody starts them by hand.</p></div><div data-part="head"></div></div>
+ <div class="agents">${agentsOf(data)
+   .map(
+     (a) =>
+       `<article class="agent" data-agent="${h.e(a.id)}" data-part="agent-${h.e(a.id)}" style="--hue:${Number(a.hue) || 150}"></article>`,
+   )
+   .join('')}</div>
+ <h2>${h.ic('cog')}Clockwork</h2><p class="sub">Scheduled jobs that keep things moving around the agents. Plain code, no model.</p><ul class="jobs" data-part="jobs"></ul>
  <h2>${h.ic('activity')}Activity</h2><ol class="feed" data-part="feed"></ol></div>`
     painted.delete(main)
   }
@@ -193,17 +219,20 @@ export function tick(root = document) {
 //   turn   which working agent the pill names, for when there are several
 export function widget(data, open, turn, h) {
   const now = Date.parse(data.now)
-  const busy = data.agents.filter((a) => a.state === 'running')
-  const failed = data.agents.filter((a) => a.state === 'failed')
+  const agents = agentsOf(data)
+  const busy = agents.filter((a) => a.state === 'running')
+  const failed = agents.filter((a) => a.state === 'failed')
   const lead = busy.length ? busy[turn % busy.length] : null
+  // Every agent is in the pill, with a light for how it stands.
+  const faces = `<span class="faces">${agents
+    .map(
+      (a) =>
+        `<span class="seat" data-state="${a.state}" title="${h.e(a.name)}: ${words[a.state]}">${face(a, h)}<i></i></span>`,
+    )
+    .join('')}</span>`
   const pill = lead
-    ? `${face(lead, h)}<span class="csay"><strong>${h.e(lead.name)}</strong><span>${h.e(lead.run.steps?.at(-1)?.text || 'Working')}</span></span>`
-    : `<span class="faces">${data.agents
-        .slice(0, 4)
-        .map((a) => face(a, h))
-        .join(
-          '',
-        )}</span><span class="csay"><strong>${plural(data.agents.length, 'agent')} on duty</strong></span>`
+    ? `<span class="csay"><strong>${h.e(lead.name)}</strong><span>${h.e(lead.run.steps?.at(-1)?.text || 'Working')}</span></span>`
+    : `<span class="csay"><strong>${failed.length ? plural(failed.length, 'agent') + ' hit a problem' : 'All caught up'}</strong></span>`
   const line = (a) => {
     if (a.state === 'running')
       return h.e(a.run.steps?.at(-1)?.text || 'Working')
@@ -213,15 +242,15 @@ export function widget(data, open, turn, h) {
         ' · ' +
         h.e(a.last.ok ? a.last.summary : a.last.error)
       )
-    if (a.checked) return 'Checked in ' + ago(a.checked.at, now)
+    if (a.next) return 'Next round ' + within(a.next, now)
     return h.e(a.when)
   }
-  return `<button type="button" class="pill ${busy.length ? 'live' : failed.length ? 'bad' : ''}" data-a="crewtoggle" aria-expanded="${open}" aria-label="The crew: ${headline(data)}"><i class="dot"></i>${pill}${h.ic(open ? 'chevron-down' : 'chevron-up')}</button>${
+  return `<button type="button" class="pill ${busy.length ? 'live' : failed.length ? 'bad' : ''}" data-a="crewtoggle" aria-expanded="${open}" aria-label="The crew: ${headline(data)}">${faces}${pill}${h.ic(open ? 'chevron-down' : 'chevron-up')}</button>${
     open
-      ? `<div class="cpanel"><p class="ctop">${headline(data)}</p><ul>${data.agents
+      ? `<div class="cpanel"><p class="ctop">${headline(data)}</p><ul>${agents
           .map(
             (a) =>
-              `<li data-state="${a.state}" style="--hue:${Number(a.hue) || 150}">${face(a, h)}<div><strong>${h.e(a.name)}</strong><span>${line(a)}</span></div><i class="dot" title="${words[a.state]}"></i></li>`,
+              `<li data-state="${a.state}" style="--hue:${Number(a.hue) || 150}">${face(a, h)}<div><strong>${h.e(a.name)}<small>${h.e(String(a.model || '').split('@')[0])}</small></strong><span>${line(a)}</span></div><i class="dot" title="${words[a.state]}"></i></li>`,
           )
           .join(
             '',
