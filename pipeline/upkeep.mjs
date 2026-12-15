@@ -254,8 +254,16 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
               ? { ...e, start, end: start + (e.end - e.start) }
               : null
           })
-        } catch {
-          // The pinned revision or the new file could not be read as text.
+        } catch (e) {
+          // A file that is gone at the pinned revision, or is not text, has
+          // no lines to find: the guide is written again. A read that only
+          // failed says nothing about the code, so the guide is left for
+          // tomorrow and no rewrite is paid for.
+          if (e.status !== 404 && e.status !== 415) {
+            report.errors.push(label(s) + ': ' + e.message)
+            settled = false
+            continue
+          }
         }
         if (moved?.every(Boolean)) {
           edit(s, {

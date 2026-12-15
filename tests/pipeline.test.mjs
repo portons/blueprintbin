@@ -68,6 +68,7 @@ function world(repos, extra = {}) {
     calls.push((init.method || 'GET') + ' ' + u.host + u.pathname)
     const json = (v, status = 200) => Response.json(v, { status })
     if (u.host === 'raw.githubusercontent.com') {
+      if (extra.rawDown) return new Response('', { status: 503 })
       const [, owner, name, sha, ...rest] = u.pathname.split('/')
       const hit = find(owner + '/' + name)
       const text =
@@ -79,7 +80,8 @@ function world(repos, extra = {}) {
         ? new Response('', { status: 404 })
         : new Response(text)
     }
-    if (u.host === 'hn.algolia.com') return json({ hits: extra.hn || [] })
+    if (u.host === 'hn.algolia.com')
+      return extra.hnDown ? json({}, 503) : json({ hits: extra.hn || [] })
     if (u.host === 'www.reddit.com') return new Response('', { status: 403 })
     if (u.host !== 'api.github.com') {
       if (extra.other) return extra.other(u, init)
@@ -418,6 +420,33 @@ test('Triage looks for a Hacker News post about a repository nobody else vouched
   )
   assert.equal(
     (await store.get(repoKey('solo/unposted'))).reason,
+    'no traction yet',
+  )
+})
+test('A traction search that fails leaves the repository waiting, never turned away', async () => {
+  const extra = { hnDown: true }
+  const { ctx, store, calls } = context({
+    repos: {
+      'solo/first': ocean({ stars: 9 }),
+      'solo/second': ocean({ stars: 9 }),
+      'solo/starred': ocean({ stars: 900 }),
+    },
+    extra,
+    script: () => ({}),
+  })
+  for (const repo of ['solo/first', 'solo/second', 'solo/starred'])
+    await sight(ctx, { repo, feed: 'search', url: 'u' })
+  assert.deepEqual(await triage(ctx), { triaged: 1, rejected: 0, waiting: 2 })
+  // The search that was down was asked once, not once per repository.
+  assert.equal(calls.filter((c) => c.includes('hn.algolia.com')).length, 1)
+  const first = await store.get(repoKey('solo/first'))
+  assert.equal(first.state, 'discovered')
+  assert.match(first.waiting, /traction not checked: Hacker News search 503/)
+  // The search is back and finds nothing: now it is fair to say so.
+  extra.hnDown = false
+  assert.deepEqual(await triage(ctx), { triaged: 0, rejected: 2 })
+  assert.equal(
+    (await store.get(repoKey('solo/first'))).reason,
     'no traction yet',
   )
 })
@@ -1317,8 +1346,10 @@ test('The daily check brings guides up to date in place, and lists what it canno
   const first = guide()
   const repos = { 'team/ocean': ocean() }
   let audit = claims(9)
+  const extra = {}
   const { ctx, calls, asked } = context({
     repos,
+    extra,
     script: ({ name }) =>
       name === 'engineering_guide'
         ? guideFor('src/swell.wgsl')
@@ -1360,6 +1391,15 @@ test('The daily check brings guides up to date in place, and lists what it canno
     files: { 'src/swell.wgsl': moved, 'README.md': 'new docs' },
     at: { ['c'.repeat(40)]: { 'src/swell.wgsl': source } },
   })
+  // GitHub fails to serve the files: that says nothing about the code, so
+  // no rewrite is paid for and the repository is read again next time.
+  extra.rawDown = true
+  r = await run()
+  assert.match(r.errors[0], /Unable to read src\/swell\.wgsl/)
+  assert.deepEqual(asked, [])
+  assert.deepEqual(guide(), first)
+  assert.equal(state().repos['team/ocean'].head, 'c'.repeat(40))
+  extra.rawDown = false
   r = await run()
   assert.deepEqual(
     r.repinned.map((x) => x.id),

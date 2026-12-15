@@ -78,9 +78,13 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
         value.state === 'discovered' &&
         (!only || value.repo.toLowerCase() === only.toLowerCase()),
     )
+    // A repository still waiting on a traction lookup goes behind the ones
+    // not looked at yet, so it never holds up the queue.
+    .sort((a, b) => Number(!!a.value.waiting) - Number(!!b.value.waiting))
     .slice(0, limit)
   const report = { triaged: 0, rejected: 0 }
   let lookups = 40
+  let xOff = false
   for (const { key, value } of rows) {
     let meta
     await ctx.say('scout', 'Sizing up ' + value.repo, { repo: value.repo })
@@ -92,13 +96,33 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
     // No proof of traction on file: ask once. X needs a token; Hacker News
     // does not.
     let found = null
-    if (meta && lookups > 0 && !weigh(ctx.cfg, value, meta).ok) {
-      lookups--
-      if (ctx.cfg.keys.x)
-        found = await xProof(ctx, meta.full_name).catch(() => null)
-      if (!found || !weigh(ctx.cfg, { evidence: [found] }, meta).ok)
-        found =
-          (await hnProof(ctx.fetch, meta.full_name).catch(() => null)) || found
+    // Why the lookup has no answer yet. "Nobody noticed it" is only said
+    // when the search ran and came back empty, never when it failed or was
+    // not made.
+    let unknown = ''
+    if (meta && !weigh(ctx.cfg, value, meta).ok) {
+      if (lookups > 0) {
+        lookups--
+        if (ctx.cfg.keys.x && !xOff)
+          try {
+            found = await xProof(ctx, meta.full_name)
+          } catch (e) {
+            // A token X turns away is the same as no token: say so once
+            // and go on without X. Anything else may pass by the next run.
+            if ([401, 402, 403].includes(e.status)) {
+              xOff = true
+              ctx.log('triage: X refused the token (' + e.message + ')')
+            } else unknown = e.message
+          }
+        if (!found || !weigh(ctx.cfg, { evidence: [found] }, meta).ok)
+          try {
+            found = (await hnProof(ctx.fetch, meta.full_name)) || found
+          } catch (e) {
+            unknown = e.message
+          }
+        // A search that is down is not asked again for every repository.
+        if (unknown) lookups = 0
+      } else unknown = 'the traction lookups for this run were used up'
     }
     const out = await update(ctx.store, key, (row) => {
       if (found)
@@ -154,7 +178,14 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
       const s = score(ctx, row, meta, { demand, counts, feeds })
       if (!s.relevant) return reject('off topic')
       const proof = weigh(ctx.cfg, row, meta)
-      if (!proof.ok) return reject('no traction yet')
+      if (!proof.ok) {
+        if (!unknown) return reject('no traction yet')
+        // Stays in the queue for the next run.
+        row.waiting = 'traction not checked: ' + unknown
+        report.waiting = (report.waiting || 0) + 1
+        return
+      }
+      delete row.waiting
       row.traction = proof.proofs
       row.state = 'triaged'
       row.score = s.score
@@ -166,7 +197,9 @@ export async function triage(ctx, limit = ctx.cfg.caps.triage, only = '') {
       'triage ' +
         out.repo +
         ': ' +
-        (out.state === 'triaged' ? 'score ' + out.score : out.reason),
+        (out.state === 'triaged'
+          ? 'score ' + out.score
+          : out.reason || out.waiting),
     )
   }
   return report

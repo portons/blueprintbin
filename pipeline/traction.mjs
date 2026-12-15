@@ -44,7 +44,10 @@ export async function hnProof(fetch, repo) {
       encodeURIComponent('github.com/' + repo),
     { signal: AbortSignal.timeout(15000) },
   )
-  if (!r.ok) throw Error('Hacker News search ' + r.status)
+  if (!r.ok)
+    throw Object.assign(Error('Hacker News search ' + r.status), {
+      status: r.status,
+    })
   const home = 'github.com/' + repo.toLowerCase()
   const best = ((await r.json()).hits || [])
     .filter((h) =>
@@ -75,7 +78,8 @@ export async function xPosts(ctx, query, max = 50) {
       signal: AbortSignal.timeout(25000),
     },
   )
-  if (!r.ok) throw Error('X API ' + r.status)
+  if (!r.ok)
+    throw Object.assign(Error('X API ' + r.status), { status: r.status })
   const j = await r.json()
   const names = new Map(
     (j.includes?.users || []).map((u) => [u.id, u.username]),

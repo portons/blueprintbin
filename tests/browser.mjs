@@ -243,7 +243,7 @@ try {
   )
   // Local research still finds saved sources offline.
   await click(act('research'))
-  await click('[data-id="SamG-Coder/smartcore-monsoon"]')
+  await click('[data-a="example"]')
   await check('#results a.choice')
   await p.keyboard.press('Escape')
   // Docs: the pages open from the nav, and a command copies as written.

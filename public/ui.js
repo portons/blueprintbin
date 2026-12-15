@@ -1602,7 +1602,14 @@ function research(input = '', hint = '') {
  <label class="field" for="focus">Focus <small>· optional</small></label><input id="focus" class="box" placeholder="Only the surface ripples in shallow rivers" maxlength="90" value="${e(focus)}">
  <div class="spacer buttons"><button class="primary">${ic('scan-search')}Find subsystems</button>${button('live', 'Search GitHub', 'globe')}</div></form>
  <div id="results" class="spacer"><div class="fine">Try a source already in the gallery</div>
- <div class="buttons spacer">${['SamG-Coder/smartcore-monsoon', 'jrouwe/JoltPhysics', 'lovisdotio/cloud-lab'].map((n) => button('example', n, '', n)).join('')}</div>
+ <div class="buttons spacer">${[
+   ...new Set(
+     db.specs.filter((s) => !s.local && !s.preview).map((s) => s.repo),
+   ),
+ ]
+   .slice(0, 3)
+   .map((n) => button('example', n, '', n))
+   .join('')}</div>
  <p class="fine spacer">Saved sources work offline. Searching GitHub sends the entered query to GitHub. New imports stay on this device.</p>
  ${db.watches.length ? '<h3>Watched repositories</h3>' + db.watches.map((w) => `<button class="choice" data-a="remote" data-id="${e(w.repo)}">${ic('refresh-cw')}<span><strong>${e(w.repo)}</strong><small>${w.hours === 1 ? 'Hourly' : 'Daily'} · ${e(w.error || (!w.checked ? 'First scan pending' : (w.latest !== w.sha ? 'New revision ' : 'Up to date · ') + w.latest.slice(0, 8)))}${w.groups?.length ? ' · ' + e(w.groups.slice(0, 3).join(', ')) : ''}</small></span>${ic('chevron-right')}</button>`).join('') : ''}</div>`,
   )
@@ -1625,7 +1632,7 @@ async function inspect(live) {
     scan = r
     results.innerHTML =
       (r.groups
-        ? `<h3>${e(r.repo)}</h3><small>${r.total} source files · ${r.sha.slice(0, 8)} · ${r.truncated ? 'Partial tree · ' : ''}Suggested from file paths. Select a group to inspect its files.</small>
+        ? `<h3>${e(r.repo)}</h3><small>${r.total} source files · ${r.sha.slice(0, 8)} · ${r.truncated ? 'Partial tree · ' : ''}${r.oversized ? r.oversized + ' too large to read · ' : ''}Suggested from file paths. Select a group to inspect its files.</small>
    <div class="picklist">${r.groups.map((g, i) => `<button class="choice" data-a="group" data-id="${i}">${ic(icons[g.category])}<span><strong>${e(g.title)}</strong><small>${g.count} files · ${e(g.files[0])}</small></span>${ic('chevron-right')}</button>`).join('')}</div>`
         : '') +
       (r.matches?.length

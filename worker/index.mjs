@@ -108,7 +108,7 @@ const duty = {
       const feeds = Object.values(r.discover || {})
       const added = feeds.reduce((n, f) => n + (f.added || 0), 0)
       const down = feeds.filter((f) => f.error).length
-      const { triaged = 0, rejected = 0 } = r.triage || {}
+      const { triaged = 0, rejected = 0, waiting = 0 } = r.triage || {}
       const settled = r.settled || 0
       if (!added && !triaged && !rejected && !settled)
         return {
@@ -126,6 +126,7 @@ const duty = {
                 (added === 1 ? ' new repository' : ' new repositories'),
             triaged && 'queued ' + triaged + ' for a guide',
             rejected && 'turned ' + rejected + ' away',
+            waiting && 'left ' + waiting + ' waiting on a traction check',
             settled && 'filed ' + plural(settled, 'review decision'),
             down && plural(down, 'feed') + ' did not answer',
           ]

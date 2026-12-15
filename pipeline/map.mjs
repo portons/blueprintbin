@@ -1,7 +1,14 @@
 // Map. A model reads the shape of a whole repository (tree, README and a
 // declaration index of its most telling files) and names the subsystems worth
 // a guide, each judged against what the catalog already holds.
-import { isSource, facts, categories, types, stackOf } from './scan.mjs'
+import {
+  isSource,
+  facts,
+  categories,
+  types,
+  stackOf,
+  MAX_SOURCE,
+} from './scan.mjs'
 import { slug } from '../lib/format.mjs'
 import { repoKey, subKey, update } from './store.mjs'
 const string = { type: 'string' }
@@ -89,14 +96,17 @@ export async function pool(items, size, work) {
 export async function survey(ctx, repo, branch) {
   const sha = await ctx.gh.head(repo, branch)
   const tree = await ctx.gh.tree(repo, sha)
-  const files = tree.files.filter(
-    (f) =>
-      f.size > 0 &&
-      f.size < 400000 &&
-      isSource(f.path) &&
-      !/[#?\r\n]/.test(f.path),
+  const source = tree.files.filter(
+    (f) => f.size > 0 && isSource(f.path) && !/[#?\r\n]/.test(f.path),
   )
+  // A file too large to hand to a model cannot be cited, so it is left out
+  // of the map. It is named in the record, never dropped without a word.
+  const files = source.filter((f) => f.size < MAX_SOURCE)
+  const oversized = source
+    .filter((f) => f.size >= MAX_SOURCE)
+    .map((f) => f.path)
   const ranked = telling(files)
+  const unread = []
   const index = (
     await pool(ranked.slice(0, 36), 6, async (f) => {
       try {
@@ -104,7 +114,8 @@ export async function survey(ctx, repo, branch) {
           path: f.path,
           text: await ctx.gh.raw(repo, sha, f.path),
         })
-      } catch {
+      } catch (e) {
+        unread.push(f.path + ': ' + e.message)
         return null
       }
     })
@@ -112,6 +123,8 @@ export async function survey(ctx, repo, branch) {
   return {
     sha,
     files,
+    oversized,
+    unread,
     truncated: tree.truncated,
     readme: (await ctx.gh.readme(repo)).slice(0, 6000),
     listing: ranked.slice(0, 1500).map((f) => f.path + ' (' + f.size + ')'),
@@ -263,6 +276,8 @@ export async function map(ctx, row) {
       model,
       files: view.files.length,
       truncated: view.truncated,
+      ...(view.oversized.length ? { oversized: view.oversized } : {}),
+      ...(view.unread.length ? { unread: view.unread } : {}),
     }
     r.subsystems = found.map(
       ({ slug, title, variant, verdict, notability, reason }) => ({
@@ -285,6 +300,12 @@ export async function map(ctx, row) {
       ' worth drafting' +
       (keep.length
         ? ' (' + keep.map((s) => s.variant || s.title).join(', ') + ')'
+        : '') +
+      (view.oversized.length
+        ? '. Left out as too large: ' + view.oversized.join(', ')
+        : '') +
+      (view.unread.length
+        ? '. Could not be read: ' + view.unread.join(', ')
         : ''),
   )
   return next

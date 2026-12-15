@@ -71,6 +71,10 @@ export const categories = [
   'Engine',
   'Engineering',
 ]
+// The largest file, in bytes, that is read as source. Larger ones are
+// generated or bundled far more often than written, and cost a model more
+// than they teach it. Whoever leaves one out says so.
+export const MAX_SOURCE = 400000
 export const isSource = (path) =>
   (ext.test(path) ||
     (!nonSource.test(path) && /\.[a-zA-Z][\w+-]{0,17}$/.test(path))) &&
