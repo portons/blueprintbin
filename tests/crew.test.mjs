@@ -37,9 +37,9 @@ function token(claims = {}, key = privateKey) {
     body + '.' + createSign('RSA-SHA256').update(body).sign(key, 'base64url')
   )
 }
-function site() {
+function site(extra = {}) {
   const store = memoryStore()
-  const env = { BLUEPRINTBIN_REPO: 'portons/blueprintbin' }
+  const env = { BLUEPRINTBIN_REPO: 'portons/blueprintbin', ...extra.env }
   const fetch = async (url) =>
     String(url).endsWith('/.well-known/jwks')
       ? Response.json(jwks)
@@ -233,7 +233,20 @@ test('/agents leads to the crew page', async () => {
   const { call } = site()
   const r = await call('/agents')
   assert.equal(r.status, 302)
-  assert.equal(r.headers.get('Location'), origin + '/#crew')
+  assert.equal(r.headers.get('Location'), origin + '/crew')
+})
+test('a page address is answered with the site, and a missing file is not', async () => {
+  const { call } = site({
+    env: {
+      ASSETS: {
+        fetch: async (r) => new Response('page ' + new URL(r.url).pathname),
+      },
+    },
+  })
+  for (const page of ['/crew', '/docs/mcp', '/ocean-waves'])
+    assert.equal(await (await call(page)).text(), 'page /', page)
+  assert.equal((await call('/guides/none.json')).status, 404)
+  assert.equal((await call('/api/none')).status, 404)
 })
 test('the reporter signs with the run token, batches lines and never throws', async () => {
   const sent = []
@@ -330,7 +343,7 @@ test('the page and the widget are drawn from the roster, escaped', async () => {
   assert.match(page['agent-watch'], /Last job · 3 h ago/)
   assert.match(page['agent-watch'], /Checked &#60;b&#62;186/)
   assert.match(page['agent-watch'], /Next round in 17 h/)
-  assert.match(page['agent-watch'], /<a href="#in-catalog">Here<\/a>/)
+  assert.match(page['agent-watch'], /<a href="\/in-catalog">Here<\/a>/)
   assert.match(page['agent-watch'], /<span>Gone<\/span>/)
   assert.match(page['agent-auditor'], /None yet\./)
   assert.match(page['agent-auditor'], /Nothing to replay yet/)

@@ -252,10 +252,10 @@ test('The page divides by day and part, links what is still there, never folds a
   )
   assert.match(
     page,
-    /<li ><a href="#water--g0" title="Water · G0">Water · G0<\/a><small>o\/g0</,
+    /<li ><a href="\/water--g0" title="Water · G0">Water · G0<\/a><small>o\/g0</,
   )
   assert.match(page, /<li ><span title="Water · G3">Water · G3<\/span>/)
-  assert.match(page, /<li hidden><a href="#water--g20" /)
+  assert.match(page, /<li hidden><a href="\/water--g20" /)
   assert.match(page, /data-a="lognames" data-id="-1" disabled>/)
   assert.match(page, /<span>1–20 of 24<\/span>/)
   // One block per part, and within it added comes before fixed.

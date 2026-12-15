@@ -34,7 +34,7 @@ function inline(text, h) {
       url.includes('{{')
         ? label
         : url.startsWith('#')
-          ? `<a class="link inline" href="${url}">${label}</a>`
+          ? `<a class="link inline" href="/${url.slice(1)}">${label}</a>`
           : /^https:\/\//.test(url)
             ? `<a class="link inline" target="_blank" rel="noreferrer" href="${url}">${label}</a>`
             : label,
@@ -110,7 +110,7 @@ export function view(pages, id, h, where) {
   const page = pages[n]
   const step = (p, dir) =>
     p
-      ? `<a class="step ${dir}" href="#docs/${p.id}"><small>${dir === 'next' ? 'Next' : 'Previous'}</small><strong>${h.e(p.title)}</strong></a>`
+      ? `<a class="step ${dir}" href="/docs/${p.id}"><small>${dir === 'next' ? 'Next' : 'Previous'}</small><strong>${h.e(p.title)}</strong></a>`
       : '<span></span>'
   const source = where.repo
     ? `<a class="link inline" target="_blank" rel="noreferrer" href="https://github.com/${h.e(where.repo)}/blob/main/docs/site/${page.id}.md">Edit this page on GitHub</a>`
@@ -120,7 +120,7 @@ export function view(pages, id, h, where) {
     : ''
   return {
     title: page.title,
-    html: `<div class="wrap entry docs"><div class="entry-body"><nav class="toc docnav" aria-label="Docs pages">${pages.map((p) => `<a href="#docs/${p.id}" class="${p === page ? 'on' : ''}" ${p === page ? 'aria-current="page"' : ''}>${h.e(p.title)}</a>`).join('')}</nav>
+    html: `<div class="wrap entry docs"><div class="entry-body"><nav class="toc docnav" aria-label="Docs pages">${pages.map((p) => `<a href="/docs/${p.id}" class="${p === page ? 'on' : ''}" ${p === page ? 'aria-current="page"' : ''}>${h.e(p.title)}</a>`).join('')}</nav>
  <article class="guide doc"><div class="label">Docs</div><h1>${h.e(page.title)}</h1><p class="lede">${h.e(page.about)}</p>${html(page.body, h, where)}
  <div class="steps">${step(pages[n - 1], 'prev')}${step(pages[n + 1], 'next')}</div>
  ${source || raw ? `<p class="fine">${[source, raw].filter(Boolean).join(' · ')}</p>` : ''}</article></div></div>`,

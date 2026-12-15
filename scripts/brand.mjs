@@ -56,7 +56,7 @@ try {
     viewport: { width: 1200, height: 630 },
     deviceScaleFactor: 1,
   })
-  await page.goto('http://127.0.0.1:' + app.address().port + '/#explore')
+  await page.goto('http://127.0.0.1:' + app.address().port + '/explore')
   await page.waitForSelector('.hero canvas')
   // The four pictures that lead the catalog, no two from one technique.
   const seen = new Set()

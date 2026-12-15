@@ -53,7 +53,7 @@ const touched = (list, h, ctx) =>
     ? `<div class="touched">${list
         .map((t) =>
           t.id && ctx.has(t.id)
-            ? `<a href="#${h.e(t.id)}">${h.e(t.title)}</a>`
+            ? `<a href="/${h.e(t.id)}">${h.e(t.title)}</a>`
             : t.url
               ? `<a target="_blank" rel="noreferrer" href="${h.e(t.url)}">${h.e(t.title)}</a>`
               : `<span>${h.e(t.title)}</span>`,
@@ -254,7 +254,7 @@ export function widget(data, open, turn, h) {
           )
           .join(
             '',
-          )}</ul><a class="cmore" href="#crew">Meet the crew${h.ic('arrow-right')}</a></div>`
+          )}</ul><a class="cmore" href="/crew">Meet the crew${h.ic('arrow-right')}</a></div>`
       : ''
   }`
 }

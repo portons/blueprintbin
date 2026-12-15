@@ -159,7 +159,9 @@ const redirect = (to, cookies = []) => {
   return new Response(null, { status: 302, headers: h })
 }
 // Only ever send people back to a page of this site.
-export const safe = (next) => (/^\/(#[\w/.-]*)?$/.test(next || '') ? next : '/')
+// An address from before pages had plain paths, such as /#crew, still works.
+export const safe = (next) =>
+  /^\/(#[\w/.-]*|[\w.-]+(\/[\w.-]+)*)?$/.test(next || '') ? next : '/'
 export async function start(request, env, provider) {
   const url = new URL(request.url)
   const p = providers[provider]

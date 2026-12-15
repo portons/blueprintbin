@@ -500,7 +500,7 @@ function card(x) {
         '</div>'
       : art(x)
   }<span class="badge">${ic(icons[x.category] || 'layers')}${e(x.ids ? 'Pack' : x.local ? s.status : x.category)}</span>${heart(x)}
- <div class="body"><h3><a href="#${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}${
+ <div class="body"><h3><a href="/${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}${
    s
      ? `<div class="tags">${s.tech
          .split(' / ')
@@ -669,7 +669,7 @@ function goals() {
       (n, t) => n + tech(t.id).implementations.length,
       0,
     )
-    return `<a class="goal ${have.length ? '' : 'bare'}" href="#goal/${g.id}">${
+    return `<a class="goal ${have.length ? '' : 'bare'}" href="/goal/${g.id}">${
       have.length
         ? `<div class="goal-art">${have
             .slice(0, 3)
@@ -703,7 +703,7 @@ function goalPage(g) {
   chrome()
   const have = guided(g)
   const gaps = g.techniques.filter((t) => !have.includes(t))
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#explore">${ic('arrow-left')}Goals</a>
+  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
  <div class="label">Goal</div><h1 class="goal-title">${e(g.title)}</h1><p class="lede">${g.techniques.length} techniques get you there. ${have.length ? have.length + (have.length === 1 ? ' has' : ' have') + ' guides so far.' : 'None has a guide yet.'}</p>
  ${have.length ? `<div class="grid goal-grid">${have.map((t) => card(tech(t.id))).join('')}</div>` : ''}
  ${
@@ -734,7 +734,7 @@ function chrome() {
     'Review' + (db.proposals.length ? ' · ' + db.proposals.length : '')
   document
     .querySelectorAll('nav a')
-    .forEach((a) => a.classList.toggle('on', a.hash === '#' + tab))
+    .forEach((a) => a.classList.toggle('on', a.pathname === '/' + tab))
   // On a narrow screen the links scroll sideways. Keep the open one in view.
   $('nav a.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
@@ -754,7 +754,7 @@ function review() {
        const s = db.specs.find((x) => x.preview === p.id)
        return `<article class="proposal"><div class="split"><div><div class="label">${e(kinds[p.kind] || p.kind)}</div><h3>${e(p.title)}</h3></div>${p.score != null ? `<span class="fact">${ic('badge-check')}${Math.round(p.score * 100)}% of claims supported</span>` : ''}</div>
  <ul class="changes">${p.changes.map((c) => '<li>' + e(c) + '</li>').join('')}</ul>
- <div class="buttons">${s ? `<a class="btn primary" href="#${s.id}">${ic('book-open')}Read the guide</a>` : ''}${button('report', 'Report', 'file-text', p.id)}${
+ <div class="buttons">${s ? `<a class="btn primary" href="/${s.id}">${ic('book-open')}Read the guide</a>` : ''}${button('report', 'Report', 'file-text', p.id)}${
    p.pr
      ? `<a class="btn" target="_blank" rel="noreferrer" href="${e(p.pr.url)}">Pull request ${ic('arrow-up-right')}</a>`
      : button('accept', 'Accept', 'check', p.id) +
@@ -863,7 +863,7 @@ async function docsPage(id) {
     return
   }
   // Someone who moved on while it loaded gets the page they asked for.
-  if (!/^#docs(\/|$)/.test(location.hash)) return
+  if (!/^docs(\/|$)/.test(here())) return
   main.innerHTML = docs.view(
     file.pages,
     id || 'start',
@@ -895,7 +895,7 @@ async function changelogPage() {
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>The changelog did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
     return
   }
-  if (location.hash !== '#changelog') return
+  if (here() !== 'changelog') return
   main.innerHTML = page.view(
     log,
     logArea,
@@ -914,7 +914,7 @@ let crewKit,
   crewTurn = 0,
   crewBeat = 0,
   crewOpen = sessionStorage.getItem('pb-crew') === 'open'
-const onCrew = () => location.hash === '#crew'
+const onCrew = () => here() === 'crew'
 function crewShow() {
   if (!crewData || !crewKit) return
   $('#crew-link').classList.toggle('live', crewData.working > 0)
@@ -980,8 +980,30 @@ async function crewPage() {
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>Calling the crew…</h3></div></div>`
   await crewPoll()
 }
+// The page's address is its path: /crew, /docs/mcp, /<guide id>.
+const here = () => {
+  try {
+    return decodeURIComponent(location.pathname.slice(1))
+  } catch {
+    return ''
+  }
+}
+function go(to) {
+  const url = '/' + String(to).replace(/^[#/]+/, '')
+  if (url !== location.pathname) history.pushState(null, '', url)
+  return route()
+}
+// Addresses used to keep the page after a "#", such as /#crew. Those links
+// still land: the address is rewritten to the plain one.
+function legacy() {
+  const old = location.hash.slice(1)
+  if (location.pathname !== '/' || old === 'signin-failed') return false
+  if (!/^[\w.%-]+(\/[\w.%-]+)*$/.test(old)) return false
+  history.replaceState(null, '', '/' + old + location.search)
+  return true
+}
 async function route() {
-  const page = decodeURIComponent(location.hash.slice(1))
+  const page = here()
   if (modal.open) modal.close()
   if (page === 'crew' && social()) {
     await crewPage()
@@ -1000,7 +1022,7 @@ async function route() {
     if (site.hosted && !item(page).ids && !item(page).full) {
       await ensure(page).catch(() => {})
       // Someone who moved on while it loaded gets the page they asked for.
-      if (decodeURIComponent(location.hash.slice(1)) !== page) return
+      if (here() !== page) return
     }
     return entry(page)
   }
@@ -1009,7 +1031,7 @@ async function route() {
   scrollTo(0, 0)
 }
 function choice(x) {
-  return `<a class="choice" href="#${x.id}">${ic(icons[x.category] || 'layers')}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.summary)}</small></span>${ic('arrow-up-right')}</a>`
+  return `<a class="choice" href="/${x.id}">${ic(icons[x.category] || 'layers')}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.summary)}</small></span>${ic('arrow-up-right')}</a>`
 }
 // Two or three sentences per paragraph keep dense guide prose readable.
 // A guide's own paragraph breaks are kept.
@@ -1137,7 +1159,7 @@ function entry(id) {
       'Toggle saved',
     )
   if (p) {
-    main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#packs">${ic('arrow-left')}Packs</a>
+    main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
  <div class="entry-head"><div class="packart">${p.ids
    .slice(0, 3)
    .map((x) => art(entryOf(x)))
@@ -1153,7 +1175,7 @@ function entry(id) {
     watch = db.watches.find((x) => x.repo === s.repo),
     many = t.implementations.length > 1
   const waiting = s.preview && db.proposals.find((x) => x.id === s.preview)
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="#${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
+  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
  ${
    waiting
      ? `<div class="banner">${ic('hourglass')}<span><strong>Proposed, not published.</strong> Check it against the cited lines, then decide.</span>${
@@ -1171,7 +1193,7 @@ function entry(id) {
      ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
          .map((x, n) => {
            const i = spec(x)
-           return `<a class="rank ${x === s.id ? 'on' : ''}" href="#${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'license unclear')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
+           return `<a class="rank ${x === s.id ? 'on' : ''}" href="/${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'license unclear')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
          })
          .join('')}</div>`
      : ''
@@ -1222,7 +1244,7 @@ function entry(id) {
         if (JSON.stringify(fresh) === JSON.stringify(tally)) return
         tally = fresh
         await load()
-        if (item(decodeURIComponent(location.hash.slice(1))) === item(id)) {
+        if (item(here()) === item(id)) {
           const y = scrollY
           entry(id)
           scrollTo(0, y)
@@ -1301,7 +1323,7 @@ const brand = (id) =>
 function signin(intent = null) {
   sessionStorage.setItem(
     'pb-resume',
-    JSON.stringify({ intent, hash: location.hash, y: scrollY }),
+    JSON.stringify({ intent, path: location.pathname, y: scrollY }),
   )
   panel(
     'Sign in',
@@ -1314,7 +1336,7 @@ function signin(intent = null) {
     }</p>${account.providers
       .map(
         (p) =>
-          `<a class="choice" href="${site.api}/auth/${p.id}/start?next=${encodeURIComponent('/' + location.hash)}">${brand(p.id)}<span><strong>Continue with ${e(p.name)}</strong></span>${ic('arrow-right')}</a>`,
+          `<a class="choice" href="${site.api}/auth/${p.id}/start?next=${encodeURIComponent(location.pathname)}">${brand(p.id)}<span><strong>Continue with ${e(p.name)}</strong></span>${ic('arrow-right')}</a>`,
       )
       .join(
         '',
@@ -1332,14 +1354,14 @@ async function resume(failed) {
   sessionStorage.removeItem('pb-resume')
   if (failed) {
     if (was?.intent?.a === 'comment') draft = was.intent
-    history.replaceState(null, '', '/' + (was?.hash || ''))
+    history.replaceState(null, '', was?.path || '/')
     route()
     return notify('Sign-in did not complete. Nothing was changed.')
   }
   if (!was || !account.user) return
   // Whatever the provider did to the address, land on the page left behind.
-  if (was.hash && location.hash !== was.hash) {
-    history.replaceState(null, '', '/' + was.hash)
+  if (was.path && location.pathname !== was.path) {
+    history.replaceState(null, '', was.path)
     route()
   }
   const name = account.user.handle
@@ -1548,8 +1570,7 @@ function editor(s, add) {
       })
       await load()
       modal.close()
-      if (location.hash === '#' + p.id) route()
-      else location.hash = p.id
+      go(p.id)
       notify('Pack saved')
     } catch (err) {
       $('.error').textContent = err.message
@@ -1660,7 +1681,7 @@ function group(i) {
       order = 'Featured'
       if (modal.open && modalVersion === token) {
         modal.close()
-        location.hash = made.id
+        go(made.id)
       } else render()
       notify('Saved in your gallery')
     } catch (err) {
@@ -1686,7 +1707,7 @@ function cli() {
   panel(
     'Use it from your agent',
     social()
-      ? `<p>Blueprint Bin is built for coding agents. Nothing to install. Each app keeps its own list, so connect every app you use. <a class="link inline" href="#docs/mcp">ChatGPT, Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
+      ? `<p>Blueprint Bin is built for coding agents. Nothing to install. Each app keeps its own list, so connect every app you use. <a class="link inline" href="/docs/mcp">ChatGPT, Cursor, VS Code, every tool and tokens</a> are in the docs.</p>
  <h3>Claude app, with cards in the chat</h3><p class="fine">Open Settings, then Connectors, press Add custom connector and paste this address. Then switch it on from the + menu of a new chat. Techniques come back as cards you can act on.</p>${command(endpoint(), 'Copy address')}
  <h3>Claude Code</h3><p class="fine">Text answers in the terminal. This does not add it to the Claude app.</p>${command('claude mcp add --transport http blueprintbin ' + endpoint())}
  <h3>Codex</h3>${command('codex mcp add blueprintbin --url ' + endpoint())}
@@ -1762,7 +1783,7 @@ document.addEventListener('click', async (ev) => {
         await copy(b.closest('.cmd').querySelector('.code').textContent)
         break
       case 'explore':
-        location.hash = 'explore'
+        go('explore')
         break
       case 'report': {
         const p = db.proposals.find((x) => x.id === id)
@@ -1774,8 +1795,7 @@ document.addEventListener('click', async (ev) => {
         await api('proposal', { id, action: 'accept' })
         await load()
         notify('Published to the catalog')
-        if (location.hash === '#review') route()
-        else location.hash = 'review'
+        go('review')
         break
       case 'signin':
         signin()
@@ -1929,7 +1949,7 @@ document.addEventListener('click', async (ev) => {
         if (confirm('Remove ' + s.title + ' from your local library?')) {
           await api('remove', { id })
           await load()
-          location.hash = s.ids ? 'packs' : 'explore'
+          go(s.ids ? 'packs' : 'explore')
         }
         break
     }
@@ -1956,8 +1976,7 @@ document.addEventListener('change', async (ev) => {
     await api('proposal', { id: dataset.id, action: 'reject', reason: value })
     await load()
     notify('Turned away. The pipeline will remember why.')
-    if (location.hash === '#review') route()
-    else location.hash = 'review'
+    go('review')
   }
   if (id === 'stack') {
     stack = value
@@ -1984,7 +2003,26 @@ modal.addEventListener('click', (ev) => {
       modal.close()
   }
 })
-window.onhashchange = route
+// Every page has a plain address, such as /crew or /docs/mcp. A link to one
+// swaps the page in place, and Back and Forward walk the same pages.
+window.onpopstate = route
+window.onhashchange = () => legacy() && route()
+document.addEventListener('click', (ev) => {
+  if (
+    ev.defaultPrevented ||
+    ev.button ||
+    ev.metaKey ||
+    ev.ctrlKey ||
+    ev.shiftKey ||
+    ev.altKey
+  )
+    return
+  const a = ev.target.closest?.('a[href^="/"]')
+  // Files and the API are real requests, and so is anything for a new tab.
+  if (!a || a.target || /^\/api\/|\.\w+$/.test(a.getAttribute('href'))) return
+  ev.preventDefault()
+  go(a.getAttribute('href'))
+})
 document.addEventListener('keydown', (ev) => {
   if (
     !modal.open &&
@@ -1998,7 +2036,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && ev.target.id === 'search' && term) {
     // Straight to the best match. With none, the local app offers research.
     const first = $('#grid .card h3 a')
-    if (first) location.hash = first.getAttribute('href')
+    if (first) go(first.getAttribute('href'))
     else if (!site.hosted) {
       research(term)
       inspect(false)
@@ -2029,7 +2067,7 @@ if (site.repo) {
     `<a id="source" target="_blank" rel="noreferrer" href="${home}" title="Source on GitHub" aria-label="Source on GitHub">${github}</a>`,
   )
   const foot = $('#foot')
-  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a><a href="#docs">Docs</a><a href="#changelog">Changelog</a></div></div>`
+  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a><a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
   foot.hidden = false
 }
 // Warm a guide while the pointer is on its way to the click.
@@ -2037,7 +2075,7 @@ for (const kind of ['pointerover', 'touchstart', 'focusin'])
   document.addEventListener(
     kind,
     (ev) => {
-      const a = ev.target.closest?.('a[href^="#"]')
+      const a = ev.target.closest?.('a[href^="/"]')
       const id = a && decodeURIComponent(a.getAttribute('href').slice(1))
       if (id && site.hosted && db && item(id) && !item(id).ids)
         ensure(id).catch(() => {})
@@ -2045,6 +2083,7 @@ for (const kind of ['pointerover', 'touchstart', 'focusin'])
     { passive: true },
   )
 try {
+  legacy()
   // Paint from the catalog at once. Who is signed in, and everyone's votes
   // and likes, arrive a moment later and are folded in.
   await load()

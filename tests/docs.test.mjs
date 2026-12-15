@@ -179,7 +179,7 @@ test('The docs view lists the pages and steps between them', () => {
   assert.equal(first.title, all[0].title)
   assert.match(first.html, /class="on" aria-current="page">Start here</)
   assert.doesNotMatch(first.html, /class="step prev"/)
-  assert.match(first.html, /class="step next" href="#docs\/mcp"/)
+  assert.match(first.html, /class="step next" href="\/docs\/mcp"/)
   assert.match(first.html, /href="\/docs\/start\.md"/)
   assert.match(
     first.html,

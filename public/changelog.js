@@ -63,7 +63,7 @@ function batch(list, what, k, h, ctx) {
       // Only what is still in the catalog has a page to open.
       const name =
         k === 'added' && ctx.has(x.id)
-          ? `<a href="#${h.e(x.id)}" title="${h.e(x.title)}">${h.e(x.title)}</a>`
+          ? `<a href="/${h.e(x.id)}" title="${h.e(x.title)}">${h.e(x.title)}</a>`
           : `<span title="${h.e(x.title)}">${h.e(x.title)}</span>`
       return `<li ${i < NAMES ? '' : 'hidden'}>${name}${x.repo ? `<small>${h.e(x.repo)}</small>` : ''}</li>`
     })

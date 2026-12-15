@@ -42,7 +42,7 @@ npx wrangler secret put X_CLIENT_SECRET
 | Google   | Google Cloud console → Google Auth Platform → Clients → OAuth client, type Web application   | `https://<site>/api/auth/google/callback` | `openid profile`        |
 | X        | console.x.com → Apps → your app → User authentication settings, type "Web app", confidential | `https://<site>/api/auth/x/callback`      | `users.read tweet.read` |
 
-Google only lets the app be published, so that anyone can sign in, once the Branding page of the Auth Platform has a home page, a privacy policy link and the site as an authorised domain. The privacy link can be the site's own Accounts and privacy page, `https://<site>/#docs/accounts`. Leave the logo empty: an app with a logo has to pass Google's verification first.
+Google only lets the app be published, so that anyone can sign in, once the Branding page of the Auth Platform has a home page, a privacy policy link and the site as an authorised domain. The privacy link can be the site's own Accounts and privacy page, `https://<site>/docs/accounts`. Leave the logo empty: an app with a logo has to pass Google's verification first.
 
 X bills its API by use, from credits bought in its console. Each sign-in reads one profile, which X prices at $0.01 (December 2026, [X API pricing](https://docs.x.com/x-api/getting-started/pricing)). GitHub and Google charge nothing for a sign-in.
 

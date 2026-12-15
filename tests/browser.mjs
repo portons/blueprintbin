@@ -134,7 +134,7 @@ try {
     await p.locator('.goal.bare').count(),
     seed.goals.filter((g) => !guided(g).length).length,
   )
-  await click('.goal[href="#goal/add-water"]')
+  await click('.goal[href="/goal/add-water"]')
   await check('h1.goal-title')
   assert.equal(await p.locator('.card').count(), guided(water).length)
   assert.equal(
@@ -143,7 +143,7 @@ try {
   )
   await shot('goal')
   // All techniques, with working filters. Proposals are not listed.
-  await click('nav a[href="#browse"]')
+  await click('nav a[href="/browse"]')
   await check('#filters button')
   assert.equal(await p.locator('.card').count(), seed.techniques.length)
   await click('[data-a=filter][data-id=Water]')
@@ -170,14 +170,14 @@ try {
   )
   await click('.rank >> nth=1')
   await check('.rank.on')
-  assert.match(p.url(), /#volumetric-clouds--samg-coder-solstice/)
-  await click('nav a[href="#explore"]')
+  assert.match(p.url(), /\/volumetric-clouds--[\w-]+$/)
+  await click('nav a[href="/explore"]')
   await check('#search')
   // An entry is a page with sections and the copy-for-AI preview.
   await p.fill('#search', 'erosion')
   await click('.card h3 a')
   await check('.guide h2:text("Worked acceptance case")')
-  assert.match(p.url(), /#terrain-generation-erosion$/)
+  assert.match(p.url(), /\/terrain-generation-erosion$/)
   assert.equal(await p.locator('.variant').innerText(), 'Hydraulic erosion')
   await shot('entry')
   await click('.lead ' + act('modes'))
@@ -201,7 +201,7 @@ try {
   // Save, then build a pack that survives a reload and exports both guides.
   await click('.lead ' + act('like'))
   await toast()
-  await click('nav a[href="#saved"]')
+  await click('nav a[href="/saved"]')
   await check('.heart.liked')
   assert.equal(await p.locator('.card').count(), 1)
   await click('.card ' + act('add'))
@@ -236,7 +236,7 @@ try {
   await shot('proposal')
   await click('.banner ' + act('accept'))
   await toast()
-  await click('nav a[href="#explore"]')
+  await click('nav a[href="/explore"]')
   await p.fill('#search', 'tidal')
   assert.deepEqual(await p.locator('.card h3').allInnerTexts(), ['Tidal pools'])
   assert.ok(
@@ -253,9 +253,9 @@ try {
   await check('#results a.choice')
   await p.keyboard.press('Escape')
   // Docs: the pages open from the nav, and a command copies as written.
-  await click('nav a[href="#docs"]')
+  await click('nav a[href="/docs"]')
   await check('.doc h1:text("Start here")')
-  await click('.docnav a[href="#docs/mcp"]')
+  await click('.docnav a[href="/docs/mcp"]')
   await check('.doc h1:text("Connect your agent")')
   assert.ok((await p.locator('.doc h3 code').count()) >= 10)
   await click('.doc .cmd >> nth=1 >> ' + act('copycmd'))
@@ -264,7 +264,7 @@ try {
   await check('.doc h1:text("Command line")')
   await shot('docs')
   // Changelog: the written lines, and one part at a time.
-  await click('nav a[href="#changelog"]')
+  await click('nav a[href="/changelog"]')
   await check('.log h1:text("Changelog")')
   assert.ok((await p.locator('.logrows li').count()) >= 10)
   await click(act('logarea') + '[data-id="MCP"]')
@@ -299,7 +299,7 @@ try {
     console.log((await p.locator('.entry-head').innerText()).slice(0, 300))
   }
   await p.setViewportSize({ width: 390, height: 830 })
-  await p.goto(origin + '/#volumetric-clouds')
+  await p.goto(origin + '/volumetric-clouds')
   await check('.guide')
   await shot('phone')
   assert.ok(

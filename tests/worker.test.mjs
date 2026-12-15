@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { safe } from '../worker/auth.mjs'
 const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
 const { catalogFile } = await import('../lib/catalog.mjs')
@@ -137,7 +138,7 @@ test('Nobody has to sign in, and the page learns which providers are on', async 
 })
 test('GitHub sign-in asks for a public profile only and lands back on the page', async () => {
   const { call, signIn, seen, store } = site()
-  const s = await signIn('github', '/#ocean-waves')
+  const s = await signIn('github', '/ocean-waves')
   assert.equal(
     s.authorize.origin + s.authorize.pathname,
     'https://github.com/login/oauth/authorize',
@@ -152,7 +153,17 @@ test('GitHub sign-in asks for a public profile only and lands back on the page',
   const exchange = seen.find((x) => x.url.endsWith('/login/oauth/access_token'))
   assert.match(exchange.init.body, /code=c0de/)
   assert.match(exchange.init.body, /client_secret=gh-secret/)
-  assert.equal(s.landed, '/#ocean-waves')
+  assert.equal(s.landed, '/ocean-waves')
+  // Only ever back to a page of this site, old addresses included.
+  assert.equal(safe('/docs/mcp'), '/docs/mcp')
+  assert.equal(safe('/#ocean-waves'), '/#ocean-waves')
+  for (const bad of [
+    '//evil.example',
+    '/\\evil.example',
+    'https://evil.example',
+    '/a?b',
+  ])
+    assert.equal(safe(bad), '/', bad)
   const me = await (await call('/api/me', { cookie: s.cookie })).json()
   assert.deepEqual(me.user, {
     uid: 'github:42',

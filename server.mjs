@@ -145,6 +145,11 @@ export function server() {
             'text/markdown',
           )
         }
+        // Every page is the one document, which reads its address.
+        if (!route.startsWith('/api/') && !/\.\w+$/.test(route)) {
+          res.writeHead(200, { 'Content-Type': 'text/html' })
+          return res.end(fs.readFileSync(join(root, 'public/index.html')))
+        }
         return send({ error: 'Unknown path' }, 404)
       }
       if (
