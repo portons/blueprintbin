@@ -7,35 +7,40 @@
   "tech": "Rust",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-14",
-  "summary": "Advance live aircraft in 1/180-second ticks independent of display refresh, and play recorded poses against their timestamps without rerunning flight physics.",
-  "needs": "A monotonic clock, persistent flight state, a control sampler, an aircraft step function, and a renderer that can read the resulting pose. An offline prototype can use constant-velocity motion and a stub world.",
-  "mechanism": "The frame driver chooses the XR interval when available, otherwise elapsed monotonic time, and caps that choice at 0.25 s. Capture mode replaces it with zero for its first 8 wall-clock seconds and 1/REC_FPS afterward; a video interval, if supplied, wins last. The chosen interval advances the frame clock. For simulation, multiply it by the simulation rate and by a gate that is zero when paused, in the main menu, in the pause menu, under a timed hold, or still loading. The simulation clock advances by this frame budget before any aircraft steps. Live recording samples the current aircraft at that new timestamp before the frame's physics, and only on positive-budget, non-menu, non-crashed, non-replay frames.\n\nControls are sampled once per frame using the chosen frame interval. Outside the menu, crash, and replay states, the driver adds simulation time to a persistent accumulator, caps the debt, and spends it in equal ticks. Short frames contribute a remainder; long frames take more ticks, not longer ones. Weather and other frame-level inputs are prepared before the batch, so this scheduler alone does not make the full simulation refresh-independent. Trainer following runs before each aircraft tick. At rates above 1× or while the trainer is flying, autopilot updates use a 1/60 s interval and hold their controls between updates. Only the trainer branch carries the held controls and countdown across frames. The shown crash path clears debt and breaks the batch.\n\nReplay poses the aircraft instead of stepping it. The frame driver calls playback with the unscaled chosen frame interval when outside the main menu and the pause menu is closed; that call is not gated by the other live pause conditions. The excerpt shows the calls, not the aircraft integrator, replay format or interpolation, simulation-rate selection, or numeric REC_FPS.",
-  "contract": "The frame driver owns double-precision clocks and debt in seconds across frames. The live integrator owns aircraft state while stepping; replay is the alternative pose writer. Controls are a frame snapshot, with a persistent trainer-held variant. The integrator receives a fixed duration, controls, and a world reference; it updates the aircraft and can return an impact. Upstream positions are planet-centered, with radial up and geodetic ground queries; render transforms can subtract the camera position before conversion to render precision. Proposed minimal port: use one documented Cartesian world in metres, velocity in m/s, and a unit quaternion mapping body to world. Keep recorded samples immutable for a playback session. Render the final pose after the batch, or retain the previous pose when no tick ran.",
+  "verified_at": "2026-12-15",
+  "summary": "Advance the aircraft in 1/180-second simulation ticks, then use recorded timestamps rather than presentation frame counts to drive replay.",
+  "needs": "A monotonic clock, a frame callback, persistent aircraft state, a control sampler, and an aircraft step function that accepts an explicit duration and a read-only world query. For an offline build, use an empty world, constant controls, and a constant-velocity aircraft stub.",
+  "mechanism": "Observed: the frame takes an XR-supplied duration if available, otherwise the monotonic elapsed duration, and caps that choice at 0.25 seconds. Capture replaces it with zero while recording wall time is below 8 seconds, then with 1/REC_FPS; the numeric FPS is not supplied. A duration returned by video_dt takes precedence over both. The chosen duration advances the frame clock. The simulation clock advances by that duration times the simulation rate, or by zero when paused, in the main menu, in the pause menu, before the global hold deadline, or during unfinished loading. The rate-selection policy is not shown. Eligible live flight adds this simulation duration to a persistent accumulator, clamps it to the frame's tick budget, and consumes whole 1/180-second steps. This carries fractions across frames without changing the integrator's step size; overload discards time above the clamp rather than extending a step. Weather and base controls are prepared at frame cadence, not per physics tick, so fixed step size alone does not guarantee identical full-flight trajectories at different display rates.",
+  "contract": "The game owns the aircraft, clocks, accumulator, and optional replay across frames; the step counter and base controls are frame-local. Durations and replay timestamps are in seconds, and rate is dimensionless. Aircraft position is in a planet-centered world space with radial up; position and velocity are in metres and metres per second, as reflected by the ground placement and swept-displacement calculations. The renderer can convert the world pose to camera-relative coordinates. Each step mutates the aircraft through the controls and world query and may return an impact. An eligible live frame records one aircraft sample with the already-advanced simulation timestamp but before that frame's aircraft substeps, even if no tick is due. The excerpt shows neither the snapshot layout nor the replay interpolator, and calls rather than defines the aircraft integrator.",
   "steps": [
-    "1. Implement frame timing separately from flight. Track the last clock sample, choose the frame interval with the override order above, compute the pause gate and rate, then advance the two clocks.",
-    "2. Capture the pre-physics replay sample when eligible, prepare environment inputs, and sample controls once. Start with a constant-velocity integrator that advances position by velocity times tick duration and leaves orientation unchanged.",
-    "3. Add the capped accumulator, subtract one tick per iteration, and pass exactly that duration to aircraft physics. Update tick consumers afterward; on a crash transition, clear debt and stop stepping.",
-    "4. Add the optional stepped pilot path. Run trainer following first, service the autopilot countdown, then integrate with the selected controls. Persist countdown and held controls only for the trainer path.",
-    "5. Add timestamp-driven playback as a separate pose producer. Disable live integration and recording during playback, then publish the resulting pose through the same render interface."
+    "1. Initialize the frame-clock baseline from a monotonic reading and start both clocks and the accumulator at zero. Keep optional XR, capture, and scripted video timing behind duration providers; without them, use capped monotonic deltas.",
+    "2. Resolve duration overrides, advance the frame clock, and evaluate the pause, menu, hold, and loading gates. Advance the simulation clock, then take the live replay sample before the fixed-step loop. Prepare the frame's environment and base controls.",
+    "3. In live flight, accumulate eligible simulation time, subtract one fixed interval for each tick, and step the aircraft with held controls. Give the flight tracker and gauges the fixed interval. On a crash, clear the accumulator and stop the loop immediately.",
+    "4. Put replay on a separate pose-writing path. Do not run live aircraft ticks or append live replay samples during playback. Publish the resulting pose to the camera and renderer once per frame."
   ],
-  "integration": "Observed: h = 1/180 s; tick ceiling M = 45 × integer truncation of rate for positive in-range rates. Set debt to min(old debt + simulation budget, M × h); while debt ≥ h and tick count < M, subtract h and step. Autopilot subtracts h from its countdown before each tick; when the result is ≤ 0, start from the current frame controls, update them with 1/60 s, and add 1/60 s to the countdown. Outside trainer mode the countdown starts at zero each frame. Simulation time is not rolled back when the cap or a crash discards debt. Proposed defaults: zero clocks and debt, 1× rate, no capture override, neutral controls if no device is present, and no optional weather or autopilot. Reject nonfinite or negative timing inputs. For playback, require strictly increasing timestamps, start at the first timestamp, and advance by the eligible frame interval without multiplying by the simulation rate. Between samples, use the elapsed fraction of their timestamp interval to interpolate position and shortest-arc orientation. Hold endpoint poses outside the interval; reject empty recordings without changing the current pose. Clear pending live debt on aircraft replacement or playback transitions. Rendering must not feed its pose back into physics.",
-  "cost": "The scheduler uses O(1) state and makes at most M aircraft calls per frame. At 1× without clipping or pauses, budget about 180 calls per elapsed second, or three per frame on average at 60 Hz; individual batches vary. A proposed packed sample with a timestamp, three position components, and four quaternion components uses 64 bytes with doubles, about 225 KiB/min at 60 samples/s before container overhead. Profile frame timing, weather, tick batches, and playback separately; log tick counts, remaining debt, and clipped seconds, and compare median and tail times across refresh rates and synthetic stalls.",
-  "risks": "If flight runs slowly after a stall, inspect both the frame-interval cap and discarded accumulator debt before changing the integrator. If trainer response varies with refresh, trace the countdown and held controls across frame boundaries. If replay drifts or appears a tick ahead, check that playback uses unscaled time and that samples are tagged before physics rather than after it. Near exact tick boundaries, repeated floating-point subtraction can change the batch count by one; log debt at full precision and distinguish numerical effects from a scheduler regression.",
-  "fixture": "With both clocks and debt at zero, rate 1×, no gates, x = 0 m and vx = 180 m/s, feed two frame intervals of 1/128 s. Each tick moves x by 1 m. Frame one takes one tick and leaves debt 13/5760 s; frame two takes one tick and leaves debt 13/2880 s. Final x is 2 m and the simulation clock is 1/64 s. The pre-physics recording contains (1/128 s, 0 m) and (1/64 s, 1 m). Under the proposed interpolator, starting at the first sample and advancing 1/256 s gives playhead 3/256 s and x = 0.5 m, with zero physics calls.",
-  "test": "Run the fixture and require exact tick and sample counts, with time and position errors below 1e-12 in their stated units. Repeat the live motion with one 1/64 s frame: require the same final position and debt, but one recording sample instead of two. From fresh state, inject a 1 s wall interval at 1× without overrides; require a frame budget of 0.25 s, no more than 45 ticks, and no tick longer than h. Pause with debt below h and require neither a live tick nor a recording sample. Inject a crash on the first tick of a multi-tick frame and require no second tick and zero debt. With a trainer countdown seeded at zero, compare the split and combined fixture: each must call autopilot once over two ticks. While replaying, set the rate to 2× and confirm the same fixture pose; opening the pause menu must freeze the playhead. These are acceptance checks, not executed results.",
+  "integration": "Observed rules: with simulation delta d and h = 1/180 s, use N = 45 × trunc(rate) for ordinary nonnegative rates, A = min(A + d, N × h), and consume a tick while A ≥ h and fewer than N ticks have run. A normal pause contributes no time and leaves the existing fractional remainder. If rate > 1 or the trainer is flying, subtract h from an autopilot countdown before each tick; at zero or below, refresh from the base controls, run the autopilot with 1/60 s, and add 1/60 s to the countdown. Hold the result between refreshes. The trainer carries the held controls and countdown across frames; the other path starts with a zero countdown each frame. Trainer following, when active, runs before the aircraft step. Replay is called when present, outside the main menu and with the pause menu closed, and receives the chosen frame duration, not d. Its handling of other pause states is not shown. Proposed portable choices: start at 1×, support positive integer rates, and use a clock of 180,000,000 units per second for exact scheduler boundaries. For replay, retain timestamp, position and orientation; advance a cursor from the first timestamp by eligible replay durations, interpolate position linearly and orientation by shortest-arc spherical interpolation, and clamp at the final sample. Reject an empty clip and hold the pose of a one-sample clip.",
+  "cost": "With no clipping, 1× schedules 180 ticks per elapsed second; a frame is bounded by 45 ticks at 1× or 90 at 2×. Tick cost depends on the aircraft and world queries. A proposed 64-byte snapshot (eight 64-bit values) at 60 samples per second uses 2,304,000 bytes for ten minutes, excluding container overhead. Profile control and environment preparation separately from the substep loop; log tick count, discarded budget, remainder, replay cursor and render time under steady pacing and injected stalls.",
+  "risks": "If playback runs faster when refresh increases, inspect whether the cursor advances by elapsed seconds or sample index. If stalls create slow motion, compare frame and simulation clock increments with executed tick time and discarded budget before diagnosing the integrator. If trainer behavior changes with frame splits, log the held controls and countdown at each frame boundary. If otherwise identical runs diverge, compare per-tick inputs first: frame-sampled weather and controls can differ even when tick counts match.",
+  "fixture": "At 1×, start at x = 0 m with velocity +180 m/s, zero clocks and accumulator, no impact, and frame durations of 1/120 s and 1/90 s. The first provides 1.5 ticks: execute one, leave half a tick, and end at x = 1 m. The second makes 2.5 ticks available: execute two, leave half a tick, and end at x = 3 m. The two pre-step replay samples are (1/120 s, 0 m) and (7/360 s, 1 m). With the proposed interpolation, a replay cursor 1/180 s past the first timestamp outputs x = 0.5 m with no aircraft step.",
+  "test": "For the proposed integer scheduler, feed exactly one second as 30 equal frames and again as 120 equal frames: require 180 aircraft steps and the same final pose with constant inputs, not identical frame-sampled logs. Inject a one-second ordinary frame at 1×: require a chosen duration of 0.25 s and 45 ticks from an empty accumulator. Pause after the first fixture frame: require no additional live tick or sample and preserve the half-tick remainder. Force a crash on the first of several pending ticks: require one step and a zero remainder. From zero trainer countdown, run 6.25 ticks of budget in one frame or split it into 1.5 and 4.75: require controller calls on ticks 1, 3 and 6 in the integer scheduler. During replay, close and open the pause menu in turn: require cursor advancement only while closed and zero live ticks throughout.",
   "evidence": [
     {
       "path": "src/game/frame.rs",
       "start": 21,
       "end": 29,
-      "symbol": "xr_dt"
+      "symbol": "xr_wait"
     },
     {
       "path": "src/game/frame.rs",
       "start": 65,
       "end": 75,
       "symbol": "video_dt"
+    },
+    {
+      "path": "src/game/frame.rs",
+      "start": 165,
+      "end": 176,
+      "symbol": "stand_height"
     },
     {
       "path": "src/game/frame.rs",
@@ -47,13 +52,7 @@
       "path": "src/game/frame.rs",
       "start": 253,
       "end": 277,
-      "symbol": "agl"
-    },
-    {
-      "path": "src/game/frame.rs",
-      "start": 299,
-      "end": 306,
-      "symbol": "set_air"
+      "symbol": "pos_to_lla"
     },
     {
       "path": "src/game/frame.rs",
@@ -71,7 +70,7 @@
       "path": "src/game/frame.rs",
       "start": 410,
       "end": 428,
-      "symbol": "Impact"
+      "symbol": "log_sample"
     },
     {
       "path": "src/game/frame.rs",
@@ -82,27 +81,27 @@
     {
       "path": "src/game/frame.rs",
       "start": 649,
-      "end": 679,
+      "end": 678,
       "symbol": "trainer_hold"
     },
     {
       "path": "src/game/frame.rs",
       "start": 2211,
       "end": 2230,
-      "symbol": "model_pos"
+      "symbol": "plane_base"
     }
   ],
   "files": [
     "src/game/frame.rs#L21-L29",
     "src/game/frame.rs#L65-L75",
+    "src/game/frame.rs#L165-L176",
     "src/game/frame.rs#L208-L242",
     "src/game/frame.rs#L253-L277",
-    "src/game/frame.rs#L299-L306",
     "src/game/frame.rs#L349-L365",
     "src/game/frame.rs#L379-L409",
     "src/game/frame.rs#L410-L428",
     "src/game/frame.rs#L477-L479",
-    "src/game/frame.rs#L649-L679",
+    "src/game/frame.rs#L649-L678",
     "src/game/frame.rs#L2211-L2230"
   ],
   "excerpted": [
@@ -112,27 +111,32 @@
     "src/game/frame.rs": "cdcb1496ec29dce1b49e176bd8930aa2feb71381"
   },
   "verify": {
-    "score": 0.933,
-    "supported": 28,
-    "unsupported": 2,
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
     "contradicted": 0,
     "flagged": [
       {
-        "section": "mechanism",
-        "claim": "Upstream playback uses the recorded pose timestamps to determine the replay pose.",
+        "section": "steps",
+        "claim": "Startup seeds the frame-clock baseline from a monotonic reading and initializes both clocks and the accumulator to zero.",
         "verdict": "unsupported",
-        "note": "The playback call is shown, but its use of recorded timestamps to select poses is not."
+        "note": "The supplied lines show frame-time updates and a crash reset, not the initial values assigned at startup."
       },
       {
-        "section": "fixture",
-        "claim": "Under the fixture's initial conditions, each aircraft tick moves x by 1 m, leaving x at 2 m after two ticks and producing recorded positions of 0 m and 1 m.",
+        "section": "steps",
+        "claim": "The resulting pose is published to the camera and renderer exactly once per frame.",
         "verdict": "unsupported",
-        "note": "The excerpt establishes the step and sample order but does not show that the upstream integrator preserves the fixture velocity or produces those positions."
+        "note": "The excerpt shows camera and render calculations reading the pose but does not establish a single pose-publication operation or its frequency."
+      },
+      {
+        "section": "integration",
+        "claim": "Playback uses recorded timestamps rather than presentation frame counts.",
+        "verdict": "unsupported",
+        "note": "The excerpt shows timestamped recording and a duration passed to replay_step, but not how playback advances internally."
       }
     ],
     "overlap": 0,
     "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-14T15:51:36.755Z"
-  },
-  "brief": "A small white and red propeller plane banking high above a slate blue mountain valley. A clean white arcing dotted flight trajectory traces behind it. Four semi-transparent previous aircraft poses at even time intervals along the trajectory, each bank angle varying gently. Keep plane very readable."
+    "at": "2026-12-15T00:03:17.032Z"
+  }
 }
