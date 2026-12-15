@@ -222,6 +222,12 @@ test('a workflow reports with a token GitHub signed, and only for its agent', as
   assert.equal(brief.feed, undefined)
   assert.equal(brief.agents[0].days, undefined)
   assert.equal(brief.agents.length, crew.length)
+  // With no key in this deployment, no model is claimed.
+  const of = (id) => board.agents.find((a) => a.id === id).model
+  assert.deepEqual(
+    [of('librarian'), of('illustrator'), of('scout')],
+    ['not set', 'not set', ''],
+  )
 })
 test('/agents leads to the crew page', async () => {
   const { call } = site()
@@ -300,7 +306,10 @@ test('the page and the widget are drawn from the roster, escaped', async () => {
   })
   t += 3 * 36e5
   await rec.start('scout', { text: 'Reading the <hn> feed' })
-  const board = await roster(store, { now: t })
+  const board = await roster(store, {
+    now: t,
+    model: (stage) => (stage === 'draft' ? 'gpt-6.2-sol@high' : ''),
+  })
   const ctx = { has: (id) => id === 'in-catalog' }
   const page = parts(board, h, ctx)
   assert.match(page.head, /8 agents, 1 working now/)
@@ -312,6 +321,13 @@ test('the page and the widget are drawn from the roster, escaped', async () => {
   assert.match(page['agent-watch'], /<a href="#in-catalog">Here<\/a>/)
   assert.match(page['agent-watch'], /<span>Gone<\/span>/)
   assert.match(page['agent-courier'], /Has not had a job/)
+  // The model behind each agent, and its effort. Plain code says so.
+  assert.match(
+    page['agent-watch'],
+    /<span>gpt-6\.2-sol<\/span><small>high effort<\/small>/,
+  )
+  assert.match(page['agent-auditor'], /<span>not set<\/span>/)
+  assert.match(page['agent-scout'], /No model, plain code/)
   assert.match(page.feed, /The Night Watch/)
   assert.doesNotMatch(Object.values(page).join(''), /<b>|<hn>/)
   const shut = widget(board, false, 0, h)

@@ -252,12 +252,28 @@ export async function handle(request, env, { store, fetch }) {
   if (is('GET', '/agents') || is('GET', '/crew'))
     return Response.redirect(url.origin + '/#crew', 302)
   // Who is on duty and what they are doing. Public, and read often.
-  if (is('GET', '/api/agents'))
+  if (is('GET', '/api/agents')) {
+    const { models, cfg } = context(env, store, fetch)
     return json(
-      await crew.roster(store, { brief: url.searchParams.has('brief') }),
+      await crew.roster(store, {
+        brief: url.searchParams.has('brief'),
+        // What each stage really runs on here, fallbacks included.
+        model(stage) {
+          if (stage === 'illustrate')
+            return models.canIllustrate()
+              ? cfg.models.illustrate.split(':').pop()
+              : ''
+          try {
+            return models.pick(stage).model
+          } catch {
+            return ''
+          }
+        },
+      }),
       200,
       { 'Cache-Control': 'no-store' },
     )
+  }
   // A workflow on GitHub Actions says what its agent is doing. The token is
   // one GitHub signed for that run, made out to this site.
   if (is('POST', '/api/agents/report')) {

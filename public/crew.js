@@ -45,7 +45,7 @@ const words = {
   running: 'Working now',
   idle: 'On duty',
   failed: 'Hit a problem',
-  new: 'Waiting for a first job',
+  new: 'Standing by',
 }
 // What a run touched: a guide on the site, or a pull request on GitHub.
 const touched = (list, h, ctx) =>
@@ -87,6 +87,16 @@ const steps = (run, h) =>
 // One finished run, replayed: when, how long, what it said along the way.
 const replay = (run, now, h, ctx) =>
   `<div class="run ${run.ok ? '' : 'bad'}"><p><strong>${ago(run.ended, now)}</strong> · took ${clock(Date.parse(run.ended) - Date.parse(run.started))} ${log(run.url, h)}</p><p>${h.e(run.ok ? run.summary : run.error)}</p>${steps(run, h)}${touched(run.touched, h, ctx)}</div>`
+// Which model does the thinking: "gpt-6.2-sol@high" reads as the model and
+// its reasoning effort. An agent that calls no model says so.
+function brain(a, h) {
+  const [name, effort] = String(a.model || '').split('@')
+  return `<p class="brain ${a.model ? '' : 'plain'}">${h.ic(a.model ? 'cpu' : 'cog')}${
+    a.model
+      ? `<span>${h.e(name)}</span>${effort ? `<small>${h.e(effort)} effort</small>` : ''}`
+      : '<span>No model, plain code</span>'
+  }</p>`
+}
 function card(a, now, h, ctx) {
   const run = a.run
   let body
@@ -113,7 +123,8 @@ function card(a, now, h, ctx) {
     body = `${said}<p class="cnote">${[seen, due].filter(Boolean).join(' · ')}</p>`
   }
   const past = [a.last, ...(a.runs || [])].filter(Boolean)
-  return `<div class="chead">${face(a, h)}<div><h3>${h.e(a.name)}</h3><p>${h.e(a.duty)}</p></div><span class="light" title="${words[a.state]}"><i></i>${words[a.state]}</span></div>
+  return `<div class="chead">${face(a, h)}<h3>${h.e(a.name)}</h3><span class="light" title="${words[a.state]}"><i></i>${words[a.state]}</span><p>${h.e(a.duty)}</p></div>
+ ${brain(a, h)}
  ${body}
  <div class="base">${spark(a.days || [], h)}<span class="when">${h.e(a.when)}</span></div>
  ${

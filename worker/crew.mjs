@@ -17,6 +17,8 @@ export const crew = [
   },
   {
     id: 'librarian',
+    // The pipeline stage whose model does this agent's thinking.
+    stage: 'draft',
     name: 'The Librarian',
     icon: 'book-open-text',
     hue: 152,
@@ -26,14 +28,16 @@ export const crew = [
   },
   {
     id: 'auditor',
+    stage: 'verify',
     name: 'The Auditor',
     icon: 'scan-search',
     hue: 44,
-    duty: 'Checks every claim in a draft against the cited lines, with a different model.',
+    duty: 'Checks every claim in a draft against the lines of code it cites.',
     when: 'After every draft',
   },
   {
     id: 'illustrator',
+    stage: 'illustrate',
     name: 'The Illustrator',
     icon: 'palette',
     hue: 322,
@@ -42,6 +46,7 @@ export const crew = [
   },
   {
     id: 'watch',
+    stage: 'draft',
     name: 'The Night Watch',
     icon: 'moon-star',
     hue: 258,
@@ -224,7 +229,11 @@ export function recorder(store, { now = Date.now, pace = 1500 } = {}) {
   return api
 }
 // Everything the page shows, in one answer.
-export async function roster(store, { now = Date.now(), brief = false } = {}) {
+// model(stage): the model that stage runs on in this deployment, or ''.
+export async function roster(
+  store,
+  { now = Date.now(), brief = false, model = () => '' } = {},
+) {
   const rows = new Map(
     (await store.list('agent/')).map(({ key, value }) => [key.slice(6), value]),
   )
@@ -248,6 +257,8 @@ export async function roster(store, { now = Date.now(), brief = false } = {}) {
       hue: a.hue,
       duty: a.duty,
       when: a.when,
+      // An agent with no stage is plain code: it calls no model.
+      model: a.stage ? model(a.stage) || 'not set' : '',
       next: next(a, now),
       state: live
         ? 'running'
