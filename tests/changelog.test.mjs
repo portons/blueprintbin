@@ -425,20 +425,38 @@ test('The written lines and the catalog both say which commit made them', () => 
     catalog.length && catalog.every((x) => /^[0-9a-f]{40}$/.test(x.sha)),
   )
   // Only a line that has been committed has a commit. The daily check runs
-  // these tests on the lines it has just written, before it commits them.
-  const committed = new Set(
-    JSON.parse(
-      execFileSync('git', ['show', 'HEAD:docs/site/changes.json'], {
-        cwd: new URL('..', import.meta.url),
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }),
-    ).map((x) => x.text),
+  // these tests on the lines it has just written, before it commits them,
+  // and it may write a sentence that an earlier day already has. New lines
+  // go on top, so the committed ones are counted from the bottom.
+  const left = new Map()
+  for (const x of JSON.parse(
+    execFileSync('git', ['show', 'HEAD:docs/site/changes.json'], {
+      cwd: new URL('..', import.meta.url),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }),
+  ))
+    left.set(x.text, (left.get(x.text) || 0) + 1)
+  assert.ok(left.size)
+  const file = JSON.parse(
+    fs.readFileSync(
+      new URL('../docs/site/changes.json', import.meta.url),
+      'utf8',
+    ),
   )
   const lines = log.entries.filter((x) => !x.what)
-  assert.ok(committed.size)
-  for (const x of lines)
-    if (committed.has(x.text))
+  assert.equal(lines.length, file.length)
+  // The changelog sorts by day and keeps the file's order within one, and
+  // the file is newest first, so the two lists run side by side.
+  assert.deepEqual(
+    lines.map((x) => x.text),
+    file.map((x) => x.text),
+  )
+  for (const x of [...lines].reverse()) {
+    const n = left.get(x.text) || 0
+    if (n) {
+      left.set(x.text, n - 1)
       assert.match(x.sha || '', /^[0-9a-f]{40}$/, x.text)
-    else assert.equal(x.sha, undefined, x.text)
+    } else assert.equal(x.sha, undefined, x.text)
+  }
 })
