@@ -111,6 +111,35 @@ test('A copy without its history says so instead of guessing', () => {
   assert.equal(catalogChanges(cut), null)
   assert.equal(catalogChanges(os.tmpdir()), null)
 })
+// What a written line has to be, whoever wrote it: a person, or the daily
+// guide check, which adds links to the guides and repositories it names.
+function sound(x) {
+  assert.match(x.date, /^\d{4}-\d{2}-\d{2}$/, x.text)
+  assert.ok(['added', 'removed', 'changed', 'fixed'].includes(x.kind), x.text)
+  assert.ok(
+    ['Catalog', 'Site', 'MCP', 'CLI', 'Pipeline', 'Docs'].includes(x.area),
+    x.text,
+  )
+  assert.ok(x.text.length > 10 && /[.!?]$/.test(x.text), x.text)
+  assert.deepEqual(
+    Object.keys(x),
+    ['date', 'kind', 'area', 'text', ...('links' in x ? ['links'] : [])],
+    x.text,
+  )
+  if (!('links' in x)) return
+  assert.ok(Array.isArray(x.links) && x.links.length, x.text)
+  for (const l of x.links) {
+    assert.ok(typeof l.title === 'string' && l.title, x.text)
+    // A guide on the site by its id, or an address on GitHub. Never both.
+    assert.ok(
+      Object.keys(l).join() === 'title,id'
+        ? /^[\w.-]+$/.test(l.id)
+        : Object.keys(l).join() === 'title,url' &&
+            l.url.startsWith('https://github.com/'),
+      x.text + ' ' + JSON.stringify(l),
+    )
+  }
+}
 test('Every written line has a day, a kind, a part and a sentence', () => {
   const written = JSON.parse(
     fs.readFileSync(
@@ -119,21 +148,48 @@ test('Every written line has a day, a kind, a part and a sentence', () => {
     ),
   )
   assert.ok(written.length)
-  for (const x of written) {
-    assert.match(x.date, /^\d{4}-\d{2}-\d{2}$/, x.text)
-    assert.ok(['added', 'removed', 'changed', 'fixed'].includes(x.kind), x.text)
-    assert.ok(
-      ['Catalog', 'Site', 'MCP', 'CLI', 'Pipeline', 'Docs'].includes(x.area),
-      x.text,
-    )
-    assert.ok(x.text.length > 10 && /[.!?]$/.test(x.text), x.text)
-    assert.deepEqual(Object.keys(x), ['date', 'kind', 'area', 'text'])
-  }
+  for (const x of written) sound(x)
   // Newest first, as a person adds a line at the top.
   assert.deepEqual(
     written.map((x) => x.date),
     written.map((x) => x.date).sort((a, b) => b.localeCompare(a)),
   )
+})
+// The daily check writes its lines after an hour of work. What it writes is
+// held to the same rule here, where it costs nothing to find out.
+test('Every line the daily guide check can write is a sound written line', async () => {
+  const { entries } = await import('../pipeline/upkeep.mjs')
+  const g = { id: 'fog--a-b', name: 'Fog (a/b)', title: 'Fog', repo: 'a/b' }
+  const cause = 'https://github.com/a/b/compare/111...222'
+  const many = Array.from({ length: 7 }, (_, i) => ({
+    ...g,
+    id: 'fog--a-b' + i,
+  }))
+  const empty = {
+    rewritten: [],
+    repinned: [],
+    flagged: [],
+    cleared: [],
+    licenses: [],
+  }
+  const out = [
+    ...entries(
+      {
+        rewritten: [{ ...g, cause }],
+        repinned: [{ ...g, cause }],
+        flagged: [{ ...g, upstream: 'archived' }],
+        cleared: [g],
+        licenses: [{ repo: 'c/d', from: 'MIT', to: null }],
+      },
+      '2026-12-15',
+    ),
+    // Too many to name: the line has no links at all.
+    ...entries({ ...empty, repinned: many }, '2026-12-15'),
+  ]
+  assert.equal(out.length, 6)
+  for (const x of out) sound(x)
+  assert.equal(out.filter((x) => x.links).length, 5)
+  assert.ok(!('links' in out[5]))
 })
 test('The whole list is newest first and reads as Markdown', () => {
   const log = changelog()
@@ -368,9 +424,21 @@ test('The written lines and the catalog both say which commit made them', () => 
   assert.ok(
     catalog.length && catalog.every((x) => /^[0-9a-f]{40}$/.test(x.sha)),
   )
-  const lines = log.entries.filter((x) => !x.what)
-  // Every line but one being written right now has its commit.
-  assert.ok(
-    lines.filter((x) => /^[0-9a-f]{40}$/.test(x.sha)).length > lines.length - 5,
+  // Only a line that has been committed has a commit. The daily check runs
+  // these tests on the lines it has just written, before it commits them.
+  const committed = new Set(
+    JSON.parse(
+      execFileSync('git', ['show', 'HEAD:docs/site/changes.json'], {
+        cwd: new URL('..', import.meta.url),
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).map((x) => x.text),
   )
+  const lines = log.entries.filter((x) => !x.what)
+  assert.ok(committed.size)
+  for (const x of lines)
+    if (committed.has(x.text))
+      assert.match(x.sha || '', /^[0-9a-f]{40}$/, x.text)
+    else assert.equal(x.sha, undefined, x.text)
 })
