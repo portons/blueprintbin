@@ -1,0 +1,275 @@
+{
+  "id": "probe-surfel-gi--o3de-o3de",
+  "technique": "probe-surfel-gi",
+  "variant": "Ray-traced irradiance grids",
+  "repo": "o3de/o3de",
+  "sha": "91a8255a28ee9a2782f229d27f71eac025310850",
+  "tech": "C++ / AZSL",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-16",
+  "summary": "Trace scene lighting from a lattice of probes, accumulate irradiance and hit distance in separate atlases, and sample the resulting cache for indirect diffuse lighting.",
+  "needs": "A GPU ray-tracing pipeline with a scene acceleration structure, compute shaders with writable images, resource barriers, and a diffuse lighting pass with world position, normal, and albedo. Use a deterministic CPU intersection stub to validate the cache before wiring up GPU tracing.",
+  "mechanism": "Observed O3DE host flow: simulate refreshes dirty textures, sets ray rotation to identity, and advances the update index modulo the frame-update count. Real-time refresh advances the image slot, zero-initializes four images, and restarts relocation. Transform changes also restart relocation; switching scrolling resets grid-data initialization. Prepare binds grid origin, orientation, spacing, hysteresis, biases, thresholds, and packed counts and flags. The hardware pass submits one dispatch per visible real-time grid with dimensions R × ceil(P/F) × 1, for R rays per probe, P probes, and F update phases. Submission requires a scene TLAS buffer, nonzero submesh count, and a shader table; scene revision changes trigger table rebuilds. The pipeline specifies maximum payload and attribute sizes of 96 and 32 bytes. Trace declares the ray image read/write and the irradiance, distance, and probe-data images read-only. Separate compute passes declare loaded read/write attachments for ray results, probe data, and their respective output atlas. Each selects a shader variant by ray-count index and dispatches ceil(atlas columns/F) × atlas rows workgroups in XY. Row and column border bindings exist for both atlases; relocation and classification bind ray results and probe data. Separating irradiance from distance lets a consumer estimate incoming diffuse light independently of whether a nearby probe is occluded. The supplied host files do not establish the ray distribution, hit encoding, filter math, relocation/classification algorithms, exact phase mapping, or complete pass order.",
+  "differs": "Friduric injects lighting into voxels by rasterizing triangles, and Three.js gathers lighting by marching cones through a mipmapped voxel hierarchy. O3DE instead dispatches hardware rays from a lattice and maintains separate irradiance and distance atlases. WickedEngine is closer, but its supplied mechanism explicitly adapts ray counts per probe; O3DE's visible host selects a grid-level ray preset and partitions dispatch dimensions by update count. Pick this architecture when hardware tracing is available and persistent, spatially bounded diffuse lighting with a baked option is more useful than a voxel hierarchy or per-probe ray budgeting.",
+  "contract": "Observed layout: for extents e and spacing s in scene length units, n = floor(e/s) componentwise and P = nx·ny·nz. In the source's Z-up, left-handed convention, atlas tile dimensions are W = ny·nz and H = nx. The ray image is R × P; each atlas with K interior texels per tile edge is W(K+2) × H(K+2); probe data is W × H. Validation rejects zero probes, P above the texture limit, or either distance-atlas dimension above it. The render OBB uses transform translation and rotation and half-lengths (e+s)/2. The grid holds its image slots, grid-data buffer, and baked references; scene services supply the TLAS. Render and query bind the three cache images through accessors. Numeric format, tile-size, ray-preset, and image-slot defaults are not supplied. Proposed port: use rigid grid transforms, linear RGB, distances in scene units, squared distances in squared scene units, and persistent per-probe validity; do not publish an invalid tile.",
+  "steps": [
+    "1. Validate finite positive spacing and extents with wide integer products. Center the lattice in local space at positions (index−(n−1)/2)·s. Map each tile to column y+ny·z and row x; use ray-image row column+W·row. Allocate and clear the cache.",
+    "2. Trace from those positions. Generate R unit directions using z=1−2(i+0.5)/R and longitude 2π·frac(i(√5−1)/2), with horizontal radius √(1−z²). Rotate directions into world space and record linear radiance plus first opaque hit distance. For a minimal hit shader, use emission plus albedo times unshadowed directional-light RGB times max(0, normal·directionToLight)/π; a miss stores sky RGB and the distance cap.",
+    "3. Reduce the ray records in two compute passes. For a tile direction u, let c=max(0,u·rayDirection), in grid space. Store π times the c-weighted mean RGB in irradiance; store the c^p-weighted means of d and d² in distance. For zero total weight use black or (cap, cap²), respectively. Use uniform longitude and uniform z bins, with texel directions at bin centers. Wrap longitude and clamp z when filling the one-texel borders, including corners.",
+    "4. Query up to eight lattice neighbors. Trilinearly weight them from the unbiased local surface position, clamping lattice coordinates at the outer probes. Sample irradiance in the local normal direction and distance moments toward the normal-biased surface point. With distance r and moments μ and m₂, use visibility 1 for r≤μ, otherwise v/(v+(r−μ)²), where v=max(0,m₂−μ²). At r=0 use visibility 1. Sum irradiance times visibility and trilinear weight; invalid probes contribute zero."
+  ],
+  "integration": "Observed prepare tuning: with S=max(s), normal bias is configured bias + 0.075S, and distance exponent is max(configured exponent·S/1.5, 50). Auto mode selects baked when no device supports ray tracing; baked validity requires all three image references. Proposed port defaults: R=32, F=1, irradiance K=4, distance K=8, cap=20, ray minimum=0.0001, p=8, black sky, and normal bias 0.075S. Update scene acceleration first, then trace, barrier, run both reductions, fill borders, and publish for lighting. Replace invalid history on first write; thereafter use 0.9·old+0.1·new. Clear on grid motion or layout changes. Use nearest directional bins initially; when tracing is unavailable, use a matching baked cache or fall back to environment lighting. For a minimal full-resolution consumer use scale 1 and probe coverage 1 only inside the expanded OBB with valid data. Observed composite instead reads coverage A from the saturated base low-resolution alpha at floor(pixel/scale), per MSAA sample. It accepts base RGB for normal dot >0.99 and device-depth error ≤0.001; otherwise it scans offsets ±floor(scale/2), Y then X. Only candidates with dot >0.99 and at least the best dot so far qualify; the first qualifying depth match wins. Otherwise use the last best-dot candidate, or base if none. The scan does not change A. Output is albedo·probeRGB·A/π plus, when IBL is enabled, albedo·environmentRGB·2^exposure·(1−A). The environment direction is the rotated normal. The composite returns zero RGBA when diffuse or indirect lighting is disabled, otherwise alpha one. Proposed portability change: skip out-of-bounds search offsets explicitly.",
+  "cost": "For one proposed cache slot with 16-byte ray and irradiance texels, 8-byte moment texels, and 4-byte probe validity, storage is P[16R+16(Ki+2)²+8(Kd+2)²+4] bytes before padding and TLAS storage. At P=12 the defaults use 22,704 bytes, 384 primary rays, and 30,720 ray/texel weight evaluations per full refresh. Timestamp trace, each reduction, borders, and composite separately; count submitted rays, valid probe writes, and composite fallback searches while varying grid size and ray count.",
+  "risks": "Striped stale lighting suggests mismatched phase indexing or missing barriers: stamp each written probe with its update frame and compare trace rows with both atlas tiles. Do not infer a common phase mapping from rounded dispatch sizes. Light through thin walls can come from overly generous distance moments or bias crossing the wall; inspect μ, variance, and biased surface positions on both sides. Screen-space halos can come from reusing base alpha with neighbor RGB; visualize the chosen offset alongside coverage.",
+  "fixture": "With e=(4,6,4), s=(2,2,2), and R=32, n=(2,3,2), P=12, W=6, H=2, so the ray image is 32×12 and the proposed atlases are 36×12 and 60×20. If all rays return RGB (2,1,0) at distance 2, every interior bin with nonzero weight gets irradiance (2π,π,0) and moments (2,4) on first write. At a valid interior query with r≤2 for all contributing probes, coverage one and albedo (0.5,0.5,1), the composite returns (1,0.5,0,1). For an observed host sizing check with F=4, trace height is 3 while each blend dispatch has 2×2 XY workgroups.",
+  "test": "Run the fixture and require exact dimensions and RGB/moment error ≤10⁻⁵ against a float reference. Reject zero spacing and zero counts; accept dimensions exactly at the device limit and reject one greater. For the composite, verify dot exactly 0.99 fails, and a depth error equal to the stored tolerance is accepted using base depth zero. Force a neighbor match with different alpha and verify the result uses base alpha. In a two-frame run change constant hit radiance from 2 to 4; expect stored irradiance 2.2π after the second frame, then 4π after a cache reset. These are acceptance checks, not measured results.",
+  "evidence": [
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 33,
+      "end": 67,
+      "symbol": "m_gridDataBuffer"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 70,
+      "end": 108,
+      "symbol": "Simulate"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 115,
+      "end": 162,
+      "symbol": "SetTransform"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 169,
+      "end": 224,
+      "symbol": "SetMode"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 238,
+      "end": 260,
+      "symbol": "HasValidBakedTextures"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 307,
+      "end": 363,
+      "symbol": "GetTexture2DProbeCount"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 365,
+      "end": 423,
+      "symbol": "DefaultNumDistanceTexels"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 425,
+      "end": 462,
+      "symbol": "ValidateProbeCount"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 473,
+      "end": 519,
+      "symbol": "UpdatePrepareSrg"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 521,
+      "end": 551,
+      "symbol": "m_frameUpdateIndex"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 601,
+      "end": 660,
+      "symbol": "UpdateBorderUpdateSrgs"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 662,
+      "end": 702,
+      "symbol": "UpdateClassificationSrg"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 704,
+      "end": 745,
+      "symbol": "UpdateRenderObjectSrg"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp",
+      "start": 800,
+      "end": 821,
+      "symbol": "UpdateQuerySrg"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp",
+      "start": 48,
+      "end": 105,
+      "symbol": "CreateRayTracingPipelineState"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp",
+      "start": 194,
+      "end": 247,
+      "symbol": "GetRayTraceImageAttachmentId"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp",
+      "start": 248,
+      "end": 305,
+      "symbol": "m_rayTracingRevision"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp",
+      "start": 308,
+      "end": 346,
+      "symbol": "dispatchRaysItem"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp",
+      "start": 44,
+      "end": 76,
+      "symbol": "LoadShader"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp",
+      "start": 108,
+      "end": 159,
+      "symbol": "SetupFrameGraphDependencies"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp",
+      "start": 161,
+      "end": 210,
+      "symbol": "BuildCommandListInternal"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp",
+      "start": 44,
+      "end": 76,
+      "symbol": "LoadShader"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp",
+      "start": 108,
+      "end": 159,
+      "symbol": "SetupFrameGraphDependencies"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp",
+      "start": 161,
+      "end": 209,
+      "symbol": "BuildCommandListInternal"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl",
+      "start": 58,
+      "end": 114,
+      "symbol": "SampleProbeIrradiance"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl",
+      "start": 116,
+      "end": 141,
+      "symbol": "SampleGlobalIBL"
+    },
+    {
+      "path": "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl",
+      "start": 144,
+      "end": 185,
+      "symbol": "MainPS"
+    }
+  ],
+  "files": [
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L33-L67",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L70-L108",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L115-L162",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L169-L224",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L238-L260",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L307-L363",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L365-L423",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L425-L462",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L473-L519",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L521-L551",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L601-L660",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L662-L702",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L704-L745",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp#L800-L821",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp#L48-L105",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp#L194-L247",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp#L248-L305",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp#L308-L346",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp#L44-L76",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp#L108-L159",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp#L161-L210",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp#L44-L76",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp#L108-L159",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp#L161-L209",
+    "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl#L58-L114",
+    "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl#L116-L141",
+    "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl#L144-L185"
+  ],
+  "blobs": {
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGrid.cpp": "d604f46b44c648aec34a1aa5de2ba6a31dca8292",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridRayTracingPass.cpp": "9717b362095919a5b14ebc3ec8211eb7151d74dc",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendIrradiancePass.cpp": "3483c0de472ee35e75c036c7300e649fb172dc45",
+    "Gems/DiffuseProbeGrid/Code/Source/Render/DiffuseProbeGridBlendDistancePass.cpp": "218db070fcae6f4417ec0461b47dd155a9002389",
+    "Gems/DiffuseProbeGrid/Assets/Shaders/DiffuseGlobalIllumination/DiffuseComposite.azsl": "5902b3262cf7d73d35d2b2665085b4649510d09f"
+  },
+  "verify": {
+    "score": 0.8,
+    "supported": 24,
+    "unsupported": 6,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Friduric injects lighting into voxels by rasterizing triangles, Three.js gathers it by marching cones through a mipmapped voxel hierarchy, and WickedEngine adapts ray counts per probe.",
+        "verdict": "unsupported",
+        "note": "The supplied lines contain no implementation of any of those three systems."
+      },
+      {
+        "section": "steps",
+        "claim": "Probe positions are centered at (index−(n−1)/2)·s, with tile column y+ny·z, tile row x, and ray-image row column+W·row.",
+        "verdict": "unsupported",
+        "note": "The supplied code establishes the image and tile-grid dimensions but does not show the probe-position formula or how probe indices map to tiles and ray rows."
+      },
+      {
+        "section": "steps",
+        "claim": "Tracing uses the stated golden-angle sphere directions with z=1−2(i+0.5)/R, rotates them into world space, and stores linear radiance and first opaque hit distance.",
+        "verdict": "unsupported",
+        "note": "The host sets up the ray pipeline and binds its image, but the supplied lines do not show direction generation, world-space rotation, or the ray record encoding."
+      },
+      {
+        "section": "steps",
+        "claim": "The reductions store π times a cosine-weighted RGB mean and cosine-power-weighted means of d and d², with black or cap-based zero-weight defaults, uniform longitude and z bins, and longitude-wrap and z-clamp border fills including corners.",
+        "verdict": "unsupported",
+        "note": "The supplied blend and border code shows host bindings and dispatch sizing, not shader weights, zero-weight handling, directional bins, or border addressing."
+      },
+      {
+        "section": "steps",
+        "claim": "The query trilinearly weights up to eight neighbors from the clamped unbiased position, samples irradiance along the local normal and moments toward the biased position, and uses the stated variance-based visibility with unit visibility at ",
+        "verdict": "unsupported",
+        "note": "The query resource bindings do not show neighbor selection, sampling directions, visibility math, or invalid-probe handling."
+      },
+      {
+        "section": "fixture",
+        "claim": "Constant hits with RGB (2,1,0) and distance 2 yield first-write irradiance (2π,π,0) and moments (2,4) in every nonzero-weight bin, and the stated valid interior query yields composite RGBA (1,0.5,0,1).",
+        "verdict": "unsupported",
+        "note": "The composite arithmetic gives the stated color if it receives the claimed irradiance at full coverage, but the supplied lines do not establish the first-write values or the query result."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-16T00:12:45.054Z"
+  },
+  "brief": "Render an in-engine view of a single L-shaped stone wall on a sunlit floor, with warm bounced light brightening its shaded face. Overlay a sparse grid of probe dots. Highlight one update group with hairline rays that stop at nearby surfaces. At one highlighted probe, show stored irradiance as a soft amber halo and stored hit distances as cool blue ticks at the ray endpoints. No text, numbers, logos, or interface."
+}
