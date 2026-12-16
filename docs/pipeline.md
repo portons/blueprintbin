@@ -1,9 +1,9 @@
 # The content pipeline
 
-The pipeline grows the catalog and keeps it tied to living code. It runs the same way from the command line and on a schedule in a Cloudflare Worker. Every run ends in proposals. A person accepts or turns away each one.
+The pipeline grows the catalog and keeps it tied to living code. It runs the same way from the command line and on a schedule in a Cloudflare Worker. Every run ends in proposals. A proposal that passes the guide check and the tests is merged by itself; one that does not stays open with its report.
 
 ```
-feeds → discover → triage → map → draft → verify → propose → a person decides
+feeds → discover → triage → map → draft → verify → propose → guide check → merged
                                               ↑
                          daily check of every guide (upkeep)
 ```

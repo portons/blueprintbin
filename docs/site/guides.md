@@ -20,7 +20,7 @@ A guide describes one repository's approach to one technique. It is written so t
 
 - **Category and stack**: what kind of technique it is, and what the reference is written in.
 - **License**: the upstream license as GitHub reports it. It is a fact about the source, not permission to copy. "No upstream license" means read it, learn from it, and write your own, which is what a guide asks of you anyway.
-- **Origin**: _Curated_ guides were written by hand, _Community_ guides came in as pull requests, and _Pipeline_ guides were drafted by a model, audited by a second one, and then reviewed by a person.
+- **Origin**: _Curated_ guides were written by hand, _Community_ guides came in as pull requests, and _Pipeline_ guides were drafted by a model, audited by a second one, and checked against their repository before they were published.
 - **Checked**: the last day the guide was compared with its repository. Every guide is compared once a day.
 
 ## Hand it to an AI

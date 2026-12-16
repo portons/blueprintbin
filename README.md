@@ -124,7 +124,7 @@ node tests/verify-sources.mjs  # every citation against its pinned upstream file
 
 ## Limits worth knowing
 
-- Guides are written by models and audited by models before a person reviews them. The audit catches claims the cited lines do not support. It does not prove a guide is complete. Each pipeline guide shows its audit result.
+- Pipeline guides are written by models, audited by models and checked against their repository, then published without a person reading them. The audit catches claims the cited lines do not support. It does not prove a guide is complete. Each pipeline guide shows its audit result.
 - Illustrations are generated to explain a technique. They are not screenshots of the upstream project.
 - In the local app, saved items and download counts stay on your device. Shared votes and comments exist on the published site only.
 - The scanner indexes the 36 most telling files of a repository, of any size, and leaves out generated, minified and binary files. A subsystem spread thinly over a very large codebase can be missed.

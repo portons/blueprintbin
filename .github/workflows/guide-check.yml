@@ -9,6 +9,10 @@
 # write, so the job never runs anything the contributor wrote. It checks out
 # the default branch, runs the checker from there, and unpacks the pull request
 # beside it as files to read.
+#
+# A pull request the pipeline opened, from a pipeline/ branch of this
+# repository, is merged when every check passes and CI is green, and the
+# merge deploys the site. Anyone else's pull request waits for a person.
 name: Guide check
 on:
   workflow_run:
@@ -26,6 +30,8 @@ jobs:
   check:
     if: github.event.workflow_run.event == 'pull_request'
     runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
     env:
       GH_TOKEN: ${{ github.token }}
       HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -36,12 +42,14 @@ jobs:
       # that branch at that commit is the one to review. A branch that has
       # moved on since has a newer run of its own, and this one stops here.
       - name: Find the pull request
+        id: find
         run: |
           number=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
             -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
             --jq '.[] | [.number, .head.sha] | @tsv' |
             awk -F '\t' -v sha="$HEAD_SHA" '$2 == sha { print $1; exit }')
           echo "PR=$number" >> "$GITHUB_ENV"
+          echo "pr=$number" >> "$GITHUB_OUTPUT"
       # The default branch: the only code this job runs.
       - uses: actions/checkout@v4
         if: env.PR
@@ -108,4 +116,52 @@ jobs:
           else
             node cli.mjs pipeline crew inspector finish --ok no \
               --error "Could not finish reviewing pull request #$PR."
+          fi
+  # Runs only when the check above passed. It reads nothing from the pull
+  # request and runs none of its code, so it may hold the maintainer token,
+  # whose merge starts CI on main and with it the deploy.
+  merge:
+    needs: check
+    if: >-
+      needs.check.outputs.pr != '' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'pipeline/')
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.BLUEPRINTBIN_GITHUB_TOKEN || github.token }}
+      PUSH_TOKEN: ${{ secrets.BLUEPRINTBIN_GITHUB_TOKEN }}
+      PR: ${{ needs.check.outputs.pr }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      CI_RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      # This job starts when CI starts. The merge waits for CI to pass.
+      - name: Wait for CI on the same commit
+        run: |
+          for i in $(seq 1 60); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" \
+              --jq '.status + " " + (.conclusion // "")')
+            case "$state" in
+              "completed success") exit 0 ;;
+              completed*) echo "CI ended as: $state"; exit 1 ;;
+            esac
+            sleep 20
+          done
+          echo "CI did not finish in 20 minutes."
+          exit 1
+      # The commit that was checked is the one merged: a branch that moved
+      # on since is refused here and checked again by its own run.
+      - name: Merge the pull request
+        run: |
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" \
+            -f merge_method=merge -f sha="$HEAD_SHA" > /dev/null
+          echo "Merged pull request #$PR." >> "$GITHUB_STEP_SUMMARY"
+          # A merge made with the workflow's own token starts nothing, so CI
+          # is asked to deploy.
+          if [ -z "$PUSH_TOKEN" ]; then
+            gh workflow run ci.yml --ref main --repo "$GITHUB_REPOSITORY"
           fi

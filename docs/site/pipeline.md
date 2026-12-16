@@ -1,4 +1,4 @@
-Most guides start in a pipeline that runs on a schedule. A person reviews every result before it is published.
+Most guides start in a pipeline that runs on a schedule. A guide is published when it passes every check below, without waiting for anyone.
 
 ## Where repositories come from
 
@@ -28,7 +28,7 @@ A repository without proof is turned away as "no traction yet". It comes back wh
 2. **Draft.** A model writes the guide from the source, citing the lines each claim rests on. Citations that do not hold are repaired or the draft is dropped.
 3. **Audit.** A second model checks every factual claim in the draft against the cited lines and marks it supported, unsupported or contradicted. The share of supported claims is shown on the guide.
 4. **Overlap check.** The draft is compared with the cited code. A run of more than 18 shared tokens fails it, because a guide explains and does not reproduce.
-5. **Review.** The result is proposed as a pull request with a report. A person reads it against the source and accepts it or turns it away with a reason, which the pipeline learns from.
+5. **Publish.** The result is proposed as a pull request with a report. The guide check reads it again against the repository at the pinned revision: every citation, the license, the blob ids and the overlap. When all of it passes and the tests are green, the pull request is merged and the site deploys. A guide that fails stays an open pull request, with the report saying why. Pull requests from people always wait for a person.
 
 ## After publishing
 
