@@ -3,184 +3,185 @@
   "technique": "mesh-lod-virtual-geometry",
   "variant": "GPU culled meshlet drawing",
   "repo": "mrdoob/three.js",
-  "sha": "61de141e9c36721b1a339eb497f3b9f6a9d68bdb",
+  "sha": "29ae03c773c8c39005aca64ab68302eb2bc0c141",
   "tech": "JavaScript",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-14",
-  "summary": "Bake fixed-size triangle clusters at several detail levels, then let GPU compute select object LODs and compact visible clusters into indirect hardware draws.",
-  "needs": "Triangle-list geometry with positions and normals, optional UVs, object-to-world transforms, camera and viewport data, and a GPU backend with compute, storage buffers, atomics, and indirect draws. A conventional mesh draw path is needed for fallback; the minimal build requires no external geometry library.",
-  "mechanism": "Observed: preprocessing welds equal float32 vertex tuples, including normals, UVs when present, and supported extra attributes, so position matches alone do not erase seams. Material groups are processed separately. All levels index the same vertex data. The six source triangle ratios are 1, 0.55, 0.25, 0.10, 0.04, and 0.015; relative error settings are 0, 0.004, 0.015, 0.05, 0.14, and 0.30. Each simplification takes the preceding indices but targets a count derived from the original. When a reduction is requested but more than 85% of the preceding indices remain, a topology-relaxing retry uses four times the error setting; its result replaces the first only if smaller and nonempty. Stored object-space error accumulates the returned error multiplied by the source position scale. Meshoptimizer is called for simplification and clustering; its internal algorithms are not supplied. The clusterizer receives caps of 192 vertices and 64 triangles and a cone weight of 0.25. Repeated-index degenerate triangles pad each cluster to 64, allowing one fixed-size draw instance per surviving cluster. At runtime object tests eliminate whole ranges of work; cluster tests reject smaller bounds, and atomic appends compact survivors for vertex pulling. An optional occlusion path uses previously visible fine clusters for a depth prepass, then performs object and cluster occlusion before producing final draw arguments. The supplied excerpts do not establish the depth-pyramid construction or comparison rules; the minimal build uses the observed non-occlusion path.",
-  "contract": "Persistent geometry owns local-space spheres and optional normal cones, interleaved float32 vertex records, three uint32 addresses per padded triangle, and LOD records containing relative triangle start, padded triangle count, relative cluster start, and local-space error. In the observed shared pool, each corner address counts vec4 records rather than bytes; starts count triangles or clusters as named. Each object supplies a world transform and a scale bound; camera positions and frustum planes are in world space, and LOD thresholds are in pixels. The render list owns mutable culling data; each material batch owns a queue range and consumes it for the current projection. A queue record carries the batch-local object index, level triangle start and count, and a packed cluster index with optional transition bits. Tangent spheres survive; writes at or beyond queue capacity are suppressed. Output is an indirect triangle-list draw and the queue it indexes. Geometry edits invalidate cached clusters and bounds; keep referenced buffers alive until GPU work finishes.",
+  "verified_at": "2026-12-16",
+  "summary": "Bake a shared-vertex LOD chain into fixed 64-triangle blocks, then select LODs, cull blocks, and compact survivors into indirect hardware draws on the GPU.",
+  "needs": "Static triangle-list meshes with positions and normals, optional UVs, a camera with six frustum planes, and GPU support for compute, storage buffers, atomics, vertex pulling, and indirect dispatch and draw. Exact baking requires local Meshopt simplifier and clusterizer modules; the steps include a dependency-free substitute.",
+  "mechanism": "Observed: The baker reads indices or sequential vertex IDs directly. Only a supplied group's count is clamped to the remaining range and rounded down to a multiple of three; the baker does not validate finite positions, matching counts, index bounds, or a nonempty triangle-aligned range. Welding compares Float32 position, normal, UV if present, and non-instanced extras of up to four components; negative zero is normalized. LOD 0 is the original triangle list after remapping, not a simplification pass. The five subsequent rows use (ratio, normalized error limit, per-normal-component weight, per-UV-component weight): (0.55, 0.004, 0.2, 0.35), (0.25, 0.015, 0.12, 0.2), (0.10, 0.05, 0.08, 0.12), (0.04, 0.14, 0.04, 0.06), (0.015, 0.30, 0.02, 0.03). All pass Permissive and Prune, plus RegularizeLight for the first three or Regularize for the last two, with no lock mask. For original index count N and current count n, target min(n, max(3, 3 × floor(N × ratio / 3))) using the current list as input. If n exceeds target and the result retains strictly more than 85% of n, try sloppy simplification on the same input at four times the error limit; use it only if shorter and at least three indices. Accept any final result of at least three indices and add its reported error times the original mesh scale to the previous error; otherwise retain both prior list and error. Each row is clustered independently with limits 192 vertices, 64 triangles, and cone weight 0.25. The files show library calls, not the algorithms or a proof of the error bound.",
+  "differs": "The catalog summaries describe Bevy as partition-oriented and Niagara as using a reduction schedule relative to the current list. Those comparisons are summary-level only. This implementation instead uses five original-count targets after the base level, clusters each row independently, and pads every block for a uniform indirect draw. Pick it when simple vertex addressing and one fixed-size hardware draw instance per visible cluster are worth the extra index storage and padded vertex work.",
+  "contract": "Geometry owns persistent local-space vertex, triangle, and cluster data; a group's sphere retains the whole geometry's center and fits its radius to the group's referenced positions. The vertex stride is two Float32 vec4s for position/UV.x and normal/UV.y, plus one per extra; missing UVs are zero. Pad each block with triangles repeating its first vertex. Baked indices are uint32 vertex IDs; pooled indices are vec4 addresses, vertex base plus ID times stride. An LOD row holds triangle start, padded triangle count, cluster start, and local-space error. Each cluster holds a sphere and cone in two vec4s. Batches own ranges of view-local scratch; counters reset each frame. A queue entry holds batch-local object ID, pooled LOD triangle start, padded count, and a packed LOD-relative chunk ID with optional transition bits.",
   "steps": [
-    "1. Build a baker. Validate whole triangles and in-range indices, split by material, and weld equal attribute tuples. For an offline minimal equivalent, accept authored LOD index lists with measured local-space errors, or start with level 0 only. Do not substitute the observed simplifier error settings for measured LOD errors.",
-    "2. For the minimal packer, divide each level into consecutive blocks of up to 64 triangles. Fit a sphere using the block AABB midpoint and the maximum distance to a referenced vertex. Pad using one valid vertex for all three corners. Record level offsets and upload shared vertex, corner-address, and cluster tables.",
-    "3. Update world transforms and normalized inward frustum planes. Clear per-projection counters and run one compute invocation per object to select a level. For each surviving object, reserve a range of cluster tasks and write the owning object for each valid task.",
-    "4. Dispatch cluster tests over those tasks, guard excess invocations, and append survivors to their material queues. Finalize indirect arguments from the clamped counts. Use API-appropriate barriers between uploads, compute producers and consumers, and indirect/vertex reads.",
-    "5. Draw a non-indexed triangle list with 192 vertices per cluster instance. Use the draw instance ID to load a queue entry and the vertex ID to pull the appropriate corner and attributes. Transform local positions to clip space and shade in the material's normal raster pass."
+    "1. Proposed: Validate finite, matching input attributes and a nonempty, in-range triangle list before baking. Weld by full attribute tuple and remap triangle corners without changing winding.",
+    "2. Bake the original plus five rows using the rules above. Without Meshopt, a proposed substitute is to collapse the shortest current edge onto its lower-ID endpoint (break ties by endpoint IDs), discard triangles with repeated corners, and stop at the target, before deleting the last triangle, or when summed collapse lengths would exceed the row limit times the longest source AABB side. Keep the previous row if no collapse succeeds. Store the running sum of collapse lengths as a local-space heuristic, not a bound.",
+    "3. Pack each row. For the dependency-free variant, split in triangle order into runs of at most 64, bound each run by the sphere centered at its AABB midpoint with radius equal to the farthest corner distance, and disable cone testing. Pad and upload the blocks and row table.",
+    "4. Upload object transforms and view data, reset counters, then cull objects and allocate their chosen cluster ranges. Use a 64-lane inclusive scan of cluster counts and one atomic reservation per workgroup. Fill the owner array by searching for the first prefix end strictly above each local cluster index.",
+    "5. Derive the indirect cluster dispatch from the clamped owner count, rounding up by 64. Cull clusters, append survivors with capacity-guarded atomic writes, then write indirect draw arguments. Synchronize storage writes before each consumer and before rasterization."
   ],
-  "integration": "Observed object sphere: transform its local center by the world matrix and set radius R to local radius times absolute stored scale plus any deformation margin. Reject when any normalized plane has n·center+d < −R; apply the same rule to clusters. For perspective use P = H·cot(verticalFOV/2)/2 and D = max(0.01, distance(LOD camera, center)−R); for orthographic use P = H/frustumHeight and D = 1. Start at level 0; within the geometry and batch level limits choose the last level with error·scale·P/D ≤ pixel threshold. Screen radius instead uses the uninflated radius and center distance, floored at 0.01 in perspective; below the minimum radius reject, and below the coarse radius force the last level if otherwise visible. An optional cone test rejects when dot(center−camera, worldAxis) ≥ cutoff·length(center−camera)+clusterRadius; the observed path gates it by a batch flag, positive stored scale, and pass/deformation restrictions. Observed dispatch uses 64 lanes; queue capacity is min(objects·maxChunks, 2^20, max(4·objects, 64·maxChunks, budget)), with initial budget input 0. Pull triangle T+64k+floor(vertexID/3), corner vertexID mod 3, where T is the pooled level start and k the level-local cluster. Proposed starting values: threshold 2 px, both screen-radius overrides 0 px, no cone, dither, impostor, or occlusion. Use the largest axis scale for orthogonal transforms and a conservative matrix norm bound for shear. Fall back to conventional drawing for unsupported materials, unavailable data or GPU features, or a batch whose worst-case queue cannot fit; tune pixel thresholds only after validating visibility.",
-  "cost": "At four bytes per component, each baked cluster costs 32 bytes for bounds and cone plus 768 bytes for padded corner addresses; base position/normal/UV records cost 32 bytes per welded vertex. A 4,096-entry queue costs 64 KiB. For N objects, at most L level records per surviving object, and C scheduled clusters, the basic passes perform at most 6N+6C plane tests, up to (L−1) LOD comparisons per surviving object, and one queue reservation attempt per surviving cluster. Profile passes with GPU timestamps and record scheduled, surviving, and dropped counts plus padding ratio; compare with the conventional path using the same camera sequence.",
-  "risks": "Geometry popping at view edges suggests stale or undersized spheres: compare transformed vertices against bounds and disable cone tests first. Missing clusters in dense views suggest overflow: inspect attempted counts versus capacities. Scrambled triangles suggest confusion between triangle offsets, corner indices, and vec4 addresses: inspect one pulled cluster. LOD flicker suggests a threshold crossing; log projected error before adding hysteresis or crossfade.",
-  "fixture": "Use a 1,152-pixel-high perspective view with 90° vertical FOV and the LOD camera at the origin. A unit-scale object at (0,0,−10) has radius 1 and level errors 0, 0.03125, 0.0625. With a 2 px threshold and overrides off, P=576, D=9, P/D=64, and errors project to 0, 2, and 4 px: level 1 wins. Add an inward clip plane x≥0; all other planes accept. Its two level-1 clusters have centers (0.5,0,−10) and (−0.5,0,−10), both with radius 0.25. Only cluster 0 survives. With pooled level start 1,192, expect one draw instance of 192 vertices; vertex ID 5 pulls triangle 1,193, corner 2.",
-  "test": "Run the fixture and compare exact LOD, queue count, indirect arguments, and pulled address. Move the rejected cluster center to x=−0.25: expect two survivors at tangency; compare queue entries as a set because append order is unspecified. Set queue capacity to one for that case: expect two attempts, one valid record, and one indirect instance. Run an empty projection immediately afterward: expect zero instances. Edit positions and increment the source geometry version: require rebuilt bounds and agreement with a CPU reference on the next projection using the rebuilt data. These checks are specified, not executed.",
+  "integration": "Observed: With world center C, scale magnitude s, and radius R = s × local radius + deformation margin, reject a sphere if any normalized plane has signed distance below −R. For perspective, use D = max(0.01, distance(LOD eye, C) − R); use D = 1 for orthographic selection. Project local error e as e × s × projectionY × viewportHeight / (2D). Start at LOD 0 and take the last available row at or below threshold, including equality. Default threshold is 1 pixel and transition and minimum/coarse screen radii are zero. Cluster culling repeats the sphere test; when cone culling is enabled for positive uniform scale, outside shadow passes and without a bounds deformation callback, it also rejects when the world cone axis dotted with eye-to-cluster displacement is at least cutoff × displacement length + cluster radius. Overflow is dropped for that pass. The observed optional occlusion path queues prior-visible clusters for depth and tests for newly visible clusters against hierarchical depth. Proposed minimum: use one queue per material/layout batch, disable occlusion and transitions, and use ordinary draws if unsupported or not baked. Emit [192, min(queue count, capacity), 0, 0]. For vertex v, fetch corner v mod 3 of triangle T + 64k + floor(v/3), with T and chunk k from the queue. In your engine apply view-projection × object-world to the fetched local position. The supplied draw excerpt exposes the object ID and forwards matrix resources, but omits the pulled context that would establish the upstream transform.",
+  "cost": "For V welded vertices, stride S, B baked blocks, C owner slots and Q queue slots, budget 16SV + 800B + 4C + 16Q bytes before tables, transforms, history and staging. Each emitted block schedules 192 vertices including padding. Profile bake time separately; timestamp object cull, cluster cull, and draw, and record requested versus admitted items and real triangles per block.",
+  "risks": "Missing geometry under load: compare raw counts with both capacities and check pass barriers. Edge popping: inspect projected errors and raise detail by lowering the threshold. Missing silhouettes: disable cones and verify world-space spheres enclose the transformed vertices. Corrupted corners after pool relocation: rebuild dependent offsets and verify triangle versus vec4 units.",
+  "fixture": "Stub the baker with 600 source indices, mesh scale 8, and LOD 1 returning 300 indices with error 1/256. Its target is 330 and stored error is 1/32. Give LOD 2 stored error 3/32. With unit scale, eye distance 10, radius 2, and projectionY × height/2 = 256, the two errors project to 1 and 3 pixels: select LOD 1. Let its pooled triangle start be 384 and its two blocks hold 64 and 36 real triangles. With plane x ≥ 0, cluster centers at x = −1 and +1 and radii 0.5, only block 1 survives; all other planes accept. For object 0 expect queue [0,384,128,1], args [192,1,0,0], and vertex 5 reading index slot 1349 (triangle 449, corner 2).",
+  "test": "Reproduce the fixture and compare queue words, indirect arguments, and index slot exactly. Verify the second block's last 28 triangles repeat its first vertex. For a previous count of 300 and a lower target, stub 255 returned indices and require no sloppy call; at 258 require the call. If both results have fewer than three indices, require the previous list and error. Check that a tangent sphere survives, zero survivors produce zero draw instances, and three survivors with queue capacity two produce exactly two writes and two draw instances, regardless of their order. Run an all-visible frame followed by an empty one to catch stale counters. These checks are specified, not executed.",
   "evidence": [
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
-      "start": 15,
-      "end": 61,
+      "start": 21,
+      "end": 62,
       "symbol": "LOD_TARGETS"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
       "start": 76,
-      "end": 115,
+      "end": 119,
       "symbol": "createMeshlets"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
       "start": 120,
-      "end": 170,
-      "symbol": "remap"
+      "end": 169,
+      "symbol": "keyBits"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
       "start": 172,
-      "end": 210,
+      "end": 220,
       "symbol": "vertexArray"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
       "start": 222,
-      "end": 275,
-      "symbol": "previousError"
+      "end": 276,
+      "symbol": "targetIndexCount"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
       "start": 278,
-      "end": 331,
+      "end": 332,
       "symbol": "chunkArray"
     },
     {
       "path": "examples/jsm/utils/MeshletGeometryUtils.js",
-      "start": 361,
-      "end": 414,
-      "symbol": "lodOffsetValues"
+      "start": 334,
+      "end": 375,
+      "symbol": "lodOffsets"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 53,
-      "end": 76,
-      "symbol": "WORKGROUP_SIZE"
+      "start": 1070,
+      "end": 1127,
+      "symbol": "lodDistance"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 904,
-      "end": 940,
-      "symbol": "instanceRecord"
+      "start": 1170,
+      "end": 1201,
+      "symbol": "lodThreshold"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1064,
-      "end": 1090,
-      "symbol": "cullBounds"
+      "start": 1245,
+      "end": 1287,
+      "symbol": "workgroupOffsets"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1103,
-      "end": 1120,
-      "symbol": "screenRadius"
+      "start": 1370,
+      "end": 1411,
+      "symbol": "chunkIndex"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1157,
-      "end": 1187,
-      "symbol": "lodLevel"
+      "start": 1413,
+      "end": 1464,
+      "symbol": "enqueue"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1323,
-      "end": 1369,
-      "symbol": "clusterOwner"
+      "start": 1486,
+      "end": 1544,
+      "symbol": "createArgs"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1404,
-      "end": 1459,
-      "symbol": "chunkVisible"
-    },
-    {
-      "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1463,
-      "end": 1473,
-      "symbol": "coarse"
-    },
-    {
-      "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 1560,
-      "end": 1596,
+      "start": 1548,
+      "end": 1575,
       "symbol": "computeObjectOcclusion"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 2258,
-      "end": 2308,
-      "symbol": "MeshletGeometryPool"
+      "start": 1616,
+      "end": 1648,
+      "symbol": "clusterOwnerAttribute"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 2781,
-      "end": 2814,
-      "symbol": "clusterSource"
+      "start": 2271,
+      "end": 2301,
+      "symbol": "triangleBase"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 3810,
-      "end": 3833,
-      "symbol": "needsUpdate"
+      "start": 2337,
+      "end": 2363,
+      "symbol": "compact"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 6392,
-      "end": 6428,
-      "symbol": "_updateGeometry"
+      "start": 2768,
+      "end": 2795,
+      "symbol": "createSource"
     },
     {
       "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
-      "start": 6432,
-      "end": 6446,
-      "symbol": "getQueueCapacity"
+      "start": 3137,
+      "end": 3164,
+      "symbol": "createPulledContext"
+    },
+    {
+      "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
+      "start": 3884,
+      "end": 3903,
+      "symbol": "lodThreshold"
+    },
+    {
+      "path": "examples/jsm/pipelines/MeshletDrawingPipeline.js",
+      "start": 5199,
+      "end": 5214,
+      "symbol": "lodView"
     }
   ],
   "files": [
-    "examples/jsm/utils/MeshletGeometryUtils.js#L15-L61",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L76-L115",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L120-L170",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L172-L210",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L222-L275",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L278-L331",
-    "examples/jsm/utils/MeshletGeometryUtils.js#L361-L414",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L53-L76",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L904-L940",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1064-L1090",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1103-L1120",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1157-L1187",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1323-L1369",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1404-L1459",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1463-L1473",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1560-L1596",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L2258-L2308",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L2781-L2814",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L3810-L3833",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L6392-L6428",
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L6432-L6446"
+    "examples/jsm/utils/MeshletGeometryUtils.js#L21-L62",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L76-L119",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L120-L169",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L172-L220",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L222-L276",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L278-L332",
+    "examples/jsm/utils/MeshletGeometryUtils.js#L334-L375",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1070-L1127",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1170-L1201",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1245-L1287",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1370-L1411",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1413-L1464",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1486-L1544",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1548-L1575",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L1616-L1648",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L2271-L2301",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L2337-L2363",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L2768-L2795",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L3137-L3164",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L3884-L3903",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js#L5199-L5214"
   ],
   "excerpted": [
     "examples/jsm/pipelines/MeshletDrawingPipeline.js"
   ],
   "blobs": {
-    "examples/jsm/pipelines/MeshletDrawingPipeline.js": "95d45986029801629ef19872a1e5cdc74a5b90aa",
-    "examples/jsm/utils/MeshletGeometryUtils.js": "bdd270b15c63405167ed4894d334f076f69c6190"
+    "examples/jsm/utils/MeshletGeometryUtils.js": "bdd270b15c63405167ed4894d334f076f69c6190",
+    "examples/jsm/pipelines/MeshletDrawingPipeline.js": "dcd5179aa789b99095394dadbcb9fe8fa912ce29"
   },
   "verify": {
     "score": 0.933,
@@ -189,21 +190,21 @@
     "contradicted": 0,
     "flagged": [
       {
-        "section": "integration",
-        "claim": "The culling frustum planes are normalized inward-facing world-space planes.",
+        "section": "differs",
+        "claim": "The catalog describes Bevy as partition-oriented and Niagara as using a reduction schedule relative to the current list.",
         "verdict": "unsupported",
-        "note": "The tests establish the inward sign convention and apply the planes to world-space bounds, but the supplied lines do not establish how the plane normals are normalized."
+        "note": "The supplied lines contain neither catalog summary nor implementation evidence for either comparison."
       },
       {
-        "section": "steps",
-        "claim": "Each surviving object reserves a cluster-task range and writes an owner for every valid task, and final draw arguments use queue counts clamped to capacity.",
+        "section": "integration",
+        "claim": "The six planes consumed by the sphere tests are normalized.",
         "verdict": "unsupported",
-        "note": "The excerpts show the cluster-owner read and guarded queue writes but omit the task reservation and owner-fill logic and the final draw-count calculation."
+        "note": "The excerpt copies the supplied normal components and plane constants but does not show how the planes were constructed or establish that their normals have unit length."
       }
     ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-14T00:01:36.447Z"
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-16T18:20:05.906Z"
   },
   "brief": "Show one weathered stone arch in a game-engine view, bold against a dark canyon. Trace its near pillar with fine cyan triangles, then step through two progressively coarser wireframe patches toward the far pillar, keeping the arch silhouette intact. Outline a few triangle clusters with thin amber rims; leave one faint and dashed just outside the camera’s viewing cone to show it being culled. No text, numbers, logos, or interface."
 }
