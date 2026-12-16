@@ -70,20 +70,20 @@ The rest are ranked by `signal × demand × gap × feed`:
 
 ## Keeping guides current
 
-A scheduled job, `.github/workflows/upkeep.yml`, runs `blueprintbin pipeline upkeep --write yes` once a day. It looks at each repository once. A repository whose newest commit is the one already seen costs two requests and nothing else. This is the one part of the pipeline that does not wait for a person: what the code decides is written to `main` and deployed, and what it cannot decide is marked on the guide and listed in the "Daily guide check" issue.
+A scheduled job, `.github/workflows/upkeep.yml`, runs `blueprintbin pipeline upkeep --write yes` once a day. It looks at each repository once. A repository whose newest commit is the one already seen costs two requests and nothing else. This is the one part of the pipeline that does not wait for a person: what the code decides is written to `main` and deployed, and a guide it cannot bring up to date stays on the revision it describes, where every line it cites still stands, with a badge that says so. The "Daily guide check" issue is open only while a repository is gone, because then the cited lines cannot be read at all, and it closes by itself when that clears.
 
-| Upstream                                      | What happens                                                                                                                    |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| No new commits, or cited files unchanged      | Nothing. The guide's "Checked" date moves to today.                                                                             |
-| Cited lines moved, text unchanged             | The guide moves to the new revision and line numbers. No model is called.                                                       |
-| Cited logic changed                           | The guide goes back through draft and verify against the new code. It keeps its id, its picture and its votes.                  |
-| The rewrite fails its checks twice            | The guide stays as it was, pinned to the code it describes, with an "upstream changed" badge. The same code is not tried again. |
-| A cited file is gone                          | The guide gets an "upstream moved on" badge. The pinned links still work.                                                       |
-| Repository archived, or gone two days running | The guide gets a badge.                                                                                                         |
-| License changed                               | The guide shows the new license, and the change is listed.                                                                      |
-| Repository carries `blueprintbin-optout`      | The repository and its guides are removed, one repository a run, and it is listed in `content/optout.json`.                     |
+| Upstream                                      | What happens                                                                                                                                                             |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| No new commits, or cited files unchanged      | Nothing. The guide's "Checked" date moves to today.                                                                                                                      |
+| Cited lines moved, text unchanged             | The guide moves to the new revision and line numbers. No model is called.                                                                                                |
+| Cited logic changed                           | The guide goes back through draft and verify against the new code. It keeps its id, its picture and its votes.                                                           |
+| The rewrite fails its checks twice            | The guide stays as it was, pinned to the code it describes, with an "upstream changed" badge. It is tried again on the next two days, then rests until the code changes. |
+| A cited file is gone                          | The guide gets an "upstream moved on" badge. The pinned links still work.                                                                                                |
+| Repository archived, or gone two days running | The guide gets a badge.                                                                                                                                                  |
+| License changed                               | The guide shows the new license, and the change is listed.                                                                                                               |
+| Repository carries `blueprintbin-optout`      | The repository and its guides are removed, one repository a run, and it is listed in `content/optout.json`.                                                              |
 
-A badge comes off by itself when its reason goes away. Every change is a line in the changelog. `content/upstream.json` holds what the job knows between runs: for each repository the day it was last checked, the newest commit seen and the license GitHub reported, and for each failed rewrite the code it failed on. At most `caps.drafts` guides are rewritten in one run, and the rest wait for the next.
+A badge comes off by itself when its reason goes away. Every change is a line in the changelog. `content/upstream.json` holds what the job knows between runs: for each repository the day it was last checked, the newest commit seen and the license GitHub reported, and for each failed rewrite the code it failed on and how many days it has been tried. At most `caps.drafts` guides are rewritten in one run, and the rest wait for the next.
 
 The job needs two secrets in the repository's `production` environment: `OPENAI_API_KEY` for rewrites, and `BLUEPRINTBIN_GITHUB_TOKEN`, a maintainer's token, to push to a protected `main`. Without the first, changed guides wait and everything else still happens.
 

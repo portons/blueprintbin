@@ -1332,7 +1332,7 @@ test('Refresh leaves unchanged guides alone, re-pins moved lines and queues chan
     ['moved on', 'unavailable'],
   )
 })
-test('The daily check brings guides up to date in place, and lists what it cannot settle', async () => {
+test('The daily check brings guides up to date in place, tries a failed rewrite again, and asks a person only when a repository is gone', async () => {
   const base = process.env.BLUEPRINTBIN_CONTENT
   const file = join(
     base,
@@ -1482,8 +1482,16 @@ test('The daily check brings guides up to date in place, and lists what it canno
   assert.equal(guide().upstream, 'changed')
   assert.equal(guide().sha, 'e'.repeat(40))
   assert.match(state().held[first.id].reason, /Audit below the bar/)
-  assert.match(upkeepReport(r), /Needs a person[^]*could not be brought up/)
-  // A new commit elsewhere moves the head but not the cited code.
+  assert.equal(state().held[first.id].tries, 1)
+  // Nobody is asked to do anything: the guide stays on the revision it
+  // describes, and the report says when it is tried again.
+  assert.doesNotMatch(upkeepReport(r), /Needs a person/)
+  assert.match(
+    upkeepReport(r),
+    /Staying on the revision[^]*could not be brought up[^]*Try 1 of 3, tried again on the next run\)\.\n/,
+  )
+  // A new commit elsewhere moves the head but not the cited code. The same
+  // day, the same code is not paid for again.
   repos['team/ocean'] = ocean({
     head: '2'.repeat(40),
     files: { 'src/swell.wgsl': worse, 'README.md': 'x' },
@@ -1494,6 +1502,43 @@ test('The daily check brings guides up to date in place, and lists what it canno
   assert.equal(r.held.length, 1)
   assert.equal(r.flagged.length, 0)
   assert.equal(r.attention.length, 1)
+  assert.equal(r.attention[0].person, false)
+  // The next two days it is tried again, three times in all. Then it rests
+  // until the code changes, and still nobody is asked.
+  const clock = ctx.now
+  const later = (days) => (ctx.now = () => clock() + days * 864e5)
+  later(1)
+  r = await run()
+  assert.equal(asked.length, 8)
+  assert.equal(state().held[first.id].tries, 2)
+  r = await run()
+  assert.equal(asked.length, 8)
+  later(2)
+  r = await run()
+  assert.equal(asked.length, 12)
+  assert.equal(state().held[first.id].tries, 3)
+  assert.match(
+    upkeepReport(r),
+    /Tried 3 times, and rests until the code changes/,
+  )
+  later(3)
+  r = await run()
+  assert.equal(asked.length, 12)
+  assert.equal(r.held.length, 1)
+  assert.equal(guide().upstream, 'changed')
+  assert.equal(guide().sha, 'e'.repeat(40))
+  assert.doesNotMatch(upkeepReport(r), /Needs a person/)
+  // A rewrite held before tries were counted, in a repository whose head
+  // was already recorded, is still tried again.
+  const legacy = state()
+  legacy.held[first.id] = { ...legacy.held[first.id], at: '2026-01-01' }
+  delete legacy.held[first.id].tries
+  fs.writeFileSync(join(base, 'upstream.json'), JSON.stringify(legacy))
+  assert.equal(legacy.repos['team/ocean'].head, '2'.repeat(40))
+  r = await run()
+  assert.equal(asked.length, 16)
+  assert.equal(state().held[first.id].tries, 2)
+  ctx.now = clock
   // Upstream goes back to code the guide describes: the mark comes off.
   repos['team/ocean'] = ocean({
     head: '3'.repeat(40),
@@ -1532,6 +1577,9 @@ test('The daily check brings guides up to date in place, and lists what it canno
   r = await run()
   assert.equal(guide().upstream, 'unavailable')
   assert.equal(r.attention[0].upstream, 'unavailable')
+  // A repository that is gone is the one thing left for a person.
+  assert.equal(r.attention[0].person, true)
+  assert.match(upkeepReport(r), /Needs a person[^]*no longer on GitHub/)
   // The owner sets the opt-out topic: the repository and its guide go.
   repos['team/ocean'] = ocean({ topics: [TOPIC] })
   const out = await keep(ctx, { only: ['team/ocean'], log })
@@ -1977,4 +2025,33 @@ test('A citation with the wrong symbol is put right, one that cannot be checked 
     out.dropped.join(' | '),
     /cited twice.*omitted.*not supplied.*longer than 60/,
   )
+})
+test('The daily check issue is open only while a person is needed', async () => {
+  const { report } = await import('../pipeline/node.mjs')
+  const sent = []
+  let open = []
+  const ctx = {
+    cfg: { repo: 'o/r', keys: { github: 't' } },
+    gh: {
+      issues: async () => open,
+      api: async (url, req) => {
+        sent.push([url, req.method, req.body])
+        return {}
+      },
+    },
+  }
+  // Nothing needed and no issue: nothing is opened.
+  await report(ctx, 'all fine', false)
+  assert.deepEqual(sent, [])
+  // Something needed: an issue opens.
+  await report(ctx, 'a repository is gone', true)
+  assert.equal(sent[0][1], 'POST')
+  // Nothing needed any more: the open one is closed.
+  open = [{ number: 7 }]
+  await report(ctx, 'all fine', false)
+  assert.deepEqual(sent[1], [
+    'repos/o/r/issues/7',
+    'PATCH',
+    { body: 'all fine', state: 'closed' },
+  ])
 })

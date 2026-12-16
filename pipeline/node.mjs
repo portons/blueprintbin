@@ -241,16 +241,19 @@ export async function keep(
   }
   return result
 }
-// One issue on the repository always holds what the daily check wants a
-// person to look at. It is opened the first time there is something to say.
-export async function report(ctx, body) {
+// One issue on the repository holds what the daily check needs a person
+// for, and is open only while there is something. needed: whether there is.
+// With nothing left the open issue is closed, and the next time something
+// comes up a new one opens.
+export async function report(ctx, body, needed = true) {
   if (!ctx.cfg.repo || !ctx.cfg.keys.github) return null
   const [issue] = await ctx.gh.issues(ctx.cfg.repo, 'guide-upkeep')
   if (issue)
     return ctx.gh.api('repos/' + ctx.cfg.repo + '/issues/' + issue.number, {
       method: 'PATCH',
-      body: { body },
+      body: needed ? { body } : { body, state: 'closed' },
     })
+  if (!needed) return null
   return ctx.gh.api('repos/' + ctx.cfg.repo + '/issues', {
     method: 'POST',
     body: {
@@ -614,7 +617,11 @@ export async function cli(args) {
       }
       // The standing issue is for the whole catalog, written with the run.
       if (flag('write') === 'yes' && flag('issue') === 'yes' && !words.length)
-        await report(ctx, text).catch((e) =>
+        await report(
+          ctx,
+          text,
+          result.report.attention.some((x) => x.person),
+        ).catch((e) =>
           console.error('· The issue was not updated: ' + e.message),
         )
       return out(

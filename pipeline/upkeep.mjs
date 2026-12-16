@@ -1,23 +1,28 @@
 // Upkeep. Once a day, every repository in the catalog is compared with the
 // revision its guides were written from, and the catalog is brought up to
-// date in place. Nothing waits for review: what can be decided from the code
-// is decided here, and what cannot is listed for a person.
+// date in place. Nothing waits for a person. A guide that cannot be brought
+// up to date stays pinned to the revision it describes, where every line it
+// cites still stands, and says so with a mark.
 //
 //   repository head unchanged       nothing to read
 //   cited files unchanged           the guide stays as it is
 //   cited lines only moved          the guide moves to the new revision
 //   cited logic changed             the guide is written and audited again
-//   it could not be written again   flagged "upstream changed", listed
-//   a cited file is gone            flagged "upstream moved on", listed
-//   repository archived or gone     flagged, listed
+//   it could not be written again   flagged "upstream changed", and tried
+//                                   again on later days, TRIES times in all
+//   a cited file is gone            flagged "upstream moved on"
+//   repository archived             flagged
+//   repository gone                 flagged, and listed for a person: the
+//                                   lines the guide cites cannot be read
 //   license changed                 the guide says the new one, listed
 //   owner opted out                 the repository and its guides go
 //
 // What it knows between runs is in content/upstream.json:
 //   repos[owner/name]  the day it was last checked, the head seen then and
 //                      the license GitHub reported
-//   held[guide id]     a rewrite that failed, and the cited code it failed
-//                      on, so the same code is not paid for twice
+//   held[guide id]     a rewrite that failed, the cited code it failed on
+//                      and how many times, so the same code is paid for
+//                      TRIES times and no more
 import { stored, implPath, naming } from '../lib/format.mjs'
 import { locate } from './refresh.mjs'
 import { implementation } from './propose.mjs'
@@ -27,6 +32,9 @@ import { pool } from './map.mjs'
 import { day, subKey } from './store.mjs'
 import { TOPIC, removal } from './optout.mjs'
 import { memoryStore } from './store.mjs'
+// How many days a rewrite is tried against the same code. A model does not
+// write the same guide twice, so a second and a third day often pass.
+export const TRIES = 3
 const json = (v) => JSON.stringify(v, null, 2) + '\n'
 const spdx = (meta) =>
   meta.license?.spdx_id && meta.license.spdx_id !== 'NOASSERTION'
@@ -171,8 +179,20 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
         ? { repo: group[0].repo, id: group[0].id, title: 'its guide' }
         : { repo: group[0].repo },
     )
+    // A held rewrite with tries left, not tried today, is a reason to read
+    // the repository even when its head has not moved.
+    const retry = group.some((s) => {
+      const h = next.held[s.id]
+      return h && (h.tries || 1) < TRIES && h.at !== today
+    })
+    const seenBefore = next.repos[key]
     try {
-      seen = await look(ctx, group[0].repo, group, next.repos[key])
+      seen = await look(
+        ctx,
+        group[0].repo,
+        group,
+        retry && seenBefore ? { ...seenBefore, head: null } : seenBefore,
+      )
     } catch (e) {
       if (e.status === 429) report.stopped = e.message
       else report.errors.push(group[0].repo + ': ' + e.message)
@@ -275,16 +295,26 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
           continue
         }
         const code = codeKey(s, seen.blobs)
-        if (next.held[s.id]?.code === code) {
-          report.held.push({
-            id: s.id,
-            name: label(s),
-            reason: next.held[s.id].reason,
-          })
+        const was = next.held[s.id]?.code === code ? next.held[s.id] : null
+        const tried = was ? was.tries || 1 : 0
+        // Tried today already, or as often as it is worth: it rests.
+        if (was && (tried >= TRIES || was.at === today)) {
+          report.held.push({ id: s.id, name: label(s), reason: was.reason })
+          // With tries left the repository is read again tomorrow.
+          if (tried < TRIES) settled = false
           continue
         }
         settled = false
-        todo.push({ s, meta, head, blobs: seen.blobs, code, license, key })
+        todo.push({
+          s,
+          meta,
+          head,
+          blobs: seen.blobs,
+          code,
+          license,
+          key,
+          tried,
+        })
       }
     else report.current += group.length
     // A repository with a rewrite still owed is read again tomorrow.
@@ -300,7 +330,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
   const cap = drafts ?? ctx.cfg.caps.drafts
   let done = 0
   for (const job of todo) {
-    const { s, meta, head, blobs, code, license } = job
+    const { s, meta, head, blobs, code, license, tried } = job
     const wait = (reason) =>
       report.waiting.push({ id: s.id, name: label(s), reason })
     if (!able) {
@@ -387,7 +417,7 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       /^(Guide incomplete|Draft kept repeating)/.test(reason) ||
       /is not readable source text$/.test(reason)
     ) {
-      next.held[s.id] = { code, reason, at: today }
+      next.held[s.id] = { code, reason, at: today, tries: tried + 1 }
       flag(s, 'changed')
       report.held.push({ id: s.id, name: label(s), reason })
     } else wait(reason)
@@ -428,8 +458,9 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
     path: 'content/upstream.json',
     text: json({ repos: sorted(next.repos), held: sorted(next.held) }),
   })
-  // Guides that carry a flag or a held rewrite after this run: the standing
-  // list for a person.
+  // Guides that carry a flag after this run. Only one whose repository is
+  // gone is for a person: its cited lines can no longer be read. The rest
+  // stay on the revision they describe, and nobody has to do anything.
   const attention = specs
     .map((s) => ({ s, upstream: flagOf(s) }))
     .filter(
@@ -441,10 +472,21 @@ export async function upkeep(ctx, { state = {}, drafts, only = [] } = {}) {
       id: s.id,
       name: label(s),
       upstream,
+      person: upstream === 'unavailable',
       why:
         (why[upstream] || upstream) +
         (upstream === 'changed' && next.held[s.id]
-          ? ' (' + next.held[s.id].reason + ')'
+          ? ' (' +
+            next.held[s.id].reason +
+            ' ' +
+            ((next.held[s.id].tries || 1) < TRIES
+              ? 'Try ' +
+                (next.held[s.id].tries || 1) +
+                ' of ' +
+                TRIES +
+                ', tried again on the next run'
+              : 'Tried ' + TRIES + ' times, and rests until the code changes') +
+            ')'
           : ''),
     }))
   return {
@@ -577,7 +619,12 @@ export function markdown(r) {
         : '',
       ...list(
         'Needs a person',
-        r.attention,
+        r.attention.filter((x) => x.person),
+        (x) => guide(x) + ': ' + x.why + '.',
+      ),
+      ...list(
+        'Staying on the revision they describe, nothing to do',
+        r.attention.filter((x) => !x.person),
         (x) => guide(x) + ': ' + x.why + '.',
       ),
       r.removed
