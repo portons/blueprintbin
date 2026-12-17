@@ -3,76 +3,193 @@
   "technique": "grass-rendering",
   "variant": "Mesh-shader tile grass",
   "repo": "corporateshark/lightweightvk_ai",
-  "sha": "07b5d3c0d9074598ac764b941dfb5f868fc7d503",
+  "sha": "d206819bdd9000a4872cfb0a11feb9abedc0d715",
   "tech": "C++ / Vulkan / GLSL",
   "license": "MIT",
-  "origin": "curated",
-  "verified_at": "2026-12-14",
-  "needs": "A renderer with task and mesh shader stages (or a compute pass that can stand in for them), a terrain height function that can be sampled in those stages, a 2D wind field, the camera position and view-projection matrix, and the angle one pixel covers in radians. Positions are in meters and are sent to the rasterizer relative to the camera. Optional maps for slope, forest cover and wetness shape where grass grows.",
-  "mechanism": "The ground around the camera is a square grid of 4 m tiles. The grid has 2·ceil(range / tile) + 1 tiles per side and its origin is the camera tile minus half the grid, so tiles are fixed in the world and the window slides over them. One task-shader thread handles one tile, 32 tiles per workgroup. It samples terrain height and a grass cover value at the four corners and the center, builds a box from the lowest height minus 0.3 m to the highest plus 1.3 m, and drops the tile when cover is zero, the nearest point of the box is beyond the range, or the box is outside the frustum. For a surviving tile it computes how many blade candidates to process and how many segments each blade gets: 3 inside the LOD distance, 2 inside three times that distance, 1 beyond. The surviving tiles are compacted into a shared payload with an atomic counter, each records the index of its first mesh workgroup, and one mesh workgroup is launched per 32 candidates. The thinning rule is the core. A pixel at distance d covers a ground area of (d · pixelAngle)² / max(cosView, 0.15), where cosView is the cosine between the view ray and vertical. The kept fraction is min(bladesPerPixel / (density · area), 1). With density in blades per square meter, the candidate budget of a tile is density · tile² · keep · cover. In the mesh shader one thread is one candidate. Its index within the tile and the tile coordinate seed a PCG hash, and five pairs of random numbers come from that state: position inside the tile, size class, width and stiffness, curvature and lean, facing angle and color. Candidate i exists only while i is below the budget, so as the camera retreats the highest indices vanish first and every remaining blade stays exactly where it was. A fade factor, clamp((budget − i) / max(0.25 · budget, 1), 0, 1), scales height so blades shrink away over the last quarter of the budget and never pop. Width is multiplied by min(1 / sqrt(keep), maxWidening) so fewer blades still cover the ground, and is never thinner than 0.75 of a pixel. Height also fades to zero between 75% and 100% of the range. Visible blades claim an output slot with a second atomic counter, so the emitted vertex and triangle counts are exact. A blade is a strip of 2S + 1 vertices and 2S − 1 triangles for S segments, turned to face the camera around the vertical axis. It bends as a circular arc: resting curvature, wind (weighted by the cube of the height fraction and divided by stiffness), lean, a small flutter and a view-dependent lean are summed into one horizontal offset; its length divided by blade height, clamped to 1.3 radians and scaled by the height fraction, gives the arc angle. Blades at right angles to the wind bend fully; blades aligned with it bend 40% as much. Beyond 3 m and up to 20 m, blades viewed from above lean away from the camera so their sides show.",
-  "contract": "Nothing per blade is stored between frames. Inputs each frame are the tile origin (integer tile coordinates), grid size, tile size in meters, density in blades per square meter, target blades per pixel, range in meters, two LOD distances, the maximum widening factor and the pixel angle in radians. The task stage outputs a payload of up to 32 tiles, each with its integer coordinate, candidate count, segment count and first workgroup. The mesh stage outputs at most 224 vertices and 160 triangles per workgroup (32 blades at 7 vertices and 5 triangles), with color, height fraction, normal, bend amount, shadow coordinates and world position per vertex. World positions are meters; clip positions are computed from camera-relative coordinates. The same two stages are reused for a depth prepass and a shadow pass with their own view matrices; the shadow pass uses 0.3 of the blades-per-pixel target and a shorter range. A small counter buffer receives drawn-blade totals for statistics only.",
+  "origin": "pipeline",
+  "verified_at": "2026-12-17",
+  "summary": "Regenerate blades from stable world-tile IDs, thin them by projected ground area, and emit only surviving ribbons.",
+  "needs": "A perspective camera, a Y-up terrain height sampler, unsigned 32-bit arithmetic, and task/mesh shaders or compute plus indirect drawing. A flat plane, constant cover, and zero wind are enough for the first port.",
+  "mechanism": "Observed: one task lane handles each 4 m square. It samples height and cover at four corners and the center, pads sampled height extrema by −0.3/+1.3 m, and rejects zero-cover, out-of-range, or frustum-excluded boxes. The frustum rejects a box only when every tested corner lies outside a common clip plane. For nearest box distance m, the task estimates the steepest view cosine as the largest absolute camera-relative Y bound divided by max(m, 0.001), capped at 1. It rounds up density × tile area × keep at that estimate × min(1, 1.25 × sampled maximum cover). Box-center distance selects 3, 2, or 1 segments. Each 32-lane task group compacts tiles and prefix-sums their required mesh groups.\nFor exact placement, seed two uint32 words from tile X and Z multiplied by 1597334677 and 3812015801, then add candidate index i to the first and i XOR 0x5bd1e995 to the second. Mix both words with the affine transform using multiplier 1664525 and increment 1013904223. Twice, add the other word multiplied by 1664525 into X then into Y using the updated X, and XOR each word with itself shifted right 16. All arithmetic wraps modulo 2³². Before each of five random pairs, XOR the state with (0x9e3779b9, 0x85ebca6b) and run that mixer again. Divide the upper 24 bits of each result by 2²⁴. The first pair is the within-tile offset; later pairs govern blade type, size, and orientation. Neither camera position nor compacted output order enters the seed.\nThe mesh stage resamples terrain at each root. Let P be pixel angle, d the 3D root distance, c the absolute vertical separation divided by max(d, 0.001), D density, and B the target blades per pixel. Estimated ground area per pixel is A = (dP)²/max(c, 0.15); keep is min(1, B/(DA + 10⁻⁹)). Thus in the thinned regime, full-cover density scales approximately as B/A, not as a guarantee of one visible blade per pixel. For cover C, let K = D × tile area × keep × C. Multiply original height by the terrain height multiplier, clamp((K − i)/max(0.25K, 1), 0, 1), and the range fade 1 − smoothstep(0.75R, R, d). Widen by min(1/√max(keep, 0.0001), widening cap), then floor the full width at 0.75dP. Reject heights at or below 0.01 m and lanes outside the candidate budget. Terrain cover falls with rock, canopy, altitude, snow, and the near-map edge; wetness feeds height. Short, medium, and tall blades start at 0.16–0.34, 0.28–0.65, and 0.55–1.10 m before patch and terrain scaling; seasonal stalks form a separate class.",
+  "differs": "Unlike folio-2025’s stored, camera-wrapped triangle grid, this variant regenerates world-anchored blades and independently reduces candidate density and ribbon tessellation. Unlike WeedsJS’s shared, well-spaced prefix and explicit attraction field, its hashed roots have no nearest-neighbor spacing rule or clump displacement; terrain and noise vary coverage and growth instead. Pick it for large terrain where avoiding persistent blade geometry matters and GPU generation is available. Pick a spacing-based scatter when controlling the distribution of the surviving roots matters more.",
+  "contract": "World XZ and heights are in meters. Tile coordinates are signed integers; candidate IDs are tile-local and stable across frames. The host owns camera and terrain inputs; the task group owns a transient payload of tile ID, candidate count, segment count, and first mesh-group index. Roots use normalized offsets in [0,1) before world-coordinate rounding. Raster output is camera-relative geometry transformed to clip space, with color, normalized blade height, normal, bend amount, and world position for shading. There is no persistent blade buffer.",
   "steps": [
-    "Compute the tile grid on the CPU each frame: grid size from range and tile size, origin from the floored camera tile, pixel angle as 2 / (projection Y scale × viewport height). Dispatch one task workgroup per 32 tiles.",
-    "In the task stage, bound each tile from five terrain samples, reject it by cover, range and frustum, then set its candidate count to ceil(density · tile² · keep(nearest distance, steepest view cosine) · min(1.25 · max cover, 1)). Using the nearest point and the most favorable cover keeps the count an upper bound for every blade in the tile.",
-    "Compact surviving tiles with an atomic counter, compute each tile’s first workgroup by a prefix sum over the per-tile group counts, and emit the total number of mesh workgroups.",
-    "In the mesh stage, find the tile by scanning the payload for the last tile whose first workgroup is not above the current one. Hash the tile coordinate and candidate index, derive the blade attributes, evaluate cover and keep at the blade’s own position, and apply the fade, widening and minimum-width rules.",
-    "Count visible blades atomically, declare exact output sizes, then write each blade’s strip: bottom to top pairs of vertices, one tip vertex, triangles with alternating winding.",
-    "Shade with the height fraction as a measure of how deep the vertex sits in the canopy, and blend blade normals toward straight up between 8 m and 40 m so distant grass lights like the ground."
+    "1. Enumerate a square of 2⌈R/T⌉+1 tiles per side about floor(cameraXZ/T), with T = 4 m. Implement the hash and verify root placement before adding view-dependent logic.",
+    "2. Sample and cull tiles, choose segment count S, and partition candidate indices into batches of floor(vertex capacity/(2S+1)). Keep the index local to the world tile, not the dispatch.",
+    "3. Evaluate each candidate’s root, terrain cover, keep fraction, and final height. Compact survivors, then allocate 2S+1 vertices and 2S−1 triangles per survivor.",
+    "4. Emit paired vertices at normalized heights j/S for j = 0 through S−1, then a single tip. Align width with the view-right axis projected onto XZ and alternate triangle winding along the strip. The observed ribbon tapers by 0.5–0.9 times normalized height and bends via rest curvature, cubic wind response, flutter, and a view-away term that ramps in from 3 to 20 m. For a minimal port, start with straight ribbons and a two-sided base-to-tip color gradient."
   ],
-  "integration": "Observed starting values: tile 4 m, density 400 blades per square meter, 1 blade per pixel, range 400 m, shadow range 40 m, LOD distances 12 m and 36 m, maximum widening 4. Three size classes are mixed by a noise-driven patch value: short blades 0.16 to 0.34 m, medium 0.28 to 0.65 m, tall 0.55 to 1.10 m, with squared random numbers so most blades are short. Cover falls to zero on steep or rocky slopes, above an altitude band, near a snow line and under dense forest; blade height is scaled by wetness and forest shade. Draw order in the source is shadow pass, depth prepass, then the lit pass, all with the same shaders. Proposed choices for a port: without mesh shaders, run the same two stages as compute passes that append blades to a buffer and draw it indirectly; keep the hash and the index-below-budget rule unchanged, since that is what makes the field stable. Start with cover fixed at 1 and wind at zero, and add the terrain rules once the thinning looks right.",
-  "cost": "At the starting values the grid is 201 × 201 = 40,401 tiles, or 1,263 task workgroups, and each task thread takes five terrain and cover samples. A full tile holds 400 × 16 = 6,400 candidates, which is 200 mesh workgroups. Thinning caps the drawn count near the number of pixels the grass covers, times the blades-per-pixel target, plus the fully dense area close to the camera where keep is 1. A three-segment blade costs 7 vertices and 5 triangles, a one-segment blade 3 and 1. Each mesh thread evaluates terrain height, cover and several noise samples even for blades it then rejects, so the wasted work is the gap between a tile’s conservative count and what its blades individually keep. Profile by reading the blade counters per pass and timing the three passes separately while sweeping blades per pixel and range.",
-  "risks": "Blades swimming or reshuffling as the camera moves means the hash depends on something camera-relative; it must use only the world tile coordinate and the candidate index. Blades popping at tile borders or at distance means the tile count is not an upper bound: compare it with the per-blade budget and check that the nearest distance and largest cover are used. Holes in whole tiles point to a payload race; every thread must pass the barrier before the payload is read. Shimmer in the distance means blades are thinner than a pixel or the blades-per-pixel target is too high. A visible ring where grass ends means the range fade is missing. Missing tiles on hills come from a tile box that is too short for the terrain inside it.",
-  "fixture": "Take pixelAngle 0.001 rad, density 400 per m², tile 4 m, blades per pixel 1, range 400 m, LOD distances 12 m and 36 m, widening limit 4. For a blade 50 m away seen at cosView 0.5: the pixel is 0.05 m wide, the ground area per pixel is 0.0025 / 0.5 = 0.005 m², and keep = min(1 / (400 × 0.005), 1) = 0.5. With cover 1 the tile budget is 6,400 × 0.5 = 3,200 candidates. Candidate 3,000 has fade (3,200 − 3,000) / 800 = 0.25, so it stands at a quarter of its height; candidate 3,200 and above are not drawn. Widening is 1 / sqrt(0.5) = 1.414, and the minimum width is 0.75 × 50 × 0.001 = 0.0375 m, which is larger than any widened base width, so the blade is 0.0375 m wide. The tile center is beyond 36 m, so the blade has one segment: 3 vertices and 1 triangle. At 10 m with the same angle, area is 0.0002 m² and keep clamps to 1.",
-  "test": "Feed the fixture numbers to the keep, fade and width functions and require 0.5, 0.25 and 0.0375 m within 1e-5. Render a tile from two camera positions and check that every blade drawn in the farther view has the same root position in the nearer one. Check that a tile at 13 m emits 5 vertices per blade and one at 40 m emits 3. Move the camera across a tile boundary and confirm the grid origin changes by exactly one tile while blade positions do not. Set cover to zero and require that no mesh workgroups are launched. Sweep distance continuously and assert the drawn count per tile never increases by more than the fade band allows between frames.",
+  "integration": "Observed defaults: D = 400 blades/m², B = 1, main range 400 m, shadow range capped at 40 m, and widening cap 4 before the pixel-width floor. Segment thresholds are 12 and 36 m; equality selects the coarser mode. Compute P = 2/(vertical projection scale × viewport height in pixels). The UI permits D = 50–1000 and B = 0.1–4. The host updates frame data and generates wind before any grass draw; wind is sampled by world XZ with a 128 m repeat. The near shadow pass runs first with 0.3B and no Hi-Z; the camera depth prepass and equal-depth color pass regenerate the same candidate set. Camera passes can use previous-frame Hi-Z, disabled when history is invalid, translation reaches 20 m, or the forward-vector dot is at most 0.9. Proposed port: start with full cover, a 0.5 m blade and 0.02 m width, one depth-writing color pass, and no Hi-Z. Without mesh shaders, use compute to compact survivors into transient geometry, then insert a compute-to-draw barrier and issue an indexed indirect draw.",
+  "cost": "The default camera grid has 40,401 tiles in 1,263 task groups, for 202,005 task-stage height/cover site evaluations per pass before culling. A full-density tile budgets 6,400 candidates. Color mesh groups allow 18/25/42 blades for 3/2/1 segments; depth groups allow 36/51/85. The task payload contains 644 bytes of scalar fields before padding. Profile fixed ground-level and overhead views: timestamp wind, shadow, depth, and color, and record candidates, launched lanes, and emitted blades separately. The observed mesh evaluates blade attributes and terrain before rejecting excess lanes.",
+  "risks": "Missing strips near screen edges or on rough terrain can come from five samples missing cover or from bounds excluding bent or widened geometry; compare against culling disabled, then expand bounds or use terrain min/max data. Sliding roots indicate a camera-relative seed or truncation instead of floor at negative coordinates. Holes with equal-depth shading warrant comparing both passes’ IDs and clip positions before tuning density. The supplied height filter and Hi-Z lookup excerpts are incomplete; neither is required for the minimal port.",
+  "fixture": "Inject a candidate at d = 32 m with 16 m vertical separation. Use binary32, T = 4 m, D = 256, P = 1/128, B = C = 1, terrain height multiplier 1, and R = 400 m. Then c = 0.5, A = 0.125 m², keep = 1/32, and K = 128. With a sufficient task budget and center distance 32 m, candidate 112 has fade 0.5: a 0.5 m blade becomes exactly 0.25 m tall and a 0.02 m width becomes exactly 0.1875 m after the pixel floor. It emits five vertices and three triangles. Candidate 128 emits none.",
+  "test": "Run the scalar fixture, then at fixed time move across X = 0 and compare matching tile/candidate pairs: hash words and root coordinates must not change. Assert zero output at zero cover and at d = R; assert segment counts 3/2/1 just below 12 m, at 12 m, and at 36 m. On a frozen camera, compare depth and color variants by tile/candidate ID, ignoring atomic compaction order: accepted IDs and clip positions must match. Confirm every emitted index is within the committed vertex count.",
   "evidence": [
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3162,
-      "end": 3215,
+      "start": 447,
+      "end": 455,
+      "symbol": "sampleWind"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 866,
+      "end": 884,
+      "symbol": "pcg2d"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 981,
+      "end": 1004,
+      "symbol": "terrainHeight"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3340,
+      "end": 3385,
+      "symbol": "GrassPayload"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3387,
+      "end": 3419,
       "symbol": "grassKeep"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3254,
-      "end": 3310,
-      "symbol": "EmitMeshTasksEXT"
+      "start": 3442,
+      "end": 3488,
+      "symbol": "boxVisible"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3357,
-      "end": 3409,
-      "symbol": "maxWidening"
+      "start": 3489,
+      "end": 3527,
+      "symbol": "firstGroup"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3475,
-      "end": 3525,
+      "start": 3531,
+      "end": 3587,
+      "symbol": "rand2"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3588,
+      "end": 3627,
+      "symbol": "tallness"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3629,
+      "end": 3658,
+      "symbol": "viewBend"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3689,
+      "end": 3742,
       "symbol": "arcAngle"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 7933,
-      "end": 7939,
+      "start": 5068,
+      "end": 5092,
+      "symbol": "boxOccluded"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 8061,
+      "end": 8074,
+      "symbol": "kGrassMeshMain"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 8488,
+      "end": 8499,
       "symbol": "grassDensity"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 8833,
-      "end": 8854,
-      "symbol": "cmdDrawMeshTasks"
+      "start": 9153,
+      "end": 9161,
+      "symbol": "grassBladesPerPixel"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 9707,
+      "end": 9753,
+      "symbol": "drawGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 9788,
+      "end": 9800,
+      "symbol": "hizValid"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 10101,
+      "end": 10123,
+      "symbol": "pipelineShadowGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 10163,
+      "end": 10187,
+      "symbol": "pipelineDepthGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 10340,
+      "end": 10360,
+      "symbol": "pipelineGrass"
     }
   ],
   "files": [
-    "samples/001_GrassField.cpp#L3162-L3215",
-    "samples/001_GrassField.cpp#L3254-L3310",
-    "samples/001_GrassField.cpp#L3357-L3409",
-    "samples/001_GrassField.cpp#L3475-L3525",
-    "samples/001_GrassField.cpp#L7933-L7939",
-    "samples/001_GrassField.cpp#L8833-L8854"
+    "samples/001_GrassField.cpp#L447-L455",
+    "samples/001_GrassField.cpp#L866-L884",
+    "samples/001_GrassField.cpp#L981-L1004",
+    "samples/001_GrassField.cpp#L3340-L3385",
+    "samples/001_GrassField.cpp#L3387-L3419",
+    "samples/001_GrassField.cpp#L3442-L3488",
+    "samples/001_GrassField.cpp#L3489-L3527",
+    "samples/001_GrassField.cpp#L3531-L3587",
+    "samples/001_GrassField.cpp#L3588-L3627",
+    "samples/001_GrassField.cpp#L3629-L3658",
+    "samples/001_GrassField.cpp#L3689-L3742",
+    "samples/001_GrassField.cpp#L5068-L5092",
+    "samples/001_GrassField.cpp#L8061-L8074",
+    "samples/001_GrassField.cpp#L8488-L8499",
+    "samples/001_GrassField.cpp#L9153-L9161",
+    "samples/001_GrassField.cpp#L9707-L9753",
+    "samples/001_GrassField.cpp#L9788-L9800",
+    "samples/001_GrassField.cpp#L10101-L10123",
+    "samples/001_GrassField.cpp#L10163-L10187",
+    "samples/001_GrassField.cpp#L10340-L10360"
+  ],
+  "excerpted": [
+    "samples/001_GrassField.cpp"
   ],
   "blobs": {
-    "samples/001_GrassField.cpp": "180482e673b511909c16f129a86457050248da49"
+    "samples/001_GrassField.cpp": "f5c006e7d148b17f5faf28391b1319acbb193758"
   },
-  "brief": "Low three-quarter view over a rolling alpine meadow toward distant peaks. A grid of square ground tiles is drawn in thin pale mint lines around the camera; tiles near the viewer are packed with fine individual grass blades, tiles farther away hold visibly fewer but wider blades, fading out at a soft outer ring. One near tile is lifted slightly as a wireframe box with a few wireframe blades of three, two and one segments beside it.",
-  "summary": "Grow every grass blade on the GPU from a hash of its ground tile, so no blade data is stored, and thin the field with distance so that roughly one blade lands on each pixel."
+  "verify": {
+    "score": 0.969,
+    "supported": 31,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "Folio-2025 uses a stored, camera-wrapped triangle grid, and WeedsJS uses a shared, well-spaced prefix and an explicit attraction field.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not show either comparison implementation."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-17T12:09:59.869Z"
+  },
+  "brief": "Low three-quarter view over a rolling alpine meadow toward distant peaks. A grid of square ground tiles is drawn in thin pale mint lines around the camera; tiles near the viewer are packed with fine individual grass blades, tiles farther away hold visibly fewer but wider blades, fading out at a soft outer ring. One near tile is lifted slightly as a wireframe box with a few wireframe blades of three, two and one segments beside it."
 }
