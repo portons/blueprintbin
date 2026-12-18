@@ -1,0 +1,106 @@
+{
+  "id": "multiview-texture-baking--bingeljell-image-to-3dlab",
+  "technique": "multiview-texture-baking",
+  "variant": "Occlusion-Aware View Fusion",
+  "repo": "Bingeljell/image-to-3dlab",
+  "sha": "276c369368ab32286825a468803be1cade23b42c",
+  "tech": "Python",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-18",
+  "summary": "Gather depth- and angle-weighted image samples into a UV atlas, fill chart holes from the nearest covered surface point, and pad only a bounded distance outside charts.",
+  "needs": "A triangular mesh, a UV atlas with compatible position and normal lookup IDs, registered three-channel view images with elevation and azimuth in degrees, and a triangle rasterizer that returns face IDs and barycentrics. Exact nearest-neighbor scans suffice for a small offline build; no external libraries are required for that substitute.",
+  "mechanism": "The UV and geometry triangle arrays do not need matching face or corner order: UV rasterization and both UV attribute gathers use uv_idx. Each UV corner ID must address its UV coordinate and the corresponding position and vertex normal; pos_idx independently defines the camera-rendered geometry and the faces used to compute vertex normals. The renderer maps input axes to (-x,z,-y), subtracts the bounding-box midpoint, then scales by 1.15 divided by twice the maximum centered vertex radius by default. It sums unit incident face normals at each vertex and normalizes the sum, using a 1e-12 norm floor for both normalizations. It flips UV v to 1-v and rasterizes at clip coordinates (2u-1,2v-1,0,1) using the stored UVs. Interpolated positions and normals plus the positive-face-ID mask describe the atlas surface. Each view separately rasterizes the geometry and interpolates camera-space z. Comparing that depth with the projected texel depth rejects samples from behind the surface recorded at that pixel. Angle weighting favors texels that pass the camera-normal test. Fill uses Euclidean 3D distance, not atlas distance, within charts; this avoids choosing donors solely because atlas packing put them nearby. Donors can still come from any chart. The file calls an external rasterizer; its exact edge, clipping, overlap, and depth-tie conventions are not established here.",
+  "contract": "The renderer holds normalized positions, geometry triangles, and flipped UVs and their triangles. UVs are unitless; camera depths and 3D fill distances use normalized mesh units. Images are indexed by set, then view, then row, column, and channel. For each view all sets must share its dimensions, at least 2×2 for the four-tap gather. Supply finite samples in the desired working space: baking converts to float but does not rescale byte colors or transform gamma. Bake returns one square float32 RGB texture per set and one shared boolean coverage mask. Fill takes a texture and the aligned position, chart, and coverage arrays from the same bake geometry and resolution; coverage is a subset of chart occupancy. It returns a separate clamped texture and does not change coverage. Proposed: invalidate derived maps whenever geometry, UVs, or atlas size change; reject degenerate normalization and singular camera bases.",
+  "steps": [
+    "1. Normalize the mesh, compute geometry vertex normals, and prepare UV corner IDs that address compatible attributes. If the engine uses separate seam indices, explicitly remap each seam corner to its position and normal.",
+    "2. Rasterize UV triangles once and interpolate the two attributes. Compact chart texels into a list of row/column, position, and normal records; allocate one shared weight sum and one RGB accumulator per set.",
+    "3. For each view, render depth and occupancy, project the compact list, evaluate visibility and angle weights, and gather four image taps per set using the shared weights.",
+    "4. Normalize and scatter the accumulated colors, build the covered mask, then fill each texture using its original covered texels as 3D donors. Only after chart fill, extend chart colors into nearby atlas background."
+  ],
+  "integration": "Observed defaults: texture size 1024, camera radius 1.45, orthographic width and height 1.2, near/far 0/2, exponent 6, depth tolerance 0.05, unit view weights. Build the spherical camera using negated elevation and azimuth plus 90°, look at the origin, and form right/up/back axes from world +Z and the look direction. For NDC (x,y), use column=(0.5+0.5x)(W-1)+0.5 and row=(0.5+0.5y)(H-1)+0.5. Require inclusive image bounds, occupied depth at the truncated integer coordinates, and absolute camera-z error strictly below tolerance. Rotate the interpolated normal into camera space; c=-nz/max(length(n),1e-8). Weight is viewWeight·c^exponent when visible and c≥cos(75°), zero otherwise. Clamp sample coordinates to the image, floor and clamp the base indices to size-2, then use fractions relative to those bases for the four bilinear tap weights. Divide by max(weightSum,1e-8); coverage requires weightSum>1e-8, independently of RGB. Fill starts by clamping colors to [0,1]. Copy the nearest originally covered 3D sample into each chart hole; with no donor, keep the clipped chart colors. If any chart exists, use nearest chart texels for background within Euclidean distance ≤8 pixels by default and set farther background to 0.5. With no chart, return the clipped input. Bind the filled textures to their material slots. Proposed raster substitute: use signed-area barycentrics at integer sample coordinates under the same viewport mapping, skip zero-area triangles, retain the nearest orthographic fragment, and break exact ties by first triangle; this is not a claim of pixel-identical rasterization.",
+  "cost": "For K chart texels, V views, and S sets, gather reads four RGB taps per texel per view per set, or 4KVS taps, plus one atlas raster and V depth rasters. At 1024² with K equal to all texels and S=2, dense UV attributes and occupancy, float64 RGB sums and weights, and float32 outputs plus coverage total about 106 MiB if held together; this excludes input images, compact indices, raster buffers, and temporaries. Brute-force 3D fill makes U·C distance comparisons for U holes and C donors; the observed fill uses a k-d tree and a 2D Euclidean distance transform. Profile raster, gather, fill, and peak memory separately.",
+  "risks": "See-through color suggests an overly large depth tolerance or mismatched camera registration; inspect occupancy and depth residuals before tuning. Missing rims can come from the half-pixel offset or cosine gate; visualize each rejection mask. Wrong colors at seams suggest incompatible UV attribute IDs; inspect interpolated positions before blaming triangle order. Thin adjacent surfaces can exchange fill colors because 3D proximity is not surface connectivity; inspect donor IDs.",
+  "fixture": "Inject one chart sample at camera position (0,0,-1.5) with camera normal (0,0,-1), and three occupied 3×3 views. Orthographic projection gives row=column=1.5. Depths at (1,1) are -1.5, -1.5, and -1.375; with tolerance 0.05 and view weights 1,3,1, effective weights are 1,3,0. For the first view, the two left taps are black and the two right taps red, giving (0.5,0,0); the second view is constant (0,0.5,1). Expected covered RGB is (0.125,0.375,0.75).",
+  "test": "Reproduce the fixture exactly; setting tolerance to 0.125 still rejects the third view at equality. At width 3, NDC x=0.5 gives the accepted last column 2, while x=1 gives rejected column 2.5. Reorder geometry faces and cyclically rotate their corners without touching UV indices; for nonoverlapping interior samples, require identical masks and RGB within 1e-6. For fill, put red and blue donors at atlas (2,0) and (2,3), and a hole at (2,2); give them surface x positions 0, 0.5, and 0.125 with other coordinates equal. The hole must become red. With pad 1 on a 5×5 atlas, (1,2) must become red and (0,4) neutral 0.5. Also check that an empty chart returns only the clipped input. These are proposed checks, not executed results.",
+  "evidence": [
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 14,
+      "end": 22,
+      "symbol": "rasterize_backend"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 25,
+      "end": 51,
+      "symbol": "get_mv_matrix"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 54,
+      "end": 84,
+      "symbol": "mean_vertex_normals"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 130,
+      "end": 155,
+      "symbol": "uv_idx"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 157,
+      "end": 178,
+      "symbol": "_bilinear"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 179,
+      "end": 211,
+      "symbol": "depth_map"
+    },
+    {
+      "path": "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py",
+      "start": 239,
+      "end": 272,
+      "symbol": "inpaint_occlusion_aware"
+    }
+  ],
+  "files": [
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L14-L22",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L25-L51",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L54-L84",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L130-L155",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L157-L178",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L179-L211",
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py#L239-L272"
+  ],
+  "blobs": {
+    "hunyuan_mlx/paint/hy3dpaint_mlx/mesh_render.py": "8c742faa5e07bdba47d6eaa5669b49fefd3a5d0a"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "All image sets must have identical dimensions for a given view.",
+        "verdict": "unsupported",
+        "note": "The first set supplies the projection dimensions and all sets reuse those coordinates, but the code does not establish a strict equal-size requirement."
+      },
+      {
+        "section": "integration",
+        "claim": "The filled textures are bound to their respective material slots.",
+        "verdict": "unsupported",
+        "note": "The supplied code returns textures but shows no material-slot binding."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-18T00:24:37.019Z"
+  },
+  "brief": "Show one faceted helmet in an in-engine close-up, with bold paint wrapping continuously over its shell. Overlay three thin camera frustums aimed from different angles. Make the most head-on sampling ray brightest, and stop a dashed ray at the protruding visor to show a hidden sample being rejected. Beside the helmet, ghost in a flattened UV atlas whose separate islands carry matching paint patches. No text, numbers, logos, or interface."
+}
