@@ -3,33 +3,32 @@
   "technique": "fixed-step-flight-physics",
   "variant": "Fixed-step flight physics",
   "repo": "FableFlightTeam/FableFlight",
-  "sha": "23dcfe3d658e1cb943e87df42d9a35ad1d65f6a4",
+  "sha": "0a221a4dc3b1fff290cfab2af70e421f1b972807",
   "tech": "Rust",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-16",
-  "summary": "Advance live flight in bounded 1/180-second ticks and replay recorded aircraft states by timestamp without rerunning flight physics.",
-  "needs": "A monotonic clock, a frame callback, mutable aircraft state, a fixed-step flight routine, a timestamp-ordered deque, vector and quaternion math, and a renderer that can consume an aircraft transform.",
-  "mechanism": "Fixed ticks keep the integration interval independent of display refresh; the accumulator carries fractional ticks forward and caps catch-up after stalls. This does not guarantee identical trajectories across refresh rates: controls and environmental inputs are prepared per frame. The supplied frame code calls the aircraft integrator but does not show its force model or numerical method. Recording is attempted once per eligible live frame, after the frame simulation clock advances but before that frame's aircraft substeps. The recorder rejects timestamps below its eligibility threshold. For an eligible sample, it first clears existing history if the displacement from the last sample exceeds 2,000 m or the timestamp is earlier than the last sample. It then sets the next eligible timestamp to t + 0.05 s, appends the sample, and finally evicts samples strictly older than t − 1,800 s. There is no backfill for missed intervals. Replay entry captures the return sample and installs playback before disengaging autopilot. Playback writes sampled state directly to the aircraft, so the live integrator need not reproduce the recorded trajectory.",
-  "contract": "The game owns the aircraft, accumulator, recorder, and optional playback session. Each deque entry is a value snapshot: simulation timestamp in seconds; position, velocity, quaternion, angular velocity and stick vectors; throttle, flaps, gear, speedbrake, canopy, burner, N1, propeller phase and rate; and discrete on-ground, gear-command and flap-setting fields. Upstream positions are planet-centered Cartesian meters, velocities are world-space m/s, and the rotation maps model axes into the world. Preserve native angular, control and propeller conventions; the excerpts do not define all their units. History survives playback; the session owns its cursor, speed, pause flag and return snapshot until exit. Lookup returns no sample when empty and the nearest endpoint outside the span. The output is aircraft pose and recorded state channels, not a checkpoint of the whole simulation.",
+  "verified_at": "2026-12-18",
+  "summary": "Advance live aircraft dynamics in bounded 1/180-second ticks, then replay recorded aircraft states by timestamp without rerunning those dynamics.",
+  "needs": "A monotonic clock, a persistent aircraft state, a flight-step callback, double-precision vector and quaternion math, and an indexed deque or ring buffer. No network or upstream assets are needed for the minimal port.",
+  "mechanism": "The live loop carries unspent simulation time across frames and spends it in fixed increments. Capping that balance discards excess time after a hitch instead of growing a backlog or lengthening a physics tick. The supplied frame code calls the aircraft integrator with controls and world access; it does not expose the force model or integration method. Replay takes a different path: it interpolates recorded state and applies it directly to the aircraft. Empty history returns before any search. Nonempty history searches for the first timestamp strictly greater than the query; before the first timestamp or at or beyond the last, it returns an endpoint directly. Only a bracketed query blends. This reproduces recorded motion between samples approximately, not the full simulation.",
+  "contract": "The frame owns the live aircraft, simulation clock, and tick balance; the recorder owns value snapshots across frames, and active playback owns a cursor, speed, pause flag, and one resume snapshot. Timestamps and durations are seconds. Each snapshot stores four double-precision three-vectors (position, velocity, angular velocity, stick), a double-precision attitude quaternion, nine double-precision scalars (throttle, flaps, gear, speedbrake, canopy, burner, N1, prop, prop rate), two booleans, and a flap-setting byte. Position is in the aircraft's native world coordinates and velocity is copied in its native representation; the supplied lines do not establish metres and metres per second for those stored fields. Attitude is used to rotate model-local offsets into world space. Lookup returns an optional snapshot; applying it overwrites the captured aircraft fields and invokes the helicopter prop-follow helper with false and 0.0. It does not restore all aircraft or world state.",
   "steps": [
-    "1. Create the frame driver. Start with zero accumulated time, empty history, and no playback. For an offline harness, use a local Cartesian world in meters, hold orientation fixed, and advance position by velocity times tick duration. Replace that test routine with the target engine's aircraft step without changing the scheduler.",
-    "2. Prepare controls and environment once per frame, then consume whole ticks from the accumulator. Call the live step with the fixed interval and prepared inputs; on a crash, clear the remainder and stop stepping.",
-    "3. Add the pre-physics recording hook. Use the advanced simulation timestamp with the aircraft state as it exists at that hook. Implement the eligibility, discontinuity, deadline, append and eviction operations in that order. Explicit clear empties history and resets eligibility to zero.",
-    "4. Add timestamp lookup. Binary-search for the first sample strictly after the query. For adjacent samples A and B, use k = clamp((query − A.t) / max(B.t − A.t, 0.000001 s), 0, 1). Blend vectors and scalars linearly, use quaternion SLERP, and take discrete fields from A below 0.5 and B at or above 0.5.",
-    "5. Add replay entry, playback updates, seek and both exit actions. Apply the selected sample before consuming the transform for rendering. Keep the recording buffer read-only during playback except when branching on exit."
+    "1. Build the scheduler. For the port, initialize the simulation clock and tick balance to zero and use rate 1 by default. Supply a flight-step callback; for an offline stand-in, hold velocity constant and add velocity times the tick duration to position in consistent engine units.",
+    "2. Build the recorder. Initialize its admission deadline to zero. Reject t below the deadline before checking continuity. On admission, clear history if the distance from its newest position exceeds 2,000 native position units or the timestamp regresses. Then set the deadline to t + 0.05 seconds, append the snapshot, and evict timestamps strictly older than t − 1,800 seconds. Do not backfill missed admissions. An explicit clear resets both history and deadline.",
+    "3. Build lookup over logical deque indices. For bracketing samples a and b, compute k = clamp((t − a.t) / max(b.t − a.t, 0.000001), 0, 1). Interpolate timestamp, vectors, and scalars linearly and attitude with quaternion spherical interpolation. Take the booleans and flap setting from a when k < 0.5, otherwise from b.",
+    "4. Build playback entry and exit. Entry with no history does nothing. Otherwise start at max(oldest, newest − 120 seconds), at speed 1 and unpaused; save the current aircraft snapshot and disengage autopilot. Ordinary exit reapplies the saved snapshot. Fly-from-here keeps the currently applied pose, removes samples strictly newer than the cursor, resets the admission deadline and tick balance to zero, and does not rewind the main simulation clock in the shown handler."
   ],
-  "integration": "Observed timing: take XR frame time when available, otherwise monotonic elapsed time, and cap it at 0.25 s. Capture mode overrides that with zero for the first 8 s and then 1/REC_FPS; a supplied video delta overrides both. The capture frequency and rate-selection policy are not shown. Call the resulting frame delta d. Simulation delta is d × rate, or zero under pause, main menu, open pause panel, timed hold or loading. Advance the simulation clock, then attempt recording only outside the main menu, uncrashed, with positive simulation delta and no replay. Prepare environment and controls before live ticks. Outside the main menu, when uncrashed and not replaying, cap accumulated time at h × N, where h = 1/180 s and N = 45 × integer-cast(rate). Subtract h before each tick while enough time and budget remain. At 1× the cap is 45 ticks. At accelerated rates or in the flying trainer, decrement an autopilot countdown by h each tick; when due, refresh from frame controls, drive autopilot with 1/60 s, and add 1/60 s to the countdown. Hold its output between updates. Only the trainer explicitly carries that countdown and output into the next frame.\nObserved replay: empty history makes entry a no-op. Otherwise start at max(oldest, newest − 120 s), unpaused at 1×. Outside the main menu and with the pause panel closed, advance an unpaused cursor by d × playback speed, not by simulation delta. Clamp to the span and pause at its newest end; even a paused cursor applies its sample. An empty span falls back to the current cursor and applies nothing. The UI offers 0.25×, 0.5×, 1×, 2× and 4×, a bounded seek slider, and a play/pause toggle that resets to the oldest sample when within 0.01 s of the end. Normal exit restores only the saved fields; branching keeps the applied pose, removes samples strictly after the cursor, resets recording eligibility and clears accumulated time. Neither exit rewinds the simulation clock. Proposed port: default to 1×, omit capture overrides if unused, and apply a pending seek before honoring a branch command. Use the current pose for camera and mesh placement; subtract camera position before converting world translation to render precision.",
-  "cost": "At rate R, budget at most 45 × integer-cast(R) aircraft calls per frame plus one recording attempt. At ideal 20 Hz, 1,800 s holds about 36,001 samples including both endpoints. Assuming 216 bytes per sample, that is about 7.42 MiB before deque spare capacity. A replay lookup at that size needs about 16 timestamp comparisons plus one blend. Profile tick count, discarded time, aircraft-step CPU time, deque occupancy and lookup time under steady, jittered and stalled frame delivery.",
-  "risks": "A jump after a stall can indicate that frame delta reached the integrator instead of h; log every step argument and discarded time. Replay speed errors can come from using the live rate or assuming evenly spaced samples; log the cursor and actual bracket timestamps. If returning from replay changes the aircraft, compare the saved fields first: autopilot and unrecorded state are not restored by the snapshot.",
-  "fixture": "From zero accumulator, two live frames of h/2 at 1× produce zero ticks, then one tick. With initial x = 0 and fixed vx = 180 m/s, the harness ends at x = 1 m. Separately, preload replay samples at 10 and 10.125 s with x = 0 and 8 m, vx = 8 and 16 m/s, and gear-command false and true. Entry starts at 10 s. At 0.5× with d = 0.125 s, the cursor reaches 10.0625 s and k = 0.5: expect x = 4 m, vx = 12 m/s, gear-command true, and zero live ticks.",
-  "test": "Run the harness at 1× with 60 frames of 3h and separately 120 frames of 1.5h, then add one h/4 frame to each. Require 180 ticks, x = 180 m and remainder h/4 within 1e-9. Check that a sample exactly 1,800 s old survives and is evicted on the next eligible append; check that an early teleport sample is rejected before discontinuity handling. Instrument the two order regressions: deadline write → append → eviction, and return capture → playback installation → autopilot disengagement. At the fixture midpoint, test normal exit restoring the return snapshot and branching removing the later sample without adding a midpoint sample. Also require endpoint pause and zero physics calls while replay remains active. These checks are proposed, not executed; the supplied unit test covers positional interpolation and tail cutting.",
+  "integration": "Observed order: take the XR delta if available, otherwise monotonic elapsed time, with an initial upper cap of 0.25 seconds. Capture mode can override it with zero for the first eight seconds and a capture-frame interval thereafter; a video delta, when present, overrides that selection. Add the selected delta to the real-time counter. Compute dt = selected delta × scale × simulation rate, where scale is zero for pause, menu, open pause panel, a pending hold, or loading; otherwise it is one. Advance the simulation clock by dt. On non-menu, non-crashed live frames with positive dt, attempt recording before this frame's aircraft ticks. Prepare weather inputs, run eligible playback, then read controls. In the non-menu, non-crashed live branch, set h = 1/180 seconds and cap = 45 × integer-truncated rate. Limit the balance to min(balance + dt, h × cap); while it covers h and the tick count is below cap, subtract h and call the integrator. A crash clears the balance and breaks. With acceleration above 1× or trainer autopilot, decrement an autopilot countdown by h each tick; when due, refresh held controls using a 1/60-second autopilot step and add that interval to the countdown. Only the trainer carries that countdown and those controls across frames; otherwise the local countdown starts at zero. Playback runs outside the menu and closed by an open pause panel, using the selected real delta rather than dt. Advance its cursor by delta × speed unless playback-paused, clamp to the recorded span, and pause at the newest timestamp. Even paused playback applies a lookup, so scrubbing uses the same path. If history disappears, the cursor stays at its post-advance value, playback pauses, and no aircraft state is applied. Feed the resulting aircraft pose to camera and rendering. Proposed minimal port: omit XR and capture overrides; start with integer rates 1 and 2, reject invalid deltas, and process scrub input before pose application.",
+  "cost": "At 1× there are at most 45 integrator calls per frame. At ideal 20 Hz, inclusive 1,800-second retention holds about 36,001 snapshots; a proposed 216-byte aligned record uses about 7.8 MB before container overhead. Eviction costs one removal per discarded sample; nonempty lookup at that size needs about 16 timestamp comparisons and at most one blend. Profile tick count, lost accumulator time, integrator CPU time, recorder high-water bytes, and replay lookup time separately under steady frames and injected hitches.",
+  "risks": "If replay causes collisions or flight forces, count integrator calls and verify they stay at zero while playback exists. If replay jumps or misses expected samples, log sample spacing and admission deadlines before blaming interpolation: the recorder is frame-driven, not a uniform resampler. If fly-from-here differs from the original flight, compare uncaptured state and verify which pose was last applied. For off-by-one tick counts near a boundary, log the balance before and after subtraction and compare within floating-point tolerance.",
+  "fixture": "From zero balance at 1×, feed 2.5h then 0.75h: the frames run 2 then 1 ticks and leave 0.5h then 0.25h. Separately admit replay samples at 1.000 and 1.125 seconds with positions (10,4,0) and (18,0,0), velocities (2,0,0) and (6,0,0), identical identity attitudes, and gear-down false then true. The second timestamp exceeds the 1.050 deadline. At 1.0625, k = 0.0625/0.125 = 0.5: expect position (14,2,0), velocity (4,0,0), identity attitude, and gear-down true.",
+  "test": "Run the fixture with a tick spy and 1e-9 absolute tolerance for numeric results. Inject a one-second wall delta at 1× with capture overrides disabled: admit at most 0.25 seconds of live time, run no more than 45 ticks, and leave less than one tick of balance. Instrument lookup: empty history performs zero searches and blends; an exact final query returns the stored final snapshot with zero blends. Admit stationary samples at 0, 1,800, and 1,800.125 seconds: retain the first through the second admission and evict it on the third. Verify that paused scrubbing applies a pose with zero physics calls. Cut at a stored timestamp and verify that it remains, all later samples are removed, and the next valid push is not delayed by the old deadline. The supplied test checks span, midpoint position, and tail cutting; neither it nor these proposed checks were executed here.",
   "evidence": [
     {
       "path": "src/game/frame.rs",
-      "start": 23,
+      "start": 21,
       "end": 29,
-      "symbol": "xr_dt"
+      "symbol": "dt_real"
     },
     {
       "path": "src/game/frame.rs",
@@ -39,7 +38,7 @@
     },
     {
       "path": "src/game/frame.rs",
-      "start": 221,
+      "start": 209,
       "end": 243,
       "symbol": "sim_rate"
     },
@@ -47,93 +46,115 @@
       "path": "src/game/frame.rs",
       "start": 254,
       "end": 278,
-      "symbol": "pos_to_lla"
+      "symbol": "air"
     },
     {
       "path": "src/game/frame.rs",
-      "start": 650,
-      "end": 679,
+      "start": 342,
+      "end": 366,
+      "symbol": "replay_step"
+    },
+    {
+      "path": "src/game/frame.rs",
+      "start": 380,
+      "end": 410,
+      "symbol": "max_substeps"
+    },
+    {
+      "path": "src/game/frame.rs",
+      "start": 658,
+      "end": 688,
       "symbol": "trainer_hold"
     },
     {
       "path": "src/game/frame.rs",
-      "start": 1794,
-      "end": 1802,
+      "start": 1083,
+      "end": 1091,
+      "symbol": "seat_eye"
+    },
+    {
+      "path": "src/game/frame.rs",
+      "start": 1802,
+      "end": 1809,
       "symbol": "model_pos"
     },
     {
       "path": "src/replay.rs",
       "start": 10,
-      "end": 67,
+      "end": 48,
       "symbol": "Sample"
     },
     {
       "path": "src/replay.rs",
-      "start": 71,
-      "end": 126,
+      "start": 50,
+      "end": 70,
+      "symbol": "slerp"
+    },
+    {
+      "path": "src/replay.rs",
+      "start": 73,
+      "end": 102,
       "symbol": "Recorder"
     },
     {
       "path": "src/replay.rs",
-      "start": 129,
-      "end": 171,
-      "symbol": "start_replay"
+      "start": 104,
+      "end": 128,
+      "symbol": "partition_point"
     },
     {
       "path": "src/replay.rs",
-      "start": 173,
-      "end": 217,
-      "symbol": "replay_bar"
+      "start": 131,
+      "end": 173,
+      "symbol": "Playback"
     },
     {
       "path": "src/replay.rs",
-      "start": 225,
-      "end": 240,
+      "start": 188,
+      "end": 219,
+      "symbol": "paused"
+    },
+    {
+      "path": "src/replay.rs",
+      "start": 227,
+      "end": 242,
       "symbol": "samples_in_between_are_interpolated_and_the_tail_is_cut"
     }
   ],
   "files": [
-    "src/game/frame.rs#L23-L29",
+    "src/game/frame.rs#L21-L29",
     "src/game/frame.rs#L65-L75",
-    "src/game/frame.rs#L221-L243",
+    "src/game/frame.rs#L209-L243",
     "src/game/frame.rs#L254-L278",
-    "src/game/frame.rs#L650-L679",
-    "src/game/frame.rs#L1794-L1802",
-    "src/replay.rs#L10-L67",
-    "src/replay.rs#L71-L126",
-    "src/replay.rs#L129-L171",
-    "src/replay.rs#L173-L217",
-    "src/replay.rs#L225-L240"
+    "src/game/frame.rs#L342-L366",
+    "src/game/frame.rs#L380-L410",
+    "src/game/frame.rs#L658-L688",
+    "src/game/frame.rs#L1083-L1091",
+    "src/game/frame.rs#L1802-L1809",
+    "src/replay.rs#L10-L48",
+    "src/replay.rs#L50-L70",
+    "src/replay.rs#L73-L102",
+    "src/replay.rs#L104-L128",
+    "src/replay.rs#L131-L173",
+    "src/replay.rs#L188-L219",
+    "src/replay.rs#L227-L242"
   ],
   "excerpted": [
     "src/game/frame.rs"
   ],
   "blobs": {
-    "src/game/frame.rs": "2697290700b6acdc02855030da5b3f573f0ffc7b",
-    "src/replay.rs": "c8e127b38ca290567238818fb7e2fe3986dca3a8"
+    "src/game/frame.rs": "4ce448e4bdd31fdb1b6df21b27bdce9af4c797b0",
+    "src/replay.rs": "faf0711774af4c8d69136dde35dda83e03e8742e"
   },
   "verify": {
-    "score": 0.933,
-    "supported": 28,
-    "unsupported": 2,
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "contract",
-        "claim": "The stored prop channel specifically represents propeller phase.",
-        "verdict": "unsupported",
-        "note": "The excerpts show prop being copied, interpolated, and restored but do not show how the aircraft computes or consumes it."
-      },
-      {
-        "section": "cost",
-        "claim": "A replay lookup in a deque of about 36,001 samples needs about 16 timestamp comparisons.",
-        "verdict": "unsupported",
-        "note": "The supplied lookup delegates to partition_point without showing the library implementation or a measured comparison count."
-      }
-    ],
+    "flagged": [],
     "overlap": 0,
     "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-16T18:13:27.970Z"
+    "at": "2026-12-18T12:00:05.694Z"
   },
   "brief": "A small white and red propeller plane banking high above a slate blue mountain valley. A clean white arcing dotted flight trajectory traces behind it. Four semi-transparent previous aircraft poses at even time intervals along the trajectory, each bank angle varying gently. Keep plane very readable."
 }
