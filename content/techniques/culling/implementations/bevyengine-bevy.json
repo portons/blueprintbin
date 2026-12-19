@@ -3,146 +3,175 @@
   "technique": "culling",
   "variant": "Two-phase GPU Hi-Z culling",
   "repo": "bevyengine/bevy",
-  "sha": "a4caf9f0a0975d18427011840ffe9dd5792e4459",
+  "sha": "4795b43d22ad89c5af0b67c45b267bb58a12f96f",
   "tech": "Rust / WESL",
   "license": "Apache-2.0",
   "origin": "pipeline",
-  "verified_at": "2026-12-15",
-  "needs": "Compute shaders, storage atomics, indirect drawing, sampleable depth, per-instance local bounds and transforms, and current and previous camera transforms. The minimal port below assumes an infinite-far reversed-Z perspective camera and a square power-of-two depth target.",
-  "mechanism": "Observed: both preprocessing variants run in 64-lane groups and apply current-view frustum and optional distance-range checks before occlusion. The frustum test checks five planes against the transformed box: for a plane normal n, the support radius is the sum of each local half-extent times the absolute dot product of n with the corresponding model-transform basis column. A flag skips the frustum test; an enabled distance range accepts [min,max), measured from the LOD view position to the transform origin or transformed box center. The previous model matrix is read only when the input timestamp equals the view frame count and the previous index is not 0xffffffff; otherwise the current matrix substitutes. Early projects all eight box corners with previous model and camera transforms against historical depth; late uses current transforms. The shader accumulates UV minima/maxima and maximum view-space Z, caps Z using the negative of the matching projection matrix's [3][2] entry, then calls the matching depth-conversion helper. The imported projection and depth helpers are not defined here.\nThe query measures the rectangle in mip-zero texels, selects the nonnegative ceiling of log2 of its largest dimension, and takes the minimum of four integer loads. For selected mip dimensions D and floating top-left p = UVmin × D, the two coordinate vectors are trunc(clamp(p,0,D−1)) and trunc(clamp(p+1,0,D−1)), componentwise. The +1 is applied before clamping or truncating, so at the lower edge the two coordinates can coincide. With reversed depth, the minimum is the farthest sampled depth; a strictly smaller closest-object depth proves occlusion if those samples conservatively cover the rectangle. Equality survives. Early occlusion failures append to the late queue; late failures emit nothing. Current frustum or range rejects never enter that queue. Append slots divisible by 64 increment the record's X group count; late lanes are bounded by the exact item count. The host excerpts show early preparation before the early prepass, late preparation and command building after early downsampling and before the late prepass, and main command building before the main pass. They do not establish counter initialization, the pyramid producer's reduction or synchronization, the late dispatch call, the late depth load operation, or history publication.",
-  "differs": "Relative to the catalog's Niagara summary, the supplied Bevy shader explicitly classifies early work by projecting box corners into the historical view, then retests only its occlusion rejects with current transforms. Its four-load rectangle query and contiguous early/late instance ranges are directly suited to a renderer organized around instanced indirect batches. The catalog also describes a cluster/meshlet submission tier for Niagara; the Bevy excerpts establish no equivalent tier, and they do not support a producer-side pyramid comparison.",
-  "contract": "Work items hold unsigned input and batch indices. Bounds are model-space center and half-extents in scene units; transforms map to world and view space; the query consumes top-left-origin normalized UV and dimensionless reversed NDC depth. In the proposed port, the renderer owns history and its matching camera snapshot through the next frame; the GPU owns frame-local queues, counts, and packed instances, isolated per view, render phase, and indexed/non-indexed stream. Reserve one queue slot and one batch output slot per candidate in the corresponding allocation. For a batch at base B with E early and L late survivors, output ranges are [B,B+E) and [B+E,B+E+L). The indirect commands use those ranges; append order within a range is unspecified.",
+  "verified_at": "2026-12-19",
+  "summary": "Use last frame’s depth to select early occluders, retest only the deferred instances against this frame’s early depth, and build indirect draws for both groups.",
+  "needs": "Compute shaders with storage atomics, indirect compute and draw support, sampleable depth, a depth-only raster pass, current and previous camera and instance transforms, conservative mesh bounds, and a renderer that can synchronize passes.",
+  "mechanism": "Observed: both passes first apply current-view eligibility tests. Unless disabled by a mesh flag, five frustum planes test the transformed box: its radius along plane normal n is Σ hᵢ|n·Mᵢ|, where hᵢ are local half-extents and Mᵢ are the model transform’s linear columns. An enabled distance range accepts [min,max), using either the transformed box center or model origin relative to the LOD view position. The shader reads a previous model transform only if the input timestamp matches the frame and the previous index is not 0xffffffff; otherwise it uses the current transform. Early Hi-Z projects all eight local box corners with previous model and camera transforms; late Hi-Z uses current transforms. Each takes UV extrema and the largest view-space z, caps that z at the negative of the applicable projection matrix’s column 3, row 2 entry (zero-based), then converts it to normalized depth. The UV span times mip-0 extent gives width and height in pyramid texels. The lookup uses level max(0, ceil(log₂(max(width,height)))); it scales the top-left UV by that mip’s extent, independently clamps that position and its (+1,+1) offset, truncates to integer coordinates, and loads their four Cartesian combinations. The minimum is compared to the box’s nearest reversed-Z depth. Only a strictly smaller box depth is rejected: equality survives. With conservative minimum-reduced texels covering the rectangle, rejection means even the nearest point of the box is behind the farthest sampled depth. Early rejection queues a retest; late rejection emits nothing. The supplied host calls the early downsample and binds the pyramid, but does not show its producer, history-refresh policy, attachment load operations, or imported projection helper implementations.",
+  "differs": "Unlike pascalorg/editor’s triangle rasterizer and dilated distance pyramid, this implementation consumes raster depth on the GPU and tests projected instance boxes in reversed depth. Unlike Niagara’s previous-visibility flags and sphere midpoint probe, it classifies early instances by reprojecting boxes into historical depth and uses a four-texel minimum in both phases. It compacts instance records into batch ranges, not meshlet lists. Choose it when the renderer already batches mesh instances and needs GPU-generated depth and main-pass draws without maintaining meshlet visibility bits.",
+  "contract": "A work item carries two indices: instance input and batch metadata. Bounds are padded float vectors for local-space center and half-extents; distance limits use world units, projected bounds use normalized UV, and Hi-Z values are normalized reversed depth. The host supplies matching view history, inputs, and batch reservations; the GPU owns the current frame’s deferred queue, counts, compacted instance records, and draw arguments. Work is separated by view, render phase, and indexed versus non-indexed class. Reserve one deferred slot per candidate and enough contiguous instance slots for each batch’s candidates. Keep history alive until early compute finishes and keep current outputs alive through their draws. Atomic insertion does not guarantee order within a group.",
   "steps": [
-    "1. Group opaque candidates by geometry and draw state, assign each batch a contiguous output reservation, and upload work items, bounds, transforms, and geometry offsets.",
-    "2. Implement the current-view gates, corner projection, and four-load query. Run early preprocessing; append deferred item indices atomically and pack survivors into their batch's early range.",
-    "3. Build early indirect commands and rasterize depth. In the port, reduce that depth into a separate mip chain before any late queries.",
-    "4. Retest queued items in current view space. Pack survivors immediately after the early instances and emit late commands; keep their depth contributions for the main pass.",
-    "5. Emit main commands for the union and preserve a matching depth and camera snapshot for the next frame under an explicit history policy."
+    "1. Group work items contiguously by batch and reserve output ranges. Record the batch base and representative geometry; the observed shader records the first input of each run before culling, so every item in the run must share draw geometry.",
+    "2. Dispatch early compute in groups of 64. For each eligible item, test history and either reserve an early output slot or append the item to the deferred queue. Increment dispatch X on queue indices divisible by 64; the final dispatch is (ceil(deferred/64),1,1).",
+    "3. Build early indirect commands and rasterize current geometry into depth. Build the fresh pyramid before dispatching late compute indirectly; guard padded lanes using the exact queue count.",
+    "4. Retest the deferred items. For each survivor, write its instance record at batch base plus early count plus its late slot. Both phases write current and previous model transforms and normal-transform data, not the historical transform as the current draw transform.",
+    "5. Build commands with (first instance, instance count) equal to (base,E), (base+E,L), and (base,E+L) for early, late, and main respectively. Supply the batch’s vertex offset and either index count and first index, or vertex count. Fixed slots must overwrite empty commands with zero instances. Counted multi-draw can skip empty batch-set members and atomically pack the rest after resetting each set count."
   ],
-  "integration": "Proposed port: start with 512×512 R32F mip zero, 64 lanes, near distance n = 0.1 scene units, depth d = n/(−z_view), clear depth 0, and zero occlusion bias. Reset E, L, and the queue count each frame; if using an indirect compute record, initialize it to (0,1,1) and use the final X count after making the queue writes visible. Alternatively dispatch for candidate capacity and guard by the exact queue count. Use minimum over each 2×2 parent footprint and make writes visible before reading each level. Preserve early raster depth for late rasterization, and build next-frame history from combined opaque prepass depth; keep that history separate from the current early-only pyramid. Bypass occlusion on invalid history, nonfinite projections, or bounds crossing the near plane. Use mip zero for a zero-size rectangle; bypass the query when the requested level does not exist rather than assuming the last level covers it. Fall back to frustum-only draws if resources or capacity are unavailable. Observed draw rules: early (B,E), late (B+E,L), main (B,E+L), expressed as (first instance, count). Fixed command slots must write zero counts; supported counted multi-draw instead appends nonempty commands for batches belonging to a batch set.",
-  "cost": "For N candidates and R deferred items, at most 8(N+R) corner projections and 4(N+R) depth loads, excluding items rejected by earlier gates. A proposed 512-square R32F chain has 349,525 texels, or 1,398,100 bytes per chain; downsampling below mip zero uses 349,524 parent reads and 87,381 writes before cache effects. Profile GPU timestamps for each compute and raster stage; record deferred fraction, early/late instance counts, and total frame time against frustum-only rendering on identical camera paths.",
-  "risks": "False disappearances suggest mismatched history transforms, incomplete mip coverage, or inverted depth; capture the rectangle, mip, four loads, and comparison before inspecting draw submission. Missing or duplicate late draws suggest a stale queue count, missing visibility between passes, or a bad batch offset; compare queue IDs and packed ranges. Sparse occluders can leave many zero-depth samples and little culling; check the deferred fraction and stage timings before tuning.",
-  "fixture": "Inject a post-projection rectangle from (0.25,0.25) to (0.50,0.375) into an 8×8 pyramid. Its footprint is (2,1) texels, so mip 1 is selected. At 4×4 the floating origin is (1,1); the four coordinates are (1,1), (2,1), (1,2), (2,2). Historical samples 0.75, 0.625, 0.5, 0.875 give minimum 0.5; object depth 0.25 defers. In a batch based at 100, assume another instance passed early. Retest the deferred instance with the same rectangle and samples in the current pyramid and object depth 0.5: equality survives. Expect queue count 1, X count 1, early command (100,1), late (101,1), main (100,2).",
-  "test": "Run the fixture and compare commands and instance IDs exactly. For a lower-edge regression, use mip-1 floating origin (−0.75,1) with a two-base-texel width: both X coordinates must be 0, even if column 1 contains a smaller value. Sweep deferred counts 0, 1, 64, and 65; expect X counts 0, 1, 1, and 2 and no access past the exact item count. Verify that a zero-depth sample prevents rejection of a positive-depth object and that distance exactly at min passes while distance exactly at max fails. In fixed-slot mode run a populated batch followed by an empty frame and require a zero instance count. These are acceptance checks, not executed results.",
+  "integration": "Proposed standalone baseline: use a square power-of-two viewport, floating-point reversed-Z with clear 0, mip 0 equal to raster depth, and successive 2×2 minima down to 1×1. For a 90° square infinite perspective camera use d=−z, UV=(0.5+x/(2d),0.5−y/(2d)), and depth=near/d. Initialize queue and batch counts to zero and indirect dispatch to (0,1,1). Skip occlusion for missing history, invalid projections, near-plane crossings, zero projected span, or unavailable mips; no depth bias is observed. Clear early depth, load it for late draws, and save the completed depth pyramid with matching transforms for the next frame. Synchronize storage writes before indirect and instance reads, raster depth before reduction, and each mip before its consumer. Use fixed indirect slots first; without compute or indirect support, use CPU frustum culling and direct draws.",
+  "cost": "For M early Hi-Z tests and D deferred items, budget at most 8(M+D) corner evaluations and 4(M+D) texel loads. Queue construction adds D+ceil(D/64) atomic increments. Three command builds visit three lanes per batch before workgroup padding. For P base texels, one proposed square float pyramid occupies 4(4P−1)/3 bytes, excluding raster depth and API padding. Timestamp compute, reduction, and raster separately; log queue fraction, batch occupancy, and draw counts against a frustum-only baseline.",
+  "risks": "Disappearing geometry warrants checking camera/history pairing, near-plane handling, and footprint minima against a base-level reference. A late pass that always draws too much may be sampling clear texels; inspect the fresh mip and its four loads before changing the test. Missing or duplicated instances point to stale counts, incorrect first-instance offsets, or missing barriers; read back both phase counts and their written ranges.",
+  "fixture": "Use the proposed 8×8 camera with near=1 and three centered, camera-facing quads of local half-extents (1,1,0) at distances 2, 4, and 8. Inject history uniformly equal to 1/2; move the distance-4 quad from x=0 to x=2 this frame. Historical box widths are 4, 2, and 1 texels, selecting mips 2, 1, and 0. Only the distance-2 quad survives early (depth equals 1/2). It writes depth 1/2 to texels 2–5 on both axes. The moved quad now spans U=[5/8,7/8]; its mip-1 quad includes clear texels, so 1/4 survives against 0. The distance-8 quad samples base texels 3 and 4 on both axes, so 1/8 is rejected against 1/2. Expect deferred count 2, dispatch (1,1,1), E=L=1, and, at batch base 20, early/late/main ranges (20,1), (21,1), (20,2).",
+  "test": "Run the fixture and compare sampled minima, survivor IDs, and draw ranges exactly. Force 0, 1, 64, and 65 deferrals; expect dispatch X of 0, 1, 1, and 2, with no reads past the exact count. Repeat using an empty next frame and require zero instances in all fixed draw slots. For a history regression, move an object between distinct historical depth regions and require the early decision to follow its previous position while the late decision follows its current position. Compare survivor membership rather than atomic insertion order.",
   "evidence": [
     {
       "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
       "start": 34,
-      "end": 83,
+      "end": 82,
       "symbol": "LatePreprocessWorkItemIndirectParameters"
     },
     {
       "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
-      "start": 128,
-      "end": 178,
+      "start": 132,
+      "end": 160,
+      "symbol": "relative_radius"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
+      "start": 162,
+      "end": 209,
       "symbol": "view_frustum_intersects_obb"
     },
     {
       "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
-      "start": 257,
-      "end": 316,
+      "start": 212,
+      "end": 255,
+      "symbol": "mesh_changed_this_frame"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
+      "start": 263,
+      "end": 311,
       "symbol": "max_depth_view"
     },
     {
       "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
-      "start": 318,
-      "end": 349,
+      "start": 314,
+      "end": 348,
       "symbol": "output_work_item_index"
     },
     {
       "path": "crates/bevy_pbr/src/render/mesh_preprocess.wesl",
-      "start": 361,
+      "start": 351,
       "end": 397,
-      "symbol": "mesh_output_index"
+      "symbol": "batch_output_index"
     },
     {
       "path": "crates/bevy_pbr/src/render/occlusion_culling.wesl",
       "start": 3,
-      "end": 31,
+      "end": 30,
       "symbol": "get_occluder_depth"
     },
     {
       "path": "crates/bevy_pbr/src/render/build_indirect_params.wesl",
-      "start": 71,
-      "end": 130,
-      "symbol": "indirect_parameters_index"
+      "start": 61,
+      "end": 94,
+      "symbol": "instance_count"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/build_indirect_params.wesl",
+      "start": 95,
+      "end": 144,
+      "symbol": "first_instance"
     },
     {
       "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
-      "start": 551,
+      "start": 143,
+      "end": 160,
+      "symbol": "reset_indirect_batch_sets"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
+      "start": 556,
       "end": 577,
       "symbol": "early_downsample_depth"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
+      "start": 1053,
+      "end": 1096,
+      "symbol": "retained_view_entity"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
+      "start": 1106,
+      "end": 1133,
+      "symbol": "dispatch_workgroups_indirect"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
+      "start": 2596,
+      "end": 2639,
+      "symbol": "view_depth_pyramid"
+    },
+    {
+      "path": "crates/bevy_pbr/src/render/gpu_preprocess.rs",
+      "start": 2830,
+      "end": 2870,
+      "symbol": "view_depth_pyramid"
     }
   ],
   "files": [
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L34-L83",
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L128-L178",
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L257-L316",
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L318-L349",
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L361-L397",
-    "crates/bevy_pbr/src/render/occlusion_culling.wesl#L3-L31",
-    "crates/bevy_pbr/src/render/build_indirect_params.wesl#L71-L130",
-    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L551-L577"
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L34-L82",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L132-L160",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L162-L209",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L212-L255",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L263-L311",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L314-L348",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl#L351-L397",
+    "crates/bevy_pbr/src/render/occlusion_culling.wesl#L3-L30",
+    "crates/bevy_pbr/src/render/build_indirect_params.wesl#L61-L94",
+    "crates/bevy_pbr/src/render/build_indirect_params.wesl#L95-L144",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L143-L160",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L556-L577",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L1053-L1096",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L1106-L1133",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L2596-L2639",
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs#L2830-L2870"
   ],
   "excerpted": [
     "crates/bevy_pbr/src/render/gpu_preprocess.rs"
   ],
   "blobs": {
-    "crates/bevy_pbr/src/render/mesh_preprocess.wesl": "b2293c867fbed216619fff1b98bd383e631e4161",
+    "crates/bevy_pbr/src/render/mesh_preprocess.wesl": "b410228f65a703eb6bdefcff89a72dd7b0d7178d",
     "crates/bevy_pbr/src/render/occlusion_culling.wesl": "b25b8bc05a0d6bdcb65b944c7cbf5a54fc0baaec",
     "crates/bevy_pbr/src/render/build_indirect_params.wesl": "3dbf0d1c9ec10f6050de93f3d3c5210c7352f313",
-    "crates/bevy_pbr/src/render/gpu_preprocess.rs": "2db900c37403fda71cb04cc64cf805ad02acda6d",
-    "crates/bevy_pbr/src/atmosphere/transmittance_lut.wesl": "3c82194fa8554480139c947204fc100badfc177d",
-    "crates/bevy_pbr/src/atmosphere/multiscattering_lut.wesl": "3196edf52b6ce81b782fdd4eb805b6f50790be5e",
-    "crates/bevy_pbr/src/atmosphere/sky_view_lut.wesl": "52aad4bd165e1dd31fe4d1f5a4485f9de217c5cd",
-    "crates/bevy_pbr/src/atmosphere/aerial_view_lut.wesl": "e5032b67da86714fe2ede96f5d22a1572f76fb58",
-    "crates/bevy_pbr/src/atmosphere/render_sky.wesl": "13c25160cf71ab8cb1a10cdd3c1a7752557156a9",
-    "crates/bevy_pbr/src/meshlet/from_mesh.rs": "da26695a9d0ef1a90ed96f2819f18bb4787344ed",
-    "crates/bevy_pbr/src/meshlet/cull_clusters.wesl": "759843e3efd39103d05b2ea2dd8ad2c8d59588f9",
-    "crates/bevy_pbr/src/meshlet/visibility_buffer_software_raster.wesl": "7905d2862f9b81ab639b6927e1892e97e19408d9",
-    "crates/bevy_pbr/src/meshlet/visibility_buffer_hardware_raster.wesl": "d4fca772f9d1920561cb58ca31653c7b0cae2710",
-    "crates/bevy_pbr/src/meshlet/visibility_buffer_resolve.wesl": "51032b20fc064257eda00a2199286972e65a3eda",
-    "crates/bevy_solari/src/realtime/presample_light_tiles.wesl": "db48e0f75c1ad0f077a8877041502238f24ad6dc",
-    "crates/bevy_solari/src/realtime/initial_path.wesl": "5f689721c7a0d8df86203eec346621660a0a5c5e",
-    "crates/bevy_solari/src/realtime/restir.wesl": "81178c0c1dbab15af5ff231bb78435892db9ce6c",
-    "crates/bevy_solari/src/realtime/world_cache_query.wesl": "ea420421876eb44260dc1710c45e8ab2fe872d8e",
-    "crates/bevy_solari/src/realtime/world_cache_update.wesl": "83133d25fe53a6403ea3abcbc2be6d3a2bacdabc",
-    "crates/bevy_ecs/src/schedule/schedule.rs": "4b6d7a6e0a4fb8fbd77ae7ec0662a4ae1a78b54c",
-    "crates/bevy_ecs/src/schedule/node.rs": "c955124ac2c3e85db6bf60379a29dd932bad9961",
-    "crates/bevy_ecs/src/system/access.rs": "a80f14fd489a1dedfe4946f2cbafdc6bdd25a7eb",
-    "crates/bevy_ecs/src/query/access.rs": "9cf29c62b1179d3c7cfa7f860123345c2199f5f1",
-    "crates/bevy_ecs/src/schedule/auto_insert_apply_deferred.rs": "6d2662ba40d04b8b5f565f3b18cca3f9489735ed",
-    "crates/bevy_time/src/fixed.rs": "b1483de3f6236cfbcf2b2bd0927a751f0d0fb0ea"
+    "crates/bevy_pbr/src/render/gpu_preprocess.rs": "2db900c37403fda71cb04cc64cf805ad02acda6d"
   },
   "verify": {
-    "score": 0.9,
-    "supported": 27,
-    "unsupported": 3,
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
     "contradicted": 0,
     "flagged": [
       {
-        "section": "contract",
-        "claim": "The input index and batch index in a work item are both unsigned.",
+        "section": "steps",
+        "claim": "The supplied host code shows early indirect commands being built, current geometry being rasterized into depth, and that depth then being reduced into the fresh pyramid.",
         "verdict": "unsupported",
-        "note": "The fields are used as indices, but the imported PreprocessWorkItem declaration that would establish their signedness is not supplied."
+        "note": "The excerpts identify the early command builder and a downsampling dependency but do not show the complete early build-to-raster-to-reduction sequence or the pyramid producer."
       },
       {
-        "section": "integration",
-        "claim": "The supplied host schedule shows early preprocessing and early command building before the early prepass.",
+        "section": "fixture",
+        "claim": "In the exact fixture, only the distance-2 quad survives early and writes depth 1/2 to texels 2–5 on both axes, after which the moved quad survives against 0 and the far quad is rejected against 1/2.",
         "verdict": "unsupported",
-        "note": "The excerpt shows a chain ending before early_prepass but omits the start of the tuple that would identify both scheduled systems."
-      },
-      {
-        "section": "differs",
-        "claim": "Niagara has a cluster or meshlet submission tier, unlike the mechanism established by the supplied Bevy excerpts.",
-        "verdict": "unsupported",
-        "note": "No Niagara source or numbered catalog lines are supplied to verify its submission tier or the comparison."
+        "note": "The comparison is shown, but the upstream projection helpers, raster coverage, clear operation, and reduction needed to verify those exact fixture depths are not supplied."
       }
     ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T23:14:04.006Z"
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-19T11:15:45.483Z"
   },
-  "brief": "Elevated three-quarter view of a thick weathered concrete wall on a neutral slate floor, acting as a foreground occluder. Behind it, a culled machinery crate appears only as a thin pale-mint wireframe bounding box. Clearing the wall's right edge, a second crate with muted red steel framing renders in solid PBR beside a faint offset previous-frame wireframe box. Sparse thin white hierarchical depth squares and grazing visibility lines trace the occlusion boundary.",
-  "summary": "Use historical depth to select early occluders, then retest deferred instances against fresh early-pass depth and build indirect draws for both groups."
+  "brief": "Elevated three-quarter view of a thick weathered concrete wall on a neutral slate floor, acting as a foreground occluder. Behind it, a culled machinery crate appears only as a thin pale-mint wireframe bounding box. Clearing the wall's right edge, a second crate with muted red steel framing renders in solid PBR beside a faint offset previous-frame wireframe box. Sparse thin white hierarchical depth squares and grazing visibility lines trace the occlusion boundary."
 }
