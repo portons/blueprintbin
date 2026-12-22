@@ -13,6 +13,8 @@ fs.cpSync(fixture, process.env.BLUEPRINTBIN_CONTENT, { recursive: true })
 const { readContent, invalidate, library } = await import('../lib/catalog.mjs')
 const { memoryStore, repoKey, subKey } = await import('../pipeline/store.mjs')
 const { createContext, tick, runRepo } = await import('../pipeline/run.mjs')
+const { BudgetError } = await import('../pipeline/models.mjs')
+const { claude } = await import('../pipeline/node.mjs')
 const { discover, sight, answer } = await import('../pipeline/feeds.mjs')
 const { triage } = await import('../pipeline/triage.mjs')
 const { settle, taxonomy, survey } = await import('../pipeline/map.mjs')
@@ -1265,6 +1267,30 @@ test('The daily token cap stops model work and leaves the queue for tomorrow', a
   assert.deepEqual(asked, [])
   assert.equal((await store.get(repoKey('team/capped'))).state, 'triaged')
 })
+test('An account out of credit stops the run and puts nothing in the backlog', async () => {
+  const { ctx, store } = context({
+    repos: { 'team/dry': ocean() },
+    script: () => ({ subsystems: [] }),
+  })
+  const reason = 'OpenAI 429: You have no credits remaining.'
+  ctx.models.call = async () => {
+    throw new BudgetError(reason)
+  }
+  const sub = { repo: 'team/dry', slug: 'swell', title: 'Swell', score: 1 }
+  const ocean_ = ocean()
+  await store.put(subKey(sub.repo, sub.slug), {
+    ...sub,
+    state: 'backlog',
+    reason,
+    sha: ocean_.head,
+    files: Object.keys(ocean_.files),
+  })
+  const r = await tick(ctx, { stages: ['draft'], drafts: 1 })
+  assert.equal(r.stopped, reason)
+  const row = await store.get(subKey(sub.repo, sub.slug))
+  assert.equal(row.state, 'mapped')
+  assert.equal(row.reason, undefined)
+})
 test('Refresh leaves unchanged guides alone, re-pins moved lines and queues changed logic', async () => {
   const pick = (id) => readContent().specs.find((s) => s.technique === id)
   const a = pick('gerstner-swell-bank')
@@ -1934,6 +1960,8 @@ test('OpenAI and Gemini requests have the documented shape and their usage is bo
   // The effort after @ goes in the request's own field, not in the model id.
   assert.equal(seen[0].body.model, 'gpt-6.2-sol')
   assert.deepEqual(seen[0].body.reasoning, { effort: 'high' })
+  // No cache is written: no prompt is sent twice.
+  assert.deepEqual(seen[0].body.prompt_cache_options, { mode: 'explicit' })
   assert.deepEqual(
     [b.json, b.provider, b.model],
     [{ ok: true }, 'gemini', 'gemini-4-neon'],
@@ -2054,4 +2082,34 @@ test('The daily check issue is open only while a person is needed', async () => 
     'PATCH',
     { body: 'all fine', state: 'closed' },
   ])
+})
+
+test('The Claude CLI answers from its structured output and stops the run at a usage limit', async () => {
+  const bin = fs.mkdtempSync(join(home, 'bin-'))
+  fs.writeFileSync(
+    join(bin, 'claude'),
+    `#!/usr/bin/env node
+ const args = process.argv
+ const input = require('node:fs').readFileSync(0, 'utf8')
+ if (args[args.indexOf('--tools') + 1] !== '') process.exit(1)
+ console.log(JSON.stringify(input === 'full'
+   ? { is_error: true, api_error_status: 429, result: 'limit reached' }
+   : { structured_output: { ok: true }, usage: { input_tokens: 3, cache_creation_input_tokens: 4, output_tokens: 2 } }))
+ `,
+    { mode: 0o700 },
+  )
+  const previous = process.env.PATH
+  process.env.PATH = bin + ':' + previous
+  try {
+    const run = claude()
+    const ask = (input) =>
+      run({ system: 'S', input, schema: {}, model: 'claude-sonnet-5-6' })
+    assert.deepEqual(await ask('I'), {
+      text: '{"ok":true}',
+      usage: { in: 7, out: 2 },
+    })
+    await assert.rejects(ask('full'), BudgetError)
+  } finally {
+    process.env.PATH = previous
+  }
 })

@@ -3,7 +3,11 @@
 // booked against the day's budget in the ledger.
 import { day, update } from './store.mjs'
 export class BudgetError extends Error {}
-const fallback = { openai: 'gpt-6.2-sol@high', gemini: 'gemini-4-neon' }
+const fallback = {
+  openai: 'gpt-6.2-sol@high',
+  gemini: 'gemini-4-neon',
+  claude: 'claude-sonnet-5-6',
+}
 const timeout = () => AbortSignal.timeout(420000)
 const split = (s) => {
   const i = String(s).indexOf(':')
@@ -28,7 +32,10 @@ async function fail(provider, r) {
   } catch {
     // no body
   }
-  const e = Error(provider + ' ' + r.status + (detail ? ': ' + detail : ''))
+  const message = provider + ' ' + r.status + (detail ? ': ' + detail : '')
+  // Out of credit or over a rate limit says nothing about the work in hand:
+  // the run stops and everything stays queued.
+  const e = r.status === 429 ? new BudgetError(message) : Error(message)
   e.status = r.status
   throw e
 }
@@ -46,6 +53,9 @@ async function openai({ key, fetch, model, system, input, schema, name }) {
     body: JSON.stringify({
       model: id,
       ...(effort && { reasoning: { effort } }),
+      // No prompt is sent twice, and a cache write costs a quarter more than
+      // plain input. Explicit mode with no breakpoint writes none.
+      prompt_cache_options: { mode: 'explicit' },
       input: [
         { role: 'system', content: system },
         { role: 'user', content: input },

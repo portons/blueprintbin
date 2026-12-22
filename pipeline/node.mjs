@@ -15,6 +15,7 @@ import {
   picture,
 } from '../lib/catalog.mjs'
 import { createContext, tick, runRepo } from './run.mjs'
+import { BudgetError } from './models.mjs'
 import { discover, sight } from './feeds.mjs'
 import { triage } from './triage.mjs'
 import { refresh } from './refresh.mjs'
@@ -126,6 +127,86 @@ export function codex() {
     }
   }
 }
+// The signed-in Claude Code CLI as a provider, for runs on your own machine.
+// It gets no tools and none of your settings, only the prompt and the schema.
+export function claude() {
+  return async ({ system, input, schema, model }) => {
+    const tmp = await mkdtemp(path.join(tmpdir(), 'blueprintbin-claude-'))
+    try {
+      const out = await new Promise((ok, fail) => {
+        const p = execFile(
+          'claude',
+          [
+            '-p',
+            '--model',
+            model,
+            '--system-prompt',
+            system,
+            '--tools',
+            '',
+            '--json-schema',
+            JSON.stringify(schema),
+            '--output-format',
+            'json',
+            '--setting-sources',
+            '',
+            '--strict-mcp-config',
+            '--no-session-persistence',
+          ],
+          {
+            cwd: tmp,
+            timeout: 600000,
+            maxBuffer: 8e6,
+            env: {
+              HOME: process.env.HOME,
+              PATH: process.env.PATH,
+              USER: process.env.USER,
+            },
+          },
+          // A failed call still prints its result, which says why.
+          (e, stdout, err) => {
+            try {
+              ok(JSON.parse(stdout))
+            } catch {
+              fail(
+                Error(
+                  'Claude CLI failed: ' +
+                    String(err || e?.message || stdout)
+                      .trim()
+                      .split('\n')
+                      .at(-1)
+                      .slice(0, 300),
+                ),
+              )
+            }
+          },
+        )
+        p.stdin.on('error', () => {})
+        p.stdin.end(input)
+      })
+      if (out.is_error || !out.structured_output) {
+        const message =
+          'Claude CLI failed: ' +
+          String(out.result || out.subtype).slice(0, 300)
+        if (out.api_error_status === 429) throw new BudgetError(message)
+        throw Error(message)
+      }
+      const u = out.usage || {}
+      return {
+        text: JSON.stringify(out.structured_output),
+        usage: {
+          in:
+            (u.input_tokens || 0) +
+            (u.cache_creation_input_tokens || 0) +
+            (u.cache_read_input_tokens || 0),
+          out: u.output_tokens || 0,
+        },
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  }
+}
 const has = (cmd) => {
   try {
     execFileSync('which', [cmd], { stdio: 'ignore' })
@@ -170,7 +251,10 @@ export function localContext(extra = {}) {
           mime: mimes[path.extname(file).slice(1)],
           base64: fs.readFileSync(file).toString('base64'),
         })),
-    providers: has('codex') ? { codex: codex() } : {},
+    providers: {
+      ...(has('codex') && { codex: codex() }),
+      ...(has('claude') && { claude: claude() }),
+    },
     log: (m) => console.error('· ' + m),
     ...extra,
   })

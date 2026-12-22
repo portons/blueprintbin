@@ -126,7 +126,7 @@ node cli.mjs pipeline reject <id> --reason shallow
 | `X_BEARER_TOKEN`                                                       | X feed and traction lookups                              |
 | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`                             | Reddit feed                                              |
 | `BLUEPRINTBIN_MODEL_MAP`, `_DRAFT`, `_VERIFY`, `_BRIEF`, `_ILLUSTRATE` | `provider:model` for one stage, see below                |
-| `BLUEPRINTBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex`   |
+| `BLUEPRINTBIN_PROVIDER`                                                | send every text stage to one provider, such as `codex` or `claude`   |
 | `BLUEPRINTBIN_CAP_TOKENS`, `_MAPS`, `_DRAFTS`, `_TRIAGE`               | the day's ceilings                                       |
 
 The text stages run on `openai:gpt-6.2-sol@high`: GPT-6.2 Sol at high reasoning effort. The part after `@` is the reasoning effort for an OpenAI model, such as `low`, `medium` or `high`. Leave it off and the model uses its own default. The audit prefers Gemini, and uses the same OpenAI setting when there is no Gemini key.

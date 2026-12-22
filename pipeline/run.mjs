@@ -215,6 +215,13 @@ export async function tick(
     }
     if (on('draft')) {
       report.drafted = 0
+      // Subsystems an empty account once put in the backlog go back in line.
+      for (const { value: s } of await ctx.store.list('sub/'))
+        if (s.state === 'backlog' && /^OpenAI 429/.test(s.reason))
+          await update(ctx.store, subKey(s.repo, s.slug), (row) => {
+            row.state = 'mapped'
+            delete row.reason
+          })
       while (report.drafted < drafts && (await left(ctx, 'drafts')) > 0) {
         const next = (await ctx.store.list('sub/'))
           .map((x) => x.value)
