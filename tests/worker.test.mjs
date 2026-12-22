@@ -613,6 +613,7 @@ test('Likes and packs are kept with the account, and likes, downloads and copies
   assert.deepEqual(state.counts, {
     download: { [ocean]: 2 },
     copy: { 'ocean-waves': 1 },
+    read: {},
   })
   assert.deepEqual(
     state.packs.map((p) => [p.id, p.title, p.local]),
@@ -756,6 +757,11 @@ test('The hosted MCP endpoint serves the same tools over HTTP: open for reading,
     (await tool('get_prompt', { id: ocean, target: 'Zig' })).text,
     /Target Zig/,
   )
+  // Taking a guide or a pack over MCP is counted once a day per visitor, on
+  // the guide it resolved to. Listing and comparing are not.
+  await tool('get_guide', { id: ocean })
+  const { read } = (await (await call('/api/state')).json()).counts
+  assert.deepEqual(read, { 'rivers-coasts': 1, [ocean]: 1 })
   await tool('search_techniques', { query: 'holographic smell rendering' })
   assert.equal((await store.get('demand/holographic-smell-rendering')).count, 1)
   // What exists under another license is not a gap in the catalog.

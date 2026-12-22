@@ -86,10 +86,11 @@ export async function keep(store, user, packs, exists) {
   })
   return clean
 }
-// Downloads and prompt copies, by anyone, signed in or not. A visitor counts
-// once per item per day. visitor is an opaque hash, never an address.
+// Downloads, prompt copies and agents' reads over MCP, by anyone, signed in or
+// not. A visitor counts once per item per day for each of the three. visitor
+// is an opaque hash, never an address.
 export async function count(store, what, id, visitor, exists) {
-  if (!['download', 'copy'].includes(what) || !exists(id))
+  if (!['download', 'copy', 'read'].includes(what) || !exists(id))
     throw fail(400, 'Unknown count.')
   const seen = 'seen/' + day() + '/' + visitor + '/' + what + '/' + id
   if (await store.get(seen)) return { counted: false }
@@ -99,7 +100,7 @@ export async function count(store, what, id, visitor, exists) {
   return { counted: true }
 }
 export async function counts(store) {
-  const out = { download: {}, copy: {} }
+  const out = { download: {}, copy: {}, read: {} }
   for (const { key, value } of await store.list('count/')) {
     const [, what, id] = key.split('/')
     if (out[what]) out[what][id] = value.n

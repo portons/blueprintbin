@@ -20,7 +20,7 @@ You can sign in with GitHub, Google or X.
 
 ## Counts
 
-The site counts how often a guide is copied or downloaded, once per visitor per guide per day. To do that it keeps a one-way hash for the rest of that day. It never stores an address, and the previous day's marks are deleted daily.
+The site counts how often a guide is copied, downloaded or read by an agent over MCP, once per visitor per guide per day for each. To do that it keeps a one-way hash for the rest of that day. It never stores an address, and the previous day's marks are deleted daily.
 
 The MCP endpoint counts the agents that use it, once per client per day, by the name the client sends. It uses the same kind of one-day mark.
 

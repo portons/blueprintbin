@@ -399,6 +399,12 @@ export async function handle(request, env, { store, fetch }) {
         return social.comment(store, user, id, text, () => ok)
       },
       counts: async () => (await social.votes(store, null)).counts,
+      // An agent took this guide or pack. A count that fails to save must not
+      // cost the agent its answer.
+      used: async (id) =>
+        social
+          .count(store, 'read', id, await visitor(request, env), () => true)
+          .catch((e) => console.log('error', e.stack || e.message)),
       viewer: async () => user,
       site: url.origin,
       changes: async () => {

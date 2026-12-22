@@ -103,7 +103,7 @@ let account = { user: null, providers: [], admin: false },
   hearts = { counts: {}, mine: [] },
   // A comment written before sign-in, waiting to be posted.
   draft = null,
-  totals = { download: {}, copy: {} },
+  totals = { download: {}, copy: {}, read: {} },
   cloud = []
 const social = () => site.hosted && !!site.api
 async function remote(path, data) {
@@ -122,8 +122,18 @@ async function remote(path, data) {
   return j
 }
 const votesFor = (id) => tally.counts[id] || 0
+// A guide is taken by downloading it, copying its prompt, or an agent reading
+// it over MCP. The number on the site is all three.
+const usesOf = (id) =>
+  ['download', 'copy', 'read'].reduce((n, k) => n + (totals[k]?.[id] || 0), 0)
+const allUses = () =>
+  Object.fromEntries(
+    Object.values(totals)
+      .flatMap(Object.keys)
+      .map((id) => [id, usesOf(id)]),
+  )
 // One request brings who is signed in and everything shared: votes, likes,
-// download counts and, for a signed-in person, their own packs.
+// use counts and, for a signed-in person, their own packs.
 async function sync() {
   const s = await remote('/state')
   account = { user: s.user, providers: s.providers, admin: s.admin }
@@ -212,7 +222,7 @@ async function hosted(path, data) {
     // Signed in, saved items and packs live with the account.
     packs: [...(account.user ? cloud : me.packs), ...catalog.packs],
     likes: account.user ? hearts.mine : me.likes,
-    counts: social() ? totals.download : me.counts,
+    counts: social() ? allUses() : me.counts,
     watches: [],
   })
   if (path === 'library') return view()
@@ -268,7 +278,7 @@ async function hosted(path, data) {
       }
       return {
         markdown: format.markdown(format.resolveItem(view(), id), view()),
-        count: social() ? totals.download[id] || 0 : me.counts[id],
+        count: social() ? usesOf(id) : me.counts[id],
       }
     }
     case 'pack': {
@@ -463,16 +473,16 @@ const repoLink = (s) =>
   '</a>'
 const liked = (id) => db.likes.includes(id)
 const likesFor = (id) => hearts.counts[id] || 0
-// Downloads of a technique count every guide under it.
-const downloadsFor = (x) =>
+// Uses of a technique count every guide under it.
+const usesFor = (x) =>
   [x.id, ...(x.implementations || [])].reduce(
     (n, id) => n + (db.counts[id] || 0),
     0,
   )
 // Shared numbers on a card, shown once there is something to show.
 const stats = (x) =>
-  social() && (likesFor(x.id) || downloadsFor(x))
-    ? `<span class="stats">${likesFor(x.id) ? ic('heart') + likesFor(x.id) : ''}${downloadsFor(x) ? ic('download') + downloadsFor(x) : ''}</span>`
+  social() && (likesFor(x.id) || usesFor(x))
+    ? `<span class="stats">${likesFor(x.id) ? ic('heart') + likesFor(x.id) : ''}${usesFor(x) ? `<span title="Downloads, prompt copies and agent reads">${ic('download')}${usesFor(x)}</span>` : ''}</span>`
     : ''
 const heart = (x) =>
   button(
@@ -485,7 +495,7 @@ const heart = (x) =>
   )
 // x is a technique or a pack.
 function actions(x) {
-  return `<div class="actions">${button('copy', 'Copy for AI', 'sparkles', x.id, 'copy')}${button('modes', '', 'chevron-down', x.id, 'mode', 'Preview prompt, choose mode and language')}${button('download', '', 'download', x.id, 'push', 'Download Markdown' + (downloadsFor(x) ? ' · ' + downloadsFor(x) + (social() ? ' downloads' : ' local downloads') : ''))}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div>`
+  return `<div class="actions">${button('copy', 'Copy for AI', 'sparkles', x.id, 'copy')}${button('modes', '', 'chevron-down', x.id, 'mode', 'Preview prompt, choose mode and language')}${button('download', '', 'download', x.id, 'push', 'Download Markdown' + (usesFor(x) ? ' · ' + usesFor(x) + (social() ? ' downloads' : ' local downloads') : ''))}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div>`
 }
 function card(x) {
   const s = x.ids ? null : lead(x),
@@ -565,8 +575,7 @@ function grid() {
       return words.every((w) => text.includes(w))
     })
   }
-  if (order === 'Downloads')
-    list.sort((a, b) => downloadsFor(b) - downloadsFor(a))
+  if (order === 'Downloads') list.sort((a, b) => usesFor(b) - usesFor(a))
   if (order === 'Name') list.sort((a, b) => a.title.localeCompare(b.title))
   if (order === 'Liked')
     list.sort((a, b) =>
@@ -778,7 +787,7 @@ function render() {
   const names = {
     Featured: 'Featured',
     Newest: 'Newest',
-    Downloads: 'Most downloaded',
+    Downloads: social() ? 'Most used' : 'Most downloaded',
     Liked: social() ? 'Most liked' : 'Liked first',
     Name: 'Name A–Z',
   }
@@ -1489,7 +1498,17 @@ async function handoffText(s, mode = 'Research') {
 }
 async function handoff(s, mode) {
   await copy(await handoffText(s, mode))
-  if (social()) remote('/count', { what: 'copy', id: s.id }).catch(() => {})
+  // The copy is done. Counting it does not hold up the message that says so.
+  if (social())
+    remote('/count', { what: 'copy', id: s.id }).then(
+      (r) => {
+        if (!r.counted) return
+        totals.copy[s.id] = (totals.copy[s.id] || 0) + 1
+        db.counts[s.id] = usesOf(s.id)
+        if ($('#grid')) grid()
+      },
+      () => {},
+    )
 }
 function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
   localStorage.setItem('pb-mode', mode)
