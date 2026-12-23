@@ -1,0 +1,176 @@
+{
+  "id": "stylized-rendering--pixiv-three-vrm",
+  "technique": "stylized-rendering",
+  "variant": "MToon anime shading with outlines",
+  "repo": "pixiv/three-vrm",
+  "sha": "d381848d37a6342b9e4b0c1dc94a91e0d0b95648",
+  "tech": "GLSL / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "A shifted N·L passes through a narrow linear ramp that blends shade and lit colours, rim and matcap light is added on top, and a second pass displaces vertices along normals to draw outlines.",
+  "needs": "You need a rasteriser with programmable vertex and fragment stages, depth testing and selectable face culling. Each draw needs positions, normals, UVs, model, view and projection matrices, the camera depth of each vertex, light directions, colours and shadow visibility, and an ambient irradiance term. Work in linear colour, then tone-map and encode afterwards.",
+  "mechanism": "**Observed: ramp (GLSL).** d = clamp(N·L, −1, 1), s = d + shift. With f = 1 − toony, t = clamp((s + f)/(2f), 0, 1) × shadow. The transition is linear, centred at d = −shift, with half-width f. Positive shift enlarges the lit area. Shadow multiplies the ramp rather than the light colour, so shadowed pixels fall to the shade colour instead of black. The TSL version uses the same ramp.\n\n**Observed: colour.** Each direct light adds C_light × mix(shade, lit, t)/π. Ambient adds irradiance × lit/π and never uses the shade colour. A legacy compatibility define caps each light's result at the lit colour. The optional shading-shift texture adds red × scale to the shift, and a shade texture multiplies the shade colour. A giEqualizationFactor uniform (default 0.9) is declared, but the supplied GLSL main shader never applies it.\n\n**Observed: rim and matcap (GLSL).** V is the normalised view-space vector from fragment to camera. The parametric rim is rimColor × saturate(1 − V·N + lift)^power. For matcap, x = normalize(Vz, 0, −Vx), y = V × x, and uv = (0.5 + 0.5 x·N, 0.5 − 0.5 y·N), followed by the texture transform. The sample times matcapFactor is added to the rim, then a rim texture multiplies the sum. A light accumulator S collects unshadowed direct light colours and ambient irradiance, and is divided by π unless a physically-correct-lights define is set. The rim is scaled by mix(1, S, rimLightingMix). Emission is added afterwards.\n\n**Observed: TSL rim.** Each direct light adds R × mix(0, C_light/π, m) and the indirect step adds R × mix(1, E/π, m), where R is the textured rim plus matcap, m the mix factor and E irradiance. The sum is R × (1 − m + m(ΣC + E)/π). TSL takes matcap UVs from a three.js helper with a vertical flip.\n\n**Observed: outline.** The object-space normal n is normalised. The offset is width × |transformed normal| × n, added to the position in object space. The TSL version computes that length with the model normal matrix, so under uniform model scale the scale cancels and width is in world units. The GLSL normal matrix comes from an unsupplied three.js chunk. Screen mode further multiplies by positive view depth z and divides by projection element P11. Under perspective, width is then a fraction in NDC y units. A width texture's green channel scales width. GLSL adds 10⁻⁶ × w to clip z. TSL writes the same expression but neither assigns nor returns it, so it has no visible effect. Outline colour is outlineColor × mix(1, shadedColour, lightingMix).\n\n**Observed: UV animation.** A mask's blue channel k (default 1) scales both motions. With angle a = phase × k, centred UV (x, y) becomes (x cos a + y sin a, −x sin a + y cos a). Re-centre, then add scroll × k. Offsets and phase accumulate delta × speed. The time unit is the caller's.\n\n**Limits.** The supplied files do not set the outline pass's cull side or submit the two draws. Light-loop and vertex chunks from three.js are also absent. The GLSL outline fragment negates its normal, but the net orientation depends on those unsupplied chunks.",
+  "differs": "Compared with the ColinLeung-NiloCat toon shader, MToon uses a linear ramp between authored lit and shade colours instead of a smoothstep band with a shadow tint. It also adds parametric rim and matcap terms. Its outline width is either constant in world units or a screen fraction with no near-distance clamp, not FOV-and-depth scaled with a cap. Pick MToon for artist-authored character materials. The Magpie entry is a pixel-art upscaling filter, so it solves a different problem.",
+  "contract": "**Inputs.** Colours are linear RGB. N, L and V are unit vectors in view space, with L pointing toward the light and V toward the camera. Shadow is in [0, 1], and 0 means occluded. Light colour already includes distance and cone attenuation but not shadow. z is positive distance along the camera forward axis. The outline offset is in object space.\n\n**Observed defaults.** lit (1,1,1); shade (0,0,0); shift 0; toony 0.9; shift-texture scale 1; rim colour black; rim mix 1; rim power 5; lift 0; matcap factor white (matcap off without a texture); emission black, intensity 1; outline width 0, colour black, lighting mix 1, mode none; animation speeds 0. Vertex colours are ignored by default.\n\n**Lifetime and ownership (proposed).** The material owns parameters and the accumulated animation state. It updates them once per frame on the CPU. The renderer owns meshes, lights and shadow maps.\n\n**Boundaries (proposed).** Clamp f to at least 1e-5, because toony = 1 divides by zero in the observed formula. Keep rim power above 0. Guard the matcap x normalisation when Vx and Vz are both near 0.\n\n**Output.** One linear RGB plus alpha per fragment (alpha forced to 1 when opaque), and a displaced clip position for the outline.",
+  "steps": [
+    "Build the ramp as a pure function of N·L, shift, toony and shadow, with the f clamp. Unit-test it on the CPU.",
+    "Add the light loop: accumulate mix(shade, lit, t) × C/π into diffuse and C into S. After the loop, add ambient × lit/π to diffuse and ambient to S. Then scale S by 1/π.",
+    "Add the parametric rim, then the matcap, then the rim mask. Scale by mix(1, S, rimMix), and add emission.",
+    "Add texture inputs: base colour (multiplies lit), shade, shift (red), normal map, emissive and rim mask. Apply the animated UV to the surface textures. Sample the matcap with its own view-derived UV.",
+    "Add the outline draw. Cull front faces, keep depth test and write on, displace in the vertex stage, shade with the outward normal, and apply the outline tint.",
+    "Add per-frame accumulation of scroll offsets and rotation phase."
+  ],
+  "integration": "**Frame order (proposed).** Advance UV animation, render shadow maps, draw opaque base meshes, draw their outlines, then handle transparent materials in your normal sorted order. Then tone-map, encode and fog.\n\n**Vertex order.** Morph, skin, normalise the normal, displace, project.\n\n**Decision rules.**\n- Outline mode none, or width 0: skip the outline draw (proposed). Observed TSL also skips displacement in mode none.\n- World mode: offset = w × |M_normal n| × n.\n- Screen mode: offset = that × z/P11.\n- Final colour, base pass: diffuse + mix(1, S, m) × R + emission.\n- Outline pass: outlineColor × mix(1, final, k).\n\n**Proposed choices.**\n- Shade the outline with the outward normal. Verify this with a lit sphere.\n- Apply the 10⁻⁶ × w depth push in your outline vertex stage. Flip its sign for reversed-Z.\n- For orthographic cameras in screen mode, use offset factor 1/P11 without z. The observed formula has no orthographic branch.\n- Starting values for tuning: shade = 0.6 × lit, toony 0.9, screen width 0.003–0.006.\n\n**Fallbacks.** A missing texture means multiply by 1, add 0 shift, mask k = 1 and matcap 0. A light without shadows uses shadow 1.\n\n**Shadow separation.** If your engine pre-multiplies light colour by shadow, keep the unshadowed colour and pass shadow separately. The TSL code does this by re-evaluating light setup. If it cannot, or a custom shadow hook is present, it uses the shadowed colour with shadow 1. Shadows then darken instead of switching to shade.\n\n**Known backend difference.** GLSL samples the outline width mask with the raw mesh UV. TSL uses the animated UV.",
+  "cost": "**Derived estimate.** Fragment work is O(number of lights). Each light needs a dot product, one clamped divide and a three-channel mix, plus whatever shadow sampling costs. Rim and matcap add one pow, a cross product, a normalisation and a few dot products once per fragment.\n\nWith every optional surface texture present there are up to 8 fetches per fragment: base, shade, shift, animation mask, normal, emissive, matcap and rim mask. Shadow taps are extra. The outline adds one vertex fetch for its width mask.\n\nThe outline roughly doubles draw calls and vertex invocations for outlined meshes. Because it reuses the full fragment shader, the visible rim pixels pay full shading cost. It needs no extra render targets.\n\n**Profiling plan.** Time the base and outline passes separately on the GPU. Compare outline on and off at two resolutions, and 1 against 4 lights. If fragment time dominates with lighting mix 0, proposed optimisation: compile a flat-colour outline variant.",
+  "risks": "- **Flickering or noisy terminator.** The ramp is too narrow (toony near 1). Lower toony, or widen f using screen-space derivatives (a proposed addition).\n- **Black shadow side.** Shade colour is still the black default. Set it.\n- **Shadows go black rather than shade.** Shadow was applied to the light colour. Inspect the light colour and shadow separately.\n- **Cracks in outlines at hard edges.** Split vertex normals displace apart. Use smoothed outline normals (proposed).\n- **Outline covers the whole model.** Culling is wrong. Check which faces the outline draw culls.\n- **Outline width changes with model scale.** The normal-length factor is missing. Non-uniform scale also makes width vary by direction.\n- **Outline too thick in orthographic view or far away.** The screen formula multiplies by z. Check the camera type.\n- **Outline lit inversely.** The normal was flipped once too often or not at all. View the normals as colour.\n- **Dim or overbright light.** The π factor was applied twice or omitted. Use a light of colour π on a white surface and expect 1.\n- **Rim glows in shadow.** This is expected, because S ignores shadow.",
+  "fixture": "**Surface.** lit (0.8, 0.6, 0.4), shade (0.4, 0.2, 0.2), toony 0.9, shift 0, N·L = 0.05, shadow 1. One light of colour (π, π, π), no ambient. Rim colour 0.2 grey, V·N = 0.5, lift 0, power 5, rim mix 1. No textures or emission.\n\n**Ramp.** f = 0.1, t = (0.05 + 0.1)/0.2 = 0.75. Mixed colour = (0.7, 0.5, 0.35). Diffuse is the same, since π/π = 1.\n\n**Rim.** 0.2 × 0.5⁵ = 0.00625. S = π/π = 1. Final = (0.70625, 0.50625, 0.35625).\n\n**Outline tint,** using the outward normal (proposed), colour 0.1 grey and lighting mix 0.5: 0.1 × (0.5 + 0.5 × final) = (0.0853125, 0.0753125, 0.0678125).\n\n**Outline width.** Screen mode, w = 0.005, z = 4, vertical FOV 60°, unit scale, normal along view y. P11 = 1.7320508. Offset = 0.005 × 4/1.7320508 = 0.011547. NDC shift = P11 × 0.011547/4 = 0.005, which is 2.7 px at 1080 px height.\n\n**Matcap UV.** V = (0,0,1), N = (0.6, 0, 0.8) gives (0.8, 0.5) before the texture transform.",
+  "test": "These are tests to run; none have been executed here. Use tolerance 1e-5 on the CPU and 2/255 for 8-bit linear readback.\n- **Fixture:** reproduce every value above.\n- **Ramp ends:** with toony 0.9 and shift 0, d = −0.1, 0 and 0.1 give t = 0, 0.5 and 1.\n- **Shift:** shift 0.2 moves t = 0.5 to d = −0.2.\n- **Shadow:** d = 1 with shadow 0 gives the shade colour times C/π.\n- **Boundary:** toony = 1 yields finite output and a hard step. Toony 0 gives (d + 1)/2 at shift 0.\n- **Rim mix:** m = 0 leaves the rim unchanged with no lights. m = 1 with no lights or ambient removes it.\n- **Scale regression:** world-mode pixel width stays equal at model scales 1 and 10, with the camera and on-screen silhouette held equivalent in world space.\n- **Screen regression:** at z = 2 and z = 10 under perspective, the width stays within 1 px.\n- **UV:** phase π/2, k = 1, UV (1, 0.5) gives (0.5, 0). With k = 0 the UV is unchanged.\n- **Backend parity:** if you write two shader backends, compare the fixture in both.",
+  "evidence": [
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 116,
+      "end": 133,
+      "symbol": "getShading"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 138,
+      "end": 155,
+      "symbol": "getDiffuse"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 159,
+      "end": 180,
+      "symbol": "RE_IndirectDiffuse_MToon"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 22,
+      "end": 22,
+      "symbol": "giEqualizationFactor"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 315,
+      "end": 330,
+      "symbol": "uvAnimMask"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 438,
+      "end": 442,
+      "symbol": "nonPerturbedNormal"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 502,
+      "end": 518,
+      "symbol": "shadingShiftTextureScale"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag",
+      "start": 761,
+      "end": 811,
+      "symbol": "rimMix"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.vert",
+      "start": 70,
+      "end": 82,
+      "symbol": "objectNormal"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/shaders/mtoon.vert",
+      "start": 95,
+      "end": 112,
+      "symbol": "outlineOffset"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/MToonMaterial.ts",
+      "start": 399,
+      "end": 433,
+      "symbol": "shadingToonyFactor"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/MToonMaterial.ts",
+      "start": 538,
+      "end": 545,
+      "symbol": "_updateUVAnimation"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts",
+      "start": 23,
+      "end": 34,
+      "symbol": "feather"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts",
+      "start": 59,
+      "end": 99,
+      "symbol": "splitShadow"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts",
+      "start": 131,
+      "end": 166,
+      "symbol": "indirectSpecular"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts",
+      "start": 329,
+      "end": 340,
+      "symbol": "refOutlineLightingMixFactor"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts",
+      "start": 347,
+      "end": 395,
+      "symbol": "clipScale"
+    },
+    {
+      "path": "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts",
+      "start": 514,
+      "end": 519,
+      "symbol": "matcapUV"
+    }
+  ],
+  "files": [
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L116-L133",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L138-L155",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L159-L180",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L22-L22",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L315-L330",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L438-L442",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L502-L518",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag#L761-L811",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.vert#L70-L82",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.vert#L95-L112",
+    "packages/three-vrm-materials-mtoon/src/MToonMaterial.ts#L399-L433",
+    "packages/three-vrm-materials-mtoon/src/MToonMaterial.ts#L538-L545",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts#L23-L34",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts#L59-L99",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts#L131-L166",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts#L329-L340",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts#L347-L395",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts#L514-L519"
+  ],
+  "blobs": {
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.frag": "69333a80f3c9291a32d899ea4cd58e045068d47e",
+    "packages/three-vrm-materials-mtoon/src/shaders/mtoon.vert": "f1815e97b126d94885bb9a4570c869c2ff2bbd0d",
+    "packages/three-vrm-materials-mtoon/src/MToonMaterial.ts": "564fbec785438472716156f7176d86464c300cc0",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonLightingModel.ts": "d86beac3aa95fc5b4d6b7cff30d2afa06fa24f0e",
+    "packages/three-vrm-materials-mtoon/src/nodes/MToonNodeMaterial.ts": "4ecb42fa0822ac9c5be0726a535dbfc3a0008d76"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:25:58.150Z"
+  }
+}

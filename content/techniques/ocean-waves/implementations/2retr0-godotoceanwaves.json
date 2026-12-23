@@ -1,0 +1,156 @@
+{
+  "id": "ocean-waves--2retr0-godotoceanwaves",
+  "technique": "ocean-waves",
+  "variant": "TMA-spectrum compute FFT cascades",
+  "repo": "2Retr0/GodotOceanWaves",
+  "sha": "a171446f8174348895aaafc426576c26261058b9",
+  "tech": "GLSL / GDScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "A compute pipeline that seeds a finite-depth directional wave spectrum, animates it by dispersion, inverse-transforms four packed complex grids per cascade, and writes displacement, slope and persistent foam maps.",
+  "needs": "- Compute shaders with storage buffers, 2D array storage textures, workgroup shared memory and explicit memory barriers.\n- Complex arithmetic and a power-of-two FFT.\n- A surface renderer that samples the output maps (you write this; it is not in the supplied files).\n- A CPU or debug readback path for tests.\n\nNot supplied, so designed here or unknown: the butterfly-table shader, the transpose shader, the GPU wrapper, the cascade parameter class (and its defaults) and the water material.",
+  "mechanism": "**Observed, with g = 9.81 and depth d = 20 m.** Each cascade is a square tile of side L metres on an N×N grid. Δk = 2π/L and k = (index − N/2)·Δk. The magnitude is |k| + 1e-6.\n\n**Sea state.** Inputs are wind U (m/s) and fetch F (entered in km, converted to m).\n- α = 0.076·(U²/(F·g))^0.22\n- ωp = 22·(g²/(U·F))^(1/3), in rad/s\n\n**Dispersion.** ω = √(g·k·tanh(kd)). The derivative is ω′ = g·(tanh(kd) + kd·(1 − tanh²(kd)))/(2ω).\n\n**Energy (TMA).**\n- JONSWAP: α·g²·ω⁻⁵·exp(−1.25(ωp/ω)⁴)·3.3^r.\n- r = exp(−(ω−ωp)²/(2σ²ωp²)), with σ = 0.07 for ω ≤ ωp and 0.09 above.\n- Depth factor, with x = min(ω√(d/g), 2): x²/2 if x ≤ 1, otherwise 1 − (2−x)²/2.\n\n**Direction (Hasselmann).** Let p = ω/ωp.\n- s = 6.97·p^4.06 for ω ≤ ωp.\n- Otherwise s = 9.77·p^(−2.33 − 1.45(U·ωp/g − 1.17)).\n- Add 16·tanh(ωp/ω)·swell², giving S.\n- D = Q(S)·|cos((θ − windAngle)/2)|^(2S).\n- Q(S), for S < 0.4: 1/(2π) + S(0.220636 + S(−0.109 + 0.090S)).\n- Q(S), otherwise: (0.5√S + 0.0625/√S)/√π.\n- θ = atan2(k_first, k_second), where k_first follows the grid x index.\n- The final direction weight is a blend: (1 − spread)·D + spread/(2π).\n- It is then multiplied by exp(−(1 − detail)²·k²).\n\n**Seed.** A = z·√(2·E·W·ω′/k·Δkx·Δky). E is the TMA energy, W the direction weight, and z a complex pair of standard normals. z comes from a Box–Muller transform of an integer hash of (index + seed). Each texel stores A(k) and conj(A(−k)). The mirror index is (−index) mod N.\n\n**Time.** h = A(k)·e^(iωt) + conj(A(−k))·e^(−iωt). This is Hermitian, so its inverse transform is real. Two real fields therefore share one complex transform as F + iG.\n\n**Axis swap.** The transform is rows, transpose, rows, with no transpose back. Output texel x (call it u) is therefore conjugate to the second k component, and texel y (v) to the first. This explains the swapped components in the source. It is a derivation, since the transpose shader is absent.\n\nWith ku and kv named that way, the spectra are:\n- Du = i·h·ku/k and Dv = i·h·kv/k\n- height = h\n- ∂h/∂u = i·ku·h and ∂h/∂v = i·kv·h\n- ∂Du/∂u = −h·ku²/k and ∂Dv/∂v = −h·kv²/k\n- ∂Dv/∂u = −h·ku·kv/k\n\nThe four packed slots are (Du + i·height), (Dv + i·∂h/∂u), (∂h/∂v + i·∂Du/∂u) and (∂Dv/∂v + i·∂Dv/∂u).\n\n**Foam.** J = (1 + ∂Du/∂u)(1 + ∂Dv/∂v) − (∂Dv/∂u)². J falls where horizontal displacement compresses or folds the surface.",
+  "differs": "Here wind and fetch set the peak and energy, and a single TMA spectrum uses Hasselmann spreading whose exponent depends on wind speed, unlike the blended 2cos² direction in FFT-Ocean and OceanDemo. It runs a Stockham FFT from a lookup table with one transpose, and accumulates foam linearly from a Jacobian threshold, not a smoothstep as in open-water-webgpu. Pick it for physically named controls and one-cascade-per-frame load spreading; add band limits yourself.",
+  "contract": "**Spectrum texture:** one layer per cascade, four floats (A(k).re, A(k).im, conj A(−k).re, conj A(−k).im). The source allocates RGBA32F but declares rgba16f in the shader. Use matching rgba32f.\n\n**FFT buffer:** complex float pairs. Element index = c·8N² + half·4N² + slot·N² + y·N + x, where c is the cascade and half 0 is input, half 1 output. Size is 64N² bytes per cascade.\n\n**Twiddle table:** log2N × N entries of four 32-bit words: two read indices stored as integer bits, then a complex twiddle.\n\n**Displacement map (RGBA16F):** (Du, height, Dv, 0) in metres.\n\n**Normal map (RGBA16F):** (slope_u, slope_v, ∂Du/∂u, foam). Slopes are dimensionless and foam is in [0,1]. This is not a unit normal.\n\n**Coordinates:** texel (x,y) sits at (x·L/N, y·L/N) in the tile and wraps periodically. World-axis assignment is your choice.\n\n**Lifetime:** the seed persists until parameters change. FFT data is scratch. Foam persists across updates, so clear it to zero at creation and on reset. The generator owns all resources; the renderer only reads the maps.\n\n**Limits:** the source dispatches assume a power-of-two N from 128 to 1024, because of its 64- and 32-wide divisions and its 1024-wide FFT group.",
+  "steps": [
+    "Allocate the resources. Build the twiddle table once per N (proposed, as the original table shader is absent). For stage s, let m = 2^s. For output index c: read a = floor(c/(2m))·m + (c mod m) and b = a + N/2. The twiddle is exp(+iπ·(c mod 2m)/m).",
+    "Write the seed pass. Evaluate A at the texel index and again at the mirrored index, using the same pure function so both texels agree. Proposed guards: set A = 0 at DC and on index 0 of either axis (Nyquist), and clamp the Box–Muller uniform to at least 1e-7.",
+    "Write the modulation pass. Rebuild k, ω and h from the absolute time, form the eight spectra and pack them into the four input slots. Multiplying by i maps (a,b) to (−b,a).",
+    "Write the row FFT. One workgroup handles one row of one slot. Load N values into shared buffer 0. For each stage, issue a shared-memory barrier, then set out[c] = in[a] + twiddle·in[b], alternating between two shared buffers. Write the final buffer (stage count mod 2) to the output half. Apply no 1/N normalisation.",
+    "Write the transpose (proposed): input[y][x] = output[x][y] for all four slots. Then run the row FFT again. Put a buffer barrier between every pair of dependent passes. The source adds an explicit one only after transpose, and its wrapper's automatic behaviour is unknown.",
+    "Write the unpack pass. Read the output half and multiply by (−1)^(x+y) to undo the centred-frequency indexing. Split real and imaginary parts, then write displacement, slopes and updated foam.",
+    "Connect the renderer and the scheduler, then run the single-mode fixture before enabling random spectra."
+  ],
+  "integration": "**Observed scheduling.** On each update call:\n1. Any cascades left from the previous round are processed at once.\n2. Each cascade's time advances by Δt, and its foam rates are recomputed.\n3. A new round is queued. One cascade is then processed per frame, highest index first.\n\nThe first call also initialises the GPU, sized for at least two cascades. The seed pass runs only when a cascade is flagged dirty. The order within a cascade is: seed (if dirty), modulate, FFT, transpose, FFT, unpack.\n\n**Observed foam rules,** with `amount` a user value described as ranging 0–10:\n- grow = Δt·amount·7.5\n- decay = Δt·max(0.5, 10 − amount)·1.15\n- foam = clamp(foam_prev·exp(−decay) + max(0, whitecap − J)·grow, 0, 1)\n\n**Observed slopes:** (∂h/∂u, ∂h/∂v) divided component-wise by (1 + |∂Du/∂u|, 1 + |∂Dv/∂v|).\n\n**Proposed renderer.** For each cascade, sample at worldXZ/L with repeat filtering. Sum the displacements and offset the vertex by (Du, height, Dv). Sum the slopes and use normal = normalize(−su, 1, −sv). Combine foam by clamped sum.\n\n**Proposed starting values:** N = 256; L = 250, 67 and 17 m; U = 20 m/s; F = 550 km; swell 0.8; spread 0.2; detail 1; whitecap 0.5; amount 5. These are not observed defaults, apart from U and F, which are function defaults. Tune by eye.\n\n**Proposed changes to consider:**\n- The seed shader has no wavenumber band limits, so overlapping cascades can count the same waves twice. Give each cascade a non-overlapping [kmin, kmax).\n- With an unnormalised inverse FFT and unit normals, the expected height variance is 8·ΣE·W·ω′/k·Δk² (derived). For the physical spectrum, scale A by 1/√8. Omit this to keep the larger look.\n- With the positive twiddle and e^(iωt), dominant waves travel opposite to windAngle. Add π to windAngle if you want them to travel toward it. The angle is measured from +u toward +v.\n\n**Fallback (proposed):** if the group or shared-memory limits are too low, run one Stockham stage per dispatch using two storage buffers. Until a cascade has been computed once, its maps should be zero.",
+  "cost": "**Per cascade update at N = 256** (derived, not measured):\n- Modulate: 65,536 texels and 262,144 complex writes.\n- FFT: 4 slots × 2 directions × N² × log2N ≈ 4.19 million complex multiply-adds.\n- Transpose: 262,144 moves.\n- Unpack: 65,536 texels.\n- Seed, only when dirty: 131,072 amplitude evaluations.\n\n**Memory per cascade:**\n- FFT buffer: 4 MiB.\n- RGBA32F seed: 1 MiB.\n- Two RGBA16F maps: 1 MiB.\n- Total: 6 MiB, plus one shared 32 KiB twiddle table.\n\nThe source FFT group is 1024 invocations wide with 16 KiB of shared memory. At N = 256, three quarters of the invocations exit immediately. Size the group to N instead, and check device limits.\n\n**Profiling plan:** timestamp each pass for N = 128, 256, 512 and 1024. Record the worst frame both under steady one-cascade-per-frame scheduling and on the flush path, where an early update processes several cascades at once. Compare FFT time per N²·log2N.",
+  "risks": "- **Checkerboard output:** the (−1)^(x+y) correction is missing or applied twice.\n- **Noise or wrong waveform:** bad twiddle indices, the final ping-pong buffer chosen wrongly, or a missing barrier. Test an impulse through one row.\n- **Lighting rotated against crests:** the u/v component swap was lost, or a second transpose was added without swapping back.\n- **Ghost signal in a paired channel:** the spectrum is not Hermitian. Check mirror indexing and zero the Nyquist lines.\n- **NaNs:** log(0), atan2(0,0) or division by ω at DC. Read back the seed texture.\n- **Early-exit invocations before barriers:** this may be rejected or behave badly on some compilers. Use an exactly sized group.\n- **Foam varying with frame rate:** the rates use the Δt of the update call, while a cascade may be processed a different number of times (for example, replaced or delayed rounds). Count processed updates and elapsed time per cascade.\n- **Foam that never appears:** J stays above whitecap. View J directly.\n- **Visibly different cascade ages:** the staggering is intentional load spreading. Raise the update rate or process all cascades together.",
+  "fixture": "**Pipeline fixture** (run on a CPU reference, or with dispatch counts rounded up). N = 8, L = 8 m, d = 20, t = 0. Bypass the random seed: set A(index x=4, y=5) = 0.5 and every other A to 0. Texel (4,5) then holds (0.5, 0, 0, 0) and texel (4,3) holds (0, 0, 0.5, 0).\n\nHere ku = ±π/4 = ±0.785398 and kv = 0. The expected values, for every y, are:\n- height = cos(πx/4)\n- Du = −sin(πx/4)\n- Dv = 0\n- ∂h/∂u = −0.785398·sin(πx/4)\n- J = 1 − 0.785398·cos(πx/4)\n\nAt x = 0: height 1, Du 0, J = 0.214602. With whitecap 0.5, amount 1, Δt 0.1 and zero prior foam: grow = 0.75, decay = 1.035, and foam = 0.285398·0.75 = 0.214049. A second unpack of the same field gives 0.214049·0.355227 + 0.214049 = 0.290085.\n\nAt x = 2: height 0, Du −1, slope_u −0.785398, J = 1, foam 0.\n\n**Energy fixture.** U = 20, F = 550,000 m, evaluated at ω = ωp with swell 0:\n- α ≈ 0.009381\n- ωp ≈ 0.4533\n- JONSWAP ≈ 44.58\n- depth factor ≈ 0.2095\n- E ≈ 9.34\n- s = 6.97 and Q ≈ 0.758",
+  "test": "These checks are specified here and have not been run.\n\n**Normal**\n- The pipeline fixture matches within 1e-4 on 32-bit buffers and 2e-3 after 16-bit storage.\n- The energy fixture matches within 0.5%.\n- A random FFT input matches a direct unnormalised 2D inverse DFT (including the transpose) with relative error below 1e-4.\n\n**Boundary**\n- DC and Nyquist seeds are zero with the proposed guards.\n- No NaN or Inf appears for swell 0 and 1, spread 0 and 1, detail 0 and 1, at N = 128 and 1024.\n- A zero spectrum gives zero maps and J = 1. With whitecap ≤ 1, no new foam appears.\n- Foam stays in [0,1] for large Δt.\n\n**Regression**\n- In the fixture, t = 0.565902 s (ω = 2.77574) gives height = −sin(πx/4), confirming travel toward −u.\n- With foam generation off, one update multiplies foam by exp(−decay).\n- The same seed and parameters reproduce the same maps on the same device.\n- Imaginary residue for any single unpacked spectrum is below 1e-4 of its peak.\n- Interrupting a staggered round with a new update processes each remaining cascade exactly once.",
+  "evidence": [
+    {
+      "path": "assets/shaders/compute/spectrum_compute.glsl",
+      "start": 58,
+      "end": 66,
+      "symbol": "dispersion_relation"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_compute.glsl",
+      "start": 69,
+      "end": 86,
+      "symbol": "hasselmann_directional_spread"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_compute.glsl",
+      "start": 89,
+      "end": 101,
+      "symbol": "TMA_spectrum"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_compute.glsl",
+      "start": 103,
+      "end": 124,
+      "symbol": "get_spectrum_amplitude"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_compute.glsl",
+      "start": 34,
+      "end": 49,
+      "symbol": "gaussian"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_modulate.glsl",
+      "start": 59,
+      "end": 69,
+      "symbol": "modulation"
+    },
+    {
+      "path": "assets/shaders/compute/spectrum_modulate.glsl",
+      "start": 71,
+      "end": 89,
+      "symbol": "dhz_dx"
+    },
+    {
+      "path": "assets/shaders/compute/fft_compute.glsl",
+      "start": 37,
+      "end": 59,
+      "symbol": "ROW_SHARED"
+    },
+    {
+      "path": "assets/shaders/compute/fft_unpack.glsl",
+      "start": 36,
+      "end": 50,
+      "symbol": "sign_shift"
+    },
+    {
+      "path": "assets/shaders/compute/fft_unpack.glsl",
+      "start": 53,
+      "end": 67,
+      "symbol": "jacobian"
+    },
+    {
+      "path": "assets/water/wave_generator.gd",
+      "start": 31,
+      "end": 49,
+      "symbol": "butterfly_factors"
+    },
+    {
+      "path": "assets/water/wave_generator.gd",
+      "start": 56,
+      "end": 63,
+      "symbol": "pass_num_cascades_remaining"
+    },
+    {
+      "path": "assets/water/wave_generator.gd",
+      "start": 65,
+      "end": 85,
+      "symbol": "should_generate_spectrum"
+    },
+    {
+      "path": "assets/water/wave_generator.gd",
+      "start": 90,
+      "end": 109,
+      "symbol": "foam_grow_rate"
+    },
+    {
+      "path": "assets/water/wave_generator.gd",
+      "start": 116,
+      "end": 121,
+      "symbol": "JONSWAP_alpha"
+    }
+  ],
+  "files": [
+    "assets/shaders/compute/spectrum_compute.glsl#L58-L66",
+    "assets/shaders/compute/spectrum_compute.glsl#L69-L86",
+    "assets/shaders/compute/spectrum_compute.glsl#L89-L101",
+    "assets/shaders/compute/spectrum_compute.glsl#L103-L124",
+    "assets/shaders/compute/spectrum_compute.glsl#L34-L49",
+    "assets/shaders/compute/spectrum_modulate.glsl#L59-L69",
+    "assets/shaders/compute/spectrum_modulate.glsl#L71-L89",
+    "assets/shaders/compute/fft_compute.glsl#L37-L59",
+    "assets/shaders/compute/fft_unpack.glsl#L36-L50",
+    "assets/shaders/compute/fft_unpack.glsl#L53-L67",
+    "assets/water/wave_generator.gd#L31-L49",
+    "assets/water/wave_generator.gd#L56-L63",
+    "assets/water/wave_generator.gd#L65-L85",
+    "assets/water/wave_generator.gd#L90-L109",
+    "assets/water/wave_generator.gd#L116-L121"
+  ],
+  "blobs": {
+    "assets/shaders/compute/spectrum_compute.glsl": "ed962ef1558ed8d1d7fbfa7a03f871a69eb01636",
+    "assets/shaders/compute/spectrum_modulate.glsl": "eec2e0f7b4d900f0aeb1e75d6e78cb1f3757524c",
+    "assets/shaders/compute/fft_compute.glsl": "11716b5e89a2505c555044297113cc0eeb2e2d67",
+    "assets/shaders/compute/fft_unpack.glsl": "000d840dc98c6ab9d8c3869c6748781652e4f1e9",
+    "assets/water/wave_generator.gd": "3e2e97aacd75eb652223c61491bbf0a6bf22c6fc"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:25:30.150Z"
+  }
+}

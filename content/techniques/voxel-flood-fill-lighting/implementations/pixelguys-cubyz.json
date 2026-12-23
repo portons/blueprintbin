@@ -1,0 +1,143 @@
+{
+  "id": "voxel-flood-fill-lighting--pixelguys-cubyz",
+  "technique": "voxel-flood-fill-lighting",
+  "variant": "RGB sun and block light propagation",
+  "repo": "PixelGuys/Cubyz",
+  "sha": "6d806b322fa2686e9018135680be402cd735006a",
+  "tech": "Zig",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Spread light by per-channel max flood fill, remove it with a matching-value destructive flood followed by reseeding, and sample the two fields trilinearly into packed vertex light.",
+  "needs": "You need:\n- Cubic chunks of side N. N is defined outside the supplied file; this guide proposes N=32.\n- Six-face neighbor lookup, with +Z as up.\n- Per block: an RGB emission, an RGB absorption (0xRRGGBB), and a per-face flag saying the model occludes that face. Air never occludes.\n- A FIFO queue.\n- A mesher that can request four light values per quad.",
+  "mechanism": "**Observed.** Each chunk has two independent fields, block light and sunlight, each RGB with 8 bits per channel. A queue entry holds a position, an RGB value, the direction back to its sender (6 means none) and a 3-bit active-channel mask.\n\n**Add pass**\n1. Pop an entry and take the per-channel max of it and the stored value. If nothing increased, stop there.\n2. Otherwise store it and visit all neighbors except the sender.\n3. Subtract `8*voxelSize`, saturating. voxelSize is the level-of-detail scale, 1 at full detail.\n4. Exception: a sun value moving down with all three channels at 255 is not attenuated.\n5. Apply exit absorption from the current block, then entry absorption from the destination block.\n\nIt terminates because stored values only rise and are bounded.\n\n**Absorption.** The amount is `absorption*voxelSize`, saturating, subtracted per channel.\n- Entry: applies if the receiver occludes the face toward the sender.\n- Exit: applies only if the block occludes the exit face and not the opposite face. This avoids charging a full cube twice.\n\n**Removal pass.** An entry carries the value the removed path would have delivered.\n- An active channel whose stored value differs is deactivated. If the stored value is nonzero, the cell is recorded as a reseed point.\n- In the block field, a cell emitting on a still-active channel is also recorded.\n- After those checks, channels whose carried value is 0 are deactivated.\n- The first entry of the originating chunk is then forced fully active.\n- Active channels are zeroed. The carried value, attenuated and occluded as above, goes to the neighbors with the mask.\n- Zero-valued entries are still enqueued, so surviving light next to the cleared region is found.\n\nAfter all removal, each recorded cell takes max(stored, own emission; emission is 0 for sun). Nonzero cells are temporarily zeroed, so the add pass does not reject them, and then flooded.\n\n**Chunk crossing.** Outgoing entries are grouped by face. After the local queue drains, the neighbor applies entry absorption and runs the same pass recursively. A missing neighbor drops them.\n\n**Loading and uniform sun**\n- Loading can also pull light from the six boundary planes of loaded neighbors.\n- The uniform sun shortcut fills a chunk with 255 and seeds the adjacent planes of the five non-upper neighbors. Sides receive `255-8*voxelSize`, saturating; the chunk below receives 255.\n- The test that selects the shortcut is not in the file.\n\n**Sampling.** A lookup outside the chunk reads the same-scale neighbor, or returns zero if it is missing. A corner sample trilinearly blends eight voxels around `point + 0.5*normal - 0.5`.",
+  "contract": "**Storage.** Each cell has `L[block]` and `L[sun]`, each three bytes (0–255). The observed storage is a 32-bit RGB-plus-padding value in a palette-compressed array. Flat arrays are a proposed substitute.\n\n**Ownership and lifetime.** Each loaded chunk owns both fields. They are created zeroed (proposed) and released on unload. Queues and boundary lists live for one update.\n\n**Coordinates.** Positions are chunk-local integers in [0,N). World position is `origin + local*voxelSize`. Directions are ±X, ±Y, ±Z.\n\n**Outputs**\n- The set of chunks written, so they can be remeshed.\n- Four 30-bit words per quad. Each channel is `value>>3`. From bit 25 downward, in 5-bit steps: sunR, sunG, sunB, blockR, blockG, blockB.\n\n**Boundaries.** Arithmetic saturates at 0. A missing neighbor reads as dark and receives nothing.\n\n**Locking.** The observed lock covers one chunk's local loop and is released before recursing. This is no guarantee of a consistent multi-chunk update. Proposed: run all light updates on one thread.",
+  "steps": [
+    "Data and attenuation. Build the two fields, block tables and neighbor lookup. Write one function `transfer(value, field, fromCell, toCell, dir)`: apply distance falloff with the downward-sun exception, then exit absorption, then entry absorption. Use it for every crossing (proposed consolidation).",
+    "Add flood. Implement FIFO max-propagation. Seed block light with emissions and sunlight with 255 at sky-exposed cells, with sender=none. Proposed: use world-addressed cells in one queue instead of recursion, and collect written chunks in a hash set.",
+    "Removal. Implement the mask rules and collect reseed cells across all chunks. Only after the whole removal queue drains, reseed with max(stored, emission), zero those cells, enqueue and run the add flood.",
+    "Streaming. On chunk load, seed its emitters and sky cells. For each loaded face neighbor, pull boundary light through `transfer`, using the neighbor block as source. Also push the new chunk's light outward if neighbors were computed while it was absent.",
+    "Uniform sun shortcut. Proposed eligibility: every cell is non-attenuating air and the sky above is known to be open. Fill 255 and seed only the sides and bottom, applying entry absorption. Mark the chunk itself dirty. The observed shortcut function does not add its own chunk to the refresh list.",
+    "Sampling and packing. Implement lookup, the corner sample, the quad paths and the bit packing. Start with full-cube corner quads."
+  ],
+  "integration": "**Observed constants:** falloff 8 per cell per unit voxelSize, direct sun 255, queue initial capacity 4096.\n\n**Edit order (proposed; the caller is not supplied)**\n1. Save the old block.\n2. Write the new block.\n3. For each field, run removal seeded at the edited cell with its stored value, then reseed.\n4. Remesh written chunks, plus face, edge and corner neighbors whose samples touch changed boundary cells.\n\nDuring removal, use the **old** block for exit absorption from the edited cell. Stored downstream values were computed with it. The observed code reads current block data, which can mismatch for one-sided occluders.\n\n**Observed discrepancies in the boundary pull**\n- Exit absorption reads this chunk's block at the wrapped neighbor coordinate, not the neighbor's block.\n- The face arguments are opposite to the convention used elsewhere. The correct choice is exit face = sender-to-receiver and entry face = receiver-to-sender.\n- Use the `transfer` function from step 1.\n\n**Quad sampling (observed, in priority order)**\n1. Texture without occlusion: sample the block cell once and use it for all four vertices.\n2. Axis-aligned model: sum precomputed `(offset, weight[4])` samples, then divide by 256. How the weights are generated is not shown. Proposed: make each vertex's weights total at most 256.\n3. At voxelSize 1, each sample in path 2 is darkened first. With s the sample and t the value one cell along the normal: `d=min(8, max(0,s-t))` and `s'=max(0, s - d*5/2)` in integer arithmetic.\n4. Quad with only block-corner vertices: take a corner sample at `blockPos + trunc(vertex)`.\n5. Otherwise: take corner samples at the eight corners of the cell containing the vertex, then blend with fractions clamped to [0,1].\n\nEach trilinear weight is `floor(w*256)`. Accumulate in at least 16 bits, then integer-divide by 256.\n\n**Fallback (proposed):** if a custom model has no precomputed list, use path 4 or 5.",
+  "cost": "These are derived estimates, not measurements, assuming N=32 and voxelSize 1.\n\n**Memory.** 32768 cells × 2 fields × 4 bytes = 256 KiB per chunk uncompressed, or 192 KiB with 3-byte RGB.\n\n**Flood size**\n- A 255 source in open air lights Manhattan radius 31.\n- That is `(4r³+6r²+8r+3)/3 = 41727` cells.\n- With FIFO order and each cell expanding once, this gives about 209k neighbor attempts at most (6 from the source, 5 from each other cell).\n- Multiple or uneven sources can rewrite cells and cost more.\n\n**Loading.** A boundary pull checks 6×1024 = 6144 cells per field. Uniform sun produces at most 5×1024 = 5120 seeds.\n\n**Sampling per quad**\n- Corner path: 32 cell lookups.\n- General path: 4×8×8 = 256 cell lookups.\n- Each lookup reads both fields.\n\n**Profile**\n- Count pops, successful writes, peak queue length, chunks touched and cell lookups per quad.\n- Time add, removal, reseed and meshing separately.\n- Use open air, a tunnel, many emitters and a chunk-load burst.\n- Cache the 3×3×3 neighbor pointers if neighbor lookup dominates.",
+  "risks": "| Symptom | Likely cause | Diagnostic or action |\n|---|---|---|\n| Ghost light after an edit | Removal used different attenuation from addition, or skipped zero entries | Compare with a from-scratch relight and log the first differing cell |\n| Dark holes after removing a source | Reseed ran before removal finished in all chunks, or seeds were not zeroed before adding | Assert the removal queue is empty, and log reseeds |\n| Seams at chunk borders | Missing neighbor dropped entries, or wrong face or block in the boundary pull | Load chunks in every order and compare |\n| Filters charged twice or not at all | Entry and exit face conventions mixed | Test each of the six directions with a one-sided occluder |\n| Sun fades on the way down | Vertical axis wrong, or the exception not applied to all-255 values | Test a tall empty column |\n| Stale meshes | A written chunk, or a neighbor that samples it, was not marked dirty | Force a full remesh and compare |\n| Wrong colors under concurrency | Unlocked neighbor reads, or interleaved removal and add | Reproduce with one lighting thread |\n\nAt large voxelSize the falloff saturates, since 8×32 exceeds 255. Use saturating arithmetic instead of letting bytes wrap.",
+  "fixture": "**Setup.** voxelSize 1, block field. A corridor of cells x=0..4 is surrounded on all sides and ends by full cubes with absorption 0xFFFFFF.\n- x=0 emits (255,128,0).\n- x=4 emits (0,0,200).\n- x=2 is a full-cube filter with absorption 0x104000, that is (16,64,0).\n- Emitters do not occlude; the other cells are air.\n\n**Source A alone**\n- x0 = (255,128,0).\n- x1 = (247,120,0).\n- x2 = (239,112,0) − (16,64,0) = (223,48,0).\n- x3 = (215,40,0).\n- x4 = (207,32,0).\n\n**Source B alone**, from x0 to x4: blue = 168, 176, 184, 192, 200.\n\n**Combined result:** (255,128,168), (247,120,176), (223,48,184), (215,40,192), (207,32,200).\n\n**Edit.** Replace the x0 emitter with air and run removal.\n- x0 is forced active and zeroed. It sends (247,120,160).\n- At x1, red and green match. Blue 160≠176, so blue deactivates and x1 is recorded. x1 becomes (0,0,176).\n- Red and green continue: x2..x4 become (0,0,184), (0,0,192), (0,0,200).\n- The walls stay zero.\n\n**Reseed.** x1 floods (0,0,176), restoring x0 to (0,0,168).\n\n**Exact final result:** blue 168, 176, 184, 192, 200 from x0 to x4, with red and green zero everywhere.\n\n**Packing.** With sun (255,255,255) and block (0,0,176), the word is `(31<<25)|(31<<20)|(31<<15)|22 = 1073709078`.",
+  "test": "These tests are proposed and have not been executed.\n\n**Normal**\n- The fixture matches exactly, including after splitting the corridor across a chunk border.\n- A white source in open air gives 255−8d at Manhattan distance d≤31 and 0 at d=32.\n\n**Boundary**\n- An open sun column stays 255 going down. One sideways step gives 247.\n- A missing neighbor reads 0 without crashing. Loading it later matches a from-scratch result.\n- A corner sample with four voxels at 200, four at 0 and fractions of 0.5 gives weights of 32 and a result of exactly 100.\n- Darkening with s=100, t=90 gives 80. With t=100 it gives 100.\n\n**Regression**\n- Run seeded random place and remove sequences involving emitters, full cubes, colored filters and one-sided occluders near chunk borders.\n- After every edit, rebuild both fields from zero with the add pass only.\n- Accept only if every channel of every cell is equal.\n- Repeat with shuffled chunk load order and with the uniform sun shortcut both on and off.",
+  "evidence": [
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 19,
+      "end": 44,
+      "symbol": "extractColor"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 46,
+      "end": 76,
+      "symbol": "activeValue"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 82,
+      "end": 107,
+      "symbol": "calculateOutgoingOcclusion"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 109,
+      "end": 156,
+      "symbol": "propagateDirect"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 167,
+      "end": 214,
+      "symbol": "propagateDestructive"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 215,
+      "end": 246,
+      "symbol": "propagateDestructiveFromNeighbor"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 248,
+      "end": 266,
+      "symbol": "propagateFromNeighbor"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 268,
+      "end": 320,
+      "symbol": "checkNeighbors"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 322,
+      "end": 370,
+      "symbol": "propagateUniformSun"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 372,
+      "end": 405,
+      "symbol": "propagateLightsDestructive"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 410,
+      "end": 452,
+      "symbol": "getCornerLight"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 454,
+      "end": 475,
+      "symbol": "getLightSampleAligned"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 477,
+      "end": 506,
+      "symbol": "hasOnlyCornerVertices"
+    },
+    {
+      "path": "src/renderer/lighting.zig",
+      "start": 507,
+      "end": 544,
+      "symbol": "cornerVals"
+    }
+  ],
+  "files": [
+    "src/renderer/lighting.zig#L19-L44",
+    "src/renderer/lighting.zig#L46-L76",
+    "src/renderer/lighting.zig#L82-L107",
+    "src/renderer/lighting.zig#L109-L156",
+    "src/renderer/lighting.zig#L167-L214",
+    "src/renderer/lighting.zig#L215-L246",
+    "src/renderer/lighting.zig#L248-L266",
+    "src/renderer/lighting.zig#L268-L320",
+    "src/renderer/lighting.zig#L322-L370",
+    "src/renderer/lighting.zig#L372-L405",
+    "src/renderer/lighting.zig#L410-L452",
+    "src/renderer/lighting.zig#L454-L475",
+    "src/renderer/lighting.zig#L477-L506",
+    "src/renderer/lighting.zig#L507-L544"
+  ],
+  "blobs": {
+    "src/renderer/lighting.zig": "b476982cb879ec1d1b0e78b9a6639a05df2862d8"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:21:52.080Z"
+  }
+}

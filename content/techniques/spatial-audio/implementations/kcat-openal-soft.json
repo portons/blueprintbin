@@ -1,0 +1,141 @@
+{
+  "id": "spatial-audio--kcat-openal-soft",
+  "technique": "spatial-audio",
+  "variant": "interpolated HRTF binaural convolution",
+  "repo": "kcat/openal-soft",
+  "sha": "a4e571f67b1a0315d31585aea88609260d7402ab",
+  "tech": "C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Blend four measured head responses and their onset delays by direction, convolve by scatter-add while ramping old and new filters, and decode ambisonics through precomputed per-channel stereo FIRs.",
+  "needs": "You need an HRIR set on elevation rings (stereo taps plus per-ear onset delay), a block audio callback, and float arrays. For ambisonics you also need virtual speaker directions, a decode matrix (speaker by channel), a channel-to-order table, per-order high-frequency gains, and a phase-consistent two-band splitter. The splitter and resampler internals are not in the studied files.",
+  "mechanism": "Observed. Onset delay is stored apart from the FIR, so interaural time difference is interpolated as a number while the taps are blended linearly.\n\n**Direction lookup** (radians). Elevation position u = (el/π + 0.5)(E − 1), where E is the ring count. Azimuth position v = (az/(2π) + 1)A, where A is that ring's azimuth count. Each index is a saturating unsigned conversion and each fraction is position minus that raw index. The elevation index is then clamped to E − 1, the upper ring is min(index + 1, E − 1), and azimuth indices wrap modulo A. Each of the two rings has its own A and fraction.\n\nAssuming the conversion clamps negatives to zero (its definition is not supplied), a fraction is negative only when the scaled position is below zero: elevation below −π/2, or azimuth below −2π. Azimuths between −2π and −π still give non-negative fractions, and so do inputs above range.\n\n**Static filter.** The directional factor is k = 1 − spread/(2π). The four weights are the bilinear products times k. Taps are the weighted sum. Both ears' first tap also gets (1 − k)/√2. Delays are the same weighted sum, divided by the fixed-point scale and rounded. Because the weights sum to k, delays shrink as spread grows.\n\n**Distance.** Fields are ordered far to near. The first field whose distance is at or below the source distance is chosen, else the last. There is no blending between fields.\n\n**Convolution.** For each input sample, a delayed and gained value per ear is multiplied by every tap and added into a stereo accumulator starting at that sample. A filter change ramps the old input gain down and the new one up. Tails already in the accumulator decay naturally.\n\n**Ambisonic decoder build.** Each virtual speaker uses one of the four neighbours in the first field, not a blend. The elevation choice is the lower ring's fraction ≥ 0.5. The azimuth choice uses the upper ring's fraction ≥ 0.5, even when the lower ring is chosen. Each response is shifted by its delay minus a base (the global minimum, or that response's smaller ear delay), weighted by the matrix entry and summed per channel in double precision. At run time each channel is band-split with its order's high-frequency gain, then convolved.\n\n**Data.** The loaders scale 16-bit samples by 1/32768 and 24-bit samples by 1/8388608. Left-only sets are mirrored: the right ear at azimuth (A − j) mod A takes the left taps and delay of j. On a sample-rate mismatch, the taps are resampled, delays are scaled by the rate ratio (all shrunk together if the largest exceeds the maximum), and the IR length is scaled and capped.\n\nNot observed: the voice code that calls these mixers, its gain targets, fade length and history upkeep.",
+  "differs": "The listed Steam Audio entry covers a different stage: handing a convolution reverb tail over to a parametric reverb, with square-root weights and energy and decay estimation. This implementation renders direction instead. It blends measured head responses and delays, fades filters linearly at the convolver input, and decodes ambisonics through fixed per-channel FIRs. Pick this for binaural placement of voices or ambisonic beds; pick the other when the problem is shortening a room impulse response.",
+  "contract": "**Dataset**, immutable after load and shared by reference count:\n- Fields: distance in metres and ring count, far to near.\n- Rings: azimuth count and offset of the first response, stored field after field. Ring 0 is elevation −π/2 and the last is +π/2.\n- Azimuth index 0 is angle 0 and indices increase with az. The files do not say which physical side is positive, so verify against your data.\n- Responses: L taps × 2 ears.\n- Delays: two unsigned fixed-point sample counts per response, with F = 2^b steps per sample.\n\n**Voice filter:** taps, two integer delays in samples, and a gain.\n\n**Input buffer:** H history samples followed by N new ones. Every delay must be at most H.\n\n**Accumulator:** stereo pairs, at least N + L long, owned by one mix target. It persists across blocks.\n\n**Output:** binaural stereo added onto existing left and right buffers.\n\n**Boundaries:** clamp or wrap angles before lookup, keep spread in [0, 2π], and require 1 ≤ IR length ≤ L. All accumulator state belongs to the audio thread.",
+  "steps": [
+    "Load or synthesise the ringed dataset. Normalise taps to float, convert delays to fixed point, build ring offsets as a running sum of azimuth counts, and mirror left-only data. Validate counts, delay limits and end of file.",
+    "Resample to the device rate if needed. Resample each ear's taps, scale delays by new/old rate, apply one common shrink factor if any exceeds the maximum, then set IR length to min(L, round(length × ratio)).",
+    "Write the direction lookup: pick the field by distance, compute two rings and four neighbours, form the weights, blend taps and delays, and add the spread pass-through.",
+    "Write scalar apply(acc, at, taps, K, l, r): for n below K, add l·tap[n][0] and r·tap[n][1] into acc[at+n]. Build the static and crossfade mixers on it.",
+    "Build the ambisonic filters offline: one response per virtual speaker, delay alignment, matrix-weighted sum into each channel, and record the decode IR length.",
+    "Write the decoder: split and scale each channel, convolve, add the first N accumulator pairs to the output, move the next L pairs to the front, and zero the N pairs after them.",
+    "Add SIMD only after scalar tests pass. The studied SSE path processes two taps at a time, rounding an odd length up, so pad taps to an even capacity."
+  ],
+  "integration": "**Observed rules**\n\nStatic mix, for i in [0, N): g = gain + step·i. The left feed is in[H − dL + i]·g and the right is in[H − dR + i]·g. Apply at accumulator offset i.\n\nCrossfade:\n- Old filter, only if oldGain exceeds the silence threshold: gain oldGain·(N − i)/N for i in [0, N), with the old delays.\n- New filter, only if newStep·N exceeds the threshold: gain newStep·i for i in [1, N), with the new delays and taps.\n\nDecoder alignment: shift = floor((delay − base + F/2)/F). Writes past L are dropped. The decode IR length is min(rounded largest relative delay + set IR length, L).\n\n**Proposed choices** (not from the source, whose constant values are not in the supplied files)\n- L = 128, H = 64, F = 4, maximum delay 63, N ≤ 256, silence threshold 1e−5, minimum IR length 8.\n- Each block: look up the new filter. If direction, spread or distance changed, crossfade with newStep = target/N. Otherwise use the static mix with step = (target − current)/N. Then store the new filter and set current = target.\n- A new voice has oldGain 0, so it fades in.\n- A stopping voice gets newStep 0, and you keep draining the accumulator for at least L samples.\n- Feed all voices into one accumulator, mix them all, then drain it once with the decoder's copy-and-clear step. Give the decoder and voices separate accumulators, or convolve both before a single drain.\n- After mixing, copy each voice's last H input samples to the front of its buffer.\n- Clamp elevation to [−π/2, π/2] and wrap azimuth to [−π, π].\n- If the dataset fails to load or the rate is unsupported, fall back to ordinary stereo panning.",
+  "cost": "Derived, not measured. With K active taps, a static voice costs about 2KN multiply-adds per block. A crossfade costs about 4KN. A decoder with C channels costs about 2CKN plus C band splits.\n\nExample with K = 64, N = 256 and 48 kHz:\n- Static voice: 32,768 multiply-adds per block, or 6.144 million per second.\n- Third-order decoder (C = 16): 524,288 per block, or about 98.3 million per second.\n\nMemory per stored direction is 8L + 2 bytes, which is 1,026 bytes at L = 128. An accumulator with N = 256 and L = 128 takes 384 × 8 = 3,072 bytes.\n\nProfiling plan: time apply, lookup, splitter and drain separately. Sweep voice count, K and the fraction of voices crossfading. Record the worst callback time against the block duration (5.33 ms here).",
+  "risks": "- **Wrong or inverted blend near the bottom or far negative azimuth:** elevation below −π/2 or azimuth below −2π gives a negative fraction. Log positions and weights, then clamp or wrap. Azimuth in (−2π, −π) and inputs above range are not causes.\n- **Left and right swapped:** azimuth sign convention or mirroring mismatch. Play a source to one side and compare ear delay and level.\n- **Clicks on movement:** old parameters were overwritten before the fade, or the new ramp's delay index is off by one. Render a constant input.\n- **Comb-like colour or short dips while moving:** the linear fade sums two differently delayed, partly correlated signals. Compare spectra during slow and fast pans.\n- **Image collapses toward centre timing with spread:** expected, since delays are weighted by k.\n- **Jumps with distance:** field selection is discrete.\n- **Truncated decoder response:** alignment shift plus IR length exceeds L. Log the largest relative delay.\n- **Speaker picked on the wrong azimuth neighbour:** the observed decoder chooses with the upper ring's fraction. As a proposed change, use the chosen ring's fraction.\n- **SIMD faults or wrong tail:** check alignment, padding and very short lengths.",
+  "fixture": "Lookup with F = 4 (proposed). E = 5, azimuth counts [1,4,8,4,1], offsets [0,1,5,13,17]. Inputs: elevation π/8, azimuth π/8, spread π.\n\n1. u = 0.625 × 4 = 2.5, so rings 2 and 3 with fraction 0.5.\n2. Ring 2: v = 1.0625 × 8 = 8.5, giving indices 0 and 1 with fraction 0.5.\n3. Ring 3: v = 1.0625 × 4 = 4.25, giving indices 0 and 1 with fraction 0.25.\n4. Responses are 5, 6, 13 and 14. k = 0.5. Weights are 0.125, 0.125, 0.1875 and 0.0625.\n5. Left first taps [1, 0.8, 0.6, 0.4] blend to 0.3625. Adding 0.5/√2 = 0.353553 gives **0.716053**.\n6. Right first taps are all 0.2, giving 0.1 + 0.353553 = **0.453553**.\n7. Stored left delays [8,12,16,20] give 6.75, then 1.6875, rounded to **2** samples. Right delays of zero give **0**.\n\nCrossfade: N = 4, constant input 1 including history, both filters a unit impulse, oldGain = 1, newStep = 0.25. Old gains are [1, 0.75, 0.5, 0.25] and new gains are [0, 0.25, 0.5, 0.75]. Both ears output exactly **[1,1,1,1]**.",
+  "test": "These are tests to run; none have been executed.\n- **Fixture:** taps within 1e−6, delays and indices exact.\n- **On-grid directions** with spread 0: output equals the stored response.\n- **Spread 2π:** only the first tap is nonzero, at 1/√2 per ear, and delays are zero.\n- **Azimuth wrap:** results at −π and π match within float tolerance.\n- **Range behaviour of the raw lookup,** E = 5 and A = 8. Elevation −π/2 − 0.1 gives fraction about −0.127. Azimuth −1.5π gives index 2 and fraction about 0. Azimuth −2.1π gives fraction about −0.4. Elevation π/2 + 0.1 gives the top ring with fraction about +0.127. With your proposed clamp and wrap, all weights must be non-negative and sum to k.\n- **Block splitting:** an impulse rendered in one long block and in several short ones, with a fixed filter, matches within 1e−6.\n- **Delay limits:** delays 0 and H read only inside the buffer.\n- **SIMD regression:** matches scalar within 1e−5 for even and odd lengths.\n- **Decoder:** an impulse on one channel reproduces that channel's filter after the known splitter response. Test the splitter separately.\n- **Silence:** after input stops, the output is exactly zero once delay plus IR length has drained.",
+  "evidence": [
+    {
+      "path": "core/hrtf.cpp",
+      "start": 98,
+      "end": 115,
+      "symbol": "CalcEvIndex"
+    },
+    {
+      "path": "core/hrtf.cpp",
+      "start": 127,
+      "end": 147,
+      "symbol": "dirfact"
+    },
+    {
+      "path": "core/hrtf.cpp",
+      "start": 149,
+      "end": 190,
+      "symbol": "PassthruCoeff"
+    },
+    {
+      "path": "core/hrtf.cpp",
+      "start": 208,
+      "end": 249,
+      "symbol": "min_delay"
+    },
+    {
+      "path": "core/hrtf.cpp",
+      "start": 254,
+      "end": 293,
+      "symbol": "hrir_delay_round"
+    },
+    {
+      "path": "core/hrtf.cpp",
+      "start": 499,
+      "end": 538,
+      "symbol": "rate_scale"
+    },
+    {
+      "path": "core/mixer/hrtfbase.hpp",
+      "start": 25,
+      "end": 40,
+      "symbol": "gainstep"
+    },
+    {
+      "path": "core/mixer/hrtfbase.hpp",
+      "start": 52,
+      "end": 87,
+      "symbol": "oldGainStep"
+    },
+    {
+      "path": "core/mixer/hrtfbase.hpp",
+      "start": 100,
+      "end": 131,
+      "symbol": "processHfScale"
+    },
+    {
+      "path": "core/mixer/mixer_sse.cpp",
+      "start": 58,
+      "end": 84,
+      "symbol": "count4"
+    },
+    {
+      "path": "core/hrtf_loader.cpp",
+      "start": 151,
+      "end": 168,
+      "symbol": "MirrorLeftHrirs"
+    },
+    {
+      "path": "core/hrtf_loader.cpp",
+      "start": 670,
+      "end": 678,
+      "symbol": "distance"
+    },
+    {
+      "path": "core/hrtf_loader.cpp",
+      "start": 713,
+      "end": 744,
+      "symbol": "readle"
+    }
+  ],
+  "files": [
+    "core/hrtf.cpp#L98-L115",
+    "core/hrtf.cpp#L127-L147",
+    "core/hrtf.cpp#L149-L190",
+    "core/hrtf.cpp#L208-L249",
+    "core/hrtf.cpp#L254-L293",
+    "core/hrtf.cpp#L499-L538",
+    "core/mixer/hrtfbase.hpp#L25-L40",
+    "core/mixer/hrtfbase.hpp#L52-L87",
+    "core/mixer/hrtfbase.hpp#L100-L131",
+    "core/mixer/mixer_sse.cpp#L58-L84",
+    "core/hrtf_loader.cpp#L151-L168",
+    "core/hrtf_loader.cpp#L670-L678",
+    "core/hrtf_loader.cpp#L713-L744"
+  ],
+  "blobs": {
+    "core/hrtf.cpp": "c75b0653e2cf91c2fc0986fa166e6ee69c2c74c7",
+    "core/mixer/hrtfbase.hpp": "c560d528bedbeffed1c17612076f2a13ae160f21",
+    "core/mixer/mixer_sse.cpp": "036d603068005ba9f970f8a51d4b645c182680fa",
+    "core/hrtf_loader.cpp": "80e57ed9934deae5ba5874d448d2efb2adc3e91b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:34:17.895Z"
+  }
+}

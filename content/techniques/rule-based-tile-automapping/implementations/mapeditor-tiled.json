@@ -1,0 +1,187 @@
+{
+  "id": "rule-based-tile-automapping--mapeditor-tiled",
+  "technique": "rule-based-tile-automapping",
+  "variant": "rule maps as pattern rewrites",
+  "repo": "mapeditor/tiled",
+  "sha": "16425af0e532cfdc64b067a6e05ffbcbe035cd45",
+  "tech": "C++ / C",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Compile example tile drawings into sparse any-of/none-of predicates, test them at candidate grid offsets, and stamp output tiles where they match, with options for scan order, borders, randomness and overlap.",
+  "needs": "You need a grid engine with tile layers that can be read and written by integer (x, y), and a cell identity made of tileset, tile id and flip/rotation flags, or empty. You also need per-tile and per-layer properties, a set of integer cells (bitset or rectangle list) with union, intersection and translation, a connected-components pass, and a seedable uniform random generator.",
+  "mechanism": "A rule is a drawing. Input layers say what must or must not be at each relative cell, and output layers say what to write. Compiling the drawing once into per-cell lists makes matching a short-circuiting loop over only the constrained cells.\n\n**Observed rule-map layout.** Layer names are `input<set>_<target>`, `inputnot<set>_<target>` and `output<set>_<target>`, split at the first underscore. Names starting with `//` are ignored. Optional `regions`, `regions_input` and `regions_output` tile layers mark areas. Without them, the input area is the occupied cells of the input layers and the output area is the occupied cells or objects of the output layers. \"Legacy mode\" below means that `regions` or `regions_input` exists.\n\nThe union of both areas is split into coherent pieces, sorted by bounding-box top y and then left x. Each piece that has both input and output cells is one rule. The connectivity test itself is in a helper that was not supplied.\n\n**Predicate meaning.** A rule-map tile may carry a `MatchType`. A tile without one is literal.\n\n| Marker | In input | In inputnot |\n|---|---|---|\n| literal tile | add to any | add to none |\n| Empty | add empty to any | add empty to none |\n| NonEmpty | add empty to none | add empty to any |\n| Other | add the used set to none | add the used set to any |\n| Negate | swap any and none after collection | same |\n| Ignore | no constraint, but lets an otherwise empty input set count as matching | same |\n\nThe *used set* holds the literal tiles, plus empty for Empty markers, found over the rule's input cells in the `input` layers for that target. A blank rule cell adds nothing unless the layer has StrictEmpty (alias AutoEmpty). Then it adds \"empty\" to any (`input`) or to none (`inputnot`).\n\nIn legacy mode there is one extra step before the Negate swap. If any is empty at a cell and the target has no `inputnot` layers at all, the used set plus empty is added to none.\n\n**Matching.** Input sets are alternatives (OR). Within a set, every target layer and every constrained cell must pass (AND). A cell passes if any is empty or one entry matches, and no none entry matches. A literal matches on equal tileset, equal id, and equal flags under a mask. The mask defaults to all visual flags, and IgnoreHorizontalFlip, IgnoreVerticalFlip, IgnoreDiagonalFlip and IgnoreHexRotate120 each remove one bit.",
+  "contract": "**Coordinates** are integer tiles. Let B be the bounding box of the rule's input cells, with size rw × rh. A candidate c is the working-map position of B's top-left corner. A predicate at rule cell q reads map cell c + q − topLeft(B). Writes use the translation d = c − topLeft(B) applied to the output cells.\n\n**Data.** The following is a proposed layout that mirrors the observed flat structure.\n- Rule: input cells, output cells, options, an optional always-applied output, and a weighted list of alternative outputs.\n- Compiled input set: layer spans {target, count}, positions {dx, dy, anyCount, noneCount}, and one contiguous array of match cells {tileset, id, flags, mask}.\n- Ownership: the rule map is immutable and owned by the mapper. Compiled sets live for one run of one rule.\n\n**Working layers.** Upstream writes into clones of existing tile layers, or into new layers. An input name that is also an output name reads the clone. The differences are committed afterwards as one undoable edit. A missing input layer reads as empty, and a set that forbids empty at any cell of that layer is dropped.\n\n**Output cells.** A literal source tile overwrites the destination. An Empty marker clears it. A blank or any other marker leaves it unchanged.\n\n**Boundaries (finite maps).** WrapBorder reads and writes modulo the map size. OverflowBorder clamps reads to the nearest in-map cell, and writes outside the map are clipped. Wrap wins if both are set, and either one turns MatchOutsideMap on. On infinite maps neither applies. The out-of-bounds result of a plain cell read is not shown in the supplied files; return empty (proposed).",
+  "steps": [
+    "**Parse and segment.** Group layers by set suffix and target name. Derive the input and output areas, find connected components (4-neighbour is a proposed choice), sort them by (top, left), and drop those lacking input or output. Resolve options: map defaults first, then every `rule_options` rectangle that contains the whole component, overriding only the properties it sets.",
+    "**Compile predicates.** For each set, target and input cell, build the any and none lists from the table. Apply the legacy addition, then Negate. Deduplicate both lists. If any is non-empty, subtract none from it by exact entry identity (including mask) and clear none. If that empties any, discard the whole set. Store only cells that still have constraints. Keep a set if it has at least one constrained layer or saw Ignore.",
+    "**Compile outputs.** For each output set, keep only the tile layers or objects that have content in the rule's output cells. In non-legacy mode, the unnamed set is always applied and each non-empty named set is an alternative. In legacy mode every set is an alternative, even an empty one. A set's weight is its `probability` layer property (default 1).",
+    "**Scan.** Build candidates as described under integration, apply the modulo stride and the random skip, then evaluate the predicates with early exit.",
+    "**Apply and commit.** Choose an alternative, run the overlap check, write the output cells with clipping or wrapping, record the applied region, and commit the layer differences once."
+  ],
+  "integration": "**Per run (observed order)**\n1. Start from the edited or selected region. If AutomappingRadius r is non-zero, grow each rectangle by r on all sides.\n2. If DeleteTiles is set, erase from the output tile layers the part of that region where some input layer is non-empty. Matching output objects are also removed.\n3. For each rectangle [x0, x1] × [y0, y1] (inclusive), grow it to [x0 − (rw−1), x1] × [y0 − (rh−1), y1], and union the results.\n4. Clip **only if both** MatchOutsideMap is false **and** the map is finite. The candidate area is then intersected with x ∈ [0, W − rw] and y ∈ [0, H − rh]. If MatchOutsideMap is true, or the map is infinite, there is no clip.\n5. Scan each rectangle row by row, stepping by ModX and ModY (minimum 1, default 1).\n6. Skip a candidate when u < 1 − Probability, with u uniform in [0, 1). Probability defaults to 1. This test happens before matching.\n\n**Stride phase.** Upstream starts at left + remainder(left + OffsetX, ModX), and likewise for y. This is not a fixed global lattice. With left = 1, ModX = 3 and offset 0 it starts at 2. The mix of signed and unsigned types also makes negative inputs hazardous. Proposed replacement: start = left + posmod(−(left + OffsetX), ModX), so every candidate satisfies (x + OffsetX) mod ModX = 0. This deliberately differs from upstream.\n\n**Order**\n- MatchInOrder true: for each rule, apply each match immediately, so later candidates can see earlier writes.\n- MatchInOrder false: find all matches for all rules on the unchanged working data (upstream does this in parallel), then apply serially in rule order.\n- The default is false. In legacy mode it is true unless the map sets it explicitly.\n\n**Overlap.** With NoOverlappingOutput, take, per destination layer, the occupied source cells within the output area, shifted by d. If they intersect what this same rule already wrote in that layer, reject the whole application. Otherwise record them. Reset the record between rules. The map property NoOverlappingRules supplies the default. Upstream looks up object outputs through the tile-layer table; in your engine, key by the real destination layer (proposed).\n\n**Other options.** Disabled skips a rule. Locked output layers are skipped unless IgnoreLock is set.\n\n**Alternatives.** The weighted picker's internals were not supplied. Proposed: choose by cumulative weight, ignore weights ≤ 0, and do nothing if the total is 0.\n\n**Chaining rule maps.** Run them in sequence on the shared working layers. Each one's applied output area is added to the region seen by the next, limited to the map on finite maps. During paint-triggered runs, a rule map is skipped unless it reads a touched layer.",
+  "cost": "**Time.** For one rule, work is at most C × Σsets Σpositions (anyCount + noneCount, minimum 1), where C is the number of candidates after stride. Early exit usually does less.\n\n**Worked budget.** Take a finite 100 × 100 map, a full-map region, MatchOutsideMap false, and twenty 3 × 3 rules with one set, one layer and one literal per cell. Each rule has 98² = 9,604 candidates. That is 192,080 candidate tests and at most 1,728,720 cell comparisons. A single-cell edit with radius 0 and no clipping gives 9 candidates per rule, or at most 1,620 comparisons in total.\n\n**Memory (proposed packing).** 8 bytes per position plus 8 bytes per match cell gives 9 × 16 = 144 bytes per such rule, excluding containers. Other-heavy rules grow as constrained cells × used-set size.\n\n**Profiling plan.** Count candidates, positions visited, comparisons, matches and rejected overlaps per rule. Time compile, match and apply separately. Vary map area, rule count and used-set size one at a time. No timings have been measured here.",
+  "risks": "- **Rule never fires at the right or bottom edge:** the finite-map clip is active (MatchOutsideMap false). Log the candidate bounds.\n- **Rule fires unexpectedly at edges:** MatchOutsideMap, WrapBorder or OverflowBorder is on. Log which read function is used and the value returned.\n- **Results cascade or depend on scan direction:** MatchInOrder lets a rule read its own writes. Compare against collect-then-apply.\n- **Legacy maps reject neighbours you expected to be unconstrained:** the implicit none list was added. Dump the compiled lists per cell.\n- **Flipped tiles fail to match:** compare the masks and flags.\n- **Modulo pattern shifts when the edited region changes:** the phase depends on each rectangle's left or top. Use the lattice formula.\n- **Two unrelated patterns merge into one rule:** their areas touch. Draw the component ids.\n- **Old output lingers after its input is removed:** rules only write on a match. Check DeleteTiles.\n- **A negated cell behaves oddly:** dump any and none before and after the swap and the reduction.",
+  "fixture": "**Setup.** A finite map with W = 6 and H = 1. Layer `ground` = [A, A, A, A, B, A] for x = 0..5. Layer `deco` is empty. There are no region layers, borders are off, and the other options are default.\n\n**Rule 1.** `input_ground` = [A, A] and `output_deco` = [L, R]. So rw = 2 and rh = 1.\n- The full region x ∈ [0, 5] grows to [−1, 5].\n- MatchOutsideMap is false and the map is finite, so it clips to [0, 4].\n- Pairs read: (A,A), (A,A), (A,A), (A,B), (B,A). Matches are at 0, 1 and 2.\n- With NoOverlappingOutput false, writes at 0, 1 and 2 give `deco` = [L, L, L, R, ·, ·].\n- With it true: 0 is accepted and covers {0,1}. 1 covers {1,2} and is rejected. 2 covers {2,3} and is accepted. `deco` = [L, R, L, R, ·, ·].\n\n**Rule 2** (run separately on an empty `deco`). The input is [A, Empty marker] and the output is [L, R].\n- MatchOutsideMap false: candidates are 0..4 and there are no matches.\n- MatchOutsideMap true: there is no clip, so candidates are −1..5. Position −1 reads an empty cell where A is required and fails. Position 5 reads A, then empty outside, and matches. The R write at x = 6 is clipped, so `deco` = [·, ·, ·, ·, ·, L].",
+  "test": "These are tests to write. None were run here.\n- **Normal:** both Rule 1 variants give exactly the arrays above.\n- **Clip truth table:** for Rule 2, check finite/false (candidates 0..4) and finite/true (−1..5). An infinite map with the flag false must also give −1..5.\n- **Wrap:** with WrapBorder on Rule 2, x = 5 reads x = 0, which is A and not empty, so there is no match.\n- **Predicates:** cover each marker in input and inputnot. any = {A} with none = {A} must discard the set.\n- **Missing layer:** a required literal gives no matches. A required Empty still matches.\n- **Output markers:** blank preserves the destination, and the Empty marker clears it.\n- **Order:** on [A, B, B] with rule [A, B] → [A, A] written to `ground`, MatchInOrder true gives [A, A, A]. False gives [A, A, B].\n- **Stride:** with the proposed formula, left = 1, ModX = 3 and offset 0 must start at 3.\n- **Regression:** with a fixed seed and serial random draws, repeated runs give byte-identical layers.\n\n**Acceptance:** exact cell equality, and no writes outside a finite map unless they wrap.",
+  "evidence": [
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 93,
+      "end": 111,
+      "symbol": "matchType"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 465,
+      "end": 499,
+      "symbol": "isNotList"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 584,
+      "end": 629,
+      "symbol": "legacyMode"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 631,
+      "end": 666,
+      "symbol": "coherentRegions"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 897,
+      "end": 928,
+      "symbol": "noneOf"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 930,
+      "end": 961,
+      "symbol": "listNo"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 963,
+      "end": 1022,
+      "symbol": "optimizeAnyNoneOf"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 818,
+      "end": 860,
+      "symbol": "compareCell"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1159,
+      "end": 1201,
+      "symbol": "matchInputIndex"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1216,
+      "end": 1237,
+      "symbol": "matchOutsideMap"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1239,
+      "end": 1253,
+      "symbol": "skipChance"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1073,
+      "end": 1116,
+      "symbol": "deleteTiles"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1120,
+      "end": 1145,
+      "symbol": "matchInOrder"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1260,
+      "end": 1310,
+      "symbol": "noOverlappingOutput"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1328,
+      "end": 1339,
+      "symbol": "outputTileLayers"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 1427,
+      "end": 1463,
+      "symbol": "wrapBorder"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 203,
+      "end": 227,
+      "symbol": "checkRuleOption"
+    },
+    {
+      "path": "src/tiled/automapper.cpp",
+      "start": 268,
+      "end": 274,
+      "symbol": "overflowBorder"
+    },
+    {
+      "path": "src/tiled/automapperwrapper.cpp",
+      "start": 62,
+      "end": 83,
+      "symbol": "appliedRegionPtr"
+    }
+  ],
+  "files": [
+    "src/tiled/automapper.cpp#L93-L111",
+    "src/tiled/automapper.cpp#L465-L499",
+    "src/tiled/automapper.cpp#L584-L629",
+    "src/tiled/automapper.cpp#L631-L666",
+    "src/tiled/automapper.cpp#L897-L928",
+    "src/tiled/automapper.cpp#L930-L961",
+    "src/tiled/automapper.cpp#L963-L1022",
+    "src/tiled/automapper.cpp#L818-L860",
+    "src/tiled/automapper.cpp#L1159-L1201",
+    "src/tiled/automapper.cpp#L1216-L1237",
+    "src/tiled/automapper.cpp#L1239-L1253",
+    "src/tiled/automapper.cpp#L1073-L1116",
+    "src/tiled/automapper.cpp#L1120-L1145",
+    "src/tiled/automapper.cpp#L1260-L1310",
+    "src/tiled/automapper.cpp#L1328-L1339",
+    "src/tiled/automapper.cpp#L1427-L1463",
+    "src/tiled/automapper.cpp#L203-L227",
+    "src/tiled/automapper.cpp#L268-L274",
+    "src/tiled/automapperwrapper.cpp#L62-L83"
+  ],
+  "blobs": {
+    "src/tiled/automapper.cpp": "f426e5871ac3dd70e098fcb1458836c4a215c8bf",
+    "src/tiled/automapper.h": "2dfc382cf4c74ea9e9fbc10a68faa640b737b7a1",
+    "src/tiled/automappingmanager.cpp": "def2e08549a96fcbe14758a35426c93ad879d9c5",
+    "src/tiled/automapperwrapper.cpp": "749b5fbce80abe9ec25aa410a83ff29b8a379ff4"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "For Rule 2 with MatchOutsideMap true, position 5 matches because the read beyond the map returns empty, while position -1 fails.",
+        "verdict": "unsupported",
+        "note": "The plain read delegates to TileLayer::cellAt, whose out-of-bounds behaviour is not in the supplied files."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:07:07.413Z"
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "id": "particle-fluid-simulation--interactivecomputergraphics-splishsplash",
+  "technique": "particle-fluid-simulation",
+  "variant": "divergence-free SPH pressure solver",
+  "repo": "InteractiveComputerGraphics/SPlisHSPlasH",
+  "sha": "043c373094728d599f4b3999a043fe6520bae662",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Each SPH particle gets a geometric factor that drives two relaxed Jacobi loops, one removing compressive velocity divergence and one removing predicted over-density.",
+  "needs": "You need:\n- Particles with position, velocity, rest volume V, rest density ρ0 and an active flag.\n- A neighbor search with support radius r.\n- A kernel W and its gradient.\n- Density summation, non-pressure forces and a time-step rule.\n\nThe supplied files only call the kernel, neighbor search, density summation, force clearing, non-pressure forces and time-step update, so their internals are not described here.\n\nProposed (not observed):\n- 3D cubic spline: k = 8/(πr³), l = 48/(πr³), q = |x|/r. W = k(6q³−6q²+1) for q≤0.5, 2k(1−q)³ for 0.5<q≤1, else 0.\n- Its gradient is l·q(3q−2)·x/(|x|r) for q≤0.5 and −l(1−q)²·x/(|x|r) for q≤1. It is zero at |x|=0 and for q>1.\n- Density: ρi = ρ0i(Vi W(0) + Σj Vj Wij), including boundary samples.",
+  "mechanism": "**Notation.** Gij = ∇W(xi−xj). Sums over j cover fluid neighbors. Sums over b cover static or moving boundary samples with volume Vb and velocity vb.\n\n**Factor (once per step).** Let g = Σj Vj Gij + Σb Vb Gib. Then D = |g|² + Σj |Vj Gij|². Boundary samples enter g only. αi = 1/D if D > 1e-5, else 0.\n\n**Pressure variable.** p is pressure divided by density squared in the source's volume-based form (effectively m²/s²). It gives an acceleration:\n\nai = −Σj Vj Gij (pi + (ρ0j/ρ0i) pj) − Σb Vb Gib pi.\n\n**Response.** The density-rate effect of those accelerations is Ri = Σj Vj (ai−aj)·Gij + Σb Vb ai·Gib. So each loop is matrix-free: compute all a from the current p, then update each p from R. The factor approximates an inverse diagonal, and the update is relaxed by 0.5.\n\n**Divergence loop.** The rate δ = Σj Vj (vi−vj)·Gij + Σb Vb (vi−vb)·Gib. The residual is e = min(−δ − hR, 0). The update is p ← max(p − 0.5 e α/h, 0). Because e is never positive, p cannot decrease during these iterations.\n\n**Density loop.** The predicted ratio is ρ* = ρi/ρ0i + hδ. Let t = 1 − ρ* − h²R. The update is p ← max(p − 0.5 t α/h², 0), so p may fall as well as rise. Only min(t, 0) counts as error, so under-density is ignored.\n\n**Warm start.** Both features are compiled on.\n- The density solve stores p·h². It starts from 0.5·min(stored, 0.00025)/h² if ρ*>1, else 0.\n- The divergence solve stores pv·h. It starts from 0.5·min(stored, 0.5)/h if δ>0, else 0.\n\n**Particle deficiency (divergence only).** With fewer than 20 neighbors in 3D, or 7 in 2D, counted over all point sets, the initial pressure is zero and the residual is forced to zero.\n\n**Time step subtlety.** The step reads h once, before the divergence solve, and keeps that local value. The time-step size is updated after non-pressure forces. Velocity prediction, position update and time advance still use the old h. Only the density solve re-reads the new value, for ρ*, its scaling and its pressure velocity kick. The divergence solve, which runs before the update, uses the old h.\n\n**Code paths.** There are AVX and scalar versions. The scalar δ and R multiply the whole fluid-neighbor sum by Vi, assuming equal fluid volumes. The formulas above use Vj, as the AVX path does. The files also contain density-map and volume-map boundary variants. This guide covers only particle-sampled boundaries.",
+  "differs": "The listed WebGPU-Ocean method transfers mass and stress through a grid, and SebLague's description covers hashed neighbor queries with density and near-density accumulation. Neither summary describes an iterative pressure solve. This one works purely on particles, precomputes a gradient-based factor, and iterates two separate constraints to stated tolerances with warm starting. It costs many more neighbor passes per step and needs persistent pressure state. Pick it when density and divergence error targets matter more than a fixed, simple per-step cost.",
+  "contract": "**Persistent per particle, per fluid:** α, the advected quantity (ρ* or δ, one shared slot), stored p, stored pv, and a pressure acceleration 3-vector. The solver data owns these arrays.\n\n**Lifetime.**\n- Stored p and pv survive across steps. They are zeroed on reset and for newly emitted particles, and must be permuted whenever particles are re-sorted.\n- α is recomputed every step. It is temporarily scaled by 1/h or 1/h². The divergence solve restores it by multiplying by h.\n\n**Units:** world-space SI; h in s; V in m³; G in m⁻⁴; δ in 1/s; ρ* dimensionless; α in m²; stored p in m²; stored pv in m²/s. The clamps 0.00025 and 0.5 are absolute, so another unit scale needs retuning.\n\n**Boundary conditions.**\n- Inactive particles get zero pressure acceleration.\n- A model with zero particles returns early.\n- Boundary contributions to acceleration are skipped when |pi| ≤ 1e-5.\n- Boundary reaction force −mi·(that boundary term of ai) is added at the sample only during the final velocity application of each solve, not during iterations.\n\n**Output:** corrected velocities, boundary reaction forces and iteration counts. Positions are then advanced by the step routine.",
+  "steps": [
+    "Build the neighbor lists and compute densities. Then compute α for every particle from g and the squared fluid gradient terms, using the 1e-5 cutoff.",
+    "Write two Jacobi primitives. The first fills every particle's a from a given pressure array and optionally applies boundary reactions. The second returns R from the completed a array. Finish the first pass for all particles before starting the second.",
+    "Divergence solve: compute δ, apply the deficiency rule, scale α by 1/h, warm start, iterate, add h·a to v using the final pv with reactions on, restore α, and store pv·h.",
+    "Clear accelerations, add gravity and other forces, choose the time step, and predict v ← v + h·a_external.",
+    "Density solve: compute ρ* from the predicted velocities, scale α by 1/h², warm start, iterate, add h·a to v with reactions on, and store p·h².",
+    "Advance x ← x + h·v, emit and animate particles, and advance time. Add zeroing on emit and reset, and permutation on re-sort."
+  ],
+  "integration": "**Observed order:** neighbors, boundary precomputation, densities, α, divergence solve (optional, on by default; when off its iteration count is 0), external forces, time-step update, prediction, density solve, positions, emission and animation, time.\n\n**Observed stopping rules.** Each iteration computes, per fluid, E = Σ(−ρ0·e)/N, with N the active particle count. For the density loop, e = min(t, 0). All fluids must pass.\n\n| | Density loop | Divergence loop |\n|---|---|---|\n| Passes when | E ≤ 0.01·maxError·ρ0 | E ≤ 0.01·maxErrorV·ρ0/h |\n| Default error | 0.01 (percent) | 0.1 (percent) |\n| Minimum iterations | 2 | 1 |\n| Maximum iterations | 100 | 100 |\n\nThe error measured in an iteration uses the accelerations from before that iteration's pressure update. Reaching the maximum just applies the current pressures; no other fallback appears. With several fluids, each fluid runs its acceleration and update passes in turn.\n\n**Proposed choices:**\n- Select the new h before the divergence solve and use that one value for the whole step. This removes the old/new mismatch and deliberately differs from the observed order. To reproduce the source, keep h_old for divergence, prediction, positions and time, and h_new for the density solve.\n- Start with a fixed h, for example 0.001 s, before adding CFL adaptivity.\n- Choose particle volume and support radius from your sampling, and verify that rest density is near ρ0.\n- Log when either loop hits its maximum.\n\n**Connecting outputs:** feed the accumulated boundary forces to the rigid-body integrator and clear them according to your engine's force lifetime.",
+  "cost": "These are derived counts, not measurements. Let N be particles, k neighbors per particle, I density iterations and J divergence iterations.\n\n**Neighbor passes.**\n- Density and factor: 2.\n- Each solve: 1 source pass, 2 per iteration and 1 final application.\n- Total: about 6 + 2(I+J), excluding the search and other forces.\n\nWith assumed N = 100,000, k = 40, I = 8 and J = 2, this is 26 passes, or about 1.04×10⁸ pair visits per step.\n\n**Memory.** Solver state is 7 scalars per particle: 28 bytes in single precision, 2.8 MB at 100,000 particles. Caching V·G per pair as three floats would add about 48 MB under the same assumptions.\n\n**Profiling plan.** Time the search, factor, each solve and the other forces separately. Record I, J, E and the neighbor-count histogram. Then decide whether gradient caching or SIMD is worth it.",
+  "risks": "- **Particles explode on the first step:** often the gradient sign or the ai−aj order is wrong. Check that a compressed pair accelerates apart and that R is negative.\n- **Loop hits 100 iterations:** check h, overlapping boundary samples, boundary volumes and stale a values. Plot E per iteration.\n- **Popping after h changes:** warm starts were not stored as p·h² and pv·h, or the two h values were mixed up.\n- **Noise after sorting:** p and pv were not permuted with the particles.\n- **Surface particles keep diverging:** expected under the neighbor threshold. Check whether your count includes self or boundaries, since the neighbor list's self convention is not shown.\n- **α drifts:** it was not restored by h after the divergence solve.\n- **Under-dense regions do not pull together:** pressure is clamped non-negative.",
+  "fixture": "**Setup.** One fluid particle and one static boundary sample, with Vb·Gib = (0,−10,0) 1/m supplied directly (no kernel needed). ρi/ρ0 = 1, ρ0 = 1000, mi = 1 kg, h = 0.01 s, predicted v = (0,−0.1,0), stored p = 0. External forces are already applied. Use the density loop only.\n\n**Intermediates.**\n- α = 1/100 = 0.01.\n- δ = (−0.1)(−10) = 1, so ρ* = 1.01.\n- Scaled factor = 100, initial p = 0.\n- Iteration 1: a = 0, t = −0.01, E = 10, p = 0.5.\n- Iteration 2: a = (0,5,0), R = −50, h²R = −0.005, t = −0.005, E = 5, p = 0.75.\n- In general, iteration n has E = 10·0.5^(n−1) and leaves p = 1−0.5^n.\n\nThe tolerance is 0.1. Iteration 7 gives 0.15625 (fail) and iteration 8 gives 0.078125 (pass).\n\n**Expected.**\n- 8 iterations, p = 0.99609375.\n- a = (0, 9.9609375, 0).\n- Final vy = −0.000390625 m/s.\n- Stored p = 9.9609375e-5 m².\n- Boundary reaction = (0, −9.9609375, 0) N.",
+  "test": "These are proposed tests; none were executed.\n\n1. **Fixture:** require exactly 8 iterations and values within 1e-9 in double or 1e-5 in float.\n2. **Deficiency boundary:** run the divergence solve on the fixture with one neighbor. pv and the velocity must be unchanged.\n3. **Divergence numbers:** override the neighbor count to 20, with the same geometry and v. E = 1000·0.5^(n−1) against a tolerance of 100. Expect 5 iterations, pv = 0.96875, vy = −0.003125 and stored pv = 0.0096875.\n4. **Warm start:** repeat fixture inputs with stored p = 9.9609375e-5. The initial p must be 0.498046875. With ρ*≤1 it must be 0.\n5. **Rest:** with ρ* ≤ 1 and zero stored p, p stays 0, velocity is unchanged and the density loop runs exactly 2 iterations.\n6. **Degenerate:** an isolated particle gives α = 0 and no NaN.\n7. **Momentum:** for equal-volume, equal-ρ0 fluid particles without boundaries, Σ m·a must be zero within roundoff.\n8. **Regression:** permute particle order, including p and pv. Results must match after inverse permutation within tolerance.\n9. **Time step:** change h between steps and verify that the warm start rescales as stored/h² or stored/h.",
+  "evidence": [
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 33,
+      "end": 41,
+      "symbol": "m_maxErrorV"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 117,
+      "end": 171,
+      "symbol": "computeDFSPHFactor"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 173,
+      "end": 215,
+      "symbol": "updateTimeStepSize"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 220,
+      "end": 248,
+      "symbol": "setTime"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 254,
+      "end": 309,
+      "symbol": "USE_WARMSTART"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 324,
+      "end": 341,
+      "symbol": "m_minIterations"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 345,
+      "end": 383,
+      "symbol": "computePressureAccel"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 402,
+      "end": 461,
+      "symbol": "numNeighbors"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 477,
+      "end": 536,
+      "symbol": "divergenceSolveIteration"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 560,
+      "end": 618,
+      "symbol": "compute_aij_pj"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 652,
+      "end": 705,
+      "symbol": "pv_rho2_i"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 1126,
+      "end": 1184,
+      "symbol": "sum_grad_p_k"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 1192,
+      "end": 1243,
+      "symbol": "computeDensityAdv"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 1310,
+      "end": 1368,
+      "symbol": "applyBoundaryForces"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp",
+      "start": 1384,
+      "end": 1421,
+      "symbol": "aij_pj"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.h",
+      "start": 9,
+      "end": 10,
+      "symbol": "USE_WARMSTART_V"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.h",
+      "start": 27,
+      "end": 36,
+      "symbol": "m_eps"
+    },
+    {
+      "path": "SPlisHSPlasH/Pressure/DFSPH/SimulationDataDFSPH.cpp",
+      "start": 64,
+      "end": 110,
+      "symbol": "emittedParticles"
+    }
+  ],
+  "files": [
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L33-L41",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L117-L171",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L173-L215",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L220-L248",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L254-L309",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L324-L341",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L345-L383",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L402-L461",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L477-L536",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L560-L618",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L652-L705",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L1126-L1184",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L1192-L1243",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L1310-L1368",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp#L1384-L1421",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.h#L9-L10",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.h#L27-L36",
+    "SPlisHSPlasH/Pressure/DFSPH/SimulationDataDFSPH.cpp#L64-L110"
+  ],
+  "blobs": {
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.cpp": "2c3a9341d5e595e370c25db45127351bac5b1729",
+    "SPlisHSPlasH/Pressure/DFSPH/TimeStepDFSPH.h": "ecfd97e8ecc73d80dae6aaa342083d0020084a9b",
+    "SPlisHSPlasH/Pressure/DFSPH/SimulationDataDFSPH.cpp": "ad104a0e0f5318bf63417ace64c0a4ae67fda55b"
+  },
+  "verify": {
+    "score": 0.96,
+    "supported": 24,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The quantities are in world-space SI units, with h in seconds and V in cubic metres.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not state any unit system."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:19:11.311Z"
+  }
+}

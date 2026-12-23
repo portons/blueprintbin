@@ -1,0 +1,196 @@
+{
+  "id": "asset-streaming--mackron-miniaudio",
+  "technique": "asset-streaming",
+  "variant": "paged audio streaming via job queue",
+  "repo": "mackron/miniaudio",
+  "sha": "877ea4a7c2601c7b0f2a44e83dfac42e6470fea6",
+  "tech": "C",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "A consumer drains two alternating decoded pages while worker jobs, serialized per object by sequence numbers, open, seek and refill them; fully loaded sounds instead share reference-counted data found by name hash.",
+  "needs": "A decoder that reports output rate, channels, sample format and optional length, and supports sequential reads and seeks. Also a thread-safe bounded FIFO, a worker thread, atomics, a one-shot completion event and a mutex for the shared cache. The guide does not cover decoding, range or loop-point logic, or queue internals.",
+  "mechanism": "**Why it works (observed).** Decoding runs ahead of consumption. While the consumer drains one page, the worker refills the other, so file I/O and decoding stay off the read call. The documentation gives 1 s pages. The code computes P = PAGE_MS × floor(rate / 1000) frames. The constant's definition is not in the supplied lines.\n\n**Stream state.** One allocation holds 2P frames. The consumer owns the current page index and the offset within that page. Both sides share a per-page frame count and valid flag, a decoder-at-end flag, a seek counter, a result code and an absolute cursor. The result is BUSY while loading, then SUCCESS or an error, and UNAVAILABLE during teardown.\n\n**Ordering.** Each job takes a number from its object's counter. A worker runs it only when the number equals the object's execution pointer, and otherwise reposts it. Load, refill and seek jobs then advance the pointer. This serializes one object's jobs even with several workers. The final stream-free job does not advance it.\n\n**Load.** The job opens the decoder, gets the length unless flagged unknown (zero then), allocates the pages, seeks to the initial frame and fills both. It moves the result away from BUSY by compare-and-swap, then signals. Initialization blocks unless ASYNC is set without WAIT_INIT.\n\n**Fill.** Current looping, range and loop points are copied to the decoder, then up to P frames are read. An end result or a short read sets at-end. The frame count is stored before the page is marked valid.\n\n**Consume.** A map is clamped to the current page. Unmap advances the cursors. On reaching P it invalidates that page, switches pages and posts a refill for the old one. The absolute cursor is reduced modulo the length only when strictly greater than a nonzero length.\n\n**Decoder access.** The worker opens, seeks, reads and closes the decoder. The consumer also reads it: the format query asks the decoder for its output format, and map and unmap read its output rate (page size). Map also reads output format and channels to locate frames. These reads rely on those fields staying constant after load, despite a struct comment saying the public API never touches the decoder.\n\n**Seek and teardown.** A seek increments the seek counter, resets the consumer position, invalidates both pages, clears at-end and posts a job. That job seeks, fills both pages and decrements the counter. Teardown sets UNAVAILABLE, posts a free job and waits. Earlier load and refill jobs see the changed result and skip decoding.\n\n**Shared buffers.** Non-stream sounds live in a binary search tree keyed by a 32-bit path hash (the documentation says 64-bit). No path comparison was found, so colliding names share data. A mutex guards lookup, insertion and reference counts. Asynchronous decoding does one page per job and reposts itself. A known length gives one silence-filled array; an unknown length gives a list of pages. While loading a flat array, reads are clamped to the decoded frames and report BUSY on shortfall.",
+  "differs": "The listed sokol design admits requests into a bounded set of lanes per channel and keeps a lane across chunks, so buffer demand does not grow with the backlog. Here each stream owns two decoded pages, so memory grows with the number of open streams, and jobs are ordered per object rather than admitted by lane. This design adds audio-specific seeking, looping, underrun results and a shared reference-counted cache. Choose it for continuous PCM playback; choose lanes for capping general file-load memory.",
+  "contract": "**Units.** Cursors and counts are PCM frames. A frame is channels × bytes per sample, interleaved. PAGE_MS is in milliseconds. There are no spatial coordinate spaces. Absolute positions are passed to the decoder. The supplied code delegates range and loop interpretation to an omitted data-source layer.\n\n**Ownership.** The caller owns the stream object and must keep it alive until uninit returns. The stream owns its decoder and page memory. Path strings are copied for the load job and freed by it. Cached data is owned by the manager, except caller-registered memory, which is not copied and must outlive its registration.\n\n**Read results (observed).**\n- A zero frame request is invalid.\n- A stream not in SUCCESS gives INVALID_OPERATION.\n- A pending seek gives BUSY.\n- An exhausted or invalid current page gives AT_END if at-end is set, otherwise BUSY.\n- A partial read can return BUSY or AT_END with a nonzero frames-read count. Always consume that count. The prose documentation says partial reads return SUCCESS, but the code does not.\n- A null output pointer discards frames, giving a forward skip.\n\n**Threading (inferred).** Page index and offset are not atomic. Call read and seek from one consumer thread, or synchronize them.",
+  "steps": [
+    "Build the queue and worker. Jobs carry a type, an object pointer, a sequence number and arguments. Give each object an atomic allocation counter and an execution counter. Repost any job that arrives early.",
+    "Define the stream object and set result to BUSY. Implement fill(page): apply loop state, read up to P frames, set at-end on a short read, publish the count, then publish valid with release ordering. Readers load valid with acquire ordering.",
+    "Implement the load job: check for cancellation, open, query length, allocate 2 × P × bytesPerFrame, seek, fill pages 0 and 1, publish the result and signal. Signal on failure paths too.",
+    "Implement map, unmap and a looping read over them. Clamp each map to one page and post one refill on each page crossing.",
+    "Add seek with a pending counter, and uninit that cancels, queues a free job behind earlier jobs and waits for it.",
+    "Optionally add the shared cache: hash lookup under a mutex, a reference count per entry, one consumer cursor per instance, and deferred free while loading."
+  ],
+  "integration": "**Observed update order.** On crossing a page: take a sequence number, mark the old page invalid, store offset − P, toggle the page index (xor 1), post the refill. Refill jobs never touch the consumer's offset.\n\n**Decision rules.** available = valid[cur] ? count[cur] − offset : 0. n = min(requested, available). A seek to the current absolute cursor with no seek pending does nothing. Available-frames adds the other page only if the current page and the other are both valid. Observed code does not check the seek counter there.\n\n**Initial values.** Page index 0, offset 0, both pages invalid, seek counter 0, at-end false, both sequence counters 0, absolute cursor at the initial seek frame. Defaults shown: one worker thread. Decode format, channels and rate of zero or unknown keep the file's native values.\n\n**Proposed choices (not observed).**\n- PAGE_MS = 1000. Tune it against measured worst-case refill latency. Reject rates below 1000 Hz, since P would be 0.\n- After load, cache rate, channels and format in the stream, so the consumer never dereferences the decoder.\n- Guarantee queue space before taking a sequence number, for example by reserving slots per stream. Otherwise a failed post leaves a gap that stalls all later jobs.\n- In the seek job, clear at-end again before filling. An older refill may have set it after the caller cleared it.\n- On BUSY, output silence for the missing tail and retry next callback. On AT_END, stop the voice after playing the returned frames.\n\n**Connecting output.** Call read once per mix block with the block's frame count, convert from the cached format if needed, and mix only the frames actually returned.",
+  "cost": "**Memory per stream:** 2 × P × channels × bytesPerSample, plus decoder state. At 48 kHz stereo float with 1 s pages, 2 × 48000 × 8 = 768,000 bytes. At 44.1 kHz stereo 16-bit, P = 44000, giving 352,000 bytes. Sixty-four of the float streams take about 49.2 MB.\n\n**Jobs:** one refill per P consumed frames, about rate / P per second per stream at normal speed, and two page fills per load or seek.\n\n**Work:** each frame is decoded once and copied once on read.\n\n**Latency budget (derived):** after a crossing, the other full page lasts P / rate, about 1 s, minus callback scheduling. With one worker, the queued refill time for all streams must fit inside that. A seek leaves the stream BUSY until two pages are decoded.\n\n**Profiling plan:** timestamp post, start and finish of each job. Record queue depth, repost count, underrun (BUSY) count and frames missed. Sweep stream count, codec and storage delay. No performance was measured here.",
+  "risks": "- **Periodic silence:** refills miss their deadline. Compare queue latency with P / rate, then lengthen pages or prioritize streams.\n- **A stream stays BUSY forever or uninit hangs:** a post failed after a sequence number was taken. The observed refill and seek paths allocate first, and uninit ignores the post result. Log both sequence counters.\n- **Early AT_END or endless BUSY after a seek:** stale at-end from an older refill (inferred race). Inject a delayed refill and then seek.\n- **High worker CPU:** out-of-order jobs being reposted among several workers. Count reposts.\n- **Loop change heard late:** buffered pages were decoded with the old setting (inferred).\n- **Wrong sound plays:** hash collision. Store and compare the full name.\n- **Cache deadlock after removing an unknown name:** the observed unacquire jumps past the mutex unlock when lookup fails. Unlock on every exit.\n- **Fence never completes:** stream init calls an acquire-all-fences helper, but the load job releases only the init fence. The helper body is not supplied. In your build, acquire only fences you will release.\n- **Audio-thread stalls:** the documented queue uses a spinlock and the consumer posts to it. Measure post time.",
+  "fixture": "Assume rate 44100 Hz, stereo 16-bit, length 100000 frames, not looping, PAGE_MS = 1000, and a decoder that returns every requested frame until the end. Run worker jobs only when stated.\n\nP = 1000 × floor(44100 / 1000) = 44000. Memory = 2 × 44000 × 4 = 352,000 bytes. Load (sequence 0) fills page 0 with frames 0–43999 and page 1 with 44000–87999.\n\n1. Read 50000: take 44000 from page 0, post refill page 0 (sequence 1), then take 6000 from page 1. Result SUCCESS, 50000 frames, offset 6000, cursor 50000.\n2. Read 50000 without running the worker: take 44000 − 6000 = 38000, post refill page 1 (sequence 2), and find page 0 invalid. Result BUSY, 38000 frames, cursor 88000.\n3. Run both jobs. Page 0 gets 12000 frames and sets at-end. Page 1 gets 0.\n4. Read 50000: result AT_END with 12000 frames, cursor 100000.\n5. Read again: AT_END with 0 frames.",
+  "test": "These tests are proposed and have not been run. Use a fake decoder whose samples encode their frame index, and a manually stepped worker.\n\n- **Normal:** run the fixture. Accept only the exact results, counts, cursors and a gap-free index sequence.\n- **Page-multiple length:** with length 88000, read 88000. Expect SUCCESS. Before the refills run, the next read is BUSY with 0 frames. After they run, it is AT_END.\n- **Short file:** with length 100, one read of 500 returns AT_END with 100 frames and posts no refill.\n- **Seek:** queue a refill, then seek to 70000 before running it. Reads stay BUSY until the seek job finishes, then start at index 70000.\n- **Ordering:** run jobs in reverse arrival order. The page contents must match the in-order run.\n- **Teardown:** uninit with load and refill jobs pending, under an address sanitizer. Require no use after free and no hang.\n- **Regression:** fill the queue at a page crossing, delay an older end-of-file refill around a seek, and remove an unknown cache name twice. Require no stall, false AT_END or deadlock.",
+  "evidence": [
+    {
+      "path": "miniaudio.h",
+      "start": 1719,
+      "end": 1723,
+      "symbol": "MA_RESOURCE_MANAGER_DATA_SOURCE_FLAG_STREAM"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 10482,
+      "end": 10508,
+      "symbol": "isPageValid"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72092,
+      "end": 72100,
+      "symbol": "totalLengthInPCMFrames"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72179,
+      "end": 72236,
+      "symbol": "waitBeforeReturning"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72263,
+      "end": 72292,
+      "symbol": "MA_UNAVAILABLE"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72295,
+      "end": 72345,
+      "symbol": "ma_resource_manager_data_stream_fill_page"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72379,
+      "end": 72421,
+      "symbol": "framesAvailable"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72423,
+      "end": 72475,
+      "symbol": "newRelativeCursor"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72501,
+      "end": 72546,
+      "symbol": "totalFramesProcessed"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72566,
+      "end": 72602,
+      "symbol": "seekCounter"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72604,
+      "end": 72638,
+      "symbol": "ma_data_source_get_data_format"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 72747,
+      "end": 72760,
+      "symbol": "availableFrames"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 73465,
+      "end": 73520,
+      "symbol": "ma_resource_manager_data_stream_fill_pages"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 73540,
+      "end": 73580,
+      "symbol": "freeDataStream"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 73595,
+      "end": 73650,
+      "symbol": "ma_resource_manager_data_stream_fill_pages"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 69669,
+      "end": 69710,
+      "symbol": "hashedName32"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 70861,
+      "end": 70912,
+      "symbol": "ma_resource_manager_data_buffer_node_increment_ref"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 70714,
+      "end": 70759,
+      "symbol": "ma_silence_pcm_frames"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 71187,
+      "end": 71215,
+      "symbol": "stage2"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 71687,
+      "end": 71734,
+      "symbol": "isDecodedBufferBusy"
+    },
+    {
+      "path": "miniaudio.h",
+      "start": 73253,
+      "end": 73310,
+      "symbol": "ma_resource_manager_data_buffer_node_decode_next_page"
+    }
+  ],
+  "files": [
+    "miniaudio.h#L1719-L1723",
+    "miniaudio.h#L10482-L10508",
+    "miniaudio.h#L72092-L72100",
+    "miniaudio.h#L72179-L72236",
+    "miniaudio.h#L72263-L72292",
+    "miniaudio.h#L72295-L72345",
+    "miniaudio.h#L72379-L72421",
+    "miniaudio.h#L72423-L72475",
+    "miniaudio.h#L72501-L72546",
+    "miniaudio.h#L72566-L72602",
+    "miniaudio.h#L72604-L72638",
+    "miniaudio.h#L72747-L72760",
+    "miniaudio.h#L73465-L73520",
+    "miniaudio.h#L73540-L73580",
+    "miniaudio.h#L73595-L73650",
+    "miniaudio.h#L69669-L69710",
+    "miniaudio.h#L70861-L70912",
+    "miniaudio.h#L70714-L70759",
+    "miniaudio.h#L71187-L71215",
+    "miniaudio.h#L71687-L71734",
+    "miniaudio.h#L73253-L73310"
+  ],
+  "excerpted": [
+    "miniaudio.h"
+  ],
+  "blobs": {
+    "miniaudio.h": "b8f61372d97c88b54b97227a5d1d60902726b8e4"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:29:11.557Z"
+  }
+}

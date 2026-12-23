@@ -1,0 +1,185 @@
+{
+  "id": "snapshot-sync--ddnet-ddnet",
+  "technique": "snapshot-sync",
+  "variant": "Integer-item delta against acked snapshot",
+  "repo": "ddnet/ddnet",
+  "sha": "a623a2a8f9e72b66af0330b31c987c467a50f99f",
+  "tech": "C++ / C",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Encode each snapshot as removed keys plus new items and wrapping per-integer differences against the snapshot the receiver last acknowledged, then variable-length pack the integers.",
+  "needs": "You need 32-bit integers with defined wraparound and a datagram transport with tick numbers. You also need a quantized integer form of replicated state, stable (type, id) identities, per-client snapshot history and an acknowledgment in the return traffic. Sender and receiver must share the table of fixed item sizes.",
+  "mechanism": "**Why it works.** Most integers change little or not at all between nearby states. Unchanged items are omitted. Small differences pack into one byte. Both ends must hold the same baseline, so the sender uses only a tick the receiver has acknowledged. Losing a delta then does not break the chain.\n\n**Model (observed).** A snapshot item is a key, `type*65536 + id`, followed by 32-bit integers. Keys are matched between snapshots.\n\n**Encoder (observed).**\n- The delta starts with three integers: removed count, update count, and a third count set to 0.\n- Every baseline key absent from the target is listed.\n- Target items are then visited in order. For a matched key, each output is `current - past` modulo 2^32. The record is kept only if the bitwise OR of the differences is nonzero.\n- An unmatched item is written with its raw integers, even if all are zero.\n- A record is type, id, an optional integer count, then the payload. The count is omitted when type < 64 and that type has a nonzero configured size. Configured sizes are in bytes; the wire count is in integers.\n- With no removals or updates, the encoder returns length 0.\n\nLookup uses 256 buckets of 64 entries, hashed djb2-style over the four key bytes. Entries beyond a full bucket are silently dropped.\n\n**Decoder (observed, also supplied).** It copies every baseline item whose key is not listed as removed. It then applies each update. If the baseline has the key, it adds the differences modulo 2^32; otherwise it copies the raw values. A removed key that also has an update record is still reconstructed from the baseline. Surviving items keep baseline order and new items are appended, so item order can differ from the sender's.\n\n**Integer packing (observed).** The first byte holds a continuation flag (bit 7), a sign (bit 6) and 6 low bits. Up to four more bytes follow, carrying 7, 7, 7 and 4 bits. The first three of these use bit 7 to continue. A negative value is recovered by inverting all bits of the assembled magnitude. The unpacker and the bulk compress/decompress loops are supplied. The single-integer packer's body is not.\n\n**Server state (observed).**\n- Global snapshot ticks are even ticks, or all ticks in high-bandwidth mode. Clients forced to high bandwidth may also receive other ticks.\n- Send rate starts in an initial state (only ticks divisible by 10). A valid ack switches it to full rate.\n- If full rate finds no stored baseline, it drops to recovery (only once per tick-rate interval).\n- History older than `max(tick - 3*tickRate, ackedTick)` is purged before the new snapshot is stored.\n- The fallback baseline is an empty snapshot with base tick -1.\n- The ack arrives in the input message and is accepted in the range -1 to the current tick. No monotonicity check appears there.\n\n**Limits of the supplied material.** Client packet reassembly, ack generation and interpolation are not supplied. Neither are the values of the minimum tick, packet chunk size or tick rate.",
+  "differs": "The listed Lightyear and Mirror entries centre on receiver-side history, sampling and playback timing, and the Lightyear one leaves the sender codec unestablished. This one supplies the wire delta itself: integer items diffed against an acknowledged baseline, with encoder and decoder. Pick it when bandwidth matters and state quantizes to integers; pair it with a separate interpolation design, since none is supplied here.",
+  "contract": "**Units and layout.** All snapshot and delta fields are 32-bit integers. The stored snapshot is: data byte size, item count, an array of byte offsets, then the items. Item byte size comes from adjacent offsets minus the 4-byte key.\n\n**Limits.** Type is 0..32767, id 0..65535, at most 1024 items and 65536 bytes per snapshot. The delta buffer is twice that. A compressed delta may use at most 64 chunks.\n\n**Coordinate spaces.** The codec has none. Quantization scale and units of positions or angles belong to your game layer (proposed: fixed-point, chosen per field).\n\n**Ownership and lifetime.** The server owns one history per client, strictly increasing in tick. The returned baseline pointer is borrowed until purge. Reset and resumed connections purge history and set the ack to -1. The receiver must retain any snapshot the sender may still use as a baseline.\n\n**Output.** The encoder returns the delta byte length, or 0 for no change. The decoder returns the reconstructed snapshot size, or a negative error.\n\n**Wire metadata (observed).** Every message carries the tick and `tick - baseTick`. An empty delta sends only those two. Data messages also carry a checksum and chunk byte length. Multi-part messages add part count and part index. The checksum is the wrapping unsigned sum of all item data integers, excluding keys.",
+  "steps": [
+    "Build the snapshot container: unique keys, integer payloads, capacity checks, lookup by key, and the checksum.",
+    "Build the varint codec from the bit layout. Proposed encoder: set s=1 if v<0 and m=NOT v, else m=v. Emit s*64 plus the low 6 bits of m, then 7 bits at a time while m remains, setting bit 7 on each byte that has a successor.",
+    "Build the delta encoder: collect removed keys, then walk target items, emitting raw records for new keys and difference records for changed ones. Proposed: use a map that cannot drop entries.",
+    "Build the decoder: check the header and every read against the remaining length, copy surviving baseline items, apply updates, and publish only on full success.",
+    "Add per-client history, ack handling, baseline selection, chunking, and receiver reassembly with checksum comparison.",
+    "Add interpolation separately on the decoded snapshots; these files give no rule for it."
+  ],
+  "integration": "**Sender order per tick (observed).**\n1. Skip ineligible clients according to rate state.\n2. Build the snapshot and its checksum.\n3. Purge old history.\n4. Store the new snapshot.\n5. Fetch the baseline at the acked tick. If it is missing, use empty with base tick -1.\n6. Encode, compress, split and send.\n\nIf compression fails or needs more than 64 chunks, nothing is sent. The client keeps acking its older state.\n\n**Decision rule.** For a key in target T and baseline B: absent from B means send raw `T`. Present means send `d[i] = T[i] - B[i] mod 2^32` if any d[i] is nonzero. A key only in B is removed. Reconstruction is `T[i] = B[i] + d[i] mod 2^32`.\n\n**Initial values.** Ack -1, initial rate, empty history.\n\n**Decoder rejections (observed).** It rejects a negative or oversized removal count, truncated records, type or id out of range, an invalid size, a duplicate item with a different size, a baseline size mismatch, and builder overflow.\n\n**Proposed hardening, not observed.**\n- Require at least 12 bytes and a nonnegative update count.\n- Reject trailing bytes and duplicate update keys.\n- Keep the ack monotonic within a connection.\n- If a key's size changes, the observed encoder does not check it and the decoder rejects the delta. Either forbid size changes for a live key or give the object a new id.\n\n**Receiver (proposed).** Resolve base tick as `tick - delta`, with -1 meaning empty. Gather all parts, decompress, then decode. For an empty-delta message, clone the baseline. Verify the checksum where one is sent. Ack only stored, verified ticks. Keep every snapshot at or after the newest base tick seen. If the baseline is missing or the checksum fails, send ack -1 to force a full state.",
+  "cost": "Let B be baseline items, T target items, U updates, D removals and K payload integers.\n\n**Encoder.** With well-spread hashing it is O(B+T+K). The observed table is 256*(4+64*4+64*4) = 132,096 bytes of scratch.\n\n**Observed decoder.** Removal filtering is O(B*D). Each update linearly searches both the output being built and the baseline, so up to O(U*(B+T)+K). At 1024 items this reaches millions of key comparisons. Proposed: use maps for O(B+D+U+K) expected.\n\n**Memory.** Assume 50 ticks/s (my assumption) and every second tick sent. Three seconds is about 75 snapshots per client, at most about 4.7 MiB at 64 KiB each. Real snapshots are usually sized by their contents.\n\n**Profiling plan.** Time encode, compress and decode separately at 10, 100 and 1024 items with 0%, 10% and 100% changed. Record delta bytes, packed bytes, chunk count and history bytes. No performance was measured here.",
+  "risks": "- **Garbled values after decode.** The two ends used different baselines, or an item was sent raw although the decoder had it in the baseline. The latter can follow, by inference, from a full hash bucket on the baseline side. Log both base ticks and checksums.\n- **Unchanged items disappearing.** By inference, a full bucket on the target side lists a live key as removed, and a zero difference emits no record to restore it. Assert that no entry is dropped.\n- **Checksum passes but identities are wrong.** The sum ignores keys and order. In tests, compare full key-to-data maps.\n- **Repeated full states.** The ack is older than the three-second window, lost or reordered. Log acked tick against the oldest stored tick.\n- **Decode fails from the first record.** Fixed-size tables differ between ends, so the count field is misread. Compare the tables at connect time.\n- **No updates for a large world.** The packed delta exceeds 64 chunks and keeps failing. Limit what each client sees.",
+  "fixture": "Type 1 has a configured size of 12 bytes. Types 2 and 70 do not.\n\n**Baseline.** A(1,5)=[100,200,-3], B(2,7)=[10], C(70,1)=[0,0].\n\n**Target in order.** A=[103,200,-5], C=[0,0], D(1,6)=[5,0,64].\n\n**Calculation.** B is removed; its key is 2*65536+7 = 131079. A's differences are [3,0,-2]. C's OR is zero, so it is omitted. D is new.\n\n**Delta integers.** [1,2,0, 131079, 1,5,3,0,-2, 1,6,5,0,64]: 14 integers, 56 bytes.\n\n**Packed bytes (hex).** 01 02 00 87 80 10 01 05 03 00 41 01 06 05 00 80 01, which is 17 bytes.\n\n**Decoded result.** Order A, C, D with the target values. Data size is 16+12+16 = 44 bytes. Snapshot size is 8+12+44 = 64 bytes. Checksum is 298+0+69 = 367.",
+  "test": "These are tests to write; none were executed.\n\n**Normal.** The fixture must match every delta integer, packed byte, decoded value and the checksum.\n\n**Boundary.**\n- Identical snapshots give length 0.\n- Empty baseline reproduces the target.\n- Past 2147483647 to current -2147483648 gives difference 1 and reconstructs exactly.\n- Varint round trips for 0, -1, 63, 64, -64, -65 and both 32-bit extremes. The extremes take 5 bytes.\n- 1024 items succeed and a 1025th is refused.\n\n**Negative.** Truncate the fixture delta at every integer boundary. Set the removal count to -1, type to 32768 and id to 65536. Each must fail without publishing a snapshot.\n\n**Regression.**\n- Force more than 64 colliding keys and require full reconstruction.\n- Drop random deltas and acks; every accepted tick must equal the sender's key-to-data map.\n- Ack a purged tick and require a delta against empty.",
+  "evidence": [
+    {
+      "path": "src/engine/shared/snapshot.h",
+      "start": 12,
+      "end": 25,
+      "symbol": "m_TypeAndId"
+    },
+    {
+      "path": "src/engine/shared/snapshot.h",
+      "start": 42,
+      "end": 50,
+      "symbol": "MAX_ITEMS"
+    },
+    {
+      "path": "src/engine/shared/snapshot.h",
+      "start": 80,
+      "end": 111,
+      "symbol": "MAX_NETOBJSIZES"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 103,
+      "end": 116,
+      "symbol": "Crc"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 185,
+      "end": 222,
+      "symbol": "CalcHashId"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 224,
+      "end": 262,
+      "symbol": "DiffItem"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 293,
+      "end": 329,
+      "symbol": "CreateDelta"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 330,
+      "end": 374,
+      "symbol": "IncludeSize"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 508,
+      "end": 549,
+      "symbol": "UnpackDelta"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 550,
+      "end": 599,
+      "symbol": "FindItemIndexByKey"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 600,
+      "end": 622,
+      "symbol": "UndiffItem"
+    },
+    {
+      "path": "src/engine/shared/snapshot.cpp",
+      "start": 672,
+      "end": 710,
+      "symbol": "CHolder"
+    },
+    {
+      "path": "src/engine/shared/compression.cpp",
+      "start": 9,
+      "end": 35,
+      "symbol": "Unpack"
+    },
+    {
+      "path": "src/engine/shared/compression.cpp",
+      "start": 37,
+      "end": 74,
+      "symbol": "Compress"
+    },
+    {
+      "path": "src/engine/server/server.cpp",
+      "start": 1037,
+      "end": 1075,
+      "symbol": "IsGlobalSnap"
+    },
+    {
+      "path": "src/engine/server/server.cpp",
+      "start": 1093,
+      "end": 1130,
+      "symbol": "PurgeUntil"
+    },
+    {
+      "path": "src/engine/server/server.cpp",
+      "start": 1132,
+      "end": 1187,
+      "symbol": "NETMSG_SNAPEMPTY"
+    },
+    {
+      "path": "src/engine/server/server.cpp",
+      "start": 1918,
+      "end": 1953,
+      "symbol": "LastAckedSnapshot"
+    },
+    {
+      "path": "src/engine/server/server.cpp",
+      "start": 5008,
+      "end": 5012,
+      "symbol": "PurgeAll"
+    }
+  ],
+  "files": [
+    "src/engine/shared/snapshot.h#L12-L25",
+    "src/engine/shared/snapshot.h#L42-L50",
+    "src/engine/shared/snapshot.h#L80-L111",
+    "src/engine/shared/snapshot.cpp#L103-L116",
+    "src/engine/shared/snapshot.cpp#L185-L222",
+    "src/engine/shared/snapshot.cpp#L224-L262",
+    "src/engine/shared/snapshot.cpp#L293-L329",
+    "src/engine/shared/snapshot.cpp#L330-L374",
+    "src/engine/shared/snapshot.cpp#L508-L549",
+    "src/engine/shared/snapshot.cpp#L550-L599",
+    "src/engine/shared/snapshot.cpp#L600-L622",
+    "src/engine/shared/snapshot.cpp#L672-L710",
+    "src/engine/shared/compression.cpp#L9-L35",
+    "src/engine/shared/compression.cpp#L37-L74",
+    "src/engine/server/server.cpp#L1037-L1075",
+    "src/engine/server/server.cpp#L1093-L1130",
+    "src/engine/server/server.cpp#L1132-L1187",
+    "src/engine/server/server.cpp#L1918-L1953",
+    "src/engine/server/server.cpp#L5008-L5012"
+  ],
+  "excerpted": [
+    "src/engine/server/server.cpp"
+  ],
+  "blobs": {
+    "src/engine/shared/snapshot.cpp": "248f7886d5f5bcc6b8cabd17b78e0f97a6ae2468",
+    "src/engine/shared/snapshot.h": "69d9dd47ccc03868b2f5ddc4cb8049907180aeaf",
+    "src/engine/shared/compression.cpp": "7437496c46459011e3d5819e577d7badd8037dbd",
+    "src/engine/server/server.cpp": "5a2a1bfea0a9b34b1001c402989e2e5921504635"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:24:00.458Z"
+  }
+}

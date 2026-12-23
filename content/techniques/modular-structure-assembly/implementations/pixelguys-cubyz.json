@@ -1,0 +1,157 @@
+{
+  "id": "modular-structure-assembly--pixelguys-cubyz",
+  "technique": "modular-structure-assembly",
+  "variant": "Blueprint pieces joined by marker blocks",
+  "repo": "PixelGuys/Cubyz",
+  "sha": "6d806b322fa2686e9018135680be402cd735006a",
+  "tech": "Zig",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Build trees and structures by recursively pasting weighted-random voxel pieces, where one origin marker per piece is snapped and rotated onto a directed child marker of its parent.",
+  "needs": "- A voxel grid with integer coordinates and z up. Swap axes if your engine differs.\n- A dense 3D array for pieces, and block read/write with an \"empty, do not write\" sentinel (VOID). VOID is not the same as air.\n- Six axis directions that can be stored on a marker block, plus a way to rotate direction-dependent block states about z.\n- A seedable deterministic random generator.\n- A data file format for structure definitions.",
+  "mechanism": "**Observed: pieces and markers.** A piece is a voxel array (width x, depth y, height z). It holds exactly one origin marker and any number of child markers. Each marker stores a direction d in its block data. A child marker's colour, the last path segment of its block id, is its slot name. At load, four z-rotations (0, 90, 180, 270 degrees) are made while the markers are still present. Each copy is then scanned: marker positions and data are recorded and the cells become VOID. Zero or several origins is an error.\n\nWith old extent W×D and new extent W'×D', cells map as:\n- 90: (x,y) → (W'−1−y, x), where W'=D.\n- 180: (x,y) → (W'−1−x, D'−1−y).\n- 270: (x,y) → (y, D'−1−x), where D'=W.\n\nz is unchanged. Each block is also rotated individually.\n\n**Observed: definitions.** A structure has a non-empty weighted list of pieces (weight `chance`, default 1.0). An entry may be empty, which ends that branch. It also has a slot→structure map and a rotation rule. References are resolved after all structures load, so forward and self references work. An unfilled slot is skipped.\n\n**Observed: placement.** Let M be the requested cell, d the parent marker's direction and o0 the unrotated origin direction. At the root, d is absent.\n1. Sample a piece.\n2. Find k in 0..3, the number of quarter turns taking o0 to d (k=0 at the root). Vertical cannot be turned into horizontal, nor up into down. Such a mismatch logs an error and drops the branch.\n3. Final rotation r = (requested + k) mod 4.\n4. Paste corner = M − originPos(r) − u, where u is the unit offset of d, or of o0 at the root. So the child's origin lands on M − u.\n5. Paste the piece, then recurse depth-first over its rotated child markers, with M = paste corner + marker position.\n\n**Observed: the requested rotation for a child.** It depends on the child marker's direction. For up or down: `random` draws 0..3, `inherit` takes the parent's final r, and a fixed value is used as is. For horizontal markers it is always 0, so alignment alone orients the child.\n\nThis works because alignment makes the child's origin direction match the parent's marker, and subtracting the rotated origin position pins the joint.\n\n**Observed: rotation parsing.** It accepts \"0\", \"90\", \"180\", \"270\", \"fixed\" (0), \"random\" and \"inherit\". Integers are |v/90 truncated| mod 4, so −90 means 90. A missing value means random. An invalid value becomes inherit on a structure and random on the world generator.\n\n**Limits.** The supplied files do not include the direction type's unit offsets, its z-rotation, per-block rotation, weighted-sampler internals, seed derivation or the chunk write helpers. The choices below for these are proposals.",
+  "contract": "**Piece (immutable, lives for the world/asset session, owned by the registry):** `size` (voxels), `cells[x,y,z]` with markers replaced by VOID, `originPos`, `originDir`, and `children[] = {pos, dir, slot}`. Store four rotated variants. Positions are local, with the minimum corner at (0,0,0).\n\n**Structure:** `entries[] = {variants or null, weight ≥ 0}` with a positive total, `slots[name] → structure or null`, and `rotationRule`. Use integer handles if your containers can move.\n\n**Directions:** unit integer vectors. A positive quarter turn maps (x,y,z) → (−y,x,z), so +x→+y→−x→−y. This must agree with the cell mapping and with per-block rotation.\n\n**Proposed authoring convention:** d points in the growth direction. The child's origin marker sits one cell before its first real block, with the same d. The child origin then lands on the parent's last cell (VOID, so nothing is erased), and the child's first block fills the parent's marker cell.\n\n**Input:** structure handle, world cell M, initial rotation, seed. **Output:** a sequence of (world cell, block) writes. **Boundaries:** VOID is never written. Cells outside the target chunk are discarded, but traversal still runs.",
+  "steps": [
+    "Rotation primitives: implement the quarter turn for directions, cell coordinates (90: (x,y)→(D−1−y,x)) and block states. Unit-test that four turns are the identity and that a marker rotated in a piece reports the rotated direction.",
+    "Piece loader: build the four rotated arrays from the authored array first. Then scan each in a fixed x, y, z order, extract the origin and child records, and set those cells to VOID. Reject zero or multiple origins and unknown marker colours.",
+    "Registry, two passes: create every structure with empty slots, then resolve slot names to handles. Validate every non-empty variant, not only the first entry. Report slots used by a marker but not configured, and slots configured but never used. Require all entries of one structure to share the same originDir (proposed).",
+    "Assembler: implement the placement recursion with the weighted sampler, alignment, child rotation rule and corner formula. Add depth and piece limits.",
+    "Writer and integration: clip each piece's box against the target chunk, skip VOID, apply the replace or degradable policy, and make the seed depend only on the world seed and the anchor."
+  ],
+  "integration": "**Observed update order:** choose the root rotation from the generator's rule (fixed: that value; random: draw; inherit: 0), then sample the root piece. For each child in marker order, draw its rotation if needed, then recurse (piece draw first). The parent is pasted before its children.\n\n**Observed write policy:** the default mode is `degradable`, which replaces only blocks flagged replaceable. `all` overwrites. World generation writes into one chunk, clipped, stepping by the chunk's voxel size. Runtime pasting writes to the live world with a compare-and-swap retry and no neighbour updates.\n\n**Assembler rule:** `assemble(S, M, d?, req)`:\n1. Stop if depth or budget is exceeded.\n2. e = sample(S). Stop if e is null.\n3. o0 = e.variant[0].originDir and t = d if present, else o0.\n4. Find the smallest k with turn^k(o0)=t. If none exists, log and stop.\n5. r = (req+k) mod 4, P = e.variant[r], corner = M − P.originPos − t.\n6. Write P. For each child c, skip it if its slot is null. Otherwise compute req' from the rule above and call `assemble(slot, corner+c.pos, c.dir, req')`.\n\n**Proposed changes:**\n- At the root, set t = turn^req(o0), so the offset rotates with the piece. The observed code offsets by the unrotated o0, which matters for horizontal root origins.\n- Sample by cumulative weight: draw v uniformly in [0, total) and take the first entry whose running sum exceeds v.\n- Start with depth limit 16 and budget 512 pieces, then tune from logs. The supplied recursion has neither.\n- Seed = hash(worldSeed, anchor, structureId). Restart it for every chunk that the structure may touch, so all chunks rebuild the same tree. Include anchors from neighbouring chunks within the maximum reach.\n- For coarse LODs, sample cells so that they align to the world lattice.\n\n**Fallbacks:** if a structure or piece fails to load, omit it with a named error. Never leave an uninitialised entry.",
+  "cost": "These are derived estimates, not measurements.\n\n**Memory:** 4·V·b bytes per piece, where V=W·D·H and b is bytes per block. With b=4 and a 16³ piece this is 64 KiB. 100 such pieces take 6.25 MiB, plus marker records.\n\n**Time per chunk:** O(N·V_clipped) cell visits for N placed pieces, divided by about s³ at voxel step s. At worst, 200 pieces of 4096 cells give 819,200 visits for each chunk that rebuilds the tree.\n\n**Branching:** b children per piece to depth h gives Σ b^i pieces (i=0..h). b=3 and h=6 give 1093, above the proposed budget. If the mean number of children m is below 1, the expected size is 1/(1−m).\n\n**Profiling plan:** count pieces, maximum depth, cells visited, cells written and chunks per structure. Time traversal and writing separately. If visits greatly exceed writes, store sparse non-VOID lists. If traversal repeats dominate, cache the placement list per anchor.",
+  "risks": "- **One-cell gap or overlap at joints:** d is authored the wrong way, or the sign of u is flipped. Log M, the child origin cell (M−u) and the first child block.\n- **Correct at 0° but scattered at 90°/270°:** direction rotation turns opposite to cell rotation, or extents were not swapped. Run the fixture at all four rotations.\n- **Branch missing:** unconfigured slot, vertical/horizontal mismatch, empty entry drawn, or limit hit. Log each reason separately.\n- **Hang or stack overflow:** a self-referencing structure with no terminating weight. Enforce limits and warn about cycles with no empty entry.\n- **Seams between chunks:** the RNG depends on the chunk, clipping skips draws, or the search radius is too small. Diff the placement lists from two chunks.\n- **Shape changes when rotated:** child scan order differs per rotated copy, so random draws are assigned to different joints. This follows from scanning after rotating. If you need invariance, order children by their unrotated index or derive a seed per child.\n- **Parts missing over terrain:** degradable mode refuses solid cells.\n- **Negative decimal rotation values:** the observed float path casts to unsigned before taking the absolute value. Wrap with a signed modulo instead.",
+  "fixture": "**Piece A**, size (2,1,2): origin (0,0,0) with d=+z; solid S at (0,0,1); child marker \"red\" at (1,0,1) with d=+x.\n\n**Piece B**, size (2,1,1): origin (0,0,0) with d=+x; solid T at (1,0,0).\n\nA's slot red→B. B's rotation is random. The root rotation is fixed at 90, M=(10,20,5), and the target is empty.\n\n**Root:**\n- o0=+z and t=+z (a vertical direction is unchanged by turning), so k=0 and r=1.\n- D=1, so (x,y)→(0,x). A becomes size (1,2,2), with origin (0,0,0), S (0,0,1) and marker (0,1,1) with d=+y.\n- corner = (10,20,5) − (0,0,0) − (0,0,1) = (10,20,4).\n- S is written at (10,20,5). The marker's world cell is (10,21,5).\n\n**Child:**\n- The marker is horizontal, so req=0 and no random rotation is drawn.\n- Turning +x once gives +y, so k=1 and r=1.\n- Rotated B has origin (0,0,0) and T at (0,1,0).\n- corner = (10,21,5) − (0,0,0) − (0,1,0) = (10,20,5).\n- The child origin is VOID over S. T is written at (10,21,5).\n\n**Expected:** exactly two writes, S at (10,20,5) and then T at (10,21,5).",
+  "test": "These are tests to implement; none have been run.\n\n**Normal:**\n- The fixture yields exactly the two writes.\n- At root rotations 0, 180 and 270, T lands at (11,20,5), (9,20,5) and (10,19,5), and S stays at (10,20,5).\n\n**Boundary:**\n- Zero or two origins are rejected.\n- An empty entry yields no writes.\n- A null slot skips only that branch.\n- A horizontal child origin on a +z marker logs once and writes nothing for that branch.\n- A self-referencing piece stops exactly at the configured limit.\n- Splitting the fixture across a chunk border gives a union equal to the unclipped result, with no duplicates.\n\n**Regression:**\n- Equal seed and anchor give identical placement lists, whatever the chunk generation order.\n- A root piece with a horizontal origin keeps its first block at M for all four rotations (proposed offset fix).\n- Weights 3 and 1 over 100,000 draws give the first entry 0.75 ± 0.01.\n- A vertical joint with `inherit` under a parent at r=3 produces a child at r=3.\n- Degradable mode leaves a non-replaceable block untouched.\n\n**Accept** when the write lists match exactly (apart from the statistical tolerance) and no test exceeds the limits.",
+  "evidence": [
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 107,
+      "end": 143,
+      "symbol": "hasOrigin"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 409,
+      "end": 421,
+      "symbol": "rotateZ"
+    },
+    {
+      "path": "src/blueprint.zig",
+      "start": 51,
+      "end": 74,
+      "symbol": "xNew"
+    },
+    {
+      "path": "src/server/terrain/simple_structures/SbbGen.zig",
+      "start": 63,
+      "end": 73,
+      "symbol": "pastePosition"
+    },
+    {
+      "path": "src/server/terrain/simple_structures/SbbGen.zig",
+      "start": 80,
+      "end": 84,
+      "symbol": "childRotation"
+    },
+    {
+      "path": "src/server/terrain/simple_structures/SbbGen.zig",
+      "start": 87,
+      "end": 104,
+      "symbol": "alignDirections"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 176,
+      "end": 200,
+      "symbol": "getChildRotation"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 202,
+      "end": 222,
+      "symbol": "fromZon"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 251,
+      "end": 283,
+      "symbol": "chance"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 367,
+      "end": 375,
+      "symbol": "childStructure"
+    },
+    {
+      "path": "src/server/terrain/sbb.zig",
+      "start": 315,
+      "end": 325,
+      "symbol": "childBlocksInBlueprints"
+    },
+    {
+      "path": "src/server/terrain/simple_structures/SbbGen.zig",
+      "start": 44,
+      "end": 61,
+      "symbol": "getInitialRotation"
+    },
+    {
+      "path": "src/blueprint.zig",
+      "start": 145,
+      "end": 171,
+      "symbol": "voxelSize"
+    },
+    {
+      "path": "src/blueprint.zig",
+      "start": 194,
+      "end": 202,
+      "symbol": "cmpxchgBlock"
+    }
+  ],
+  "files": [
+    "src/server/terrain/sbb.zig#L107-L143",
+    "src/server/terrain/sbb.zig#L409-L421",
+    "src/blueprint.zig#L51-L74",
+    "src/server/terrain/simple_structures/SbbGen.zig#L63-L73",
+    "src/server/terrain/simple_structures/SbbGen.zig#L80-L84",
+    "src/server/terrain/simple_structures/SbbGen.zig#L87-L104",
+    "src/server/terrain/sbb.zig#L176-L200",
+    "src/server/terrain/sbb.zig#L202-L222",
+    "src/server/terrain/sbb.zig#L251-L283",
+    "src/server/terrain/sbb.zig#L367-L375",
+    "src/server/terrain/sbb.zig#L315-L325",
+    "src/server/terrain/simple_structures/SbbGen.zig#L44-L61",
+    "src/blueprint.zig#L145-L171",
+    "src/blueprint.zig#L194-L202"
+  ],
+  "blobs": {
+    "src/server/terrain/sbb.zig": "dfc0301ef46c43d354f6351ef71ebb47abe1412b",
+    "src/server/terrain/simple_structures/SbbGen.zig": "37676a620f8a402a9da6312b31cd6256ab2b4ef4",
+    "src/blueprint.zig": "ae381f0f95eec9d4560ebe150285c30474393bb5"
+  },
+  "verify": {
+    "score": 0.923,
+    "supported": 24,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Vertical directions cannot be aligned to horizontal ones, nor up to down; such a mismatch logs an error and drops the branch.",
+        "verdict": "unsupported",
+        "note": "The error and early return are shown, but which directions cannot be aligned depends on the direction type's rotateZ, which is not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "The rotated child marker direction is +y, and turning +x once gives +y.",
+        "verdict": "unsupported",
+        "note": "Neither the direction type's z-rotation nor per-block data rotation is supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:34:12.342Z"
+  }
+}

@@ -1,0 +1,211 @@
+{
+  "id": "snapshot-sync--id-software-quake-iii-arena",
+  "technique": "snapshot-sync",
+  "variant": "Delta against last acked snapshot",
+  "repo": "id-Software/Quake-III-Arena",
+  "sha": "dbe4ddb10315479fc00086f08e25d968b4b43c49",
+  "tech": "C",
+  "license": "GPL-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "The server keeps a history of the snapshots it sent to each client and encodes the next one field by field against the acknowledged one, falling back to a zeroed player state and per-entity baselines when that history is unusable.",
+  "needs": "- An authoritative fixed-tick server and an unreliable datagram transport with increasing sequence numbers.\n- A client-to-server message carrying the acknowledged snapshot sequence.\n- Stable integer entity IDs, sorted in each snapshot.\n- A field table shared by both ends: order, type and bit width.\n- A bit writer and reader.\n- Agreed entity baselines.\n- Optional: a static byte-level Huffman code.",
+  "mechanism": "**Why it works.** The delta base is a frame the client says it has, not simply the previous frame sent. A lost snapshot therefore needs no retransmission: later deltas still use an older acknowledged base and carry the accumulated difference.\n\n**Base selection (observed).** Snapshots are stored at (outgoing packet sequence AND PACKET_MASK). The server sends without a base if the acknowledged number is ≤0, the client is not active, sequence − ack ≥ PACKET_BACKUP − 3, or the base's entity range may have left the shared entity ring (first_entity ≤ nextSnapshotEntities − ring size). The header byte is sequence − ack, or 0 for no base. After those header fields come the area bits, player state, then entities.\n\n**Entity merge.** Both lists are walked in ascending ID order:\n- Same ID: delta old to new, emitting nothing if unchanged.\n- ID only in new: delta from that ID's baseline, always emitted.\n- ID only in old: emit a removal.\n\nThe list ends with ID MAX_GENTITIES−1. The client's own entity is left out, and at most 1024 are collected per snapshot.\n\n**Entity record.** It starts with the ID in G = GENTITYNUM_BITS bits, then a removal bit. A removal ends there with 1. Otherwise comes a \"has delta\" bit. If it is 1, a byte lc gives the index of the last changed field plus one. Change detection compares raw 32-bit patterns. Each of the first lc fields has a changed bit; later fields are copied from the base.\n- Changed float: 0 means zero. Otherwise 1, then either 0 plus 13 bits of (value+4096), for integral values in [−4096, 4095], or 1 plus 32 raw bits.\n- Changed integer: 0 means zero. Otherwise 1 plus the value in the field's width.\n\n**Player record.** It has the lc byte and changed bits, but no \"zero\" bit. A changed float is 0 plus 13 bits (integral, in range) or 1 plus 32 bits. A changed integer is just its width. Negative table widths mean sign-extend on read; those used are 8 and 16.\n\nThen comes one bit for \"any array changed\". If set, stats, persistant, ammo and powerups each get a presence bit, and when present a 16-bit mask and the masked values. Values are 16 bits for the first three (read signed) and 32 for powerups.\n\n**Fidelity limits.** The writer keeps only the low bits of an integer that exceeds its width, so the decoded value differs. The 16-bit arrays truncate likewise. A changed −0.0 float decodes as +0.0 in both record types: the entity writer treats it as zero, and the player writer sends it as integral 0. Only listed fields and arrays travel.\n\n**Bit coding.** For width w, the low w mod 8 bits are written raw, least significant first. Each remaining byte, low byte first, is Huffman coded. The tree is primed from a fixed 256-entry frequency table, and message coding does not update it.\n\n**Not in the supplied files.** How the server receives the ack, client packet-entity merging, baseline creation, and the values of G, PACKET_BACKUP and the ring size.",
+  "differs": "Unlike Lightyear's receiver, which applies diff ranges located by tick and cursor, this sender diffs whole snapshots against one acknowledged frame, so there are no patch chains to queue; loss makes later deltas accumulate changes. Mirror's summary concerns clock and interpolation control, which this guide leaves to a separate layer. Pick this for many small fixed-schema entities over unreliable datagrams, accepting per-client history memory.",
+  "contract": "**Snapshot.** Contains a sequence, server time (32-bit; the integration below assumes milliseconds), a player struct with four 16-element arrays, and entities sorted by unique ID. Every table field is stored in a 32-bit slot as an int or IEEE float.\n\n**Units and coordinates.** The codec is unit- and coordinate-space-agnostic: it copies the game's values. Do any quantization before storing the snapshot, so both ends hold the same base.\n\n**Ownership and lifetime.** The server owns per-client history and copies entity values into it, never holding live pointers. The client owns its own decoded history. A base stays valid only while its sequence tag matches and its entity storage has not been overwritten.\n\n**Boundaries.** IDs are 0..2^G−2, with the all-ones ID reserved as terminator. lc must fit a byte and not exceed the table length. A missing player base means all zeros. A missing entity base means the baseline.\n\n**Output.** A complete snapshot equal to the server's in all transmitted data, provided integers fit their declared width and signedness, apart from the −0.0 case.",
+  "steps": [
+    "Define separate player and entity field tables in your own order; putting often-changing fields first keeps lc small. Validate integer ranges when values enter a snapshot, because the wire format truncates silently.",
+    "Build a bit writer and reader with LSB-first raw bits, byte chunks low byte first, sign extension based on the original width, and hard bounds checks. Start with uncompressed bytes.",
+    "Implement the entity codec (remove, no-delta, delta) and the player codec with array masks. Round-trip each in isolation.",
+    "Implement the sorted two-pointer merge on the server and its mirror on the client.",
+    "Add per-client history rings, sequence tags, base selection, acknowledgements and the full-snapshot fallback.",
+    "Test under loss and reordering. Only then add a Huffman code built from your own traffic histogram, identical on both ends."
+  ],
+  "integration": "**Server, each send tick (observed order).**\n1. Build the snapshot: visibility filtering, sort, copy into history.\n2. Choose the base.\n3. Write header, player, entities.\n4. Transmit; the sequence then advances (after the last fragment if fragmented).\n\nIf the message overflows, the source clears it and still transmits the emptied message.\n\n**Proposed values** (not observed): G=10, K=PACKET_BACKUP=32, PACKET_MASK=31, 20 snapshots/s, zero baselines. Reject a base when seq − ack ≥ 29. Give each client its own entity ring of K×Nmax slots, or share one and apply the overwrite test above.\n\n**Proposed client rules.**\n- Accept only packets newer than the last accepted one.\n- Read delta distance d. If d>0, require a stored snapshot tagged seq−d; if it is absent, discard and send ack=0 to request a full snapshot.\n- Decode the player from that base, or from zeros.\n- Merge while reading IDs until the terminator. Before handling an incoming ID, copy every old entity with a smaller ID unchanged. If the ID matches the next old entity, apply removal or delta and advance. Otherwise delta from the baseline. A removal for an unknown ID is an error.\n- At the terminator, copy the remaining old entities.\n- Commit and acknowledge only after the whole message parses without overrun.\n\n**Proposed server ack rule.** Accept an ack only if it is greater than the stored one and less than the next sequence, with 0 as an explicit reset. Verify the history slot's tag.\n\n**Proposed overflow handling.** Do not mark an overflowed frame as usable. Raise the buffer limit or reduce the entity set.\n\n**Connecting output.** Hand committed snapshots, keyed by server time, to your interpolation buffer. Interpolation is a separate layer.",
+  "cost": "**Encode CPU** per client is O(Fp + A + Σ matched entities × Fe + added or removed entities), where Fp and Fe are table lengths and A is 64 array slots. Unchanged entities are still compared but cost no bits.\n\n**Worst-case entity delta, logical bits** (before Huffman): G+2+8 + 35×(float fields) + Σ over integer fields of (2+width). The source entity table has 24 floats and 27 integers. With the assumed G=10, integer widths total 435, giving 20+840+54+435 = 1349 bits, about 169 bytes. Huffman coding can expand rare bytes, so size buffers with margin.\n\n**Memory** (proposed layout): clients × K × (player size + Nmax × entity size). With your own sizes, for example 16 clients, K=32, Nmax=256 and 208-byte entities, entity history is about 27 MB.\n\n**Profiling plan.** Record per snapshot: compare and encode time, bits for header, player, entity fields and ID overhead, the full-snapshot rate with its reason, and the ack age distribution. Capture these at 0%, 5% and 20% loss and at varied round-trip times. No performance has been measured here.",
+  "risks": "- **Client drifts permanently.** The server used a base the client lacks or holds differently. Hash the decoded state and compare it with the server's copy for each sequence.\n- **Repeated full snapshots.** Acks are stale, or round-trip time exceeds the window (29 sends at 20/s is about 1.45 s). Log ack age and the fallback reason; enlarge K, keeping the delta distance within a byte.\n- **Ghost or missing entities.** Lists are unsorted, or the client failed to copy unmentioned entities. Assert strictly increasing IDs.\n- **Large or negative values come back wrong.** The width or signedness is too small. Assert the range before encoding.\n- **Garbage after one field.** The tables, widths or Huffman codes differ between ends. Exchange a schema hash at connect.\n- **Decode reads past the end.** The packet is truncated or lc is corrupt. Reject the whole snapshot and do not acknowledge it.",
+  "fixture": "Use G=10, uncompressed bytes, entity fields [x float, y float, hp 8-bit unsigned] and zero baselines.\n\n**Input.**\n- Old: #5 {10.0, 2.5, 100}, #9 {1, 1, 50}.\n- New: #5 {−3.0, 2.5, 0}, #7 {0, 0.5, 7}.\n\n**Calculation.** A delta header is 10+1+1+8 = 20 bits.\n- #5, lc=3: x costs 1+1+1+13 = 16 (biased value 4093); y costs 1; hp to zero costs 2. Total 39.\n- #7 from baseline, lc=3: x costs 1; y costs 1+1+1+32 = 35; hp costs 1+1+8 = 10. Total 66.\n- #9 removal: 11.\n- Terminator 1023: 10.\n\n**Expected.** 39+66+11+10 = 126 bits, and decoding yields exactly the new list.\n\n**Player case.** Fields are [px float, vh signed 8], with a zero base, new px=−0.0, vh=−8 and no array changes. Cost is lc 8 + px (1+1+13) + vh (1+8) + array flag 1 = 33 bits. Expected decode: px=+0.0, vh=−8.",
+  "test": "These are tests to write; none have been run.\n\n**Normal.**\n- The fixture gives 126 and 33 bits and the stated values.\n- Random snapshot sequences with in-range values round-trip exactly, after normalizing −0.0.\n\n**Boundaries.**\n- Floats −4096 and 4095 take the 13-bit path; −4097, 4096 and 0.5 take 32 bits.\n- With K=32 and sequence 130, ack 102 gives delta byte 28; ack 101 and ack 0 give full snapshots.\n- Unchanged matched entities emit nothing.\n- A new entity equal to its baseline emits 12 bits.\n- Cover empty lists, ID 0, ID 1022, array slot 15 and signed values −128 and −32768.\n- A value of 300 in an 8-bit field must trip your assertion; with it disabled, the decode is 44.\n\n**Regression.**\n- Drop several snapshots while acks are delayed; every accepted frame must match the server's hash.\n- Reorder and duplicate packets; no older frame may be committed.\n- Overwrite an old entity range; the server must send a full snapshot.\n- Truncate a message at every byte boundary; no commit, ack or out-of-bounds read may occur.",
+  "evidence": [
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 128,
+      "end": 153,
+      "symbol": "deltaMessage"
+    },
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 155,
+      "end": 190,
+      "symbol": "lastframe"
+    },
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 72,
+      "end": 112,
+      "symbol": "MSG_WriteDeltaEntity"
+    },
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 470,
+      "end": 514,
+      "symbol": "first_entity"
+    },
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 269,
+      "end": 275,
+      "symbol": "MAX_SNAPSHOT_ENTITIES"
+    },
+    {
+      "path": "code/server/sv_snapshot.c",
+      "start": 640,
+      "end": 646,
+      "symbol": "overflowed"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 123,
+      "end": 179,
+      "symbol": "Huff_offsetTransmit"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 193,
+      "end": 242,
+      "symbol": "Huff_offsetReceive"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 786,
+      "end": 839,
+      "symbol": "entityStateFields"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 842,
+      "end": 845,
+      "symbol": "FLOAT_INT_BITS"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 875,
+      "end": 915,
+      "symbol": "force"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 919,
+      "end": 960,
+      "symbol": "FLOAT_INT_BIAS"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 998,
+      "end": 1012,
+      "symbol": "MAX_GENTITIES"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1028,
+      "end": 1077,
+      "symbol": "MSG_ReadBits"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1101,
+      "end": 1151,
+      "symbol": "playerStateFields"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1182,
+      "end": 1226,
+      "symbol": "fullFloat"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1326,
+      "end": 1384,
+      "symbol": "FLOAT_INT_BIAS"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1394,
+      "end": 1438,
+      "symbol": "MSG_ReadShort"
+    },
+    {
+      "path": "code/qcommon/msg.c",
+      "start": 1709,
+      "end": 1720,
+      "symbol": "Huff_addRef"
+    },
+    {
+      "path": "code/qcommon/huffman.c",
+      "start": 318,
+      "end": 322,
+      "symbol": "Huff_offsetTransmit"
+    },
+    {
+      "path": "code/qcommon/net_chan.c",
+      "start": 267,
+      "end": 271,
+      "symbol": "outgoingSequence"
+    },
+    {
+      "path": "code/qcommon/net_chan.c",
+      "start": 355,
+      "end": 365,
+      "symbol": "incomingSequence"
+    }
+  ],
+  "files": [
+    "code/server/sv_snapshot.c#L128-L153",
+    "code/server/sv_snapshot.c#L155-L190",
+    "code/server/sv_snapshot.c#L72-L112",
+    "code/server/sv_snapshot.c#L470-L514",
+    "code/server/sv_snapshot.c#L269-L275",
+    "code/server/sv_snapshot.c#L640-L646",
+    "code/qcommon/msg.c#L123-L179",
+    "code/qcommon/msg.c#L193-L242",
+    "code/qcommon/msg.c#L786-L839",
+    "code/qcommon/msg.c#L842-L845",
+    "code/qcommon/msg.c#L875-L915",
+    "code/qcommon/msg.c#L919-L960",
+    "code/qcommon/msg.c#L998-L1012",
+    "code/qcommon/msg.c#L1028-L1077",
+    "code/qcommon/msg.c#L1101-L1151",
+    "code/qcommon/msg.c#L1182-L1226",
+    "code/qcommon/msg.c#L1326-L1384",
+    "code/qcommon/msg.c#L1394-L1438",
+    "code/qcommon/msg.c#L1709-L1720",
+    "code/qcommon/huffman.c#L318-L322",
+    "code/qcommon/net_chan.c#L267-L271",
+    "code/qcommon/net_chan.c#L355-L365"
+  ],
+  "blobs": {
+    "code/server/sv_snapshot.c": "e275cf4c880d32d85854ca4562b09ed90a5262af",
+    "code/qcommon/msg.c": "0d8ff1760327caa29e9208ea74046b2fa342b59a",
+    "code/qcommon/huffman.c": "1dcaf3f1e87948eda706da248564d0ae5793cd2e",
+    "code/qcommon/net_chan.c": "b8a9bc1f01350c0c9d2184794af03c70ef90b055",
+    "code/cgame/cg_snapshot.c": "f337e08f99ccdca2b41f6347100a9db3a45bbd25"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Entity IDs run from 0 to 2^G-2, with the all-ones G-bit ID reserved as terminator.",
+        "verdict": "unsupported",
+        "note": "MAX_GENTITIES-1 is the terminator, but its definition relative to GENTITYNUM_BITS is not in the supplied lines."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:38:06.682Z"
+  }
+}
