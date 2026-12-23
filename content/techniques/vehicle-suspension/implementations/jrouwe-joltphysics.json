@@ -3,75 +3,138 @@
   "technique": "vehicle-suspension",
   "variant": "Vehicle suspension",
   "repo": "jrouwe/JoltPhysics",
-  "sha": "c7e6431b4af59fddd451d00f927eef6886bd75b5",
+  "sha": "cf702b3f421e90f82c8310b0d1691bbc30db87b5",
   "tech": "C++",
   "license": "MIT",
-  "origin": "curated",
-  "verified_at": "2026-12-13",
-  "summary": "Keep wheels planted across uneven terrain with contact constraints and anti-roll coupling.",
-  "needs": "Rigid chassis and mass distribution, wheel hardpoints, suspension travel, tyre response, contact queries and fixed time steps.",
-  "mechanism": "Jolt derives spring coefficients from chassis response at the force point. Use the configured point or the attachment plus half the sum of minimum and maximum lengths along the suspension axis. In chassis coordinates let a be the cross product of the lever from center of mass with negative up. Effective mass is 1/(inverse mass + a·inverseInertia·a). At frequency f and damping ratio ζ, angular frequency ω=2πf, stiffness k=m_eff ω² and damping c=2m_eff ζω. The spring error is length minus maximum length minus preload. A separate constraint handles travel below minimum length.",
-  "contract": "Each wheel owns its body-local attachment and unit suspension direction, travel bounds in metres, preload, contact point, normal, contacted body and accumulated impulse in N·s. Supply chassis and ground velocities at contact including angular terms. Cache the actual hit body so moving platforms receive the opposite response. Invalidate cached contact on a miss.",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "Support a rigid chassis on per-wheel push-only spring-damper contact constraints, add a hard compression stop, and couple paired wheels by shifting each spring's rest position according to their length difference.",
+  "needs": "You need:\n- A rigid-body engine with mass, inverse inertia, point velocity, impulses and a pre-solve step hook.\n- An iterative impulse solver that lets you add constraint rows.\n- A position-correction pass.\n- A ray or shape query against the world.\n- Stable body IDs.\n\nJolt's collision tester, axis and angle constraint solver, and tire-impulse callback are not in the supplied source. Where this guide covers them, it gives PROPOSED replacements.",
+  "mechanism": "OBSERVED. Each wheel is not a rigid body. It is a suspension origin on the chassis, a direction, a current length L, and a cached ground contact. The solver treats the gap as a soft constraint along the contact normal, so support forces act together with the other contacts and constraints. The spring can push but never pull.\n\nContact refresh:\n- A full query for wheel i runs when (step + i) mod N == 0. N differs for active and inactive vehicles, and N = 0 disables full queries.\n- A full query first clears the contact and sets L = Lmax.\n- On other steps, an existing contact is extrapolated. If its body no longer exists, the contact is dropped and L = Lmax.\n- The step counter is seeded from a hash of the body ID, which spreads vehicles across steps.\n\nFor each contact, the ground point velocity is cached, and so is an axle plane d = n·(origin + L·direction). The longitudinal tangent is n × wheelRight, flipped to agree with wheel forward, with a perpendicular-to-n fallback. The lateral tangent is longitudinal × n.\n\nAnti-roll runs after all contact queries. If both wheels of a bar touch, F = kBar·(Lright − Lleft). The left wheel gets +F and the right wheel −F. Otherwise both get zero. The more compressed wheel therefore receives more push and the other less. This resists body roll without adding a separate body torque.\n\nThe spring error is C = L − Lmax − preload, negative when compressed. If spring stiffness k > 0, C is reduced by F/k. This adds F to the spring force through its rest position. Both k and damping c are then divided by cosA = max(0.1, direction·(−n)), so the multiplier lies between 1 and 10. F is scaled by the same factor. With k = 0, anti-roll has no effect.\n\nSpring modes:\n- Raw: k is in N/m and c in N·s/m.\n- Frequency and damping ratio: k = m·(2πf)² and c = 2·m·ζ·2πf.\n- Mass-normalized: the configured stiffness and damping are each multiplied by m.\n\nHere m = 1/(invMass + aᵀ·invI·a), with a = (p − COM) × (−up) in chassis space. p is the configured force point if enabled. Otherwise it is origin + direction·(Lmin+Lmax)/2. This keeps the tuning independent of what the vehicle is currently doing.\n\nA second, rigid push-only row activates when L < Lmin. Position correction then keeps the minimum-length axle point from passing through the stored plane. That plane is fixed in world space, so it assumes the ground did not move during the step.",
+  "contract": "Units are m, kg, s, rad, N and impulse N·s. L, forces and impulses are scalars.\n\nSpaces:\n- Chassis-local settings: origin, unit suspension direction (pointing down), wheel up and forward, steering axis, optional force point.\n- World-space contact: point, unit normal n (ground to vehicle), tangents, ground point velocity, plane d.\n\nOwnership and lifetime:\n- The vehicle owns wheel state and accumulated impulses.\n- The world owns ground bodies. Persist their IDs, and re-resolve any pointer every step.\n\nPer-wheel state: contact ID and sub-shape, point, normal, L, d, anti-roll force, and one accumulated impulse per row.\n\nValidation (PROPOSED): 0 ≤ Lmin ≤ Lmax, k ≥ 0, c ≥ 0, kBar ≥ 0, radius > 0, valid wheel indices. A spring row exists only if Lmax > Lmin. L may fall below Lmin.\n\nEach wheel should belong to at most one bar. The observed loop assigns the force rather than accumulating it, so a later bar overwrites an earlier one.\n\nImpulses are applied at the force point, or at the contact point if no force point is enabled. The chassis receives +λn and a dynamic ground body receives −λn, each with its own lever arm about its centre of mass.",
   "steps": [
-    "Resolve contact along each suspension direction. Record hit point, normal, suspension length and the velocity of the ground body.",
-    "Solve spring compression and damping in the contact frame. Couple the left and right travel difference through an anti-roll response.",
-    "Limit tyre impulses by available normal load. Pass steering, engine torque and brake demand through the wheel controller before integrating the updated pose."
+    "Data and queries (PROPOSED). For each wheel, cast from the world origin along the direction with length Lmax + radius. On a hit at distance t, set L = t − radius and store point, normal and body ID. Reject hits on the chassis itself.",
+    "Cheap refresh (PROPOSED). Between full casts, set den = n·dir and intersect the stored plane: t = n·(storedPoint − origin)/den. Accept if |den| > 1e-6, t ≥ 0 and t − radius ≤ Lmax. Then L = t − radius and point = origin + t·dir. Otherwise clear the contact. Start with N = 1 and raise it only after testing edges and drop-offs. The finite plane approximation cannot see where a ledge ends.",
+    "Derived contact data. Cache d and ground point velocity, build the tangents, then evaluate every anti-roll bar. Set all anti-roll forces to zero first, so unpaired wheels stay at zero.",
+    "Spring row. Compute m, k, c, C, the anti-roll shift and the cosA correction. Build a push-only soft row. Use the implicit formulation in the integration section.",
+    "Compression stop. Add a zero-bias rigid push-only velocity row while L < Lmin, plus the plane-based position pass.",
+    "Solver integration. Link touched dynamic bodies into the vehicle's solve island and wake sleeping ones. Warm start, iterate, then position-correct. Deactivate all rows and clear accumulated impulses when a contact is lost.",
+    "Optional stability and tyres. Add the tilt limit, then longitudinal and lateral rows bounded by the support impulse."
   ],
-  "integration": "After tracing each wheel, compute paired roll correction only when both wheels touch. Multiply right minus left length by bar stiffness and step seconds. Assign negative impulse to left and positive to right, clearing both when contact is lost. Solve support along the contact normal. A simplified force port uses max(0,−k×error−c×lengthRate) times step seconds, plus the bar term, with nonnegative total support. Feed solved load to tire friction limits and update the visual wheel from measured travel.",
-  "cost": "A force approximation becomes unstable for stiff springs at long timesteps. Prefer the physics engine’s compliant constraint solver and use fixed substeps. Profile contact queries separately from solver iterations. Track minimum travel violations, sustained load and left/right impulses. Never apply both explicit spring force and a solver spring for the same wheel.",
-  "risks": "A visually level car can hide wheel lift or excess lateral grip. A ray misses hard edges more readily than a swept wheel. Keep render interpolation separate.",
-  "fixture": "For effective mass 250 kg, frequency 2 Hz and damping ratio 0.7 expect about 39,478 N/m and 4,398 N·s/m. A 0.02 m length difference with 3000 N/m at 60 Hz gives equal opposite bar impulses of magnitude 1 N·s. Lift one wheel and require both bar impulses to clear.",
-  "test": "Drive one wheel over a step, repeat on both wheels, then perform a fixed-speed turn. Inspect contact loss, peak body roll and recovery time.",
+  "integration": "OBSERVED per-step order:\n1. Determine world up as the inverse of gravity, keeping the previous value if gravity is zero.\n2. Apply controller steering.\n3. Query or extrapolate contacts.\n4. Run anti-roll.\n5. Update drivetrain and brakes.\n6. Set up the rows.\nSetup and warm start belong to the solver, which is external to these files.\n\nIn each velocity iteration, all suspension and compression-stop rows are solved first, wheel by wheel. Tyre rows follow (all longitudinal, then all lateral), then the tilt row. Suspension, stop and lateral rows are warm started. The longitudinal warm-start ratio is zero.\n\nPROPOSED soft row, with h = step:\n- vn = n·(vChassisPoint − vGroundPoint)\n- γ = 1/(h(c + hk))\n- b = C·k/(c + hk)\n- w = the usual J·M⁻¹·Jᵀ for both bodies\n- Δ = −(vn + b + γ·λ)/(w + γ)\n- λnew = max(0, λ + Δ); apply λnew − λ\n\nSkip the row if k = 0 and c = 0. For the stop row, use γ = b = 0.\n\nPosition pass (the error is observed, the correction law is PROPOSED): e = n·(originNow + Lmin·dirNow) − d. Only if e < 0, apply pseudo-impulse −β·e/w along n. Start with β = 0.2.\n\nTilt limit: cosθ = worldUp·vehicleUp. If cosθ < cos(maxAngle), take axis a = normalize(worldUp × vehicleUp). Keep the previous axis if the cross product vanishes. Apply a push-only angular row enforcing ω·a ≤ 0 (sign derived for this convention). Position error is cosθ − cos(maxAngle). A cosine limit of −1 disables it.\n\nTyres (PROPOSED minimal): clamp each tangent impulse to ±μ·(λspring + λstop). OBSERVED default curves for μ, piecewise points:\n- Longitudinal slip ratio: (0,0), (0.06,1.2), (0.2,1.0).\n- Lateral slip angle in degrees: (0,0), (3,1.2), (20,1.0).\nThe source combines these with the surface through a callback.\n\nSleeping (OBSERVED): when the chassis allows sleep, reset its sleep timer if the controller forbids sleep or any wheel spins faster than 10°/s.\n\nPROPOSED starting tune: f = 1.5 Hz, ζ = 0.5, Lmin = 0.3, Lmax = 0.5, preload 0, kBar = 1000 N/m. These are trial values, not values observed in the source.\n\nOutputs: chassis and ground impulses. Draw the wheel at origin + dir·L, then apply steering and spin.",
+  "cost": "Derived estimate, not measured. Assume 4 wheels, 4 rows per wheel (spring, stop, two tyre rows), 10 velocity iterations and precomputed angular terms.\n- That is at most 160 row solves per step.\n- A two-body row needs about 12 multiply-adds for velocity projection and 12 for impulse application, plus a few scalar operations. This is roughly 4,800 scalar operations per vehicle-step.\n- Queries average 4/N full casts plus 4·(1 − 1/N) plane predictions per step when N ≥ 1.\n- At about 16 floats per row, 16 rows take about 1 KiB, excluding contact state.\n\nAnti-roll is O(number of bars).\n\nProfiling plan: time the queries, row setup, velocity iterations and position pass separately. Run 1, 10 and 100 vehicles on flat and rough ground with N = 1, 2 and 4. Record contact misses and penetration alongside the timings. Query cost depends on your world structure and may dominate.",
+  "risks": "- Chassis sinks: k is too low for the mass, or damping and stiffness use mismatched units. Log k, C and λ/h.\n- Chassis bounces or gains energy: the softness sign is wrong, or γλ is missing from iterations. Run one wheel on flat ground.\n- Roll gets worse with the bar: left and right or the sign of F is swapped. Log both lengths and forces.\n- Bar seems dead: a wheel is airborne, spring k = 0, or a later bar overwrote the value.\n- Wheel floats past a ledge: N is too high for plane extrapolation. Force full casts and compare.\n- Jumps on steep faces: 1/cosA approaches 10, or the query is hitting walls. Log n·(−dir).\n- Stop pushes wrongly on moving ground: plane d is stale in world space. Use a moving-platform test, or (PROPOSED) advect d by n·vGround·h.\n- Crash after a body is removed: a ground pointer outlived the step.\n- A single ray snags on gaps and curbs: use a swept wheel shape.",
+  "fixture": "One axle. Mass 1200 kg. invI = diag(1/2000, 1/2500, 1/600). Up is +y. Force point is (±0.8, −0.5, 1.2) from the COM. Flat static ground, direction (0,−1,0), so cosA = 1. f = 1.5, ζ = 0.5, Lmax = 0.5, preload 0, kBar = 1000. Left L = 0.38, right L = 0.44.\n\nSpring constants (left side):\n- a = (1.2, 0, −0.8)\n- 1/m = 1/1200 + 1.44/2000 + 0.64/600 = 0.00262, so m = 381.679 kg\n- k = 33903 N/m, c = 3597.2 N·s/m\n\nThe right side gives the same values by symmetry.\n\nAnti-roll: F = 1000·0.06 = +60 N left, −60 N right.\n\nErrors:\n- Left C = −0.12 − 60/k = −0.121770 m\n- Right C = −0.06 + 60/k = −0.058230 m\n\nStatic forces −kC: left 4128.4 N, right 1974.2 N.\n\nOne isolated soft-row iteration (each wheel separately), with h = 1/60, vn = 0, λ = 0 and w = 0.00262:\n- γ = 0.014415\n- b left = −0.99185, b right = −0.47431\n- Expected λ left = 58.22 N·s, right = 27.84 N·s (tolerance 0.02)\n\nStop case: origin height 0.58, L = 0.28, Lmin = 0.3, ground normal +y. Then d = 0.30 and e = −0.02 m. If the origin drops to 0.57 with d unchanged, e = −0.03 m and the β = 0.2 correction target is 0.006 m.",
+  "test": "These are proposed tests and have not been run.\n\nNormal:\n- Reproduce the fixture: forces within 0.5 N, errors within 1e-5 m.\n- Settle a level four-wheel car for 10 s at 60 Hz. Vertical speed should go below 0.01 m/s, and total support impulse/h should be within 2% of weight.\n\nBoundary:\n- With one wheel of a bar airborne, both anti-roll forces are exactly 0.\n- With all wheels airborne, every impulse is 0.\n- A separating wheel never yields λ < 0.\n- At L = Lmin the stop is inactive. Just below it, the stop is active.\n- With direction·(−n) = 0.05, the multiplier is 10.\n- With k = 0, changing kBar changes nothing.\n- Removing the ground body clears the contact without a fault.\n\nRegression:\n- Apply the same roll disturbance with kBar = 0 and 1000. Peak roll must be smaller with the bar.\n- Drive over a step and a drop with N = 1, then N = 4. Record the length and contact differences. No wheel may stay in contact beyond one full-query period after the ground ends.\n- Save and restore contact ID, point, normal, L, accumulated impulses and step counter. Replay must match within your engine's determinism tolerance.\n- Under a hard landing, after position iterations e should trend to at least −0.005 m.",
   "evidence": [
     {
       "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
-      "start": 231,
-      "end": 251,
-      "symbol": "mSuspensionLength"
+      "start": 189,
+      "end": 241,
+      "symbol": "mNumStepsBetweenCollisionTestActive"
     },
     {
       "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
-      "start": 280,
+      "start": 243,
+      "end": 272,
+      "symbol": "mAxlePlaneConstant"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 279,
       "end": 300,
-      "symbol": "mAntiRollBarImpulse"
+      "symbol": "mAntiRollBarForce"
     },
     {
       "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
-      "start": 444,
-      "end": 460,
+      "start": 440,
+      "end": 473,
       "symbol": "effective_mass"
     },
     {
       "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
-      "start": 504,
-      "end": 524,
-      "symbol": "mSuspensionMinLength"
+      "start": 501,
+      "end": 530,
+      "symbol": "cos_angle"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 557,
+      "end": 600,
+      "symbol": "SolveVelocityConstraint"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 602,
+      "end": 640,
+      "symbol": "max_up_error"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 400,
+      "end": 423,
+      "symbol": "mCosMaxPitchRollAngle"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 309,
+      "end": 325,
+      "symbol": "ResetSleepTimer"
+    },
+    {
+      "path": "Jolt/Physics/Vehicle/VehicleConstraint.cpp",
+      "start": 330,
+      "end": 379,
+      "symbol": "LinkBodies"
     },
     {
       "path": "Jolt/Physics/Vehicle/WheeledVehicleController.cpp",
-      "start": 668,
-      "end": 678,
-      "symbol": "GetSuspensionLambda"
+      "start": 45,
+      "end": 56,
+      "symbol": "mLongitudinalFriction"
     },
     {
-      "path": "Jolt/Physics/Vehicle/VehicleAntiRollBar.cpp",
-      "start": 12,
-      "end": 23,
-      "symbol": "mStiffness"
+      "path": "Jolt/Physics/Vehicle/WheeledVehicleController.cpp",
+      "start": 678,
+      "end": 737,
+      "symbol": "max_lateral_friction_impulse"
     }
   ],
   "files": [
-    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L231-L251",
-    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L280-L300",
-    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L444-L460",
-    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L504-L524",
-    "Jolt/Physics/Vehicle/WheeledVehicleController.cpp#L668-L678",
-    "Jolt/Physics/Vehicle/VehicleAntiRollBar.cpp#L12-L23"
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L189-L241",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L243-L272",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L279-L300",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L440-L473",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L501-L530",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L557-L600",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L602-L640",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L400-L423",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L309-L325",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp#L330-L379",
+    "Jolt/Physics/Vehicle/WheeledVehicleController.cpp#L45-L56",
+    "Jolt/Physics/Vehicle/WheeledVehicleController.cpp#L678-L737"
   ],
   "blobs": {
-    "Jolt/Physics/Vehicle/VehicleConstraint.cpp": "6db3cd459a57ae9a1e7f8c41b1df2ae6517a5b5d",
+    "Jolt/Physics/Vehicle/VehicleConstraint.cpp": "394aefa241074519aa432de8a88c28459a6bf0a9",
     "Jolt/Physics/Vehicle/WheeledVehicleController.cpp": "8f9448ede11da751afc3535d079a010cf15bc263",
     "Jolt/Physics/Vehicle/VehicleAntiRollBar.cpp": "859bcafa175f60eae1a8dd02af3e9d854fac7077"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The chassis receives +λn and a dynamic ground body receives −λn.",
+        "verdict": "unsupported",
+        "note": "The lines pass −n as the row axis, but the external constraint part that defines the impulse sign on each body is not shown."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:00:55.554Z"
   },
   "brief": "Tight three-quarter cutaway of one rally vehicle corner. A single chunky black tyre pressed up over a concrete step, visible red coilover spring and double wishbones connected to a dark metal chassis. Thin mint arc and one translucent outline of the same wheel in its extended position show the suspension travel. No whole vehicle racing photo."
 }

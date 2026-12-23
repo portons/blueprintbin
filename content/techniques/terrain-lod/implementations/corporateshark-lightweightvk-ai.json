@@ -3,83 +3,158 @@
   "technique": "terrain-lod",
   "variant": "CDLOD quadtree with morphing",
   "repo": "corporateshark/lightweightvk_ai",
-  "sha": "22a5556f019da1846d4d19a4419694cd7f1df1ea",
+  "sha": "32c34918fafa571d2806def3c120d63db40d899f",
   "tech": "C++ / Vulkan / GLSL",
   "license": "MIT",
-  "origin": "curated",
-  "verified_at": "2026-12-19",
-  "needs": "A heightmap that can be sampled in the vertex shader with mip levels, its values available on the CPU at load time, a camera position and frustum, instanced drawing, and a per-frame buffer of selected nodes. Distances are in meters. The source uses two heightmaps, a near one at 4 m per texel covering 16 km and a far one at 32 m per texel covering 64 km, blended near the border of the near one.",
-  "mechanism": "The world is a quadtree with 12 levels. A level-0 node is 32 m wide and is drawn as a grid of 32 × 32 quads, so its vertices are 1 m apart; each level up doubles the node width and the vertex spacing, and the single root spans 65,536 m. At load time every node gets the minimum and maximum terrain height inside it: level 0 by scanning the heightmap texels the node can touch (with a 0.5 m margin for procedural detail), higher levels by merging their four children. That gives each node a tight box for distance and frustum tests. Each level has a range, base × 2^level, with a base of 160 m. Selection walks down from the root. A node whose box is farther from the camera than its range reports failure to its parent. A node outside the frustum reports success and draws nothing. A node is drawn at its own level when it is at level 0 or when its box is farther than half its range, which is the range of the level below. Otherwise it visits its four children; any child that reported failure is still drawn at the child’s level, so the area is always covered. The result is a flat list of (origin, level) pairs. The same patch mesh is drawn once per entry as an instance. The vertex shader recovers the grid coordinate from the vertex index, places the vertex at origin + coordinate × spacing, and then morphs. The morph factor k rises from 0 to 1 between a start distance and 98% of the level’s range; the start is 65% of the way from half the range (zero for level 0) to the full range. Every vertex with an odd grid coordinate moves toward its even neighbor by k × spacing on that axis. At k = 1 the patch has become the grid of the next coarser level, so it lines up exactly with a coarser patch next to it. Height is then sampled with an effective spacing of spacing × (1 + k), and the height function picks its mip level from that spacing, so a fully morphed vertex reads the same smoothed height the coarser level would.",
-  "contract": "Static data: per level, an array of (min, max) heights, one pair per node, indexed by row and column. Level 0 has 2,048 × 2,048 nodes. Per frame: a list of at most 4,096 nodes, each a 2D origin in world meters and a level index, uploaded to a buffer the vertex shader indexes by instance. Selection is run twice, once with the camera frustum and once with the shadow frustum, into separate lists. All box tests are done relative to the camera position to keep precision at 65 km. The vertex stage outputs world position and renders camera-relative; normals are not stored in the mesh and are rebuilt per pixel from the heightmap. The height function takes a position and a vertex spacing, and adds three octaves of fine procedural detail (16, 8 and 4 m wavelengths) that fade out when the spacing is too coarse to carry them.",
+  "origin": "pipeline",
+  "verified_at": "2026-12-23",
+  "summary": "The CPU picks quadtree nodes by camera distance and frustum, one indexed grid patch is instanced over them, and vertex morphing is meant to join adjacent levels without cracks.",
+  "needs": "You need:\n- instanced indexed drawing\n- height texture or buffer reads in the vertex shader\n- a per-frame GPU buffer for node records\n- frustum-against-box tests\n- a CPU copy of the heightfield\n\nLimit of the source: only the application file was available. It shows the patch indices, the calls, the uploads and the draws. The quadtree build and selection code, the node layout and the terrain vertex shader are in an unsupplied file. The selection, range and morph rules below are therefore PROPOSED, based on the general CDLOD technique, and are not claims about this repository.",
+  "mechanism": "OBSERVED\n- **Terrain data.** The file's overview describes a 16×16 km heightfield at 4 m/texel inside a 64×64 km one at 32 m/texel, with CPU quadtree selection using min/max bounds and vertex morphing. Both height maps are generated on the GPU and downloaded to the CPU. The quadtree is then built from them, and its coarsest entry gives the global height range.\n- **Patch.** A single 16-bit index buffer covers a square grid of Q×Q quads, where Q is a constant not shown. Vertices are numbered row by row, Q+1 per row. Both triangles of every quad share the diagonal from (x,z) to (x+1,z+1). The stated purpose is that morphing turns fine triangles into coarse ones.\n- **Selection.** Each frame, selection runs twice: once with the camera frustum and once with the near shadow frustum. Both calls take the camera position and the same base range. That range defaults to 160 m, described as the range of the finest level with 1 m vertex spacing, and is adjustable from 80 to 400 m.\n- **Drawing.** Node records are uploaded to two device buffers. Each terrain draw uses the whole patch, with the node count as the instance count.\n- **Shared inputs.** The shadow constants keep the camera position and base range. The depth prepass and main pass use the same terrain vertex shader and node list. The main pass tests depth for equality.\n\nWHY IT WORKS (PROPOSED)\nA level-l patch has twice the spacing of level l−1. Before it meets a coarser neighbour, each odd-indexed vertex slides onto the previous even vertex. With the diagonal above, a 2×2 fine block then becomes exactly the two triangles of one coarse quad, and the other six triangles have zero area.",
+  "differs": "The listed SomniumEngine summary describes stacked pages that cache ground material at halving texel densities. It addresses surface data, not mesh geometry. This sample instead picks quadtree nodes on the CPU and instances one grid patch, with a 160 m base range and the same camera-driven ranges for the near shadow list. Pick this approach when triangle density and level seams are the problem; a material cache can sit alongside it.",
+  "contract": "All of this is PROPOSED.\n\n**World.** x and z are horizontal and y is up, in metres. The terrain covers [−32768, 32768]² (65,536 m).\n\n**Heights.** 8193×8193 unsigned 16-bit samples, 8 m apart. Sample (0,0) sits at (−32768, −32768). Heights map linearly from 0 to 4096 m, a step of about 0.0625 m. Lookup is bilinear on level 0 only, addressing samples exactly (with normalized texture coordinates, offset by half a texel), and clamped at the borders. CPU and GPU must use the same formula. The heightfield is immutable after load. If it changes, rebuild the affected bounds.\n\n**Levels.** Q=32. Level l (0..8) has node size 256·2^l m and vertex spacing 8·2^l m. Level 8 is the single root.\n\n**Bounds.** The CPU owns a min/max pair per node. A leaf takes the min and max of its 33×33 samples, including shared borders. A parent combines its four children.\n\n**Node record.** 16 bytes: origin x (float), origin z (float), size (float), level (uint). Origin is the minimum corner. The renderer owns one list per view, rewritten every frame. Do not overwrite data the GPU is still reading; buffer per frame or use a copy command with barriers.\n\n**Output.** World position (x, h(x,z), z), minus the camera position, then rotation-only view and projection. The observed file also uses camera-relative rendering with reversed Z and an infinite far plane; neither is required for this technique.",
   "steps": [
-    "Fix the constants: leaf node size, quads per patch (even, so every odd vertex has an even neighbor), number of levels, and the base range. Check that leaf size × 2^(levels − 1) equals the world width.",
-    "Build the min/max pyramid once: scan the heightmap under each leaf node, widening the scanned area by the filter footprint so the bound holds for filtered heights, then merge four children into each parent up to the root.",
-    "Write the recursive selection with the three outcomes described above: out of range, culled, or handled. When a child is out of its own range, emit it at the child level and rely on full morphing to match the parent resolution.",
-    "Create one grid mesh of (quads + 1)² vertices and draw it instanced, one instance per selected node, with the node list bound as a buffer.",
-    "In the vertex shader compute distance to the camera using the unmorphed vertex and its height, derive k, shift odd vertices, and resample height with the widened spacing.",
-    "Make the height function mip-aware: mip level = max(log2(spacing / texel size), 0), blended between the two nearest integer mips, so coarse patches never alias."
+    "Load the heightfield and build the nine-level min/max tree bottom-up. Check that every parent's bounds contain its children's bounds.",
+    "Create one patch: 33×33 vertices derived from the vertex index, with i = index mod 33 and j = index div 33. For each of the 32×32 cells, emit two triangles that share the (i,j) to (i+1,j+1) diagonal, with consistent winding. This gives 6144 16-bit indices.",
+    "Implement CPU selection from the root. Skip a node whose box (x/z square, min/max height) is outside the view frustum. If its level is above 0 and the 3D distance from the camera to the box is less than r(level−1), recurse into all four children. Otherwise append the node.",
+    "In the vertex shader, find the unmorphed world position and its height, compute the morph factor from that position, slide the grid coordinate, then sample the height again at the final x/z.",
+    "Upload the node list and draw the patch once with instance count equal to the node count. Skip the draw when the list is empty.",
+    "Add a shadow list, culled with the light frustum but selected and morphed with the main camera position and the same ranges.",
+    "Add debug views for level colour, morph factor and wireframe, with a way to freeze selection while moving the view."
   ],
-  "integration": "Observed values: 32 quads per patch, 32 m leaf nodes, 12 levels, base range 160 m (adjustable from 80 to 400 m), morph start fraction 0.65, morph end 0.98 of the range, node cap 4,096. Selection runs on the CPU every frame, once for the camera and once for the shadow view. Heights are filtered with a cubic B-spline built from four bilinear taps, and the bounds scan covers the texels that filter can reach. Proposed choices for a port: keep the range ratio between levels at exactly 2, since selection tests a node against half its range and the morph must finish before that boundary; if the base range is raised, raise the node cap with it; and if the engine has no vertex texture fetch, bake heights per level into vertex buffers and morph between two stored heights instead.",
-  "cost": "One patch is 33 × 33 = 1,089 vertices and 2,048 triangles. Because each level’s range doubles while its nodes double in size, the number of nodes drawn per level stays roughly constant, so the total grows with the number of levels in view and not with world size. The cap bounds the worst case at 4,096 × 2,048 ≈ 8.4 million triangles before culling. The level-0 bounds table has 2,048² ≈ 4.2 million pairs, 8 bytes each, about 33.5 MB, and the whole pyramid is one third more, about 45 MB. The source builds level 0 on up to 16 threads. Each vertex samples the heightmap twice (once for distance, once for the final height), and each sample is four to eight bilinear taps. Profile by logging the selected node count per level and timing selection separately from the draw.",
-  "risks": "Cracks between patches of different levels mean the morph has not reached 1 before the level boundary, or distance is measured differently in selection and in the shader; selection uses box distance while the shader uses vertex distance, so the morph end must stay inside the range. Patches missing behind hills come from min/max bounds that are too tight for the filtered or detailed height. Terrain that visibly swims as the camera moves means the mip-aware height is not using the widened spacing during the morph. A sudden hole at long range means the node cap was hit; log when the list is full. Jitter far from the origin means positions were not made camera-relative before projection.",
-  "fixture": "Base range 160 m. Level 0: range 160 m, morph from 0.65 × 160 = 104 m to 0.98 × 160 = 156.8 m, spacing 1 m. A vertex with grid coordinate (5, 8) at 130.4 m has k = (130.4 − 104) / 52.8 = 0.5; x is odd, so it moves 0.5 m toward column 4, z is even and stays, and height is sampled with spacing 1.5 m. Level 1: range 320 m, spacing 2 m, morph start = 160 + 0.65 × (320 − 160) = 264 m, end 313.6 m; at 290 m, k = 26 / 49.6 = 0.524. A level-1 node whose nearest box point is 150 m away is inside half its range (160 m), so it is split into level-0 children; a child whose box is 170 m away is out of the level-0 range and is drawn at level 0 anyway, with its vertices fully morphed.",
-  "test": "Unit-test the morph factor with the fixture values and require 0.5 and 0.524 within 1e-3. On a synthetic slope, render two adjacent patches of different levels and compare the shared edge: every vertex position must match within 1 mm. Fuzz the camera position and check that the selected nodes never overlap and leave no gap inside the frustum by rasterizing their footprints into a coverage grid. Verify that every heightmap sample inside a node lies between its stored minimum and maximum. Fly at constant speed and record the node count per frame; it should stay within a narrow band and never reach the cap.",
+  "integration": "All rules here are PROPOSED unless marked OBSERVED.\n\n**Ranges.** r(l) = B·2^l and r(−1) = 0. Morph start is m(l) = r(l−1) + 0.7·(r(l) − r(l−1)). Initial B = 1280 m, which is the observed 160 m scaled by 8 because the finest spacing here is 8 m instead of 1 m.\n\n**Morph.**\n- d = distance from the camera to the unmorphed vertex, including height.\n- k = clamp((d − m(l)) / (r(l) − m(l)), 0, 1).\n- g′ = (i,j) − k·((i,j) mod 2).\n- World x/z = origin + g′·size/32.\n\nThe root may use k = 0 because it has no coarser level.\n\n**Why all four children are emitted.** A child lying beyond its own range has k = 1 everywhere, so it has the parent's geometry. No partial-patch index ranges are needed.\n\n**Crack-free condition.** Let a level-l node A touch a level-(l+1) node B.\n- B was not split, so every point on the shared edge has d ≥ r(l). A therefore has k = 1 there.\n- A's parent was split, so d < r(l) + D there, where D is the parent's box diagonal.\n- B has k = 0 if r(l) + D ≤ m(l+1) = r(l) + 0.7·r(l+1) − 0.7·r(l), that is D ≤ 0.7·B·2^l.\n\nWith B = 1280, the parent size is 512·2^l, so its height span may be up to about 527·2^l m. Verify this for every node when building the tree. On flat ground B must be at least about 1035 m. Limit the tuning slider to values that pass the check (for example 1280–3200 m), or compute the minimum from the tree.\n\n**Frame order.** Update and clamp the camera, build matrices, select the camera and shadow lists, write constants, upload lists, then render shadow, depth and colour. The observed file clamps the camera 1024 m inside the far half-extent.\n\n**Passes.** If colour uses an equal depth test, both passes must produce identical positions. Use the same vertex code and inputs and mark position invariant.\n\n**Fallback.** Reserve 2048 nodes per list. If a list would overflow, log it, enlarge the buffer and reselect. Silently dropping nodes leaves holes.\n\n**Shading.** Compute normals from central differences of the heightfield at world x/z, so shading does not depend on the node level.",
+  "cost": "Derived from the proposed parameters, not measured.\n\n**Patch.** 1089 vertices, 6144 indices, 2048 triangles.\n\n**Memory.**\n- Heights: 8193² × 2 bytes ≈ 134 MB, on the GPU and again for the CPU copy.\n- Bounds: 87,381 nodes × 8 bytes ≈ 0.70 MB.\n- Node lists: 2048 × 16 bytes = 32 KiB per view and per frame in flight.\n\n**Node count (rough, flat ground, no frustum culling).** Level-1 nodes within reach of r(0) number about π·(1280+362)²/512² ≈ 32, giving about 130 children. Similar counts repeat per level, minus those split further. Expect several hundred to about 1000 instances, roughly 1–2 million triangles. Frustum culling reduces this.\n\n**Vertex work.** Two height samples per vertex shader invocation, repeated for each pass that draws the terrain.\n\n**Profiling plan.** Record CPU selection time, nodes per level, triangles, and GPU time for shadow, depth and colour separately. Sweep B and Q along a fixed camera path. If vertex time grows while pixel count stays fixed, reduce triangles first.",
+  "risks": "- **Cracks between levels:** B is too small, a height span exceeds the bound, bounds omit border samples, or k uses a different position or camera on the two sides. Freeze selection, colour by k, and run the edge test.\n- **Cracks everywhere along one diagonal direction:** the triangle diagonal and the slide direction disagree. Check the 2×2 block test.\n- **Popping:** k does not reach 1 before a node merges. Log r, m and d at the switch.\n- **Shadow acne or detached terrain shadows:** the shadow pass selects or morphs from the light position. Pass the main camera position.\n- **Speckled or missing colour with an equal depth test:** positions differ between passes.\n- **Terrain vanishes at screen edges:** height bounds are too tight for culling.\n- **Vertex jitter far from the origin:** large floats are combined late. Subtract the camera from the node origin before adding the small grid offset.\n- **Aliasing on distant ridges:** coarse vertices point-sample fine heights. Morphing keeps this continuous but not filtered. Filtered mips would need matching CPU bounds and level blending.",
+  "fixture": "Flat terrain (h = 0), camera at (−1000, 0, 0), B = 1280. Use a test tree with a level-2 root covering x and z in [0, 1024], and no frustum culling.\n\n**Selection.**\n- The root has d = 1000 < r(1) = 2560, so it splits.\n- Level-1 child at (0,0): d = 1000 < 1280, splits.\n- Child at (0,512): d = √(1000² + 512²) ≈ 1123.4, splits.\n- Child at (512,0): d = 1512, appended.\n- Child at (512,512): d ≈ 1596.3, appended.\n\nExpected: 8 level-0 nodes plus 2 level-1 nodes, 10 instances, 20,480 triangles.\n\n**Shared edge x = 512.** d runs from 1512 to √(1512² + 1024²) ≈ 1826. Level 0 has k = 1 because d ≥ 1280. Level 1 has k = 0 because d ≤ m(1) = 2176. The edges match.\n\n**Morph value (separate case).** Camera at the origin, level-0 node with origin (1024, 0), vertex (3,1).\n- Unmorphed position is (1048, 8) and d ≈ 1048.031.\n- m(0) = 896, so k = 152.031/384 ≈ 0.39591.\n- g′ ≈ (2.60409, 0.60409).\n- Final x/z ≈ (1044.833, 4.833).",
+  "test": "These tests are to be run; none has been executed here.\n\n1. **Normal.** Reproduce the fixture: the node set matches exactly and positions match within 0.01 m.\n2. **Collapse.** Set k = 1 on a 2×2 cell block. Exactly two triangles have nonzero area, (0,0)-(2,2)-(2,0) and (0,0)-(0,2)-(2,2) in grid units, with the original winding.\n3. **Edges.** Over 1000 seeded camera positions, including high altitude and world corners, evaluate vertices on the CPU. Every fine edge vertex lies on the coarse neighbour's edge within 0.01 m, and neighbouring levels differ by at most one. Disable frustum culling for this check.\n4. **Coverage.** With culling off, node areas sum to 65,536² m² and no two overlap.\n5. **Continuity.** Move the camera in 1 m steps across each range. No surface position jumps when a node splits or merges.\n6. **Boundary.** An empty list issues no draw. Heights of 0 and 4096 m, and cameras outside the map, produce finite positions.\n7. **Regression.** B = 640 must be rejected by validation. Flipping the diagonal must make test 2 fail.\n8. **Passes.** Shadow and camera lists use the same camera position, and terrain shows no equal-depth dropouts.",
   "evidence": [
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 117,
-      "end": 121,
-      "symbol": "kPatchQuads"
+      "start": 19,
+      "end": 22,
+      "symbol": "CDLOD"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 1015,
-      "end": 1023,
-      "symbol": "terrainHeight"
+      "start": 391,
+      "end": 394,
+      "symbol": "heightfield"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 1390,
-      "end": 1412,
-      "symbol": "morphStart"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 6332,
-      "end": 6344,
+      "start": 453,
+      "end": 460,
       "symbol": "minMax"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 6352,
-      "end": 6396,
-      "symbol": "selectNode"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 9088,
-      "end": 9088,
+      "start": 1415,
+      "end": 1415,
       "symbol": "terrainLodBase"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10143,
-      "end": 10144,
+      "start": 1687,
+      "end": 1702,
+      "symbol": "patchIndices"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 1703,
+      "end": 1709,
+      "symbol": "kMaxTerrainNodes"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2489,
+      "end": 2494,
+      "symbol": "kPatchQuads"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2896,
+      "end": 2903,
+      "symbol": "kFarHalf"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2950,
+      "end": 2957,
+      "symbol": "viewProjRel"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3031,
+      "end": 3033,
       "symbol": "quadtree"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3130,
+      "end": 3140,
+      "symbol": "perFrameFromLight"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3173,
+      "end": 3176,
+      "symbol": "bufTerrainNodes"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3184,
+      "end": 3199,
+      "symbol": "drawTerrain"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 1073,
+      "end": 1082,
+      "symbol": "pipelineTerrain"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 1125,
+      "end": 1133,
+      "symbol": "pipelineDepthTerrain"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3943,
+      "end": 3951,
+      "symbol": "CompareOp_Equal"
     }
   ],
   "files": [
-    "samples/001_GrassField.cpp#L117-L121",
-    "samples/001_GrassField.cpp#L1015-L1023",
-    "samples/001_GrassField.cpp#L1390-L1412",
-    "samples/001_GrassField.cpp#L6332-L6344",
-    "samples/001_GrassField.cpp#L6352-L6396",
-    "samples/001_GrassField.cpp#L9088-L9088",
-    "samples/001_GrassField.cpp#L10143-L10144"
+    "samples/001_GrassField.cpp#L19-L22",
+    "samples/001_GrassField.cpp#L391-L394",
+    "samples/001_GrassField.cpp#L453-L460",
+    "samples/001_GrassField.cpp#L1415-L1415",
+    "samples/001_GrassField.cpp#L1687-L1702",
+    "samples/001_GrassField.cpp#L1703-L1709",
+    "samples/001_GrassField.cpp#L2489-L2494",
+    "samples/001_GrassField.cpp#L2896-L2903",
+    "samples/001_GrassField.cpp#L2950-L2957",
+    "samples/001_GrassField.cpp#L3031-L3033",
+    "samples/001_GrassField.cpp#L3130-L3140",
+    "samples/001_GrassField.cpp#L3173-L3176",
+    "samples/001_GrassField.cpp#L3184-L3199",
+    "samples/001_GrassField.cpp#L1073-L1082",
+    "samples/001_GrassField.cpp#L1125-L1133",
+    "samples/001_GrassField.cpp#L3943-L3951"
   ],
   "blobs": {
-    "samples/001_GrassField.cpp": "0a067d999c9b1b130eef089c4f08c6b5341fe9f2"
+    "samples/001_GrassField.cpp": "c96eb0710079d01dffc2e1a7f82aef0048ce89bc"
   },
-  "brief": "High oblique view of a vast mountain landscape with a wireframe overlay of square terrain patches: small dense patches near the camera, each ring of patches twice as large toward the horizon. Thin pale mint concentric range rings mark where patch size doubles; along one ring, a close-up inset area shows grid vertices sliding sideways to merge with the coarser grid.",
-  "summary": "Draw a 65 km heightfield with one reusable grid patch per quadtree node, choosing node sizes by distance on the CPU and sliding vertices in the vertex shader so neighboring detail levels meet without cracks."
+  "verify": {
+    "score": 1,
+    "supported": 21,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 16,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T13:48:03.680Z"
+  },
+  "brief": "High oblique view of a vast mountain landscape with a wireframe overlay of square terrain patches: small dense patches near the camera, each ring of patches twice as large toward the horizon. Thin pale mint concentric range rings mark where patch size doubles; along one ring, a close-up inset area shows grid vertices sliding sideways to merge with the coarser grid."
 }

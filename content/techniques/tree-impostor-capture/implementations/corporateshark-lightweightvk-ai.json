@@ -3,298 +3,150 @@
   "technique": "tree-impostor-capture",
   "variant": "Hemi-octahedral three-view impostors",
   "repo": "corporateshark/lightweightvk_ai",
-  "sha": "22a5556f019da1846d4d19a4419694cd7f1df1ea",
+  "sha": "32c34918fafa571d2806def3c120d63db40d899f",
   "tech": "C++ / Vulkan / GLSL",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-19",
-  "summary": "Bake 144 orthographic views per tree prototype, then blend three views on a distant card to reconstruct a relightable surface, write depth, and cross-fade from geometry with four-sample masks.",
-  "needs": "Y-up tree geometry with material attributes and a rest pose; orthographic capture with three color targets, depth, and 4× MSAA; mipmapped texture sampling; and a fragment stage that can write depth and a sample mask. Mesh shaders and GPU scattering are not required for a minimal port.",
-  "mechanism": "A shared sphere gives every view the same metric scale and depth reference. In tree space, encode a nonzero upper-hemisphere direction d by dividing its XZ components by |dx|+|dy|+|dz|, then mapping their sum and difference from [−1,1] into [0,1]. To decode UV, set (a,b)=2UV−1, x=(a+b)/2, z=(a−b)/2 and normalize (x,1−|x|−|z|,z). The basis is right=normalize(Y×d), except right=+X when |dy|>0.999; up=d×right. Capture and playback share this basis. Filtering the packed attributes before dividing by coverage keeps zero-cleared background texels from contributing material values. Playback reconstructs a surface behind the card from the blended depth; it does not ray-march the tree.",
-  "differs": "The supplied ProcThreeTree catalog entry describes capture and atlas resolve; it does not establish equivalent playback. GrassField specifies a fixed 12×12 layout, a row-wise four-sample resolve, and the playback contract: three-view material blending, reconstructed fragment depth, and separate camera and shadow transitions. Pick this implementation when distant trees need to respond to scene lighting and participate in depth and shadow tests, and the extra atlas storage and per-fragment reads fit the budget.",
-  "contract": "The prototype owns a local center and radius in meters, three 1536×1536 RGBA8 UNORM mipmapped atlases, and 144 tile bounds. Each 128×128 tile stores albedo/coverage, encoded tree-space normal/AO, and normalized capture depth/translucency/specular weight/unused. Covered samples write material values; uncovered samples are zero. The resolve averages samples, so stored alpha is not necessarily the surviving-sample fraction when foliage writes fractional alpha and uses alpha-to-coverage. Instances supply translation, positive uniform scale, Y rotation, pass-specific geometry share, two-bit sample rotation, and eight-bit camera opacity. Scratch targets are reused across rows and prototypes. Output is lit color, a four-bit mask and projected surface depth for the camera, or depth only for shadows.",
+  "verified_at": "2026-12-23",
+  "summary": "Bake a grid of orthographic views of each tree into coverage-premultiplied material atlases, then blend three neighbouring views on a distant card, relight it, write depth and cross-fade from geometry with complementary 4-sample masks.",
+  "needs": "- A GPU API with multiple render targets, 4x MSAA with resolve, viewports and scissors, mip generation, fragment depth output and sample-mask output.\n- Tree prototypes with leaf and bark material shaders, and a rest (no-wind) pose.\n- Instances with position, yaw and uniform scale, plus a deferred or forward lighting function that accepts albedo, normal, ambient occlusion (AO) and translucency.\n- Vector math. All formulas needed for the runtime are given below.",
+  "mechanism": "A distant tree looks almost the same from nearby directions. Storing material attributes rather than lit colour lets the card be relit, and storing depth lets it intersect terrain and other trees.\n\n**Observed in the supplied C++ file (bake and host side):**\n- **Bounds.** The center is the midpoint of an axis-aligned box over segment endpoints (each expanded by its radius) and leaves (expanded by size). Radius R is the maximum of distance(segment end p1) + end radius and distance(leaf) + 1.2 × leaf size.\n- **Views.** For column i and row j in an N×N grid, the direction is a hemi-octahedral decode of (i, j)/(N−1). The comments give N = 12.\n- **Camera.** Orthographic, half-extent R, placed at center + 2R·d. Its view rotation is the transpose of (right, up, d). The z row maps distances R..3R to depth 0..1.\n- **Rendering.** The pose is the rest pose. Each row of views renders into 4x MSAA scratch targets with one viewport and scissor per column. Color clears to transparent black and depth to 1, with a less-than test. Stems are drawn first with back-face culling, then leaves with alpha-to-coverage and no culling.\n- **Atlases.** Three RGBA8 targets. Comments describe albedo+coverage, normal+AO and depth+translucency, premultiplied by coverage so that averaging is correct. Each resolved row is copied into its atlas row. Mips are generated afterwards.\n- **Bounds pass.** A compute pass records the covered part of each view for the vertex stage. Before baking, the bounds are the full tile.\n- **Rebaking.** All prototypes bake at first use. After that, at most one stale prototype per frame rebakes when its circular season distance (period 4) exceeds 0.02. A change above 0.001 in baked leaf keep-fraction invalidates all of them.\n- **Matching geometry.** keep = max(min(L/D_f, 1)^p, keep_min), where L is the leaf LOD distance (default 22 m) and D_f = max(near − band/2, 1). Defaults are near 400 m, band 24 m and far 4000 m. The values of p and keep_min are not in this file.\n- **Runtime host.** Cards are indirect triangle strips, ordered nearest first by distance bucket, in a reversed-Z MSAA pass with depth writes. Far buckets may use 2×2 shading.\n\n**Limits.** The header with every shader and most constants was not supplied. The decode function, view basis, channel packing, three-view selection, relighting, fragment depth and mask logic are therefore unseen. Only comments assert three-view blending, soft coverage instead of alpha testing and complementary MSAA cross-fade. Everything below about those is a proposed design.\n\nComments also mention 9 prototypes and geometry out to 150 m. The code lists 15 prototype species entries and defaults near range to 400 m.",
+  "differs": "Unlike the catalogued ProcThreeTree baker, which offers ring, latitude and hemisphere layouts with a padded radius and supersampled resolve, this one uses a fixed hemi-octahedral grid, 4x MSAA rows, three coverage-premultiplied targets and rebakes driven by season and leaf LOD. Choose it for changing forests that must match geometry at the switch. The costs are atlas memory and rebake time. Its blending and depth shaders were not supplied.",
+  "contract": "**Frames and units.** Work in tree-local space in metres, Y up, origin at the sphere center C. For an instance with yaw rotation M, scale s and base position P, the world center is P + M(sC) and the world radius is sR. Transform camera rays into local space by the inverse.\n\n**Atlases (proposed packing).** N = 12 and tile T = 128 px, so each atlas is 1536². Tile (i, j) starts at (iT, jT). With c = coverage:\n- A0 = (albedo·c, c).\n- A1 = ((n·0.5+0.5)·c, AO·c), where n is in tree-local space.\n- A2 = (z·c, translucency·c, 0, c), where z = 0.5 − h/(2R) and h = dot(point, d). z = 0 is nearest the bake camera.\n\n**Ownership.** The prototype owns its three atlases and its sphere. They live until the prototype is destroyed or rebaked. Do not sample an atlas before its first bake completes; keep drawing geometry until then.\n\n**Output.** Per covered fragment: material attributes for lighting, a camera depth and a 4-bit sample mask.\n\n**Boundaries.** Camera directions below the horizon are clamped to it. UVs outside a tile give zero coverage. If blended coverage is below 1/255, discard.",
   "steps": [
-    "1. Establish the prototype sphere. The sample centers it on the box of stem endpoints expanded by their radii and leaf bases expanded by their lengths. It takes the maximum of end-point distance plus end radius and leaf-base distance plus 1.2 times leaf length. Proposed mesh port: enclose the actual geometry rendered at bake LOD.",
-    "2. Decode each grid point (i/11,j/11). Place the orthographic eye at center+2Rd, frame ±R on both axes, and map eye distances R through 3R to depth 0 through 1. Clear color to zero and depth to one. Draw rest-pose stems then foliage with less-depth testing and foliage alpha-to-coverage. Resolve each 1536×128 scratch row, copy it into the atlas, then generate mips.",
-    "3. Build a four-vertex card one scaled radius toward the viewer. Use the actual camera or sun direction for the card basis; for view selection clamp local Y to nonnegative, add 0.0001 to Y, normalize, and encode onto the grid scaled by 11. Cap the floored cell origin at 10. With fractional coordinates (u,v), choose offsets (0,0),(1,0),(0,1) with weights (1−u−v,u,v) when u+v<1; otherwise use (1,1),(0,1),(1,0) with weights (u+v−1,1−u,1−v). Shadows keep the largest weight, preferring the first on ties.",
-    "4. For each chosen view, intersect the corner ray r with its center plane: from corner q relative to the sphere center, use p=q−r·dot(q,d)/min(dot(r,d),−0.001). Project p onto right and negative up, divide by 2R and add 0.5. Interpolate the resulting UVs. Clamp tile lookup half a texel inward; camera samples outside [0,1] get zero weight without renormalization. Shadow sampling clamps without that rejection.",
-    "5. Let C be blended coverage and c=max(C,1/255). Advance from the card by 2R times blended depth divided by c along the camera ray, or away from the sun in shadows, and project that point to write depth. Divide material channels by c. Decode the normal from [0,1] to [−1,1], yaw-rotate it, add 0.0001 to its Y component, then normalize. Feed the recovered attributes and position to lighting."
+    "Compute the bounds (proposed: include both segment endpoints and radii in the radius, not only the far end). Implement the proposed decode: e = 2uv − 1, x = (e.x+e.y)/2, z = (e.x−e.y)/2, y = 1 − |x| − |z|, d = normalize(x, y, z). Basis: a = (0,1,0), or (0,0,−1) if |d.y| > 0.999; right = normalize(cross(a, d)); up = cross(d, right).",
+    "For each view, render with clip.x = dot(q, right)/R, clip.y = dot(q, up)/R and clip.z = 0.5 − dot(q, d)/(2R), where q is the local point minus C. Set the viewport Y orientation so that increasing up increases tile v, and verify it with a marker. Render rest pose into 4x scratch targets one row at a time. Write unpremultiplied-looking values only for covered samples; clearing uncovered samples to zero makes the resolve premultiplied. Keep alpha-to-coverage from replacing data stored in other targets' alpha: target 0 alpha drives it.",
+    "Resolve each row, copy it into the atlas and generate mips. Proposed: cap the chain at 5 levels and keep a few empty texels around each silhouette to limit bleeding between tiles. You may pad the projection by scaling R by T/(T−8), as long as the runtime uses the same padded R.",
+    "Draw a camera-facing card per instance: center at the instance sphere, half-size slightly over sR (proposed 1.05·sR at long range; enlarge near the camera for perspective, using sR·dist/sqrt(dist² − (sR)²)). As an optional optimization, shrink it to the union of the covered tile bounds.",
+    "In the fragment shader, choose three views, project the view ray into each, refine once with stored depth, blend premultiplied values, normalize by coverage, rotate the normal by M, light it, and write depth and mask.",
+    "Add the cross-fade to both the geometry and card shaders, then rebake invalidation: all prototypes at start, then at most one stale prototype per frame."
   ],
-  "integration": "Observed: bake before building draw lists. Initial season is 2; unset prototypes are baked immediately. A keep-fraction change greater than 0.001 invalidates all; otherwise rebake only the stalest prototype if cyclic season distance exceeds 0.02. Keep=max(0.03,min(1,leafLodDist/max(nearRange−fadeBand/2,1))²), with leafLodDist=22 m. A rebake dirties the far shadow cache. Camera geometry share G is one minus smoothstep over 376–400 m by default, measured to sphere center. Camera card opacity O fades over 3000–4000 m horizontally and is rounded to eight bits. Set sharp=clamp((C−0.5)/max(fwidth(C),0.0001)+0.5,0,1); mix C toward sharp by clamp(−queriedLOD,0,1) for alpha A. For sample s=0–3, test (s+(B+0.5)/16)/4 against [0,G) for geometry and [G,G+(1−G)AO) for the card, where AO here means A times O. Set bit (s+rotation) modulo four. Generate the 4×4 pixel rank B as four times the low-bit quadrant rank plus the high-bit quadrant rank, using rows (0,2) and (3,1) for both. Near shadows instead use S=1−smoothstep over 36–60 m by default: the upper endpoint is min(nearRange,nearShadowHalfSize), and the band is 24 m. Geometry drops stems and leaves by stable per-element ranks; the near card rejects C<0.5+0.5S. Far cards use S=0. Draw shadow maps first; in the camera pass render geometry masks in the reversed-Z prepass, then cards with greater-depth writes before equal-depth geometry shading. Proposed minimum: use full cards instead of bounds trimming, keep geometry until the atlas is ready, and use the target renderer’s lighting with the recovered normal, AO, translucency and specular weight.",
-  "cost": "Three 4-byte 1536² atlases cost 27 MiB per prototype at base level, about 36 MiB with mips. Shared row scratch costs 14.25 MiB assuming four-sample color and 32-bit depth plus resolved color, excluding alignment and driver overhead. Camera reconstruction issues nine atlas lookups per fragment before lighting; shadow reconstruction issues two. Time capture, resolve/copy, mip generation, and playback separately. Count card fragments and compare full versus trimmed cards on the same camera path.",
-  "risks": "Neighboring silhouettes at coarse LOD can come from whole-atlas mips: inspect the sampled mip and, as a port option, generate tile-local mips. Flat or wrongly occluded crowns point to depth sign or scale errors; compare reconstructed positions against a known plane. A popping near shadow can come from passing camera G instead of shadow S; visualize both shares. If trimmed cards clip foliage, inspect the base-level positive-alpha bounds and padding, then compare against full cards.",
-  "fixture": "Inject camera fragment inputs with fractional grid coordinates (0.25,0.25), giving weights (0.5,0.25,0.25). Use coverages (0.5,1,0), packed depths (0.125,0.25,0), and encoded +X normals on the covered inputs times their coverages. Then C=0.5 and decoded depth is 0.125/0.5=0.25; at R=4 m the point advances exactly 2 m along the ray. With +90° yaw, the final normal is (0,0.0001,−1)/sqrt(1+10⁻⁸). At pixel (0,0), G=0.5, O=1, nonnegative LOD and rotation 1, the card interval is [0.5,0.75). Only s=2 qualifies: card mask 0x8, geometry mask 0x6 before material coverage.",
-  "test": "Run the fixture in floating point and require exact masks and position/normal error below 10⁻⁶. Sweep across the grid diagonal and verify equal weighted results at the seam; at grid coordinate (11,11), require only tile (11,11) to contribute. With fully opaque input, verify disjoint masks with union 0xF at every Bayer location for G=0,0.5,1. Inject a zero decoded normal and require +Y. At near-shadow midpoint d=48 m, C=0.5 must fail the 0.75 cutoff; the same C must pass the far cutoff of 0.5. These are proposed checks, not executed results.",
+  "integration": "**Frame order.** Rebake if needed, cull and classify instances (geometry, card, or both inside the fade band), draw opaque depth, draw cards with depth write, then shade. Shadow passes should use the light direction for view selection.\n\n**View choice (proposed).** V is the local direction from tree to camera, with V.y clamped to at least 0. p = (V.x, V.z)/(|V.x|+|V.y|+|V.z|), uv = ((p.x+p.y, p.x−p.y) + 1)/2, g = uv·(N−1), k = clamp(floor(g), 0, N−2), f = g − k.\n- If f.x+f.y ≤ 1: views k, k+(1,0), k+(0,1) with weights 1−f.x−f.y, f.x, f.y.\n- Otherwise: views k+(1,1), k+(0,1), k+(1,0) with weights f.x+f.y−1, 1−f.x, 1−f.y.\n\n**Sampling.** Let the local ray be O + t·D, with O relative to C. For each view m:\n1. t0 = −dot(O, d_m)/dot(D, d_m). Reject the view if |dot(D, d_m)| < 0.05.\n2. Project q = O + t0·D: tileUV = (dot(q,right_m), dot(q,up_m))/(2R) + 0.5.\n3. Read A2. If alpha > 0, z = A2.r/A2.a and h = R(1 − 2z). Set t1 = (h − dot(O,d_m))/dot(D,d_m), then reproject O + t1·D and read all three atlases. If alpha is 0, keep t0.\n4. Clamp atlas coordinates half a texel inside the tile at the sampled mip. Take explicit gradients from the card UVs.\n\n**Blend.** C = Σw·c. Each attribute is Σ(w·premultiplied value)/C. Renormalize n after decoding. The hit distance is t* = Σ(w·c·t1)/C. Project world(O + t*·D) with the camera matrix and write that depth. Lighting for shadows and aerial effects uses the same point.\n\n**Cross-fade (proposed).** F = clamp((dist − (near − band/2))/band, 0, 1). Use a stable per-instance, per-pixel hash u in [0,1). n_g = floor(4(1−F) + u). Geometry mask G = (1 << n_g) − 1. Card fade mask = 15 XOR G. Card coverage uses k = min(4, floor(4C + u2)) consecutive bits, rotated by r in 0..3 from a second hash. Final card mask = coverage AND fade. Geometry's final mask = its coverage AND G. Without MSAA, fall back to complementary screen-door dithering.\n\n**Tuning.** Start with near 400 m, band 24 m, far 4000 m, keep_min = 0.1 and p = 1 (keep_min and p are proposed). Bake leaves with the same keep-fraction that geometry uses at D_f, scaling survivors to preserve area.",
+  "cost": "**Derived memory, not measured.** One 1536² RGBA8 atlas is 9 MiB. Three are 27 MiB, about 36 MiB with a full mip chain (slightly less with 5 levels). Fifteen prototypes need about 540 MiB; nine need about 324 MiB.\n\n**Bake scratch per row (1536×128).** Three 4x color targets take 9 MiB, 4x D32 depth 3 MiB and three resolve targets 2.25 MiB.\n\n**Bake work.** Each prototype is rasterized 144 times.\n\n**Runtime per card fragment.** 3 depth reads plus 9 attribute reads, 12 filtered fetches in total, plus lighting. Depth output and masks can disable early depth rejection, so overdraw matters.\n\n**Profiling plan.** Time one prototype bake separately from the frame. Time the card pass at 1k, 10k and 50k instances, both overhead and grazing. Record covered fragments and compare with refinement off. Tile sizes of 64 and 256 change memory by ×0.25 and ×4.",
+  "risks": "- **Dark or coloured fringes:** attributes were not premultiplied, or were not divided by coverage. Display C and the unpremultiplied albedo.\n- **Faint rectangles or neighbouring trees at distance:** mip bleed across tiles. Lower the mip cap or add padding.\n- **Ghosted double trunks:** parallax is uncorrected or depth has the wrong sign. Show each of the three views alone.\n- **Popping while orbiting:** triangle weights are discontinuous or encode and decode disagree. Run the round-trip test.\n- **Clipped crown:** the radius omits an endpoint or a leaf corner, or the card is too small under perspective.\n- **Holes or double density in the fade band:** the two shaders use different hashes or non-complementary fade masks.\n- **Density jump at the switch:** baked leaf keep or scale differs from geometry, or alpha-to-coverage behaves differently.\n- **Lighting rotates wrongly:** the normal was not transformed by instance yaw.\n- **Hitches during season changes:** too many rebakes in one frame. The initial all-prototype bake is intentionally large; move it to loading.",
+  "fixture": "**Direction and views.** N = 12 and V proportional to (0.3, 0.6, 0.1), with L1 norm 1.\n- p = (0.3, 0.1) and uv = (0.7, 0.6).\n- g = (7.7, 6.6), k = (7, 6), f = (0.7, 0.6). The sum is 1.3, so the upper triangle applies.\n- Views and weights: (8,7) 0.3, (7,7) 0.3, (8,6) 0.4.\n\n**Blend.** Coverages are 1, 0.5 and 0. Unpremultiplied red values are 0.8 and 0.4 (the third is empty), so stored red is 0.8, 0.2 and 0.\n- C = 0.3 + 0.15 = 0.45.\n- Red = (0.24 + 0.06)/0.45 = 0.6667.\n\n**Bake depth.** With R = 5 and dot(point, d) = 2: z = 0.5 − 2/10 = 0.3. The distance from the bake camera is 8, and (8−5)/10 = 0.3.\n\n**Masks.** At dist = 394 m: F = (394−388)/24 = 0.25. With u = 0.5, n_g = floor(3.5) = 3, so G = 0111 and fade = 1000. With u2 = 0.5, k = floor(2.3) = 2. Rotation r = 2 gives coverage 1100, so the final card mask is 1000.",
+  "test": "These are tests to run; none have been executed.\n\n**Normal.**\n- Decode then encode all 144 grid points. Error must be below 1e−5 in uv.\n- At an exact grid direction, one weight is 1 and the others 0 (within 1e−5).\n- Reproduce the fixture within 1e−4.\n- Bake a colored sphere and compare the card with geometry at baked directions. The silhouette should differ by at most 2 px at tile resolution, and depth by at most 2R/100.\n\n**Boundary.**\n- uv at 0 and 1 must index only views 0..11.\n- A camera overhead or below the horizon must give finite values.\n- Empty pixels must discard with no NaN.\n- F = 0 gives card fade mask 0; F = 1 gives geometry mask 0.\n- For every u, the two fade masks must have AND = 0 and OR = 15.\n\n**Regression.**\n- Orbit 360° at 0.5° steps and check for coverage jumps at triangle edges.\n- Move the sun and confirm that shading changes without a rebake.\n- Intersect a card with a plane and confirm that the cut follows the tree volume.\n- Change the season by 0.01 and expect no rebake; change it by 0.03 and expect one prototype per frame. A change from 3.99 to 0.00 must count as distance 0.01.",
   "evidence": [
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 101,
-      "end": 106,
-      "symbol": "kMSAASamples"
+      "start": 66,
+      "end": 74,
+      "symbol": "impostors"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 177,
-      "end": 183,
-      "symbol": "kImpostorFrames"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 306,
-      "end": 318,
-      "symbol": "coverageMask"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 619,
-      "end": 641,
-      "symbol": "ForestProto"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 658,
-      "end": 680,
-      "symbol": "instRotate"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4130,
-      "end": 4142,
-      "symbol": "segmentVisible"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4426,
-      "end": 4433,
-      "symbol": "coverageMask"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4517,
-      "end": 4526,
-      "symbol": "out_Depth"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4580,
-      "end": 4591,
-      "symbol": "leafKeep"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4785,
-      "end": 4794,
-      "symbol": "inst"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 4924,
-      "end": 4942,
-      "symbol": "coverageMask"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5020,
-      "end": 5029,
-      "symbol": "out_Depth"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5136,
-      "end": 5163,
-      "symbol": "hemiOctDecode"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5248,
-      "end": 5280,
-      "symbol": "v_Weights"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5281,
-      "end": 5339,
-      "symbol": "v_UV01"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5390,
-      "end": 5443,
-      "symbol": "coverageMask"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5445,
-      "end": 5475,
-      "symbol": "coherence"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5482,
-      "end": 5520,
-      "symbol": "codeImpostorBoundsCompute"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5815,
-      "end": 5858,
-      "symbol": "geometry"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5860,
-      "end": 5879,
-      "symbol": "nearRange"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 7899,
-      "end": 7905,
-      "symbol": "season"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 8348,
-      "end": 8370,
+      "start": 580,
+      "end": 604,
       "symbol": "protoSphere"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 8430,
-      "end": 8437,
-      "symbol": "kBakeInstance"
+      "start": 695,
+      "end": 698,
+      "symbol": "kAnimVariants"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 8488,
-      "end": 8537,
+      "start": 751,
+      "end": 772,
       "symbol": "kAtlasFormats"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 8994,
-      "end": 9027,
+      "start": 774,
+      "end": 799,
+      "symbol": "bakeMSAA"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 808,
+      "end": 817,
+      "symbol": "impostorBounds"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 1311,
+      "end": 1333,
       "symbol": "pipelineBakeLeaf"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 9076,
-      "end": 9097,
-      "symbol": "forestNearRange"
+      "start": 1416,
+      "end": 1424,
+      "symbol": "forestFadeBand"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 9580,
-      "end": 9619,
-      "symbol": "bakeImpostor"
+      "start": 2259,
+      "end": 2272,
+      "symbol": "kCoarseImpostorBucket"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 9620,
-      "end": 9661,
+      "start": 2277,
+      "end": 2305,
+      "symbol": "hemiOctDecode"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 2306,
+      "end": 2346,
       "symbol": "bakeResolve"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10330,
-      "end": 10335,
-      "symbol": "animRestCleared"
+      "start": 2347,
+      "end": 2362,
+      "symbol": "pipelineImpostorBounds"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10385,
-      "end": 10414,
-      "symbol": "bakeLeafKeep"
+      "start": 2950,
+      "end": 2957,
+      "symbol": "projMatrix"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10430,
-      "end": 10456,
-      "symbol": "shadowSwitch"
+      "start": 3356,
+      "end": 3382,
+      "symbol": "impostorSeason"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10678,
-      "end": 10736,
-      "symbol": "drawImpostors"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10738,
-      "end": 10761,
-      "symbol": "drawTrees"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10914,
-      "end": 10933,
+      "start": 3937,
+      "end": 3944,
       "symbol": "drawImpostors"
     }
   ],
   "files": [
-    "samples/001_GrassField.cpp#L101-L106",
-    "samples/001_GrassField.cpp#L177-L183",
-    "samples/001_GrassField.cpp#L306-L318",
-    "samples/001_GrassField.cpp#L619-L641",
-    "samples/001_GrassField.cpp#L658-L680",
-    "samples/001_GrassField.cpp#L4130-L4142",
-    "samples/001_GrassField.cpp#L4426-L4433",
-    "samples/001_GrassField.cpp#L4517-L4526",
-    "samples/001_GrassField.cpp#L4580-L4591",
-    "samples/001_GrassField.cpp#L4785-L4794",
-    "samples/001_GrassField.cpp#L4924-L4942",
-    "samples/001_GrassField.cpp#L5020-L5029",
-    "samples/001_GrassField.cpp#L5136-L5163",
-    "samples/001_GrassField.cpp#L5248-L5280",
-    "samples/001_GrassField.cpp#L5281-L5339",
-    "samples/001_GrassField.cpp#L5390-L5443",
-    "samples/001_GrassField.cpp#L5445-L5475",
-    "samples/001_GrassField.cpp#L5482-L5520",
-    "samples/001_GrassField.cpp#L5815-L5858",
-    "samples/001_GrassField.cpp#L5860-L5879",
-    "samples/001_GrassField.cpp#L7899-L7905",
-    "samples/001_GrassField.cpp#L8348-L8370",
-    "samples/001_GrassField.cpp#L8430-L8437",
-    "samples/001_GrassField.cpp#L8488-L8537",
-    "samples/001_GrassField.cpp#L8994-L9027",
-    "samples/001_GrassField.cpp#L9076-L9097",
-    "samples/001_GrassField.cpp#L9580-L9619",
-    "samples/001_GrassField.cpp#L9620-L9661",
-    "samples/001_GrassField.cpp#L10330-L10335",
-    "samples/001_GrassField.cpp#L10385-L10414",
-    "samples/001_GrassField.cpp#L10430-L10456",
-    "samples/001_GrassField.cpp#L10678-L10736",
-    "samples/001_GrassField.cpp#L10738-L10761",
-    "samples/001_GrassField.cpp#L10914-L10933"
-  ],
-  "excerpted": [
-    "samples/001_GrassField.cpp"
+    "samples/001_GrassField.cpp#L66-L74",
+    "samples/001_GrassField.cpp#L580-L604",
+    "samples/001_GrassField.cpp#L695-L698",
+    "samples/001_GrassField.cpp#L751-L772",
+    "samples/001_GrassField.cpp#L774-L799",
+    "samples/001_GrassField.cpp#L808-L817",
+    "samples/001_GrassField.cpp#L1311-L1333",
+    "samples/001_GrassField.cpp#L1416-L1424",
+    "samples/001_GrassField.cpp#L2259-L2272",
+    "samples/001_GrassField.cpp#L2277-L2305",
+    "samples/001_GrassField.cpp#L2306-L2346",
+    "samples/001_GrassField.cpp#L2347-L2362",
+    "samples/001_GrassField.cpp#L2950-L2957",
+    "samples/001_GrassField.cpp#L3356-L3382",
+    "samples/001_GrassField.cpp#L3937-L3944"
   ],
   "blobs": {
-    "samples/001_GrassField.cpp": "0a067d999c9b1b130eef089c4f08c6b5341fe9f2"
+    "samples/001_GrassField.cpp": "c96eb0710079d01dffc2e1a7f82aef0048ce89bc"
   },
   "verify": {
-    "score": 0.933,
-    "supported": 28,
-    "unsupported": 2,
+    "score": 1,
+    "supported": 21,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "differs",
-        "claim": "The ProcThreeTree catalog entry describes capture and atlas resolve but does not establish equivalent playback.",
-        "verdict": "unsupported",
-        "note": "The supplied lines do not include the ProcThreeTree catalog entry."
-      },
-      {
-        "section": "contract",
-        "claim": "The color resolve takes the arithmetic mean of the samples, so fractional foliage alpha can make the resolved alpha differ from the surviving-sample fraction.",
-        "verdict": "unsupported",
-        "note": "The supplied lines bind color resolve attachments and show fractional foliage alpha, but do not show the resolve operator itself."
-      }
-    ],
-    "overlap": 8,
-    "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-19T11:04:32.924Z"
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T13:49:56.667Z"
   },
   "brief": "A single broadleaf tree on a grassy slope at the center, enclosed in a thin pale mint wireframe dome. Small white camera icons sit on a regular grid across the upper hemisphere of the dome, three neighbouring ones highlighted and joined by a mint triangle pointing at the viewer. Beside the tree stands a flat upright card showing the same tree, and behind it a row of distant trees that are clearly flat cards."
 }
