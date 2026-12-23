@@ -3,39 +3,47 @@
   "technique": "interest-management",
   "variant": "Chunked PVS with acknowledgments",
   "repo": "space-wizards/RobustToolbox",
-  "sha": "e534d8db0371f99f299939c67f198d15ed957d9e",
+  "sha": "4d2a65d99dd158c2c50c2a8d5c31d3ef4b9f10c3",
   "tech": "C#",
   "license": null,
   "origin": "pipeline",
-  "verified_at": "2026-12-13",
-  "summary": "Build a per-session set of potentially visible entities, generate updates against acknowledged ticks, and reliably notify the client when entities leave that set.",
-  "needs": "An authoritative tick loop; map and grid transforms and bounds; stable entity and component IDs; component modification, creation, and removal ticks; a per-session visibility mask; and a transport that supports client ACKs and reliable leave messages.",
-  "mechanism": "Observed: chunks are keyed by map or grid root and signed indices computed by flooring local coordinates divided by chunk size S. Membership changes dirty the cache; dirty visible chunks rebuild contents, while both clean and successfully rebuilt chunks refresh their transformed centers. In-game sessions union the chunks of their attached viewer and subscriptions, putting the attached viewer first without duplicating it. A viewer without a map contributes nothing. The map lookup uses the view position and range; the grid broad phase uses a map-space square of half-width range, excludes the map itself, and enumerates around the inverse-transformed view center using the same numeric range. Chunk refresh is queued once across sessions. Send traversal admits the map, then any distinct grid, abandoning the chunk if either fails. At Chebyshev center distance at most (view size + S)/2 it scans all contents; beyond that it scans only the prefix of length LodCounts[0]. The session mask must contain all bits required by a scanned entity. These files call, but do not define, the range calculation, chunk enumerator, content/LOD construction, distance-list construction, or global override cache. They do not supply numeric chunk size, view size, or budget defaults.",
-  "contract": "Use one length unit for positions, view distances, and chunk size; indices and masks are dimensionless, and ticks are simulation ticks with zero reserved for no baseline. The server owns the root-local chunk index and caches, including an optional attached chunk entity per chunk. An empty chunk is removed only when it has neither direct children nor an attached chunk entity. Per session, retain last-seen, entity-last-ACKed and last-left ticks, and exact tick-keyed snapshots of admitted entity IDs, including unchanged entities. Proposed: keep IDs generation-stable until no retained history or message can refer to them. Output tick-tagged entity states with component changes and optional authoritative component-ID inventories, plus a separate reliable leave message with ordinary and chunk-entity ID lists. Leaving interest is not authoritative deletion.",
+  "verified_at": "2026-12-23",
+  "summary": "Collect entities from spatial chunks near each session's viewers, delta them against what that client has acknowledged, budget new arrivals, and send a separate notice for entities that drop out of view.",
+  "needs": "You need:\n- An authoritative fixed-tick server with monotonically increasing ticks, where 0 means \"never\".\n- Stable dense entity indices.\n- Per-entity and per-component last-modified ticks, component creation ticks, and a last-component-removal tick.\n- A state channel whose ticks the client acknowledges.\n- A reliable message channel.\n- A client that keeps the last data of entities that left view. This is a requirement inferred from delta-on-reentry.",
+  "mechanism": "**Why it works.** Spatial bucketing limits candidates. Per session and entity, three ticks separate \"was sent\" from \"is known to have arrived\": LastSeen, LastAcked and LastLeftView. A lost state is therefore covered by later states.\n\n**Chunks (observed).** The chunk index is floor(position / ChunkSize), and ChunkSize comes from a file not supplied. A chunk key is (map or grid root, index). Adding or removing a member dirties the chunk. A chunk is deleted when it has no members and no attached \"chunk entity\" (at most one per location). Removing a root drops its chunks, and reparenting a grid updates their map.\n\n**Viewers.** Only in-game sessions have viewers: the attached entity first, then view subscriptions without duplication. Each viewer's position and range come from a bounds routine that is not supplied. Chunk indices are enumerated over that range on the map. Grids approximately intersecting the square position ± range are then enumerated using the viewer position in grid-local space. A per-session set and a per-chunk queued flag remove duplicates. Visible dirty chunks are rebuilt. Visible chunks have their world centre and inverse transform refreshed.\n\n**Gathering.** For each chunk, the map is added first, then the root if different; if either fails, the chunk is skipped. If chunk distance ≤ (viewSize + ChunkSize)/2, all contents are considered. Otherwise only the first LodCounts[0] entries are. An entity passes the visibility mask when (sessionMask AND entityMask) equals entityMask. The distance calculation, content ordering, viewSize and LOD count construction are not shown.\n\n**Entry rule.** With current tick T and baseline F:\n- fresh = F is 0, or LastSeen is 0, or LastSeen ≠ T−1.\n- entering = fresh, or LastAcked is 0, or LastAcked < F, or LastLeftView ≥ F.\n\nOnly fresh entities consume budget. A fresh one is rejected if NewCount ≥ NewLimit, EnterCount ≥ EnterLimit, or UnackedCarried + EnterCount ≥ UnackedLimit. Otherwise EnterCount increments, and NewCount too if LastAcked is 0. Limit values and the carried count are computed elsewhere.\n\n**State choice.** An accepted entity gets LastSeen = T and joins the send list even if no data is emitted.\n- A requested full resync sends full state.\n- An entering entity gets changes since its LastAcked.\n- Otherwise it gets changes since F, only if modified after F, and empty states are dropped.\n\nA component is emitted if modified after the baseline. If a component was removed after the baseline, the list of current component IDs is also sent. A delta-type component created at or after the baseline is regenerated as full. Owner-only and session-specific filters apply.\n\n**Acks.** An ack no newer than the last received one is ignored. Processing looks up the list sent at exactly that tick and sets LastAcked to it for every listed entity, then clears the full-resync flag. A separate single overflow record is consumed once the ack reaches its tick. It is applied only on an exact match; otherwise it is discarded and that ack does nothing. An unknown tick does nothing.\n\n**Leaving.** Over a previously sent list, any entry with LastSeen ≠ T has left. Its LastLeftView becomes T, and its ID goes into the entity or chunk-entity list. A non-empty result is sent with tick T. The source comment describes this send as reliable; the delivery mode is defined elsewhere. How the previous list is paired with T is not shown.\n\n**Unculled path.** A separate routine enumerates all entities if the session has never had everything or T−F exceeds the dirty buffer size. Otherwise it walks dirty records F+1 through T.",
+  "differs": "Mirror's listed variants use square or hex cells on one projected plane with a fixed neighbour stencil, and their summary leaves transport behaviour undefined. This one keys chunks by map or grid root, enumerates them over each viewer's range, supports several viewers, and couples visibility to replication: acknowledged baselines, entry budgets, distance-based LOD and an explicit leave message. Pick it for lossy links or large entity states; pick Mirror-style cells when simple observer sets are enough.",
+  "contract": "**Data.**\n- Positions and range use world length units, converted to root-local coordinates for grid chunk lookup.\n- Ticks are integers.\n- Each chunk holds a root, map, member set, ordered content list, LOD prefix count, centre, dirty flag and queued flag.\n- Each session and entity pair holds LastSeen, LastAcked and LastLeftView, all starting at 0.\n\n**Ownership (proposed).** The server owns chunks and session records. A session owns its history of tick → sent index list, which must be immutable while retained.\n\n**Lifetime (proposed).** Reset all session records before reusing an entity index. Clear visibility sets every tick. Release history on disconnect.\n\n**Boundaries.** Index with floor, so −0.1 maps to chunk −1. F must be less than T.\n\n**Output.** Per session and tick: (F, T, entity states), plus, when needed, (T, left IDs, left chunk-entity IDs).",
   "steps": [
-    "1. Index direct members by root and floored local chunk coordinates. On movement across keys, remove from the old chunk and add to the new one. Track attachments separately. Remove a root's entries on teardown; on grid reparenting update the map association, or remove the entries if there is no valid map.",
-    "2. Gather each session's viewer union, query existing map and grid chunks, and refresh each selected chunk once. Rebuild dirty contents before consuming them; refresh positions of clean chunks too so moving grids do not leave stale priority coordinates.",
-    "3. Traverse prioritized chunks, admit their root dependencies first, apply the LOD prefix and mask, and skip terminating or already-admitted entities. Mark every admission seen at the current tick and record its ID even if it emits no component data.",
-    "4. On explicit full request, emit all permitted component state and the full permitted inventory. Otherwise use the entity's own ACK tick for entry or re-entry; for a continuing entity use the session baseline and omit unchanged or empty deltas. Include only changes strictly newer than the baseline. If a component was removed after it, include the current permitted inventory; if a delta lacks a valid creation baseline, ask the state provider for full component data. Apply owner and session permissions before sending.",
-    "5. Queue only increasing ACK ticks for known sessions and process the newest pending ACK. Stamp only IDs in the exact matching send snapshot; a missing match does not clear a full request. Observed overflow behavior: if the overflow tick is at most the ACK, consume the overflow slot; if its tick differs, discard it and end processing without looking up normal history. A successful exact match clears the full request.",
-    "6. After send selection, the observed leave pass scans the list in LastSent and compares each entity's last-seen tick to the tick stored with that list. Mismatches get that tick as last-left and are classified into ordinary or chunk-entity exits. No leave is sent for disabled culling, non-game sessions, missing LastSent, or empty exit lists. The producer of LastSent and client application code are not supplied."
+    "Build a hash map from (root, floor-index) to chunk. On spawn, move or delete, remove from the old chunk and add to the new one, dirtying both. Delete empty chunks.",
+    "Gather viewers. Enumerate overlapping chunk keys per map and per intersecting grid, deduplicate, and rebuild only dirty visible chunks. Proposed content order: parents before children, with important entities in the LOD prefix.",
+    "Add session records and the entry rule. Walk chunks nearest first (proposed), apply mask, LOD and budget, then mark LastSeen and append to the send list.",
+    "Generate component deltas with the three-way state choice and removed-component ID list.",
+    "Store each send list by tick. Apply acks to exactly the listed entities.",
+    "After gathering, diff the previous list against LastSeen, stamp LastLeftView and send the reliable leave message.",
+    "Add client handling: apply states, detach but retain departed entities, and ignore stale notices."
   ],
-  "integration": "Observed admission rule: let T be the current tick and B the session baseline, with B < T. A fresh admission is B=0, lastSeen=0, or lastSeen unequal to T−1. Treat it as entering also if entityACK=0, entityACK<B, or lastLeft≥B. Only fresh admissions charge budget: reject when either new or enter counter has reached its limit, otherwise increment enter and increment new only for entityACK=0. Proposed offline defaults: S=8 units, view size=8, range=4, new/enter limits=16/32, history=32 ticks, zero-initialized markers and counters reset per tick. Enumerate both floored square endpoints inclusively; sort by minimum same-map Chebyshev center distance with stable key ties; use all contents as the far prefix until LOD priorities exist. Run single-threaded: process ACKs, freeze transforms, refresh chunks, select states, then retain the admitted snapshot and emit exits from previous admitted IDs minus current IDs, tagged T. Advance B only on a validated exact ACK in this port; if a baseline can no longer be reconstructed, rebootstrap with a full state. Have the client ACK applied states, use the inventory to remove absent components, and ignore leaves older than a later admission. These baseline, snapshot, endpoint and client rules are port choices, not claims about omitted code.",
-  "cost": "With V candidate key probes, D members visited in dirty rebuilds, K selected chunks per session, E scanned entries, C components inspected, and A/P IDs in the ACK/previous snapshot, expected hash-based work is O(V + D + K log K + E + C + A + P), assuming constant-time lookups and excluding grid broad-phase and serialization costs. At 32 snapshots of 1,000 IDs with 8-byte IDs, raw history is 256,000 bytes per session before container overhead. Profile those counts, phase times, bytes and allocations under dense views, moving grids and artificial packet loss.",
-  "risks": "Negative-coordinate seams suggest truncation instead of floor; log root-local keys. Moving-grid pop-in suggests stale centers or incorrect inverse transforms; compare local and map-space points. Missing roots or bursts of exits can come from budget rejection rather than movement; log admission decisions. Stale re-entry state suggests a wrong entity baseline or a late leave; trace exact ACK membership and message ticks.",
-  "fixture": "With the proposed defaults and one map M, put E at (−1,1): floor((−1,1)/8)=(−1,0), center=(−4,4). At tick 10 the eye is (−2,2); distance is max(2,2)=2≤8. Both masks are 1; full admission emits M then E and charges two new and two enter slots. ACK 10 stamps both. Tick 11 is unchanged: admitted IDs are M,E and there are no state records. Move the eye to (18,2) for tick 12, with no other chunks present: the x probes are 1 and 2, so admission is empty and the reliable ordinary exit set is {M,E} at tick 12. Change E's sole component to value 9 at tick 12. Restore the eye at tick 13 without newer ACKs: both enter from entity baseline 10, charge two enter and zero new slots, and emit M's empty entry envelope then E's change to 9.",
-  "test": "Reproduce the fixture and compare ordered state records, exit sets, and counters. Test distance equal to the LOD threshold and just above it: expect all entries then only the configured prefix. Probe just below zero and at zero: expect indices −1 and 0. At either exhausted budget reject a fresh admission; a consecutive unacknowledged admission may still emit entry state without charging again. ACK a newer tick while an older overflow slot exists: expect no stamps or full-request reset on that pass, even if the newer tick is in normal history. Remove a permitted component after the baseline: expect an inventory omitting it. Deliver a leave after a newer admission in the port: the client must retain the entity. These are acceptance checks, not executed results.",
+  "integration": "**Proposed tick order.** Apply queued acks → update chunk membership → find visible chunks → rebuild dirty chunks → gather and serialize per session → send leave notices → store history. The observed code parallelizes ack, dirty-chunk and leave jobs, and marks LastSeen before the leave diff.\n\n**Proposed values to tune (not from the source).**\n- ChunkSize 8 units.\n- viewSize 25, range 12.5.\n- History of 32 ticks.\n- NewLimit 20, EnterLimit 100, UnackedLimit 300.\n- Chebyshev distance from viewer to chunk centre, minimum over viewers.\n- F = latest successfully applied ack, or 0 initially.\n- UnackedCarried = count of entities still entering in the previous send.\n\n**Proposed fallbacks.**\n- If an ack is missing from history, keep the old LastAcked. The next send then uses an older baseline.\n- On client desync, set the full-resync flag and record the request tick. Clear it only for acks at or after a full send. The observed code clears it on any successfully processed ack.\n- While F is 0, every entity counts as fresh every tick, so budgets recur. Send the first snapshot reliably and treat it as acked, or exempt items already in flight.\n- Never let the budget reject a viewer, its map, grid or parents. Add them first.\n\n**Client (proposed).** Keep lastStateTick per entity. Apply a leave with tick T only if no newer state listing has made that entity visible. A state omits unchanged visible entities, so have re-entry always include a state, which the entry rule does. Do not let a state older than the leave tick reattach the entity. Ack only states actually applied.\n\n**Sending.** Serialize the leave lists before clearing their buffers, or give the message its own copy.",
+  "cost": "**Budget (derived).**\n- One viewer covers at most (floor(2r/S)+2)² chunk keys per root. With r = 12.5 and S = 8 that is 25.\n- Gathering is O(viewers × roots × keys + entities in visible chunks), plus serialization of changed components.\n- Acks and leave diffs are O(length of the sent list).\n- With assumed 32-bit ticks, three per record is 12 bytes. 100 sessions × 50,000 entities gives 60 MB.\n- History of 32 ticks × 2,000 visible × 4-byte indices × 100 sessions gives 25.6 MB, excluding container overhead.\n\n**Profiling plan.** Time chunk discovery, rebuild, gather, serialization, ack and leave separately. Count candidates, emitted states, entering entities, budget rejections and bytes. Sweep sessions, density and simulated round-trip time. No performance has been measured.",
+  "risks": "- **Entities never appear.** Budget may be exhausted by map, grid or re-counted items, especially while F = 0. Log which limit rejected them.\n- **Ghosts remain.** The leave diff may be running on the current list instead of the previous one, or the client ignores the notice. Log previous and current set differences.\n- **Stale components after re-entry.** LastLeftView is not stamped, or the client discarded the entity while the server sends a delta. Compare the client's retained tick with the baseline used.\n- **Removed components persist.** The ID list is missing when the removal tick is after the baseline.\n- **Wrong delta after packet loss.** Acks are applied to the latest list instead of the exact tick.\n- **Full-state spikes each tick.** History is too short for the round trip, or ticks were skipped, making everything fresh.\n- **Grid pop-in.** Root-local transforms or chunk invalidation on reparenting are wrong. Draw the visible keys.",
+  "fixture": "**Spatial (proposed convention: inclusive floor of the box min and max).** S = 8, viewer (10, 3), r = 12.5.\n- x spans [−2.5, 22.5], giving indices −1..2.\n- y spans [−9.5, 15.5], giving indices −2..1.\n- The result is 16 keys.\n\n**Protocol.** NewLimit = 2, other limits 10, UnackedCarried = 0, visible order A, B, C, all records zero.\n- **T=100, F=99.** All are fresh. A and B are accepted (NewCount 2). C is rejected. Sent {A, B}.\n- **T=101, F=99.** A and B have LastSeen = T−1, so they are not budgeted but are still entering because LastAcked = 0. C is accepted (NewCount 1). Sent {A, B, C}.\n- **Ack 100, then T=102, F=100.** A and B get LastAcked 100. B is hidden. A is not entering. C is entering because LastAcked = 0. The previous list minus current is {B}, so the leave notice has tick 102 and B has LastLeftView = 102.\n- **T=103, F=100.** B returns. LastSeen 101 ≠ 102, so it is fresh and entering, with EnterCount 1, NewCount 0, and a delta from 100.\n- **T=104, F=100.** B has LastSeen 103, so it is not fresh. LastAcked 100 is not below F. LastLeftView 102 ≥ 100 keeps it entering, and it is resent from 100.",
+  "test": "These are checks to run; none have been executed.\n- **Normal.** Replay the fixture and assert every send list, counter, baseline and leave notice exactly.\n- **Boundary.** Positions −0.1, 0 and S give indices −1, 0 and 1. A limit of 0 admits no fresh entity. Overlapping viewers list each entity once. Removing the last member deletes the chunk. An empty leave diff sends nothing.\n- **Acks.** Duplicate, older and unknown-tick acks change no records. An ack changes only entities in that tick's list.\n- **Regression.** Drop 30% of state packets with random latency while entities move, leave, return and lose components. After movement stops and acks drain, the client's visible set and component values must equal the server's.\n- **Reorder.** Deliver a leave notice before an older state. The entity must stay detached.",
   "evidence": [
     {
       "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
-      "start": 89,
-      "end": 109,
-      "symbol": "GetVisibleChunks"
+      "start": 38,
+      "end": 54,
+      "symbol": "GetChunkIndices"
+    },
+    {
+      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
+      "start": 67,
+      "end": 84,
+      "symbol": "UpdateChunkPosition"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
       "start": 114,
-      "end": 164,
+      "end": 165,
       "symbol": "ChunkIndicesEnumerator"
     },
     {
@@ -46,15 +54,9 @@
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
-      "start": 219,
-      "end": 241,
-      "symbol": "CacheGlobalOverrides"
-    },
-    {
-      "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
       "start": 247,
       "end": 292,
-      "symbol": "LastPvsLocation"
+      "symbol": "RemoveEntityFromChunk"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
@@ -66,11 +68,11 @@
       "path": "Robust.Server/GameStates/PvsSystem.Chunks.cs",
       "start": 406,
       "end": 461,
-      "symbol": "GridParentChanged"
+      "symbol": "RemoveRoot"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
-      "start": 18,
+      "start": 29,
       "end": 64,
       "symbol": "LodCounts"
     },
@@ -78,104 +80,91 @@
       "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
       "start": 71,
       "end": 117,
-      "symbol": "EntityLastAcked"
+      "symbol": "RequestedFull"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.ToSendSet.cs",
       "start": 205,
-      "end": 235,
-      "symbol": "IsEnteringPvsRange"
+      "end": 245,
+      "symbol": "UnackedEnterLimit"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.GetStates.cs",
       "start": 24,
-      "end": 82,
-      "symbol": "GetEntityState"
+      "end": 83,
+      "symbol": "LastComponentRemoved"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.GetStates.cs",
-      "start": 102,
-      "end": 129,
-      "symbol": "GetFullEntityState"
+      "start": 153,
+      "end": 202,
+      "symbol": "DirtyBufferSize"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Ack.cs",
       "start": 23,
-      "end": 68,
-      "symbol": "PendingAcks"
+      "end": 37,
+      "symbol": "LastReceivedAck"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Ack.cs",
       "start": 112,
       "end": 145,
-      "symbol": "PreviouslySent"
+      "symbol": "ProcessQueuedAck"
     },
     {
       "path": "Robust.Server/GameStates/PvsSystem.Leave.cs",
-      "start": 20,
-      "end": 35,
-      "symbol": "CullingEnabled"
-    },
-    {
-      "path": "Robust.Server/GameStates/PvsSystem.Leave.cs",
-      "start": 37,
+      "start": 41,
       "end": 83,
-      "symbol": "MsgStateLeavePvs"
+      "symbol": "LastLeftView"
     }
   ],
   "files": [
-    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L89-L109",
-    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L114-L164",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L38-L54",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L67-L84",
+    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L114-L165",
     "Robust.Server/GameStates/PvsSystem.Chunks.cs#L170-L217",
-    "Robust.Server/GameStates/PvsSystem.Chunks.cs#L219-L241",
     "Robust.Server/GameStates/PvsSystem.Chunks.cs#L247-L292",
     "Robust.Server/GameStates/PvsSystem.Chunks.cs#L319-L373",
     "Robust.Server/GameStates/PvsSystem.Chunks.cs#L406-L461",
-    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L18-L64",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L29-L64",
     "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L71-L117",
-    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L205-L235",
-    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L24-L82",
-    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L102-L129",
-    "Robust.Server/GameStates/PvsSystem.Ack.cs#L23-L68",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs#L205-L245",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L24-L83",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs#L153-L202",
+    "Robust.Server/GameStates/PvsSystem.Ack.cs#L23-L37",
     "Robust.Server/GameStates/PvsSystem.Ack.cs#L112-L145",
-    "Robust.Server/GameStates/PvsSystem.Leave.cs#L20-L35",
-    "Robust.Server/GameStates/PvsSystem.Leave.cs#L37-L83"
+    "Robust.Server/GameStates/PvsSystem.Leave.cs#L41-L83"
   ],
   "blobs": {
     "Robust.Server/GameStates/PvsSystem.Chunks.cs": "989c1761872f8429f91441769eaca81a7140eb1b",
-    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs": "00aaa7185bc79e8fd2f7b8084b19c3c5bff55ee7",
-    "Robust.Server/GameStates/PvsSystem.GetStates.cs": "cf7a3e5fad345516802331ce81f7fa2351938ada",
-    "Robust.Server/GameStates/PvsSystem.Ack.cs": "94cebf6c9eb03cca2606097264575e0051482280",
+    "Robust.Server/GameStates/PvsSystem.ToSendSet.cs": "18b76fd5f712276df530f6b2c82f83266f5dfdb7",
+    "Robust.Server/GameStates/PvsSystem.GetStates.cs": "a61fb9b0bb76a6fd0219ac3123104733f1fac057",
+    "Robust.Server/GameStates/PvsSystem.Ack.cs": "d609495aec050e3cad8b0a71821e32cc373233d3",
     "Robust.Server/GameStates/PvsSystem.Leave.cs": "abef2f7ff1eda265f95b6d1d2e0a0031e9bf3908"
   },
   "verify": {
-    "score": 0.9,
-    "supported": 27,
-    "unsupported": 3,
+    "score": 0.926,
+    "supported": 25,
+    "unsupported": 2,
     "contradicted": 0,
     "flagged": [
       {
-        "section": "steps",
-        "claim": "Movement across chunk keys removes the entity from its old chunk and adds it to the new chunk.",
+        "section": "contract",
+        "claim": "LastSeen, LastAcked and LastLeftView all start at 0 for each session and entity pair.",
         "verdict": "unsupported",
-        "note": "The supplied helpers show addition and removal separately but do not show the movement handler or its ordering."
+        "note": "The code compares against zero, but the record's declaration and initialization are not supplied."
       },
       {
         "section": "contract",
-        "claim": "The retained tick-keyed ACK snapshots contain every admitted entity, including unchanged entities.",
+        "claim": "Each session receives per tick an output of F, T and the entity states.",
         "verdict": "unsupported",
-        "note": "Admission records unchanged entities and ACK processing reads exact-tick lists, but the excerpts do not show which admissions are copied into those retained lists."
-      },
-      {
-        "section": "fixture",
-        "claim": "The upstream code produces the fixture's exact end-to-end trace: the stated center and tick-12 x probes, an ACK that stamps both entities, a reliable exit for both at tick 12, and the stated ordered re-entry payloads at tick 13.",
-        "verdict": "unsupported",
-        "note": "The excerpts omit center construction, enumerator endpoints, snapshot and LastSent production, and the fixture component's state provider, so they cannot establish the exact trace."
+        "note": "The construction of the game state message is not in the supplied lines."
       }
     ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T22:30:56.301Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:36:52.503Z"
   },
   "brief": "Elevated three-quarter view of a matte slate cargo deck with a technician in a muted rust vest amid crates, barrels, and machinery. A thin pale-mint square chunk grid lies on the floor around the viewer's white center ring. Inside the inner white-outlined chunks, all props render in solid PBR detail. In the outer chunk ring, only large containers remain solid; beyond the boundary, exiting props dissolve into faint pale-mint wireframes over quiet slate."
 }

@@ -3,168 +3,176 @@
   "technique": "animation-blending-compression",
   "variant": "Segmented variable bitrate quantization",
   "repo": "nfrechette/acl",
-  "sha": "a4ef5899d69e924b33029af4ff9abdb4e3115c7e",
+  "sha": "a029bc34fb41cf47ec155b2007a07c58b361e1b4",
   "tech": "C",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-13",
-  "summary": "Compress uniformly sampled skeletal animation by narrowing component ranges per segment and selecting separate rotation, translation, and scale rates against object-space error.",
-  "needs": "Finite local-space transform keys, unit quaternions, a positive sample rate in Hz, an acyclic parent map, per-joint shell radii and positive tolerances, and basic affine transform math.",
-  "mechanism": "Observed: If the clip fits the segment maximum, it stays intact. Otherwise, start with ceil(N/ideal) segments, fill all but the last to the ideal, and put the remainder in the last. If the preceding segments have enough combined slack to absorb the entire tail, distribute it one key per segment per pass, starting at the front, then remove the tail. The splitter copies contiguous animated slices, duplicates constant streams, records clip-relative offsets, and captures the first sample of each stream before segment normalization.\n\nClip ranges are extracted from the unsplit working clip; clip and segment normalization have separate flags. Per component, normalization uses (x−min)/extent, caps the result at 1, and returns 0 for extents strictly below 1e−9. Constant tracks are skipped. Segment range padding operates in clip-normalized space. On the documented 8-bit grid (Q=255), floor and clamp the minimum code, decode it, and use the preceding code if that decoded minimum exceeds the original minimum. Compute the required extent as original maximum minus padded minimum. Ceil and clamp its code, then use the next code, capped at Q, only if the decoded candidate extent is smaller than the required extent. This is an extent-to-extent comparison, not an upper-endpoint test. The excerpts give the affine inverse for one normalization stage, but do not show the upstream decoder applying both inverses.\n\nQuantization binds one segment at a time, searches when a variable format is enabled, then quantizes the streams. The visible v2 initialization starts animated variable channels at the highest rate (three float32 components). Its candidate evaluator samples at min((offset+i)/Hz, clip duration), applies any additive base before conversion, and evaluates the changed joint or a critical descendant in object space. Ancestor motion therefore contributes to error even if the descendant's local keys are unchanged. The scan tracks squared error, can stop at or above the squared threshold, and returns the square root of the maximum seen. The policy shows cached composition and explicit chain composition; the sample database, packing details, and complete search loop are not supplied.",
-  "contract": "For the proposed port, keep the original local keys immutable during encoding; the encoder owns temporary normalized samples and reference poses. The asset owns the sample rate, ordered segment starts and lengths, constant values, range metadata, rate tags, and payloads. Segment membership is the half-open key interval [start,start+length). Translation, shell radii, and tolerances use engine length units; scale and normalized components are dimensionless. Object space is relative to the skeleton origin, not the scene. Decode returns local transforms. Empty clips have no keys; a one-key clip returns its sole pose.",
+  "verified_at": "2026-12-23",
+  "summary": "Split a uniformly sampled clip into short segments, normalize animated tracks first by clip range and then by a conservative 8-bit segment range, and pick per-joint rotation, translation and scale bit widths by measuring object-space error.",
+  "needs": "- A joint hierarchy (parent indices, acyclic).\n- Uniformly sampled local transforms at sample_rate Hz: unit quaternion, translation, scale.\n- Per joint: an error tolerance `precision` and a shell radius `d`, both in the engine's length unit.\n- Vector and quaternion math, a bit writer and reader, and float32.\n- An offline compression step. Search cost does not have to fit a frame budget.",
+  "mechanism": "**Why it works.** A joint usually moves much less during about half a second than over a whole clip. A narrower range gives a smaller step for the same bit count. Hierarchy and lever arms make some joints far more error-sensitive than others, so each track gets its own width.\n\n**Segment count (observed).** A clip with N ≤ max samples stays one segment. Otherwise, with integer division:\n- S_min = (N−1)/max + 1.\n- S = max(S_min, (N + ideal/2)/ideal).\n- The lookup invariant is N mod S ≤ 2·(N/S). If it fails, use floor(N/ideal) when that is ≥ S_min and satisfies the invariant. Otherwise use N/(N/S).\n- Sizes are N/S or N/S+1, with the larger ones first.\n- The routine requires 8 ≤ ideal ≤ max.\n\n**Optional length tuning (observed).** Before splitting, candidates 10, 12, 16, 20 and 24 (those ≤ max, duplicate S skipped) are scored as S·metadata_bytes + 1.25·estimated_bits/8. The lowest wins.\n- k = 2/precision (20000 if precision ≤ 0).\n- The error scale is k for translation, d·k for scale, and 2·d·k / max(min|dropped component|, 0.1) for rotation.\n- A track in a segment costs bits only if extent·scale > 1.\n- bits = clamp(log2(max(extent, clip_extent/255)·scale), 3, 23), counted per sample and per component.\n\n**Two-level range reduction (observed).** An animated component is mapped to (v−min)/extent over the clip, clamped to at most 1, and set to 0 if extent < 1e-9. Each segment then takes the range of these normalized values and repeats the normalization. The segment min and extent are first widened to n/255 values (rules below), so the stored box still contains the data. Constant tracks are not normalized.\n\n**Variable rate (observed).** Each track has a rate per segment:\n- **Segment-constant:** one value, the segment's first clip-normalized sample, packed in 48 bits.\n- **Normalized N bits:** three components per sample.\n- **Raw:** 96 bits per sample, taken from the unnormalized source.\n\nThe constant rate is used only when segment normalization exists, so not for single-segment clips. The rate-index-to-bit-count table is not in the supplied source.\n\n**Error (observed).** Candidate lossy transforms are sampled at time min((segment_start+i)/rate, duration). They are composed with the hierarchy, and shell points are compared in object space against the raw pose. The scan stops at the first sample with error² ≥ limit². Object = local · parent_object. For a critical descendant: measured_to_root = measured_to_X · X_local · parent(X)_object. A source comment says the search optimizes leaves first. The candidate ordering and selection loop are in omitted lines.",
+  "contract": "**Input.** N samples × J joints of local (parent-space) transforms. Root local space is object space. Quaternions are unit length.\n\n**Proposed format.**\n- **Clip:** N, rate, parents, S, per-segment start sample and byte offset, and per-track kind (constant or animated). Constant tracks store one float3. Animated tracks store float3 min and float3 extent (24 B).\n- **Segment, per animated track:** a 1-byte rate and a 6-byte range slot holding min[3] and extent[3] as u8. For the constant rate the same 6 bytes hold three u16 clip-normalized values.\n- **Segment payload:** a bitstream ordered by sample, then track. Raw components are float32. Pad it so the reader cannot overrun.\n\n**Rotations (proposed).** Negate q if w < 0, store xyz, and rebuild w = sqrt(max(0, 1−x²−y²−z²)). A drop-largest variant exists upstream, but this guide uses drop-w.\n\n**Ownership.** The compressor owns temporary per-segment copies of the samples and frees them after packing. The compressed blob is immutable and owned by the animation asset. The decoder writes into a caller-owned pose.\n\n**Output.** A local-space pose at time t in [0, (N−1)/rate].",
   "steps": [
-    "1. Validate inputs and topologically order joints. Mark exactly constant channels and store one value for each. Preserve an unmodified reference clip.",
-    "2. Find per-component clip minima and extents, normalize animated channels, then partition those keys using the split rule above. For a multi-segment clip, extract and pad each segment range before normalizing it. Omit the segment range for a single segment.",
-    "3. Implement the port's candidate codec. For b bits per scalar, set L=2^b−1, encode floor(u·L+0.5), and decode by dividing by L. Undo segment normalization if present, then clip normalization, using x=min+u·extent at each stage. This order is the mathematical inverse for the port, not an upstream decoder observation. Use four quaternion components and renormalize after reconstruction; reject a candidate that reconstructs a zero quaternion.",
-    "4. Cache reference object poses. For each candidate, decode the trial pose and compose parent before child. Compare the raw and trial positions of the six local points ±radius along the coordinate axes, transformed by the respective object transforms. Reject if any squared displacement reaches that joint's squared tolerance at any key.",
-    "5. Commit passing rates and write the asset. Decode and validate the finished asset with the same metric before returning it."
+    "**Prepare tracks.** Canonicalize quaternion signs. Mark a track constant if holding its first value keeps object error within tolerance (proposed). Compute clip min and extent for the rest and normalize them. Keep an untouched raw copy.",
+    "**Split.** Apply the segment-count rules (proposed ideal = 16, max = 31) and record start offsets. If S = 1, skip segment ranges and the constant rate.",
+    "**Segment ranges.** Before normalizing, save each track's first clip-normalized sample for the constant rate. For each component, q0 = clamp(floor(255·min), 0, 255). Use q0 if q0/255 ≤ min, else max(q0−1, 0); call it m. Set e = max − m/255 and c0 = clamp(ceil(255·e), 0, 255). Use c0 if c0/255 ≥ e, else min(c0+1, 255). Normalize by the dequantized values, clamp to [0, 1], and give 0 when extent is zero.",
+    "**Codec.** Encode q = round(s·(2^b − 1)). Decode s' = q/(2^b − 1), n' = m/255 + (x/255)·s', v = clip_min + clip_extent·n', where x is the extent byte. Constant: n' = u16/65535. Raw: v is the stored float.",
+    "**Error evaluator.** Decode the candidate, rebuild w, compose to object space, and compare three shell points (d,0,0), (0,d,0), (0,0,d). Error is the largest distance.",
+    "**Rate search and pack.** Run the search below on each segment, then write rates, range slots and payload.",
+    "**Runtime decoder.** Locate the segments of both bracketing samples, decode, and interpolate."
   ],
-  "integration": "Proposed starting settings: ideal 16 keys, maximum 24, and 2, 4, 8, 12, or 16 bits per scalar. Initialize every animated channel to a raw bypass that preserves its original keys. Visit joints leaves first and channels in rotation, translation, scale order. Try candidates in ascending size, changing only the current channel; commit the first that passes the full-pose scan and reduces stored size, including range overhead. Keep the prior rate if none qualifies. This is a deterministic greedy search, not a global optimum. For column-vector math use local L=T·R·S and object O=Oparent·L, with identity above roots. The minimal port excludes additive and mesh-rotation tracks. At playback, clamp time to [0,(N−1)/Hz], look up the two neighboring global keys independently across segment boundaries, interpolate local translation and scale linearly and rotation with shortest-path slerp, then feed the local pose to the engine's blender. Key-only acceptance does not bound interpolation error; add subframe validation if required.",
-  "cost": "For B joints and S keys per segment, five trials on each of three channels yield at most 15B trial scans. Full-pose evaluation costs up to 15SB² joint evaluations, plus a final scan; each joint evaluation compares six point pairs. A raw segment reference cache of 3×4 float32 affine matrices costs 48SB bytes, excluding keys and payloads. Profile range preparation, trial decoding, hierarchy composition, and packing separately; count trials, scanned keys, early exits, and payload versus metadata bytes.",
-  "risks": "Clipped extrema suggest mismatched range arithmetic: log decoded minimum, required extent from that minimum, and decoded candidate extent separately. Good local scores but drifting end joints suggest missing ancestor composition; isolate a root-only perturbation. A seam at a split suggests using a segment-local index as a clip index; log both key offsets and segment IDs.",
-  "fixture": "At 30 Hz, take one root with identity rotation, unit scale, and X keys 0 through 8. With ideal 4 and maximum 5, [4,4,1] becomes [5,4], with starts [0,5]. The first segment's clip-normalized X range is [0,1/2], giving minimum code 0 and extent code 128. For X=2 its segment-normalized value is 255/512. At 2 bits the code is 1 and reconstructed X is 1024/765; the error exceeds a tolerance of 0.5. At 4 bits the first segment's codes are [0,4,7,11,15]; the maximum absolute error is 482/3825 at X=2, so 4 bits passes the error scan. These fractions are exact-arithmetic expectations; the separate stored-size gate can still select raw.",
-  "test": "Normal: reproduce the fixture's segment starts and codes exactly and its decoded values within 1e−6 length units. Boundary: with ideal 4 and maximum 5, verify N=5 stays whole and N=7 stays [4,3]; verify zero extent normalizes to zero and an exactly equal error threshold rejects. Range regression: instrument the extent decision and verify its operands are the decoded extent and original maximum minus padded minimum; equality takes the first candidate. Hierarchy regression: translate only a parent by one unit with a fixed child; the child's object-space point error must also be one unit. Finally, decode both keys bracketing each split and compare them with standalone key decoding before interpolation.",
+  "integration": "**Proposed rate set.** b ∈ {constant, 3…19, raw}. Constant costs 0 payload bits. Omit it if S = 1.\n\n**Proposed search, per segment.**\n1. Start every animated track at raw and cache object transforms.\n2. Visit joints leaves first (children before parents).\n3. For joint X, list candidate (rotation, translation, scale) rate triples in order of payload bits, breaking ties by rate index. A non-animated track has one option.\n4. For each triple, measure X and all its descendants at every segment sample. A joint D passes only if error < limit_D.\n5. Accept the first passing triple and update the caches.\n\nBecause a change to X affects only its subtree, checking the whole subtree keeps accepted joints within tolerance. If nothing passes, keep raw and report it.\n\n**Proposed budget sharing.** limit_D = precision_D · (animated joints from X through D) / (all animated joints from root through D), with counts taken along D's chain. It reaches the full precision at the topmost animated joint, and stops leaves spending the whole budget first. If D's chain has no animated joint, use precision_D. After the search, verify the whole segment against the full precision.\n\n**Caching.** Recompose descendants from cached local transforms. This is the simple, always-correct option. Upstream also caches descendant-relative transforms to measure in constant time when composition is associative. Non-associative math, such as general non-uniform scale with shear, needs the chain walk.\n\n**Runtime (proposed).**\n1. u = clamp(t·rate, 0, N−1), i = floor(u), j = min(i+1, N−1), a = u−i.\n2. Binary-search the segment starts for i and j separately, since they can lie in different segments.\n3. Bit offset = sample_index_in_segment · bits_per_frame + the track's prefix offset.\n4. Lerp translation and scale. For rotation, negate q_j if dot(q_i, q_j) < 0, then nlerp.\n\nFeed the local pose to the usual blend and hierarchy stages.\n\n**Initial tuning.** precision = 0.01 cm with d = 3 cm for ordinary joints (proposed). Raise d for joints carrying long props or skin. Add automatic length selection only after the fixed-length pipeline passes.",
+  "cost": "**Bytes per segment.** With A animated tracks: H + A rate bytes + 6·A range bytes + ceil(n·Σ3b/8), plus alignment. H is your header and offset size. The upstream estimator counts header + 4 + align4(align2(format bytes) + range bytes), and pads animated rotations to groups of four.\n\n**Worked budget.** 100 animated rotations and 10 translations, n = 16, average b = 8, H = 12:\n- Metadata: 12 + align4(110 + 660) = 784 B.\n- Payload: 110·3·8·16/8 = 5280 B.\n- Total: 6064 B.\n- The same data as float4 quaternions and float3 translations is 27,520 B.\n- Clip ranges add 110·24 = 2640 B once per clip.\n\nThese are arithmetic examples, not measured ratios.\n\n**Search bound.** 19 rates for three tracks give at most 6859 triples per joint. Work is about Σ_joints triples × n × subtree size × chain composition cost. Early exit reduces it, and most joints have only one or two animated tracks.\n\n**Decode.** O(A) per sampled pose, using two samples per track, plus the segment search.\n\n**Profiling plan.** Count candidates tried, samples evaluated and compose calls per segment. Record bytes split into metadata and payload, the rate histogram, and maximum and 99th-percentile object error. Time decode on target hardware with cold and warm caches. Compare ideal lengths 10 to 24 on your own clips.",
+  "risks": "- **Pops at segment boundaries.** Likely causes are an error just over tolerance on one side, a start-offset off-by-one, or decoding both samples from one segment. Plot error per sample around each boundary.\n- **Spikes when |w| is small.** Rebuilding w amplifies xyz error. Log w for the worst sample, and consider drop-largest.\n- **Sudden 360° or long-arc motion.** The dot-sign flip is missing before nlerp.\n- **Values outside the range.** The encoder normalized by unwidened floats while the decoder uses bytes. Assert that every sample lies inside the dequantized box.\n- **Many raw tracks on leaves or parents.** The tolerance is below float noise, or the budget was consumed low in the chain. Print each joint's limit and error.\n- **Error visible between samples.** The search tests only sample times. Add half-sample validation if playback needs it.\n- **Additive or non-uniform scale assets.** Measure after applying the base pose, using the engine's real composition.",
+  "fixture": "One root translation track. Only x moves, so object error equals translation error. precision = 0.01. Clip x range is [10, 14]. The segment samples are 11.0, 11.2, 11.4 and 11.62 (a codec-level test, so the short segment bypasses the splitter).\n\n**Clip normalization.** n = 0.25, 0.30, 0.35, 0.405.\n\n**Segment range.**\n- floor(63.75) = 63, so m = 63.\n- e = 0.405 − 63/255 = 0.157941, and 255·e = 40.275, so x = 41.\n- s = (255n − 63)/41 = 0.01829, 0.32927, 0.64024, 0.98232.\n\n**Constant rate.** It holds about 11.0, so the error at the last sample is about 0.62. Fail.\n\n**b = 3.** q for the first sample is 0, which decodes to 10.988235 (error 0.011765). Fail.\n\n**b = 4.** q = 0, 5, 10, 15 decodes to 10.988235, 11.202614, 11.416993, 11.631373. The maximum error is 0.016993. Fail.\n\n**b = 5.** q = 1, 10, 20, 30 decodes to 11.008982, 11.195699, 11.403163, 11.610626. The errors are 0.008982, 0.004301, 0.003163, 0.009374. Pass.\n\n**Expected.** The search picks b = 5. The payload is 4·3·5 = 60 bits (8 bytes), with y and z decoding exactly to their constant clip values.",
+  "test": "These are tests to run; none have been executed here.\n\n**Normal.**\n- The fixture selects 5 bits, and decoded values match within 1e-5.\n- N = 100, ideal 16, max 31 gives sizes 17, 17, 17, 17, 16, 16.\n- A multi-joint clip has object error below precision, within float tolerance, at every sample when run through the real runtime decoder.\n\n**Boundary.**\n- N = 31 gives one segment with no constant rate. N = 32 gives 16 and 16.\n- Brute-force N from 32 to 100,000: sizes sum to N, none exceeds 31, and N mod S ≤ 2·(N/S).\n- Random component ranges in [0, 1], including 0, 1 and zero extent: the widened box contains the range, up to float epsilon.\n- Cover N = 1 (no interpolation), t beyond the duration, all-constant clips, q and −q input, w near 0, and a time straddling two segments.\n\n**Regression.**\n- Compressing the same input twice gives identical bytes on the same build.\n- Store a small clip corpus with its size and maximum error. Fail on any tolerance violation, and review any size increase.\n- The fixed-length and auto-length modes both pass the same error checks.",
   "evidence": [
     {
       "path": "includes/acl/compression/impl/segment.transform.h",
       "start": 65,
-      "end": 124,
+      "end": 97,
+      "symbol": "compute_num_segments"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 110,
+      "end": 130,
       "symbol": "split_samples_per_segment"
     },
     {
       "path": "includes/acl/compression/impl/segment.transform.h",
-      "start": 130,
-      "end": 177,
-      "symbol": "segment_streams"
+      "start": 214,
+      "end": 267,
+      "symbol": "k_animated_bits_weight"
     },
     {
       "path": "includes/acl/compression/impl/segment.transform.h",
-      "start": 203,
-      "end": 260,
-      "symbol": "constant_translation"
+      "start": 317,
+      "end": 324,
+      "symbol": "dropped_min_abs"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 408,
+      "end": 416,
+      "symbol": "estimated_bytes"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 207,
+      "end": 212,
+      "symbol": "segment_meta_bytes"
+    },
+    {
+      "path": "includes/acl/compression/impl/segment.transform.h",
+      "start": 496,
+      "end": 545,
+      "symbol": "constant_rotation"
     },
     {
       "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 106,
-      "end": 143,
-      "symbol": "extract_clip_bone_ranges"
-    },
-    {
-      "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 145,
+      "start": 161,
       "end": 199,
       "symbol": "fixup_range"
     },
     {
       "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 201,
-      "end": 238,
-      "symbol": "normalize_sample"
+      "start": 257,
+      "end": 272,
+      "symbol": "is_range_zero_mask"
     },
     {
       "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 250,
-      "end": 289,
-      "symbol": "normalized_rotation"
-    },
-    {
-      "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 294,
-      "end": 330,
-      "symbol": "normalize_translation_streams"
-    },
-    {
-      "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 335,
-      "end": 374,
-      "symbol": "normalize_scale_streams"
-    },
-    {
-      "path": "includes/acl/compression/impl/normalize.transform.h",
-      "start": 384,
-      "end": 439,
+      "start": 412,
+      "end": 468,
       "symbol": "normalize_segment_streams"
     },
     {
       "path": "includes/acl/compression/impl/quantize.transform.h",
-      "start": 302,
-      "end": 311,
-      "symbol": "set_segment"
+      "start": 499,
+      "end": 535,
+      "symbol": "is_constant_bit_rate"
     },
     {
       "path": "includes/acl/compression/impl/quantize.transform.h",
-      "start": 1156,
-      "end": 1192,
-      "symbol": "local_query"
+      "start": 1651,
+      "end": 1656,
+      "symbol": "k_lowest_non_constant_bit_rate"
     },
     {
       "path": "includes/acl/compression/impl/quantize.transform.h",
-      "start": 1194,
-      "end": 1221,
-      "symbol": "max_error_sq"
-    },
-    {
-      "path": "includes/acl/compression/impl/quantize.transform.h",
-      "start": 1681,
-      "end": 1706,
-      "symbol": "initialize_bone_bit_rates_v2"
-    },
-    {
-      "path": "includes/acl/compression/impl/quantize.transform.h",
-      "start": 3666,
-      "end": 3682,
-      "symbol": "quantize_all_streams"
+      "start": 1166,
+      "end": 1218,
+      "symbol": "max_allowed_error_sq_f"
     },
     {
       "path": "includes/acl/compression/impl/bit_rate_policies.transform.h",
-      "start": 327,
-      "end": 354,
-      "symbol": "local_to_object_space"
+      "start": 78,
+      "end": 116,
+      "symbol": "uses_cache"
     },
     {
       "path": "includes/acl/compression/impl/bit_rate_policies.transform.h",
-      "start": 358,
-      "end": 410,
-      "symbol": "measure_chain"
+      "start": 381,
+      "end": 386,
+      "symbol": "measured_to_root"
+    },
+    {
+      "path": "includes/acl/compression/impl/bit_rate_policies.transform.h",
+      "start": 250,
+      "end": 272,
+      "symbol": "calculate_shell_error_squared"
     }
   ],
   "files": [
-    "includes/acl/compression/impl/segment.transform.h#L65-L124",
-    "includes/acl/compression/impl/segment.transform.h#L130-L177",
-    "includes/acl/compression/impl/segment.transform.h#L203-L260",
-    "includes/acl/compression/impl/normalize.transform.h#L106-L143",
-    "includes/acl/compression/impl/normalize.transform.h#L145-L199",
-    "includes/acl/compression/impl/normalize.transform.h#L201-L238",
-    "includes/acl/compression/impl/normalize.transform.h#L250-L289",
-    "includes/acl/compression/impl/normalize.transform.h#L294-L330",
-    "includes/acl/compression/impl/normalize.transform.h#L335-L374",
-    "includes/acl/compression/impl/normalize.transform.h#L384-L439",
-    "includes/acl/compression/impl/quantize.transform.h#L302-L311",
-    "includes/acl/compression/impl/quantize.transform.h#L1156-L1192",
-    "includes/acl/compression/impl/quantize.transform.h#L1194-L1221",
-    "includes/acl/compression/impl/quantize.transform.h#L1681-L1706",
-    "includes/acl/compression/impl/quantize.transform.h#L3666-L3682",
-    "includes/acl/compression/impl/bit_rate_policies.transform.h#L327-L354",
-    "includes/acl/compression/impl/bit_rate_policies.transform.h#L358-L410"
+    "includes/acl/compression/impl/segment.transform.h#L65-L97",
+    "includes/acl/compression/impl/segment.transform.h#L110-L130",
+    "includes/acl/compression/impl/segment.transform.h#L214-L267",
+    "includes/acl/compression/impl/segment.transform.h#L317-L324",
+    "includes/acl/compression/impl/segment.transform.h#L408-L416",
+    "includes/acl/compression/impl/segment.transform.h#L207-L212",
+    "includes/acl/compression/impl/segment.transform.h#L496-L545",
+    "includes/acl/compression/impl/normalize.transform.h#L161-L199",
+    "includes/acl/compression/impl/normalize.transform.h#L257-L272",
+    "includes/acl/compression/impl/normalize.transform.h#L412-L468",
+    "includes/acl/compression/impl/quantize.transform.h#L499-L535",
+    "includes/acl/compression/impl/quantize.transform.h#L1651-L1656",
+    "includes/acl/compression/impl/quantize.transform.h#L1166-L1218",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h#L78-L116",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h#L381-L386",
+    "includes/acl/compression/impl/bit_rate_policies.transform.h#L250-L272"
   ],
   "excerpted": [
     "includes/acl/compression/impl/quantize.transform.h"
   ],
   "blobs": {
-    "includes/acl/compression/impl/segment.transform.h": "d7b67e897e192d12f399278c04374fe83d3af1f7",
+    "includes/acl/compression/impl/segment.transform.h": "853006821c7d018a7db7f5802e480ec1cef3f7ef",
     "includes/acl/compression/impl/normalize.transform.h": "df9767f085d08ffcaf1b9f0244efba789dfffc3e",
-    "includes/acl/compression/impl/quantize.transform.h": "bbd4ebfc9e06e57bfb22bbe0cd4f5963b84cce78",
+    "includes/acl/compression/impl/quantize.transform.h": "f0b7241501da9b77f55aadfed09ca8460bdd7ac2",
     "includes/acl/compression/impl/bit_rate_policies.transform.h": "c7466c7ec7f5800250e9736742a82eda9f333ba6"
   },
   "verify": {
-    "score": 1,
-    "supported": 30,
-    "unsupported": 0,
+    "score": 0.913,
+    "supported": 21,
+    "unsupported": 2,
     "contradicted": 0,
-    "flagged": [],
+    "flagged": [
+      {
+        "section": "steps",
+        "claim": "A constant-rate value decodes as n' = u16/65535.",
+        "verdict": "unsupported",
+        "note": "The 48-bit packing function and its decoder are not among the supplied lines."
+      },
+      {
+        "section": "steps",
+        "claim": "The error evaluator compares three shell points (d,0,0), (0,d,0), (0,0,d) and takes the largest distance.",
+        "verdict": "unsupported",
+        "note": "The bodies of construct_sphere_shell and the shell error function are not supplied."
+      }
+    ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T22:48:53.517Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:46:49.195Z"
   },
   "brief": "A matte polymer and steel articulated humanoid mannequin mid stride on a neutral slate floor, arm sweeping forward. Thin pale mint skeletal bones and white pivots align through spine, shoulder, elbow, and wrist. Crisp white dividers split the hand's motion arc into three short segments, each inside a tight bounding box with varied tick spacing, dense in one segment and coarse in another, meeting a small pale mint tolerance sphere at the hand."
 }
