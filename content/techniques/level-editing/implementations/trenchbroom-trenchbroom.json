@@ -3,135 +3,145 @@
   "technique": "level-editing",
   "variant": "Half-space brush clipping",
   "repo": "TrenchBroom/TrenchBroom",
-  "sha": "2c08545703ea539d1b35d4701899b751c2ae06df",
+  "sha": "6b68189a41eb27e3f85e6afe58ff34436a74ba87",
   "tech": "C++ / C",
   "license": "GPL-3.0",
   "origin": "pipeline",
-  "verified_at": "2026-12-13",
-  "summary": "Rebuild a convex brush by clipping a world-bounds box against its face planes, then reuse the same solid clipper for intersection and subtraction.",
-  "needs": "Double-precision 3D vector math, a finite axis-aligned world box, oriented input planes with face attributes, and a map keyed by pairs of vertex IDs; no external geometry library is needed.",
-  "mechanism": "Each cut intersects a convex solid with a half-space, so the retained portion stays convex and a proper cut opens exactly one boundary loop. The observed clipper first classifies vertices as above, below, or on the plane using point_status_epsilon. No above vertices means Unchanged, even if all vertices are on the plane; otherwise, no below vertices means Empty. Neither early result edits the mesh. For a proper cut, the half-edge implementation walks adjacent faces, reuses on-plane vertices and edges, inserts vertices at strict crossings, and splits faces where the seam crosses their interiors. It rejects missing continuations, repeated seam edges, and a loop whose retained side belongs to just one face. It removes the above side, seals the seam with one face, removes redundant degree-two seam vertices, and refreshes bounds. If redundancy removal fails, it returns Empty; if seam construction fails, it merges recorded split neighbors and reports Unchanged. The supplied files do not establish the numeric epsilon, exact edge-intersection arithmetic, vertex-correction or healing algorithms, or the brush-face sort key.",
-  "contract": "Use one world coordinate space. Represent a plane as a unit outward normal n and offset d in world units; signed distance is s(p) = n·p − d, and the retained side is s ≤ 0 before tolerance. The proposed mesh owns double-precision vertices and outward polygon loops of vertex IDs. Each loop carries an optional source-face ID: seed polygons have none, and a successful brush cut tags its cap with the cutting face. A rebuild owns scratch data until validation and publishes a closed convex mesh, its bounds, and the surviving face records with reciprocal links. Published mesh handles expire on replacement. A redundant cut does not replace an existing face's attributes; a touching-only cut with vertices above and none below yields no solid.",
+  "verified_at": "2026-12-23",
+  "summary": "Build a convex brush by cutting a world box with each face plane, then reuse that one clipper for intersection and for subtraction into disjoint convex fragments.",
+  "needs": "You need double-precision 3D vectors (add, subtract, scale, dot, cross), a dynamic array and a hash map. You choose a world box that strictly encloses all legal brushes, and a tolerance in world units. No rendering or third-party geometry library is needed.",
+  "mechanism": "A convex solid is the intersection of half-spaces. Starting with a big box and cutting it once per face leaves exactly that intersection.\n\nOBSERVED behaviour:\n- **Kept side.** A point is outside a brush if it lies \"above\" (along the normal of) any face plane. Clipping keeps the part below.\n- **Classification.** Each vertex is classed as above, below or inside (on) the plane, using a library point-status epsilon whose value is not in the supplied files.\n  - If every vertex is below or on, the result is Unchanged. This test runs first.\n  - Otherwise, if every vertex is above or on, the result is Empty.\n  - Otherwise the solid is cut.\n- **Cut.** A half-edge mesh is used. Crossing edges get a new vertex, faces are split, a closed seam of on-plane edges is walked, the upper half is removed and one cap polygon seals the hole. Cap vertices with only two incident edges are removed; if that removal fails, the result is Empty.\n- **Seam failure.** If no seam can be built, face splits are merged back and the result is Unchanged.\n- **Rebuild.** The brush sorts its faces, clips the world box with each, and records which input face made each surviving polygon. Empty is an error. Unchanged faces are redundant and drop out. Vertex correction and short-edge healing follow; failed healing is an error. A surviving polygon with no source face (part of the world box) means the brush is incomplete.\n- **Brush intersection** appends the other brush's faces and rebuilds. The lower-level solid intersection instead clips one solid by the other's face planes.\n- **Subtraction A−B.**\n  - First a copy of B is clipped by A's planes. An Empty result means the two are disjoint, and A is returned.\n  - Then, for each remaining B plane in turn, the part of each fragment in front of the plane is emitted. The part behind goes on to the next plane. Whatever is behind all planes is inside B and is discarded.\n  - Several subtrahends are applied one after another to all fragments.\n- **Plane order** is heuristic. Three passes, with primary axes X, Y and Z, pick planes strongly aligned with an axis (|dot| at least 0.5), each followed by the plane most opposed to it. The order changes how fragments are shaped. No claim about why it was chosen is supported.\n- **Output brushes.** Fragments become brushes again through the normal rebuild. Face plane points are reused from a source face on the same plane (reordered if the plane is flipped), else taken from three vertices. Face attributes are copied from the source brushes.\n\nThe implementations of face sorting, edge splitting, cap sealing, redundant-vertex removal and healing are not supplied, only their calls. The recipe below is an independent, simpler indexed-polygon design.",
+  "contract": "PROPOSED representation:\n- **Plane** `(n, d, id)`: `n` is a unit outward normal, `d` is in world units, and signed distance is `s(p) = dot(n,p) − d`. Inside the brush means `s ≤ eps` for every plane.\n- **Solid**: a vertex array in world space, plus faces of `{plane, loop of vertex indices}`. Loops are counter-clockwise seen from outside, and the solid is closed, so each directed edge has its reverse in exactly one other face.\n- **Face id**: the index of the source face, or NONE for world-box faces. The caller maps ids to material and UV data.\n- **Clip result**: one of `CUT(solid)`, `UNCHANGED`, `EMPTY`, `INVALID`.\n- **Rebuild result**: a solid, or the error `EMPTY`, `INCOMPLETE` or `INVALID`.\n\nOwnership and lifetime: `clip` never mutates its input and returns an independent value. The authored plane list is the source of truth; the mesh is a derived cache, replaced only after a successful rebuild. This differs from the observed code, which alters the face list in place and can leave it altered when a rebuild fails.\n\nBoundary conditions: contact at only a face, edge or vertex has no volume. Clipping to the contact side returns EMPTY.",
   "steps": [
-    "1. Validate finite input and positive box extent on all axes. Normalize both n and d, reject zero-length normals, and build the eight box corners and six outward loops. Keep input attributes separately from polygon storage.",
-    "2. For each cut, compute one signed distance and classification per vertex. Apply the early decisions before editing. For a proper cut, clip each old loop in its original winding, keeping below and on-plane vertices. On a strict crossing from a to b, insert a + t(b − a), where t = s(a)/(s(a) − s(b)). Cache that vertex by unordered endpoint IDs so both incident polygons use the same ID.",
-    "3. Remove consecutive duplicate IDs and drop clipped loops with fewer than three distinct vertices. Count directed segment incidences across retained loops. The unmatched edges must lie in the plane band and, reversed, must form exactly one simple cycle. Use that cycle as the cap, verify its area vector points along n, and assign the cutting face ID.",
-    "4. Validate the candidate mesh: every edge must have two opposite incidences, every face must have nonzero area, and the solid must have positive volume. Preserve shared collinear subdivisions rather than deleting them from one loop independently. Recompute bounds, reject surviving untagged seed faces, compact the face records, and commit the mesh and links together.",
-    "5. Reuse clipping for intersection by adding the other brush's planes. For A minus B, first clip a copy of B by A's planes; if it becomes empty, return A. Otherwise, start with A as the remainder. For each plane of the trimmed B, emit the nonempty result of clipping the remainder by the flipped plane, and carry forward the result clipped by the original plane. Discard the final remainder: it lies inside all cutter planes. Repeat with every emitted fragment for each additional cutter."
+    "Box. PROPOSED: create 8 vertices, where index bit 0 selects max x, bit 1 max y and bit 2 max z. Create 6 faces with id NONE and these loops: -X [0,4,6,2], +X [1,3,7,5], -Y [0,1,5,4], +Y [2,6,7,3], -Z [0,2,3,1], +Z [4,5,7,6]. Set each plane to the matching axis normal and d.",
+    "Classify. Compute s for every vertex. Above means s > eps, below means s < -eps, else on. If none is above, return UNCHANGED. Else if none is below, return EMPTY. Keep this order.",
+    "Cut faces. Drop any face with no below vertex. For each other face, walk its directed edges (a,b). Emit a if it is not above. If a and b are strictly on opposite sides (one above, one below), also emit X. Compute X = va + t(vb − va) with t = sa/(sa − sb). Cache X under the key (min(a,b), max(a,b)) and compute it from the lower index first, so both neighbouring faces share one vertex. X is classed as on.",
+    "Cap. In the cut faces, find every directed edge (a,b) with both ends on the plane, and record next[b] = a (the reversed edge). Follow next from any key to form one loop. It must use every entry exactly once, return to its start and have at least 3 vertices, otherwise return INVALID. Add it as a face with the clip plane and id.",
+    "Clean. While some vertex belongs to only two faces, remove it from both loops. If a face then has fewer than 3 vertices, or fewer than 4 faces remain, return EMPTY. Discard unused vertices and remap indices.",
+    "Rebuild. Start from the box and clip by each authored plane. EMPTY or INVALID aborts. UNCHANGED keeps the current solid. After all planes, any face with id NONE means INCOMPLETE. The ids still present are the surviving brush faces; report or prune the rest.",
+    "Boolean operations. Intersect(A,B) rebuilds from A's planes followed by B's. Subtract(A,B) is as given under integration."
   ],
-  "integration": "Observed: append an edit plane and rebuild; sort faces before clipping; after clipping, correct vertex positions, heal edges, then compact and relink. Empty, failed healing, and a surviving untagged seed face are distinct errors. Subtraction orders cutter planes with X/Y/Z alignment passes, a 0.5 absolute dot-product cutoff, and a search for an opposing normal after each selection. Fragment reconstruction uses default material and attributes, then applies matching original-face attributes followed by matching same-facing and inverted cutter attributes in cutter order. Proposed: start with a deterministic lexicographic sort of normalized plane coefficients and use it for both rebuild and subtraction; this can change fragment layout without changing exact solid coverage. Start with ε = 10⁻⁸ world units for a box near the origin with coordinate magnitudes below 100, classifying above at s > ε and below at s < −ε. No tuned value is claimed. Reuse on-band vertices without projecting them, reject edges shorter than ε in lieu of upstream healing, and report invalid seam construction without committing rather than silently ignoring it. Feed validated polygons to rendering and collision, and use cutter or original face attributes when a plane matches under the project's tolerance; otherwise use the configured default.",
-  "cost": "With expected constant-time edge-map access, one proposed cut uses O(V + E) work and scratch space. For a closed convex mesh without degree-two subdivisions, after j cuts F ≤ 6 + j and E ≤ 3F − 6. Thus 64 input cuts budget at most 13,632 input polygon-edge visits for the loop-clipping pass alone, excluding cap construction, validation, and subtraction. Profile those stages separately and record actual edge visits, peak scratch allocation, and fragment count per cutter.",
-  "risks": "Cracks usually indicate separately computed intersections or incompatible edge subdivisions; log endpoint IDs and audit opposite edge incidences. Unexpected Incomplete can mean a seed face coincides with an input plane and never receives a cap tag; log each surviving untagged plane. A missing cap near tangency can reflect tolerance rather than a genuinely redundant plane; inspect signed-distance extrema and unmatched-edge degrees before changing ε. Subtraction seams or excess fragments can come from inconsistent classification or plane ordering; check volume conservation and positive-volume overlaps.",
-  "fixture": "Seed with [−10,10]³. Define [0,2]³ with six tagged planes, then add x + y ≤ 1. Using unnormalized values for hand calculation, edge (0,0,0) to (2,0,0) has distances proportional to −1 and +1, so t = 1/2 and the crossing is (1,0,0). The cap's outward cycle is (1,0,0), (0,1,0), (0,1,2), (1,0,2), up to cyclic rotation. The exact ideal result is a triangular prism with 6 vertices, 9 edges, 5 faces, and volume 1 cubic world unit; the x = 2 and y = 2 faces disappear.",
-  "test": "Run the fixture and require the stated topology and cap tag, with coordinates and volume within 10⁻⁸ of expected. Repeat with x + y ≤ 2 to exercise reuse of two existing vertical edges; expect 6 vertices, 9 edges, 5 faces, and volume 4. On [0,2]³, clipping by x ≤ 2 must be Unchanged, while x ≤ 0 must return Empty. Rebuild a bounded brush with one omitted box plane and require Incomplete with no publication. Subtract [1,3] × [−1,5]² from [0,4]³: require two closed fragments, each of volume 16 within 10⁻⁸, with x extents [0,1] and [3,4] and no positive-volume overlap.",
+  "integration": "**When to run.** After any edit to a face plane (move, expand, transform, add a face), rebuild a candidate from the edited list. Commit planes and mesh together on success. On error, keep the previous brush and report the reason. Then update bounds, render buffers and collision data.\n\n**Subtract (follows the observed rules):**\n1. `T = B`. Clip `T` by each face plane of `A`. If any call returns EMPTY, return `[A]`.\n2. `P` = the planes of `T`'s faces.\n3. `recurse(frags, i)`: stop if `frags` is empty or `i = len(P)`. For each fragment F:\n   - `front = clip(F, flip(P[i]))`, where `flip(n,d) = (−n,−d)`. If it is not EMPTY, add it to the output (for UNCHANGED, add F).\n   - `back = clip(F, P[i])`. If it is not EMPTY, add it to the next list (for UNCHANGED, add F).\n   - After the loop, call `recurse(next, i+1)`.\n4. Start with `recurse([A], 0)`.\n\nFor several subtrahends, feed each output fragment into the next subtraction.\n\n**PROPOSED choices:**\n- `eps = 1e-4` world units, to be tuned to your coordinate range. It is not taken from the source.\n- World box of ±32768 units.\n- Order `P` as +X, −X, +Y, −Y, +Z, −Z for axis-aligned planes, then the others in input order.\n- Return INVALID on a failed cap and abort the whole boolean. The observed code returns Unchanged on seam failure, which lets loading continue. In subtraction that could keep the same volume on both sides.\n- Do not snap vertices or heal short edges at first. If you add it, re-check closure and planarity afterwards.\n\n**Attributes.** A cap face takes the id and material of the plane that made it. A flipped cut face takes B's attributes. UV projection is your engine's concern.",
+  "cost": "These are derived bounds, not measurements. A convex polyhedron with F faces has at most V = 2F−4 vertices and E = 3F−6 edges, so one clip is O(F) and a rebuild of F planes is O(F²).\n\nFor F = 32 planes, intermediate solids have at most 38 faces (including the box), 72 vertices and 108 edges, which is 216 half-edges. A rebuild therefore does at most about 32×72 = 2,304 vertex classifications and 32×216 = 6,912 half-edge visits.\n\nRaw data is about 72×24 B of positions, 216×4 B of indices and 38×32 B of planes, roughly 3.8 KB, excluding containers and the temporary copy.\n\nOne A−B with m cutting planes emits at most m fragments using at most 2m fragment clips, plus the initial clips of B. Repeated subtrahends can multiply the fragment count, up to about m^k for k brushes.\n\nProfiling plan: count clips, vertices classified, allocations and fragments per operation. Time rebuilds at 6, 16, 32 and 64 planes and subtraction chains of 1 to 5 brushes. Reuse scratch buffers only if allocation dominates.",
+  "risks": "- **Everything comes out EMPTY:** normals point inward or the loop winding is reversed. Check that the brush centre has s < 0 for every plane.\n- **Cracks, or the cap does not close:** the two faces sharing an edge computed different intersection points, or classification was recomputed with a different tolerance. Check the edge cache and assert that every directed edge has a twin.\n- **INCOMPLETE:** a face is missing, or the brush reaches outside the world box. Log which box faces survived.\n- **Slivers or INVALID on nearly coplanar planes:** eps is too small or large for the coordinate scale. Dump the signed distances and translate the fixture far from the origin to reproduce.\n- **A face vanishes:** its plane is redundant, or it is within eps of another. Compare input ids with surviving ids.\n- **Overlapping fragments:** a failed cut was treated as UNCHANGED. Check pairwise intersections.\n- **Too many fragments:** this depends on plane order, and subtraction does not merge results. Log the order used.",
+  "fixture": "**Clip.** Take the cube [0,4]³ and the plane n = (0.6, 0.8, 0), d = 4.\n- Signed distances by (x,y), the same at z = 0 and z = 4: (0,0) → −4; (4,0) → −1.6; (0,4) → −0.8; (4,4) → +1.6.\n- Edge (4,0)–(4,4): t = −1.6/(−1.6−1.6) = 0.5, giving (4,2).\n- Edge (0,4)–(4,4): t = −0.8/(−0.8−1.6) = 1/3, giving (4/3,4).\n- The cross-section is (0,0), (4,0), (4,2), (4/3,4), (0,4). Its area is 16 − ½·2·(8/3) = 40/3.\n- Expected: CUT with 7 faces, 10 vertices, 15 edges and volume 160/3 ≈ 53.3333.\n\n**Subtract.** A = [0,4]³ and B = [2,6]³. Clipping B by A gives [2,4]³. Process +X, −X, +Y, −Y, +Z, −Z.\n- The three positive planes have empty front parts.\n- −X (x = 2) emits [0,2]×[0,4]×[0,4], volume 32.\n- −Y (y = 2) emits [2,4]×[0,2]×[0,4], volume 16.\n- −Z (z = 2) emits [2,4]×[2,4]×[0,2], volume 8.\n- Expected: exactly 3 fragments, total volume 56 = 64 − 8.",
+  "test": "These are tests to write; none have been run. Compute volume as (1/3)·Σ(d_face × area_face) with unit normals, and accept a relative error below 1e-9 on the fixtures.\n\n**Normal**\n- Both fixtures give the stated counts and volumes.\n- Six cube planes applied to the world box give 6 faces, 8 vertices and no NONE ids, in any order.\n- Intersecting A and B gives [2,4]³.\n\n**Boundary**\n- Clipping [0,4]³ by (+X, d=4) returns UNCHANGED.\n- Clipping by (+X, d=0) returns EMPTY.\n- Plane n = (1,1,0)/√2, d = 0 touches only an edge and returns EMPTY.\n- Omitting one cube plane gives INCOMPLETE.\n- Adding the plane x ≤ 9 leaves 6 surviving ids.\n- Subtracting a disjoint or face-touching brush returns [A].\n- Subtracting a brush that covers A returns no fragments.\n\n**Regression**\n- For seeded random convex pairs, every mesh is closed, satisfies V−E+F = 2 and has all face vertices within eps of their plane.\n- Volume(A−B) + volume(A∩B) equals volume(A).\n- Random sample points farther than 10·eps from every plane are in exactly one fragment if in A and not B, otherwise in none.\n- A failed rebuild leaves the committed brush identical.",
   "evidence": [
     {
       "path": "lib/TbMdlLib/src/Brush.cpp",
-      "start": 380,
-      "end": 408,
-      "symbol": "cloneInvertedFaceAttributesFrom"
+      "start": 201,
+      "end": 255,
+      "symbol": "updateGeometryFromFaces"
     },
     {
       "path": "lib/TbMdlLib/src/Brush.cpp",
-      "start": 1164,
-      "end": 1206,
-      "symbol": "subtract"
-    },
-    {
-      "path": "lib/TbMdlLib/src/Brush.cpp",
-      "start": 1257,
-      "end": 1294,
-      "symbol": "createBrush"
+      "start": 580,
+      "end": 590,
+      "symbol": "containsPoint"
     },
     {
       "path": "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h",
-      "start": 75,
+      "start": 156,
+      "end": 192,
+      "symbol": "checkIntersects"
+    },
+    {
+      "path": "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h",
+      "start": 90,
       "end": 128,
       "symbol": "sealWithSinglePolygon"
     },
     {
       "path": "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h",
-      "start": 244,
-      "end": 295,
-      "symbol": "findNextIntersectingEdge"
+      "start": 129,
+      "end": 153,
+      "symbol": "NoSeamException"
     },
     {
       "path": "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h",
       "start": 383,
       "end": 435,
-      "symbol": "seamOrigin"
-    },
-    {
-      "path": "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h",
-      "start": 437,
-      "end": 494,
-      "symbol": "faceWasSplit"
+      "symbol": "seamDestination"
     },
     {
       "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
-      "start": 46,
+      "start": 72,
       "end": 92,
       "symbol": "clipSubtrahend"
-    },
-    {
-      "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
-      "start": 97,
-      "end": 127,
-      "symbol": "sortPlanes"
-    },
-    {
-      "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
-      "start": 161,
-      "end": 220,
-      "symbol": "bestIt"
     },
     {
       "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
       "start": 276,
       "end": 317,
       "symbol": "doSubtract"
+    },
+    {
+      "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
+      "start": 110,
+      "end": 151,
+      "symbol": "sortPlanes"
+    },
+    {
+      "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
+      "start": 163,
+      "end": 214,
+      "symbol": "selectPlane"
+    },
+    {
+      "path": "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h",
+      "start": 322,
+      "end": 341,
+      "symbol": "intersect"
+    },
+    {
+      "path": "lib/TbMdlLib/src/Brush.cpp",
+      "start": 1179,
+      "end": 1221,
+      "symbol": "subtrahends"
+    },
+    {
+      "path": "lib/TbMdlLib/src/Brush.cpp",
+      "start": 1272,
+      "end": 1323,
+      "symbol": "createBrush"
+    },
+    {
+      "path": "lib/TbMdlLib/src/Brush.cpp",
+      "start": 1413,
+      "end": 1434,
+      "symbol": "findPointsOnPlane"
     }
   ],
   "files": [
-    "lib/TbMdlLib/src/Brush.cpp#L380-L408",
-    "lib/TbMdlLib/src/Brush.cpp#L1164-L1206",
-    "lib/TbMdlLib/src/Brush.cpp#L1257-L1294",
-    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L75-L128",
-    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L244-L295",
+    "lib/TbMdlLib/src/Brush.cpp#L201-L255",
+    "lib/TbMdlLib/src/Brush.cpp#L580-L590",
+    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L156-L192",
+    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L90-L128",
+    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L129-L153",
     "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L383-L435",
-    "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h#L437-L494",
-    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L46-L92",
-    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L97-L127",
-    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L161-L220",
-    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L276-L317"
+    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L72-L92",
+    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L276-L317",
+    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L110-L151",
+    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L163-L214",
+    "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h#L322-L341",
+    "lib/TbMdlLib/src/Brush.cpp#L1179-L1221",
+    "lib/TbMdlLib/src/Brush.cpp#L1272-L1323",
+    "lib/TbMdlLib/src/Brush.cpp#L1413-L1434"
   ],
   "blobs": {
-    "lib/TbMdlLib/src/Brush.cpp": "0a60d2de1f31f9e2eb286b7dad399f5c3a665122",
+    "lib/TbMdlLib/src/Brush.cpp": "c1160e6300d35f134cbb6873012c0bb28e3dce15",
     "lib/TbMdlLib/include/mdl/Polyhedron_Clip.h": "fa21ac1124f5d7297ea267851ef86f664cbaba86",
     "lib/TbMdlLib/include/mdl/Polyhedron_CSG.h": "6035893496f7c62248136550e5651cfcaee6706f"
   },
   "verify": {
-    "score": 0.933,
-    "supported": 28,
-    "unsupported": 2,
+    "score": 1,
+    "supported": 23,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "fixture",
-        "claim": "For the fixture edge from (0,0,0) to (2,0,0) and the cut x + y ≤ 1, the upstream crossing uses t = 1/2 and lands at (1,0,0).",
-        "verdict": "unsupported",
-        "note": "The hand calculation gives the ideal crossing, but the supplied code does not show the arithmetic inside the edge split."
-      },
-      {
-        "section": "fixture",
-        "claim": "The stated cuts produce the specified outward cap cycle and a triangular prism with 6 vertices, 9 edges, 5 faces, and volume 1 cubic world unit, with the x = 2 and y = 2 faces gone.",
-        "verdict": "unsupported",
-        "note": "The supplied lines show the general clipping flow but do not establish the exact upstream output for this fixture."
-      }
-    ],
+    "flagged": [],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T23:01:57.745Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:56:01.831Z"
   },
   "brief": "A weathered cast concrete bunker block with formwork seams and flat beveled faces rests on a neutral matte slate floor in soft daylight. A thin pale mint wireframe plane slices diagonally across its upper corner. Below the plane, the retained convex solid is sealed by a crisp cut face traced with a pale mint seam loop, tiny white crossing dots, and a short normal arrow. Above the plane, the clipped wedge appears only as faint wireframe edges."
 }

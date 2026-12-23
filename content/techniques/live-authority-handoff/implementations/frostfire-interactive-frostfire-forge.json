@@ -3,268 +3,179 @@
   "technique": "live-authority-handoff",
   "variant": "Epoch-Fenced Region Migration",
   "repo": "Frostfire-Interactive/Frostfire-Forge",
-  "sha": "4c740c1369b8eb13fd54322a0e04741ff04028bb",
+  "sha": "fbe22c0b0bafd70c92ea77bcf288f6c0ad212d55",
   "tech": "TypeScript",
   "license": null,
   "origin": "pipeline",
-  "verified_at": "2026-12-18",
-  "summary": "Move players and creatures between nodes through reservation and commit, and migrate whole blocks through a shared, versioned order.",
-  "needs": "Two node runtimes, a clock, request/reply and one-way messaging, a map ownership table, an atomic compare-and-swap order store, account storage, and adapters for entity lookup, movement, snapshots, mirrors, forwarding, tickets, and persistence. A deterministic in-process transport and fake stores suffice for an offline build.",
-  "mechanism": "There are three distinct counters: the block ownership epoch guards the old owner, the move-order epoch guards order transitions, and the account owner epoch is a persistence fence. The account helper raises a stored epoch only if it is lower. A standalone claim also accepts equality; session adoption does not. If the raise fails, adoption verifies the directory entry's node, epoch, and player ID, requests a lift above the stored account epoch, and tries to raise again. If unsuccessful it kicks the session. The actual fenced save and directory lift implementations are not supplied.\nA walking player reserves an arrival before draining, then rechecks eligibility and snapshots again. A full-load move drains before reservation. The receiver parks an uncommitted snapshot; matching-source commit makes it consumable. Invalid or identity-mismatched commit data leaves the parked snapshot intact. Valid data outside target ownership replaces other fields but retains the parked map and position. A creature instead reserves by ID, checks that its live instance, casting status, and spawn home are still eligible after the reply, and queues commit before demoting the source. If queuing fails, it stays at the source. Commit checks the reservation's sender, lifetime, home, and template before calling placement; the explicit coordinate ownership check is in reservation. The spawn-slot home can differ from the current holder.\nBlock transfer works by making acceptance and cancellation compete on a shared order. The sender sends the full sending order alongside part data keyed by name. The receiver uses only the incoming order ID to fetch the stored order, checks the node pair, sending state, and source ownership epoch, then increments the order epoch by one in the compare-and-swap to sent. This precedes component installation, so sent is not proof that every part installed. Neither the inherited ordered-to-sending swap implementation nor coordinator ownership publication is supplied.",
-  "contract": "Use node IDs, normalized map keys, and finite map-local pixel coordinates for entity ownership queries. The watch strips a trailing .json case-insensitively. Block orders use map plus block indices; size and pixel-to-index conversion belong to the ownership adapter. A player snapshot carries a decimal runtime ID, character and account identities, pose, visible IDs, and an opaque state object. The receiver caps token length at 256, text fields at 128, each visible-ID list at 10,000 entries, and serialized state at 65,536 JavaScript string units, not UTF-8 bytes. A player arrival is token-keyed, capped at 1,000, expires strictly after 30,000 ms, and is consumed once. Consumption returns snapshot, commit time, and resume eligibility; resume requires the same runtime ID and no full-load flag. Creature reservations bind a numeric ID to sender, home, and template. Block parts are ordered adapters with serialization, installation, and rollback hooks. Mirror calls are observed; mirror simulation behavior is not supplied.",
+  "verified_at": "2026-12-23",
+  "summary": "Move authority between server nodes with reserve-then-commit for entities, a compare-and-swap order record for blocks, and a monotonic database epoch that fences player ownership.",
+  "needs": "You need:\n- A function ownerAt(map or layer table, x, y) returning a node id or null.\n- Inter-node request/reply calls with timeouts that distinguish \"never ran\" from \"may have run\", plus one-way casts that report whether they were sent.\n- A shared store with compare-and-swap on a record version.\n- A database with conditional update.\n- A session directory with get, lift and release.\n- A per-character lock.\n- Serialize, spawn, release and mirror hooks for your entities.\n\nThe observed files call these dependencies. The link layer, directory, order base class, coordinator, block parts and fenced save are not supplied, so you must define them.",
+  "mechanism": "All rules here are observed. Time is in ms and distance in world pixels.\n\n**Why it works.** The receiver agrees before the sender gives anything up. Every step after that is bound to a token, a reservation or a versioned order. Timeouts leave doubt, so each path resolves it by asking, sweeping or fencing.\n\n**Owner epoch.** Raising sets the account's epoch only where the stored value is lower. The result is \"raised\" if a row changed, \"same\" if the stored value equals the request, and otherwise \"refused\".\n- A plain claim accepts \"raised\" or \"same\".\n- Session adoption returns early only on \"raised\". Both \"same\" and \"refused\" go on to read the directory.\n- If the directory entry matches this node, this epoch and this player id, adoption reads the stored floor and asks the directory to lift its counter. A lifted value above the floor that then returns \"raised\" is adopted.\n- Any other non-null lifted value is released.\n- Every path that did not adopt kicks the session, including a \"same\" result.\n- Guests and players without a username or valid account id return null without a kick.\n\n**Detecting a crossing.** A player is handed to a foreign owner only if none of the 8 points at ±64 px is owned by this node. A player who arrived from that node less than 3000 ms ago needs the same test to pass at 128 px. At most 20 are picked per call.\n\n**Prepare hint.** For a moving player on own ground, look 96, 192, 288 and 384 px ahead and take the first foreign owner. Diagonal offsets are multiplied by 1/√2 per axis. A player already on foreign ground is prepared for it only if the point 96 px ahead has the same owner.\n\n**Blocking conditions**, checked before a pick: remote entity, pending handoff, dead and not a ghost, offered revive, ghost teleport, trading, unsettled trade, casting, dragged, cooldown, store down, link down.\n\n**Player sequence.** A walking player keeps moving while the reservation call (2000 ms) is out.\n1. After a yes, look at the lock (acquire and release at once).\n2. Drain input (2000 ms budget), take the lock, and recheck.\n3. Take a fresh snapshot and confirm its position still belongs to the target.\n4. Hand over mirrors, release the player, keep a mirror and start forwarding.\n5. Cast COMMIT, save, cast SAVED if the save succeeded, unlock, and send the client its switch.\n\nA warp (full load) drains and locks before the call. Once the player is released there is no rollback. If COMMIT was not sent, the switch still goes out with resume false.\n\n**Creatures.** The receiver reserves for 5000 ms. The sender revalidates, casts COMMIT, and only if the cast succeeded turns its copy into a mirror. The home node owns the spawn slot. Periodic sweeps repair lost casts.\n\n**Blocks.** The order states seen are ordered, sending, sent, done and aborted. The old owner tries sending→aborted when in doubt, and the new owner tries sending→sent before loading anything. Both are version compare-and-swaps, so only one wins.",
+  "contract": "**Player snapshot.**\n- Identity: decimal-string id of up to 16 digits, name, character id, account id and account name.\n- Place: map, layer (default 1), finite x and y, direction (default \"down\").\n- Extras: shown-id lists of at most 10000 entries each, and a state object whose JSON length is at most 65536 characters.\n- Names, map and direction are at most 128 characters; the token at most 256.\n\n**Arrival** (receiver memory, keyed by ticket token): snapshot, source node, fullLoad, committed flag and time, id-claimed flag. It lives 30000 ms from the reservation; COMMIT does not extend it. At most 1000 are parked.\n\n**Creature reservation** (receiver memory, keyed by creature id): source, home, template id, expiry.\n\n**Away slot** (home): creature id and holder. The former holder also remembers where it sent a creature for 60000 ms.\n\n**Move order** (shared store): id, map, block x and y, from, to, blockEpoch (ownership version of the block), state, record epoch (+1 on every write), time, and optionally a reason and part names.\n\n**Given-away block** (old owner memory): not served until the block table shows an epoch above blockEpoch, or the order is aborted and the new owner is known not to hold it. On restart it is rebuilt from open orders.\n\n**Block part** (your plug-in): collect, accept, restore, sent, lost, lostAborted and hold.",
   "steps": [
-    "1. Build the ownership adapter and deterministic scheduler. Keep account, block, and order epochs in separate fields and inject a fake clock into timeout logic.",
-    "2. Implement player reservation, abort, commit, and one-shot arrival consumption. Inject an optional nonwaiting character lock. Immediately before release, require the same live object and require the final snapshot position to belong to the target.",
-    "3. Implement creature reservation and placement. Recheck slot identity after the reply. After a successful commit cast, transfer ghost tracking, update the home or foreign-slot record, demote the source, and install forwarding. Reconcile holder/home disagreements through sweeps rather than treating an unanswered query as proof of loss.",
-    "4. Implement block transfer with an ordered part list. Verify source ownership at the recorded epoch before and after entering sending, probe the target before collecting, collect in list order, and restore in reverse. On the receiver, claim sent before invoking recognized part handlers; report unknown parts and installation failures separately.",
-    "5. Wire the failure paths. For an ambiguous block send, consult shared order state and ask whether the receiver took it before restoring. A negative held reply records a refusal against later acceptance; a pending take returns unknown. Keep the source block given away after success until its ownership table shows a strictly higher block epoch."
+    "Build the epoch fence. Do the conditional raise, then the three-way result, then directory reconciliation. Make every cluster save conditional on the held epoch. The fenced save itself is not in the supplied files, so design it.",
+    "Build border detection as pure functions over ownerAt: hysteresis pick, look-ahead prepare and ordered block reasons.",
+    "Build the player receiver. Validate the snapshot. A repeated token answers yes only for the same source, name and character id. Then reject: player already here; another arrival with the same name, id or character; position not owned; table full. Handle ABORT (source matches and not committed), COMMIT and one-time login consumption.",
+    "Build the player sender in the order given under mechanism. Keep a per-name in-flight set, and undo the drain on every exit before release.",
+    "Build creature reserve, commit and abort, then the home and holder sweeps and a bounded retry outbox.",
+    "Build the block order with compare-and-swap, the probe, collect and send, the doubt-resolution loop, the HELD question, restart seeding and periodic review.",
+    "Fault-test each message as dropped, delayed, duplicated and answered after timeout."
   ],
-  "integration": "Proposed tick wiring: finish position updates, select crossings, prepare other walkers, then dispatch selected handoffs. Observed selection yields at most 20 players in input order. Require a foreign center and no source-owned point among the eight surrounding offsets at 64 px. During the 3,000 ms dwell from the candidate peer, repeat at 128 px. Unknown or third-node offsets do not veto. Gate on pending, combat or interaction state, cooldown, store health, and target link. For a local walker, sample 96, 192, 288, and 384 px ahead and choose the first foreign owner; diagonals scale each axis by 1/√2. A foreign center instead requires the 96 px sample to match it. Suppress same-target preparation for 10,000 ms.\nObserved player order after final validation: transfer ghost tracking, release, attempt mirror adoption, attempt forwarding, cast commit, save, cast readiness only after a successful save, unlock, then request the switch. Sender resume is requested only for a walk whose commit cast returned true; that is not a receipt. Otherwise the sender can request a non-resuming switch and logs the intended database fallback, but target login and client reload are not shown. Defaults: player acknowledgment and drain each 2,000 ms; refusal retry 300 ms transient or 5,000 ms otherwise. Creature acknowledgment is 2,000 ms, reservation 5,000 ms, cooldown 2,000 ms, and sweep grace 10,000 ms. Block probe wait is max(2,500, min(10,000, 8 × positive finite lag)) ms, with invalid lag treated as zero. The block send times out at 20,000 ms; decision retries sleep 1,000 ms, with an initial 30,000 ms decision allowance beyond the send budget and a further 240,000 ms hold for undecided collected data. Proposed engine policy: exclude mirrors from authoritative updates and perform account writes only under an atomic epoch equality check.",
-  "cost": "With N examined players and W eligible preparation candidates, budget at most 18N + 5W ownership lookups per pass: two full center-plus-eight selection scans in the dwell case, and one center plus four preparation samples. The 20-pick cap does not cap the scan. For P block parts, a normal transfer invokes P collections and at most P installs and P completion callbacks, excluding store operations and serialization. Profile lookup counts, encoded payload sizes, hook durations, and retained bytes and age for undecided blocks under injected message loss.",
-  "risks": "For boundary thrashing, log both center queries and offset owners during dwell. For a cold or missing arrival after release, compare the local cast result with receiver reservation, commit, and expiry traces; the sender's switched result does not establish client arrival. For a sent but incomplete block, inspect part errors before investigating the coordinator. For duplicate authority after a timeout, inspect the held reply, order epoch, and block epoch before restoring; an unreadable order or unreachable receiver is not a negative held reply.",
-  "fixture": "Let A own x < 512 and B own x ≥ 512 at all y on map main. A rightward walker at (200,100) samples x = 296, 392, 488, 584: prepare B on lookup five including the center. At x = 576 the left offset at 64 px is 512, so the normal check passes; the dwell offset is 448, so a player dwelling from B is rejected. At x = 640 both checks pass, yielding B after 18 lookups. Independently, give the receiver a stored sending order at order epoch 4 and block epoch 17. A successful receiver swap yields sent at order epoch 5; it does not change the block ownership table.",
-  "test": "Use fake time and a traceable transport. Assert the fixture's targets, counts, and epochs. For a successful walk, assert mirror and forwarding attempts precede commit, save precedes readiness and unlock, and switch requests resume; consume the matching arrival twice and require the second result to be null. Inject a failed commit cast and a failed save: require no resume and no readiness signal, respectively, while switch is still attempted. Check arrival consumption at the expiry timestamp and one millisecond later using separate tokens. Reject a block with a stale ownership epoch; make one component throw after the sent swap and assert it is not reinstalled on duplicate delivery. Drop a creature commit cast and require no source demotion. With account epoch 8, require a direct claim of 7 to fail and a replay of 8 to succeed.",
+  "integration": "**Player update order** (proposed): each tick, pick handoffs, start them, then run prepare for the remaining walkers. Do not repeat a prepare to the same target within 10000 ms.\n\n**Player retry.**\n- Retry after 300 ms for a lock miss, a target answer of \"arriving\" or \"busy\", a missing node address, a recheck block, or the player leaving the target's block.\n- Other refusals and errors wait 5000 ms.\n- Refusals that already have a token send ABORT.\n\n**Player login.**\n- Consume only an unexpired, committed arrival whose name matches.\n- The character id is compared only when the caller supplies it. A call without it matches on name alone. Proposed: always pass it.\n- resume = same runtime id and not a full load.\n- The id can be claimed once, only if committed and not in use locally.\n- If COMMIT's snapshot identity differs from the reservation, the arrival stays committed with the old snapshot.\n- If identity matches but the new position is not owned here, keep the reserved map, layer, x and y, and take the other new fields.\n\n**Creature sender.**\n- Refuse to start if the creature is already in flight, a mirror, dead, casting, cooling, in a moving slot, or locally homed without its slot.\n- After the reply, abort if it vanished, died, started casting or changed slot.\n- A failed reservation cools it for 2000 ms.\n\n**Creature receiver.**\n- Reject if a live copy exists, another source holds an unexpired reservation, the position is not owned, a returning home slot is not held by the sender, or the template is unknown.\n- COMMIT must match source, home and template and arrive before expiry.\n- A lost creature respawns through its home, unless the receiver handed it on earlier (then leave it to the sweep) or a local slot is not held by that sender.\n\n**Creature sweeps.**\n- The home asks the holder \"here, moved or gone\". The holder asks the home whether the slot is gone.\n- A loss is acted on only when a later sweep still sees it at least 10000 ms after the first sighting.\n- Unanswered calls change nothing.\n- The outbox holds 1000 entries, drops the oldest, deduplicates by peer, message and id, and lives only in memory.\n\n**Block sender.**\n- Require state ordered, self as source, the block held at blockEpoch, and no other outgoing move.\n- Swap to sending, then probe with timeout max(2500, min(10000, 8 × loop lag)). Nothing is collected before the probe succeeds.\n- Collect parts in order and call with a 20000 ms timeout. A yes finishes the move.\n- An answered refusal or a never-run call restores without asking, provided the abort holds.\n- A call that may have run asks HELD (3000 ms) after the order reads aborted. false means restore in reverse order. true means keep the block given away and write the order forward to sent. Unknown means wait and retry every 1000 ms.\n- A tombstone counts as \"not held\" only if the run announced before sending is known and the buried run is at least max(that run, the current run).\n\n**Block deadlines.**\n- The decision deadline is probe end + 20000 + 30000 ms.\n- After it, a non-empty move is held for 240000 ms more. One such held order may free the single sending slot.\n- Then the data is declared lost, and the block stays given away for later review.\n\n**Block receiver.**\n- Check the pair, state sending, permission to own, and its own table at blockEpoch.\n- Swap to sent before accepting parts. A part that fails or is unknown is logged as lost, and the reply is still yes.\n\n**HELD answer.**\n- true if taken; null if the take is in progress.\n- Otherwise false, and the id goes into a refused set that makes a later BLOCK_MOVE for it be rejected.\n- That set is memory only and capped at 4096, oldest forgotten. The refusal therefore does not survive a restart or eviction.\n- Proposed: persist refusals if your store can roll back.",
+  "cost": "**Derived from the control flow; nothing was measured.**\n- Picking costs 1 ownerAt lookup for a player on own ground, up to 9 on foreign ground, and up to 17 with the dwell test (1 + 8, then 1 + at most 7 more before a self point rejects, or 8 when it passes: at most 18).\n- Prepare costs at most 5 lookups per walker.\n- 1000 players therefore need at most about 23000 lookups per tick (18 + 5 each).\n- Each reservation scans up to 1000 arrivals.\n- Worst-case parked state is about 1000 × 65536 JSON characters (about 66 million), plus id lists and object overhead.\n- Sweeps call one creature at a time per peer. 100 slots at a peer that always times out take up to 200 s.\n\n**Profiling plan.** Time pick and prepare per tick. Count lookups and reservations by refusal reason. Record the drain-to-switch time, sweep duration, parked bytes, and block collect size and time.",
+  "risks": "- **Healthy session kicked on adoption.** A \"same\" or \"refused\" raise did not reconcile. Log the raise result, directory entry, floor and lifted value.\n- **Database driver reports rows differently.** The observed check treats any reply that lacks an explicit zero affected count as changed. Test your driver with a no-op update.\n- **Players bounce at borders.** The margin or dwell test is missing. Log target and arrival source.\n- **Login loads from the database after a switch.** COMMIT was lost or the arrival expired. Check committed and expiry.\n- **Duplicate creature.** A commit was accepted without a matching reservation, or the sender kept its copy live. Check holder ids on both nodes.\n- **Creature vanishes, then respawns.** A COMMIT cast was lost; the sweep is repairing it.\n- **Block frozen for minutes.** HELD is unanswered and no tombstone qualifies. Log the order state and run numbers.\n- **Contents lost after a \"sent\" order.** A part threw in accept or is missing on the receiver. Compare part names across versions.\n- **Part collect throws midway.** Only earlier parts are restored, so make each collect atomic.",
+  "fixture": "**Setup** (proposed): node A owns x < 1000 and node B owns x ≥ 1000. y = 500.\n\n**Pick.**\n- At x = 1050, the point 1050 − 64 = 986 belongs to A, so there is no target.\n- At x = 1064, the point 1000 belongs to B, so the target is B.\n\n**Dwell** (arrived at A... on A's side of a mirrored case, here: the player on B's ground seen by A, recently arrived from B).\n- At x = 1100, 1100 − 128 = 972 belongs to A, so the player is skipped.\n- At x = 1128, the point is 1000, so the player is picked.\n\n**Prepare.**\n- From x = 700 walking right, the probes are 796, 892, 988 and 1084. The result is B.\n- From x = 800 walking down-right, the step 288/√2 = 203.65 gives 1003.65. The result is B.\n\n**Adoption.** Stored epoch 7, requested 7, directory entry matching.\n- The raise returns \"same\".\n- If lift returns 8, raising to 8 succeeds and ownerEpoch = 8.\n- If lift returns 7, release(7), kick and return null.\n- If lift returns null, kick with no release.\n\n**Probe wait.** Lag 100 gives 2500. Lag 500 gives 4000. Lag 2000 gives 10000.",
+  "test": "These are proposed tests; none were run. Use a fake clock and fake links.\n\n**Normal.**\n- A walk crosses: exactly one authoritative copy at the end, one login consumption, and a second consumption returns null.\n- A creature moves A→B→C: the home slot names C.\n- A block moves: the order is sent and the old owner does not serve it.\n\n**Boundary.**\n- Every fixture value holds exactly.\n- An arrival is usable at 30000 ms and gone at 30001.\n- A creature COMMIT succeeds at 5000 ms and fails at 5001.\n- 21 eligible players yield 20 picks.\n- Login with a wrong character id returns null; the same login without an id succeeds. This records the name-only behavior.\n\n**Regression.**\n- A \"same\" adoption with a failing lift kicks.\n- Drop the BLOCK_MOVE reply after the receiver swaps: the sender must not restore.\n- Time out before the swap: the sender aborts, HELD returns false, and a late BLOCK_MOVE is rejected.\n- After 4096 further refusals, the first id is no longer in the refused set. It must still be rejected if the order reads aborted.\n- Drop a creature COMMIT: after two sweeps at least 10000 ms apart, exactly one respawn.\n- A player who walks back before release stays, with input restored.\n\n**Acceptance.** No scenario leaves two writable copies under the assumed store guarantees, and every lost object is logged.",
   "evidence": [
     {
       "path": "src/cluster/ownerepoch.ts",
-      "start": 5,
-      "end": 23,
-      "symbol": "claimOwnerEpoch"
+      "start": 7,
+      "end": 17,
+      "symbol": "raiseOwnerEpoch"
     },
     {
       "path": "src/cluster/ownerepoch.ts",
       "start": 30,
-      "end": 65,
+      "end": 60,
       "symbol": "adoptOwnerEpoch"
     },
     {
       "path": "src/cluster/handoffwatch.ts",
-      "start": 6,
-      "end": 62,
-      "symbol": "prepareTarget"
+      "start": 30,
+      "end": 63,
+      "symbol": "handoffTarget"
     },
     {
       "path": "src/cluster/handoffwatch.ts",
-      "start": 81,
-      "end": 97,
+      "start": 82,
+      "end": 98,
       "symbol": "handoffBlocked"
     },
     {
       "path": "src/cluster/handoffwatch.ts",
-      "start": 105,
-      "end": 149,
+      "start": 139,
+      "end": 156,
       "symbol": "pickHandoffs"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 8,
-      "end": 30,
-      "symbol": "ARRIVAL_TTL_MS"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 69,
-      "end": 104,
-      "symbol": "holdPlayerLock"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 197,
-      "end": 235,
-      "symbol": "validSnapshot"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 302,
-      "end": 333,
-      "symbol": "prepare"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 377,
-      "end": 415,
-      "symbol": "takeLock"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 419,
-      "end": 474,
+      "start": 425,
+      "end": 478,
       "symbol": "peekLock"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 475,
-      "end": 516,
-      "symbol": "adoptMirror"
+      "start": 486,
+      "end": 545,
+      "symbol": "HANDOFF_COMMIT"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 519,
-      "end": 567,
-      "symbol": "sendSwitch"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 570,
-      "end": 589,
+      "start": 580,
+      "end": 598,
       "symbol": "takeArrival"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 621,
-      "end": 635,
-      "symbol": "dwellingFrom"
+      "start": 682,
+      "end": 714,
+      "symbol": "RETRY_AFTER_MS"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 673,
-      "end": 705,
-      "symbol": "refused"
-    },
-    {
-      "path": "src/cluster/handoff.ts",
-      "start": 707,
-      "end": 754,
+      "start": 728,
+      "end": 757,
       "symbol": "onHandoff"
     },
     {
       "path": "src/cluster/handoff.ts",
-      "start": 756,
-      "end": 786,
+      "start": 778,
+      "end": 795,
       "symbol": "onCommit"
     },
     {
       "path": "src/cluster/creaturehandoff.ts",
-      "start": 8,
-      "end": 44,
-      "symbol": "SerializedCreature"
+      "start": 134,
+      "end": 182,
+      "symbol": "CREATURE_HANDOFF_COMMIT"
     },
     {
       "path": "src/cluster/creaturehandoff.ts",
-      "start": 133,
-      "end": 181,
-      "symbol": "handOff"
+      "start": 261,
+      "end": 304,
+      "symbol": "sweepHeld"
     },
     {
       "path": "src/cluster/creaturehandoff.ts",
-      "start": 183,
-      "end": 206,
-      "symbol": "letGo"
-    },
-    {
-      "path": "src/cluster/creaturehandoff.ts",
-      "start": 260,
-      "end": 303,
-      "symbol": "suspected"
-    },
-    {
-      "path": "src/cluster/creaturehandoff.ts",
-      "start": 365,
-      "end": 387,
+      "start": 366,
+      "end": 425,
       "symbol": "onReserve"
     },
     {
-      "path": "src/cluster/creaturehandoff.ts",
-      "start": 389,
-      "end": 433,
-      "symbol": "onCommit"
+      "path": "src/cluster/blockmove.ts",
+      "start": 376,
+      "end": 422,
+      "symbol": "carryOut"
     },
     {
       "path": "src/cluster/blockmove.ts",
-      "start": 9,
-      "end": 40,
-      "symbol": "probeDeadlineMs"
+      "start": 423,
+      "end": 456,
+      "symbol": "announcedRun"
     },
     {
       "path": "src/cluster/blockmove.ts",
-      "start": 51,
-      "end": 82,
-      "symbol": "swapWith"
+      "start": 458,
+      "end": 517,
+      "symbol": "whereIs"
     },
     {
       "path": "src/cluster/blockmove.ts",
-      "start": 250,
+      "start": 111,
+      "end": 120,
+      "symbol": "HELD_KEEP"
+    },
+    {
+      "path": "src/cluster/blockmove.ts",
+      "start": 287,
       "end": 295,
       "symbol": "heldHere"
     },
     {
       "path": "src/cluster/blockmove.ts",
-      "start": 351,
-      "end": 404,
-      "symbol": "holds"
-    },
-    {
-      "path": "src/cluster/blockmove.ts",
-      "start": 405,
-      "end": 455,
-      "symbol": "move"
-    },
-    {
-      "path": "src/cluster/blockmove.ts",
-      "start": 458,
-      "end": 505,
-      "symbol": "close"
-    },
-    {
-      "path": "src/cluster/blockmove.ts",
-      "start": 506,
-      "end": 531,
-      "symbol": "holdOn"
-    },
-    {
-      "path": "src/cluster/blockmove.ts",
-      "start": 567,
-      "end": 587,
-      "symbol": "restore"
-    },
-    {
-      "path": "src/cluster/blockmove.ts",
-      "start": 589,
+      "start": 590,
       "end": 640,
       "symbol": "accept"
     }
   ],
   "files": [
-    "src/cluster/ownerepoch.ts#L5-L23",
-    "src/cluster/ownerepoch.ts#L30-L65",
-    "src/cluster/handoffwatch.ts#L6-L62",
-    "src/cluster/handoffwatch.ts#L81-L97",
-    "src/cluster/handoffwatch.ts#L105-L149",
-    "src/cluster/handoff.ts#L8-L30",
-    "src/cluster/handoff.ts#L69-L104",
-    "src/cluster/handoff.ts#L197-L235",
-    "src/cluster/handoff.ts#L302-L333",
-    "src/cluster/handoff.ts#L377-L415",
-    "src/cluster/handoff.ts#L419-L474",
-    "src/cluster/handoff.ts#L475-L516",
-    "src/cluster/handoff.ts#L519-L567",
-    "src/cluster/handoff.ts#L570-L589",
-    "src/cluster/handoff.ts#L621-L635",
-    "src/cluster/handoff.ts#L673-L705",
-    "src/cluster/handoff.ts#L707-L754",
-    "src/cluster/handoff.ts#L756-L786",
-    "src/cluster/creaturehandoff.ts#L8-L44",
-    "src/cluster/creaturehandoff.ts#L133-L181",
-    "src/cluster/creaturehandoff.ts#L183-L206",
-    "src/cluster/creaturehandoff.ts#L260-L303",
-    "src/cluster/creaturehandoff.ts#L365-L387",
-    "src/cluster/creaturehandoff.ts#L389-L433",
-    "src/cluster/blockmove.ts#L9-L40",
-    "src/cluster/blockmove.ts#L51-L82",
-    "src/cluster/blockmove.ts#L250-L295",
-    "src/cluster/blockmove.ts#L351-L404",
-    "src/cluster/blockmove.ts#L405-L455",
-    "src/cluster/blockmove.ts#L458-L505",
-    "src/cluster/blockmove.ts#L506-L531",
-    "src/cluster/blockmove.ts#L567-L587",
-    "src/cluster/blockmove.ts#L589-L640"
+    "src/cluster/ownerepoch.ts#L7-L17",
+    "src/cluster/ownerepoch.ts#L30-L60",
+    "src/cluster/handoffwatch.ts#L30-L63",
+    "src/cluster/handoffwatch.ts#L82-L98",
+    "src/cluster/handoffwatch.ts#L139-L156",
+    "src/cluster/handoff.ts#L425-L478",
+    "src/cluster/handoff.ts#L486-L545",
+    "src/cluster/handoff.ts#L580-L598",
+    "src/cluster/handoff.ts#L682-L714",
+    "src/cluster/handoff.ts#L728-L757",
+    "src/cluster/handoff.ts#L778-L795",
+    "src/cluster/creaturehandoff.ts#L134-L182",
+    "src/cluster/creaturehandoff.ts#L261-L304",
+    "src/cluster/creaturehandoff.ts#L366-L425",
+    "src/cluster/blockmove.ts#L376-L422",
+    "src/cluster/blockmove.ts#L423-L456",
+    "src/cluster/blockmove.ts#L458-L517",
+    "src/cluster/blockmove.ts#L111-L120",
+    "src/cluster/blockmove.ts#L287-L295",
+    "src/cluster/blockmove.ts#L590-L640"
   ],
   "blobs": {
-    "src/cluster/handoff.ts": "247e289ce64838d95afca44b60e79543afbed817",
-    "src/cluster/creaturehandoff.ts": "4fddbc509a5b3efd384d5c47f0bd8ffc8685fb15",
     "src/cluster/ownerepoch.ts": "e81e237601e85c281433bb339c8de970cfadb1bf",
-    "src/cluster/blockmove.ts": "6e995f4f42a08f66e0e5fb8ce55372caa0aa2e31",
-    "src/cluster/handoffwatch.ts": "3dd1df67cd12120367a599054434031f9602a0a4"
+    "src/cluster/handoffwatch.ts": "69a8d23a85c77b50d86b60203b18ecbbba039adc",
+    "src/cluster/handoff.ts": "207e490ecd527bd2775beffea32afea518f85e51",
+    "src/cluster/creaturehandoff.ts": "97b4f2f4a1e1aa0a0a6cdb6ae7758141fdddc5ff",
+    "src/cluster/blockmove.ts": "6e995f4f42a08f66e0e5fb8ce55372caa0aa2e31"
   },
   "verify": {
     "score": 0.967,
@@ -274,14 +185,14 @@
     "flagged": [
       {
         "section": "contract",
-        "claim": "The upstream ownership adapter is responsible for block sizing and pixel-to-block-index conversion.",
+        "claim": "The move order's record epoch increases by 1 on every write.",
         "verdict": "unsupported",
-        "note": "The excerpts expose coordinate-based and index-based ownership queries but do not show where block sizing or conversion is implemented."
+        "note": "Only swapWith and advanceToSent show the increment, while the base swap and order creation are not supplied."
       }
     ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-18T00:14:52.707Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T15:14:50.529Z"
   },
   "brief": "Show one traveler mid-stride at the seam between two terrain tiles in an isometric in-engine view. Just across the seam, a thin wireframe outline holds the traveler’s parked snapshot over the reserved footprint. A narrow arrow from the live traveler carries a matching commit pulse that opens the outline on contact. The ownership ring fades under the source and brightens at the reserved footprint. No text, numbers, logos, or interface."
 }
