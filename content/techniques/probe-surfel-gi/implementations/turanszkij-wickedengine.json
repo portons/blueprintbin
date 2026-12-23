@@ -3,130 +3,144 @@
   "technique": "probe-surfel-gi",
   "variant": "Octahedral DDGI probes",
   "repo": "turanszkij/WickedEngine",
-  "sha": "42f03d3b89adf2afe6087555b8d96e6399a24dd2",
+  "sha": "440eee84b08ddba22fa207cbaa89544ccf5d9f60",
   "tech": "HLSL / C",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-13",
-  "summary": "Trace rotated Fibonacci rays from a relocatable probe grid, resolve directional depth moments and low-order radiance, and gather visibility-weighted indirect light.",
-  "needs": "A world-space triangle ray query, hit and sky shading callbacks, a regular probe grid, persistent history, and an octahedral direction mapping. The supplied shaders do not establish host-side cell-size validation or the color-space contracts of the shading helpers.",
-  "mechanism": "Allocation stripes the 64 color-history texels across a 32-thread group. WaveActiveMax runs inside WaveIsFirstLane, so only each wave's first lane submits its local maximum; this is not an all-texel reduction. Thread zero combines the submitted values with its own, scales the requested count by saturated inconsistency, and applies a 0.1 multiplier when a probe-centered sphere of radius twice the largest cell component misses the frustum. Count conversions truncate before rounding up to buckets of four and clamping to [4,512]; frame zero forces 512. For ray i of n, use azimuth 2π frac(i(√5−1)/2), z=1−(2i+1)/n, and radial component √(1−z²). Transform by the supplied orientation matrix and normalize. The trace adds a sampled static-light contribution at the probe when eligible and unoccluded. The primary query starts at zero distance; a miss adds sky and stores depth −1. A hit stores distance scaled by 0.9 on backfaces and combines sampled lighting with prior-probe feedback (after frame zero, scaled by 0.95/π), albedo and emission. Both paths apply saturateMediump before storing radiance. Exact shading, octahedral helpers, SH packing and dominant-light internals are not supplied.",
-  "differs": "The existing voxel-cone entry rasterizes triangles into a premultiplied volume and uses coarser mips for larger gathers. This entry instead traces from sparse probes, stores direction-dependent depth moments for visibility, and blends low-order SH for diffuse lighting. Its voxel grid, when available, supplies occupancy for probe relocation, not lighting injection. Choose this approach when ray queries are available and a persistent probe field suits the scene: the trade-off is temporal lag and leakage from sparse sampling, rather than the voxel approach's dependence on volume resolution and mip filtering.",
-  "contract": "Positions, cell spacing, offsets and distances use world units; directions are world-space unit vectors before storage, not guaranteed exact after packing. Dispatch entries pack a 20-bit probe index and a 12-bit ray index. Transient rays occupy a fixed 512-record stride per probe; each 16-byte record packs half direction, depth and RGB. Persistent state is 64 packed color-history records, packed first-order RGB SH, and a half-vector relocation normalized by half the cell spacing. Depth moments store distance and squared distance in a 16×16 interior plus one gutter texel per side. Gather returns diffuse lighting and, for positive accumulated weight, updates dominant direction and color; otherwise it returns zero without updating those outputs.",
+  "verified_at": "2026-12-23",
+  "summary": "A probe grid traces rotated Fibonacci rays with adaptive counts, filters radiance into L1 spherical harmonics and depth into octahedral moments, relocates probes, and gathers visibility-weighted diffuse light.",
+  "needs": "You need compute shaders (or a CPU job system), ray-scene queries returning distance, facing and surface attributes, and per-probe storage. You also need functions for octahedral encode/decode, L1 SH projection, 3D index flatten/unflatten and half packing. The upstream bodies of those helpers were not supplied, so write your own. Lights, sky, materials and a random rotation per frame are host inputs. A voxel occupancy grid is optional.",
+  "mechanism": "Each probe samples the sphere around it. Low-order radiance is cheap to blend between probes. Depth mean and mean-square per direction let the gather suppress probes that are probably hidden from a shaded point.\n\nOBSERVED ray budget: take the maximum stored inconsistency over the probe's 8×8 variance texels. Count = saturate(that) × requested count, truncated to integer. If a sphere at the probe, radius twice the largest cell axis, misses the camera frustum, multiply by 0.1. Then align to 4 (the helper body is not shown) and clamp to [4, 512]. Frame 0 forces 512. Count/4 is stored. Each allocation word holds the probe index in the low 20 bits and the ray index in the upper 12. The raytrace pass reads the total from element 3; the pass that moves the atomic total from element 0 to there is not supplied.\n\nOBSERVED directions: for ray i of n, φ = 2π·frac(i·(Φ−1)) with Φ = (1+√5)/2, z = 1−(2i+1)/n, and x,y = (cos φ, sin φ)·√(1−z²). A host matrix rotates the result.\n\nOBSERVED tracing: one random light is first evaluated at the probe itself, with the ray direction as normal, only if that light is static. Visible contributions are color × attenuation × NdotL/π × light count, and count for both hits and misses. A miss adds sky and stores depth −1. A hit stores distance t, multiplied by 0.9 for backfaces. It adds one random light (no static filter) with a shadow ray. After frame 0 it also adds the previous probe gather × 0.95/π. That hit sum is multiplied by albedo, then emissive is added. Radiance is clamped to half range. A failed surface load returns without writing the ray slot.\n\nOBSERVED filtering: octahedral texel directions weight each ray by saturate(dot), raised to power 64 for depth. Weights at or below 1e-4 are skipped, and the sum is normalized only if total weight exceeds 1e-4. Depth uses d = clamp(t−0.01, 0, Dmax) when stored t > 0, otherwise Dmax. It accumulates (d, d²), then after frame 0 blends 2% new into the old texel.\n\nOBSERVED relocation: K = 0.1·Dmax. Each ray whose adjusted depth d (not raw t) is below K subtracts direction × (K−d) from a per-update push vector. The sum is not averaged over rays.",
+  "differs": "The O3DE entry documents host scheduling, with irradiance and distance atlases and frame-phased dispatches, but not the filter or relocation math. This one supplies shader math: L1 SH per probe instead of an irradiance atlas, variance-driven ray counts, a two-timescale radiance estimator and push-based relocation, with less visible about host setup. The cone-tracing entries use voxel mips rather than probes. Pick this for compact radiance storage and adaptive ray budgets, accepting low angular resolution.",
+  "contract": "Grid: Dx×Dy×Dz probes. Rest position = gridMin + coordinate × cellSize, in world units. Stored offset is normalized; world position = rest + offset × cellSize/2, so each axis stays within half a cell.\n\nRay slot: probe × 512 + rayIndex; 16 bytes holding half3 direction, half depth and half3 radiance. Variance: 64 entries per probe, 16 bytes each. Mean, short mean and variance are R11G11B10 float; blend-reduction and inconsistency are two halves. Probe: packed offset plus packed L1 RGB SH.\n\nDepth tile: 16×16 interior plus a one-texel border (18×18). Interior origin is (18x + 18·Dx·y + 1, 18z + 1). Lookup pixel = origin + (oct(n)·0.5+0.5)·16, divided by atlas size, sampled bilinearly with clamp. The addressing implies at least 18·Dx·Dy by 18·Dz texels. Texture creation and format are not in the supplied files.\n\nThe evaluation order of SH coefficients is (constant, y, z, x). Gather inputs are world point P and unit normal N. Its output is cosine-convolved irradiance divided by π (diffuse-ready, before albedo), clamped non-negative. It returns zero if total weight is zero.\n\nPROPOSED (host ownership is not shown): your GI system owns all persistent buffers, and resets the frame index and clears them when the grid changes. Ray and allocation data live for one update.",
   "steps": [
-    "1. Allocate a regular grid. For a standalone port, require finite positive cell spacing and maximum depth, use a consistent flattening order, reject out-of-grid gather positions, and initialize offsets and history before tracing. These are proposed host rules.",
-    "2. Allocate and emit ray work, then trace into per-probe records. Use a fixed count for the first standalone version or reproduce the first-lane reduction explicitly for parity. Proposed: skip light selection for an empty list and write a defined fallback record if hit shading fails; the observed hit-load failure returns without writing.",
-    "3. Resolve each octahedral texel at its center. Cache rays in batches; for clamped direction dot c, use c for color and c^64 for depth. Accept weights strictly above 0.0001, normalize by their sum, and leave zero when none qualify. For depth use d=clamp(hitDepth−0.01,0,D) if hitDepth>0, else D; resolve (d,d²). Write fresh at frame zero, then blend 2% new. Fill gutters by reversing each edge onto its own gutter and copying the opposite interior corner to each gutter corner.",
-    "4. Update color history componentwise. At frame zero seed both means from the resolve, inconsistency to one and other fields to zero. Cap the input at shortMean+0.1+8√max(variance,10⁻⁵). Blend shortMean by s and variance by s/2 toward the product of residuals before and after the short-mean update. Let r be the (0.299,0.587,0.114)-weighted absolute long-to-short mean difference divided componentwise by the new deviation. Blend inconsistency toward r by 0.08. Blend the long mean toward the capped input by the old reduction factor times smoothstep(0,1,r·max(0.02,inconsistency−0.2)), with smoothstep output clamped to [1/256,1]. Blend the reduction factor by 0.1 toward the same RGB-weighted ratio of half the short mean to deviation, clamped to [1/32,1]. Project the long-mean texels into L0/L1 and scale the sum by 1/(64·sphere PDF).",
-    "5. Relocate each probe: sum −rayDirection·(0.1D−d) over depths below 0.1D. If a valid occupancy grid marks the rest position occupied, add twice the voxel size times the first empty-neighbor displacement (six axial neighbors first, then four XZ diagonals, then eight corners). Blend 1% toward that target, clamp per axis to half a cell and store normalized."
+    "Build the grid, indexing and buffers. PROPOSED: index = x + Dx·(y + Dy·z). Zero all offsets and give frame 0 a full 512 rays per probe.",
+    "Allocate rays. Reduce each probe's 64 inconsistency values with max, apply frustum scaling, alignment and clamp, atomically reserve a range, and write packed (probe, ray) words. Publish the final total as the trace bound and indirect dispatch size.",
+    "Trace each allocation. Generate the rotated Fibonacci direction, do probe-position static light sampling, then the closest hit. Shade the hit or sample sky, clamp, and always write the slot. PROPOSED: on a failed surface load, write zero radiance and depth −1 instead of leaving stale data.",
+    "Filter radiance per 8×8 texel over all of the probe's rays. Run the two-timescale estimator (see integration) and store variance state. Project the 64 estimator means onto L1 SH, sum, and multiply by 1/(64·pdf). PROPOSED pdf: 1/(4π); the upstream constant's value is not shown.",
+    "Filter depth per 16×16 texel, blend it temporally and fill borders. In tile coordinates 0..17: top (x,0) copies (17−x,1); bottom (x,17) copies (17−x,16); left (0,y) copies (1,17−y); right (17,y) copies (16,17−y), for x,y in 1..16. Corners (0,0), (17,0), (0,17), (17,17) copy (16,16), (1,16), (16,1), (1,1).",
+    "Update relocation: offsetWorld = lerp(old·cell/2, push, 0.01), clamp to ±cell/2, then renormalize and store. With no push, the offset decays toward rest.",
+    "Gather eight probes per shaded point, and feed the same gather into the next update's hit shading."
   ],
-  "integration": "Schedule allocation → trace against prior history → color and depth resolves → shading; synchronize between producer and consumer passes. Allocation adds to header word 0 while trace reads total work from word 3; the handoff is not shown. Proposed: clear the counter, publish the total after allocation, use float32 initially, set s=0.08 (helper default; the shader passes blendSpeed), and use a matched standard octahedral fold/unfold and PDF 1/(4π). Gather eight clamped neighbors using trilinear fractions from rest positions and visibility from relocated positions. Let v=P−probe+0.001N. Blend saturated dot(normalize(−v),N) toward max(0.0001,(dot(normalize(probe−P),N)+1)/2)²+0.2 by smooth_backface. With a depth texture, sample moments bilinearly at LOD zero along v; multiply by one for |v|≤mean, otherwise by [V/(V+(|v|−mean)²)]³, with V=|mean²−secondMoment|. Floor weight at 0.01, cube and divide by 0.2² below 0.2, then multiply by trilinear weight. Normalize blended SH and evaluate at N with cosine band factors π and 2π/3, divide by π and clamp to nonnegative half range. Every positive-weight gather then clamps SH to ±40000 for directional extraction and normalizes the extracted direction plus 0.8N. Proposed substitute: use the luminance-weighted L1 vector in x/y/z order for direction, falling back to N if degenerate, and evaluate nonnegative RGB SH there for color. Use diffuse in indirect lighting and the direction/color pair for an approximate specular input.",
-  "cost": "At 512 rays, resolve performs 512×(64+256)=163,840 ray–texel evaluations per probe, excluding traversal and SH projection. Peak per-probe storage is 12,560 bytes assuming 16-byte ray and history records, four-byte work entries and RG16 depth, excluding probe payload and headers. Time allocation, trace, resolve and gather separately; correlate with allocated-ray counts, shadow-query counts and memory traffic.",
-  "risks": "Leaks: inspect biased positions, moment weights and gutter orientation. Low ray counts despite noisy texels: inspect the first-lane inputs, not the all-texel maximum. White flashes or NaNs: check ray packing, squared depths, temporal state and feedback for nonfinite values. Proposed guards: handle coincident-point normalization and enforce finite positive spacing before dividing for relocation.",
-  "fixture": "Inject four post-weight depth samples with weights (1,1,0,0), raw depths (0.005,−1,2,3), and D=4. The contributing adjusted depths are 0 and 4; weight sum is 2 and the frame-zero moments are exactly (2,8) in real arithmetic. At biased distance 4, V=4 and visibility is (4/(4+4))³=0.125 before other weights. With prior moments (1,2), the later resolve gives (1.02,2.12) in real arithmetic. This bypasses oct decoding and ray packing and makes no exact GPU dot-product claim.",
-  "test": "Run the injected fixture against a float resolve with absolute tolerance 10⁻⁶. Inject all-zero weights and require zero fresh moments. Seed a tile with unique texel IDs and require all 68 gutter destinations to match the reversed-edge and corner rules. For one 32-lane wave, set only texel 1 inconsistent at one, request 512 rays, and keep the probe in view: expect four rays after frame zero, versus 512 with texel 0 set instead. Instrument positive-weight gathers and require one directional extraction call each.",
+  "integration": "ORDER (PROPOSED, since host scheduling is not supplied): allocate from last update's variance; trace using the previous probe SH, depth and offsets; then radiance filtering; then depth, border and offset update; then shading. Use separate previous and current resources, or barriers that stop the trace reading data being written.\n\nESTIMATOR (observed; per channel unless scalar; β = host blend speed; value not shown, PROPOSED start 0.08, the function's default). On frame 0, zero the state, set mean = shortMean = y and inconsistency = 1, then still run the update. With s = short mean, v = variance, m = mean, I = inconsistency, B = blend reduction:\n1. y = min(y, 0.1 + s + 8·√max(1e-5,v)).\n2. δ = y−s; s = lerp(s,y,β); v = lerp(v, δ·(y−s), β/2); σ = √max(1e-5,v).\n3. r = luma(|m−s|/max(1e-5,σ)), using weights (0.299, 0.587, 0.114).\n4. I = lerp(I, r, 0.08).\n5. c = clamp(smoothstep(0,1, r·max(0.02, I−0.2)), 1/256, 1) × old B.\n6. B = lerp(B, clamp(luma(0.5·s/max(1e-5,σ)), 1/32, 1), 0.1).\n7. m = lerp(m, y, saturate(c)).\n\nOPTIONAL voxel escape (observed): if the voxel at the rest position is occupied, take the first empty neighbor, testing 6 axis neighbors, then 4 XZ diagonals, then 8 corners. Add that offset × voxelSize × 2 to push. Without a grid, skip this.\n\nGATHER: base = floor((P−gridMin)·extentsRcp·(dims−1)). The base is NOT clamped before it sets the reference rest position and α = saturate((P−reference)/cell). Only the eight neighbor coordinates base+bit are clamped. PROPOSED deviation: also clamp base to [0, dims−1] so points outside the grid are well defined.\n\nFor each neighbor, with relocated position q: u = P−q+0.001N, dir = −normalize(u), t = normalize(q−P).\n- w = lerp(saturate(dir·N), max(1e-4,(t·N+1)/2)² + 0.2, smooth), where smooth is a host value (PROPOSED 1).\n- If a depth atlas exists, sample (μ, μ2) toward −dir. With σ² = |μ²−μ2| and ℓ = |u|: if ℓ > μ, multiply w by (σ²/(σ²+(ℓ−μ)²))³.\n- w = max(w, 0.01). If w < 0.2, w = w³/0.04.\n- Multiply by the trilinear product (α or 1−α per axis), then accumulate SH·w and w.\n\nDivide by total weight. Irradiance/π = [b0·π·C0 + b1·(2π/3)·(Ny·C1 + Nz·C2 + Nx·C3)]/π, with b0 = 1/(2√π) and b1 = √3/(2√π). Clamp at zero. The optional dominant-light specular approximation uses a helper that was not supplied.\n\nDmax and the requested ray count are host values not shown. PROPOSED: Dmax = 1.5 × cell diagonal, requested count 256.",
+  "cost": "Derived per probe: ray buffer 512×16 = 8192 bytes; variance 64×16 = 1024 bytes; depth 18×18 texels × 4 bytes (assuming RG16F) = 1296 bytes. Add your probe record and allocation words (up to 512×4 bytes).\n\nFor a 16×8×16 grid (2048 probes): rays 16 MiB, variance 2 MiB, depth 2304×288×4 = 2,654,208 bytes. At full budget there are 1,048,576 probe rays, plus up to two shadow rays each (at most about 3.15 million queries).\n\nFiltering work is rays×64 radiance weight tests and rays×256 depth tests per probe: 32,768 and 131,072 at 512 rays. Each shaded point reads 8 probes and up to 8 depth samples.\n\nProfile allocation, trace, the two filters and the gather separately. Log the ray-count histogram, then vary grid size and requested rays. No performance was measured here.",
+  "risks": "Light leaks: check atlas addressing, border mapping and moment variance, and view per-probe weights. Very thin walls can still leak, since the weight floor is 0.01 before crushing.\n\nSlow response to lighting changes: depth blends at 0.02 and radiance catch-up depends on B, which starts at 0. Plot mean, short mean, I and B.\n\nProbe starved of rays: low inconsistency or being off-screen gives as few as 4. Display the count per probe.\n\nProbe jitter or drift: the push sums over rays, so it grows with ray count. Log push length, and consider averaging (your own change).\n\nWhite or NaN probes: unclamped sky or SH overflow. Clamp radiance before packing and evaluate irradiance in full precision.\n\nSparkles or stale light: unwritten ray slots. Sentinel-fill the buffer in debug builds.\n\nWrong brightness outside the grid: the unclamped base described above. Clamp it.\n\nHit distance 0 is treated as a miss by the d rule.",
+  "fixture": "Ray budget: requested 256, max inconsistency 0.3 gives 76.8, truncated to 76. In view it stays 76. Off-screen, 76×0.1 truncates to 7 and aligns up to 8 (assuming align rounds up).\n\nRelocation: Dmax = 10, so K = 1; cell = (2,2,2); old offset 0; no voxel grid. Ray +X hits at t = 0.41, so d = 0.40. Ray +Y misses, so d = 10. Ray −Z hits a backface at t = 1.0, stored 0.9, so d = 0.89. Push = −(1,0,0)·0.60 − (0,0,−1)·0.11 = (−0.60, 0, 0.11). New offset = 0.01·push = (−0.006, 0, 0.0011), within ±1.\n\nVisibility: μ = 2, μ2 = 4.25, so σ² = 0.25. With ℓ = 3 the Chebyshev value is 0.25/1.25 = 0.2, cubed 0.008. With smooth = 0 and dir·N = 1, w = 0.008, floored to 0.01, crushed to 0.01³/0.04 = 2.5e-5. With trilinear 0.125, the final weight is 3.125e-6.\n\nSH round trip: give all 64 texels radiance 1, using a sign-symmetric octahedral decode, pdf 1/(4π) and the standard constant basis. Then C0 = 2√π and C1..C3 = 0. Every valid gather returns 1.0 for any N.",
+  "test": "These are tests to run; none were executed for this guide.\n\nNormal: reproduce all four fixture results within 1e-3 relative error (before half quantization), and exact integers for ray counts. In an empty scene with constant sky 1, no lights and pdf 1/(4π), the gather should be within 2% of 1.\n\nBoundary: inconsistency 0 gives 4 rays; 1 with a request above 512 gives 512; frame 0 gives 512. A probe with all misses gets μ = Dmax in every texel with nonzero weight, and its offset decays toward 0. Rays with constant push for many updates never exceed half a cell. P outside each grid face returns finite values.\n\nRegression: every border texel equals its mapped interior source. Ray directions have unit length and, for n = 512, a mean vector length below 0.01. A thin wall between two probe rows gives the dark side less light with the depth test on than off. A very bright sky produces no NaN or infinity over 1,000 updates.",
   "evidence": [
     {
       "path": "WickedEngine/shaders/ddgi_rayallocationCS.hlsl",
-      "start": 15,
-      "end": 68,
-      "symbol": "WaveActiveMax"
+      "start": 39,
+      "end": 66,
+      "symbol": "DDGI_RAY_BUCKET_COUNT"
     },
     {
       "path": "WickedEngine/shaders/ddgi_rayallocationCS.hlsl",
-      "start": 69,
-      "end": 81,
-      "symbol": "rayAllocation"
+      "start": 74,
+      "end": 80,
+      "symbol": "rayallocationBuffer"
     },
     {
       "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
-      "start": 20,
-      "end": 68,
+      "start": 25,
+      "end": 31,
       "symbol": "spherical_fibonacci"
     },
     {
       "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
+      "start": 36,
+      "end": 52,
+      "symbol": "random_orientation"
+    },
+    {
+      "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
+      "start": 63,
+      "end": 67,
+      "symbol": "IsStaticLight"
+    },
+    {
+      "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
       "start": 194,
-      "end": 251,
-      "symbol": "TraceRay_Closest"
+      "end": 223,
+      "symbol": "light_count"
     },
     {
       "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
       "start": 253,
       "end": 278,
-      "symbol": "saturateMediump"
+      "symbol": "envColor"
     },
     {
       "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
-      "start": 289,
-      "end": 333,
+      "start": 303,
+      "end": 322,
       "symbol": "hit_depth"
     },
     {
       "path": "WickedEngine/shaders/ddgi_raytraceCS.hlsl",
       "start": 460,
-      "end": 511,
-      "symbol": "hit_result"
-    },
-    {
-      "path": "WickedEngine/shaders/ddgi_updateCS.hlsl",
-      "start": 39,
-      "end": 94,
-      "symbol": "get_nearby_empty_voxel"
+      "end": 505,
+      "symbol": "energy_conservation"
     },
     {
       "path": "WickedEngine/shaders/ddgi_updateCS.hlsl",
       "start": 103,
-      "end": 160,
-      "symbol": "WEIGHT_EPSILON"
+      "end": 159,
+      "symbol": "probeOffsetDistance"
     },
     {
       "path": "WickedEngine/shaders/ddgi_updateCS.hlsl",
-      "start": 161,
+      "start": 167,
+      "end": 189,
+      "symbol": "DDGI_DEPTH_BORDER_OFFSETS"
+    },
+    {
+      "path": "WickedEngine/shaders/ddgi_updateCS.hlsl",
+      "start": 191,
       "end": 212,
-      "symbol": "probeOffset"
+      "symbol": "probe_limit"
     },
     {
       "path": "WickedEngine/shaders/ddgi_updateCS.hlsl",
       "start": 215,
-      "end": 251,
+      "end": 252,
       "symbol": "MultiscaleMeanEstimator"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
       "start": 6,
-      "end": 60,
-      "symbol": "DDGIRayDataPacked"
-    },
-    {
-      "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
-      "start": 63,
-      "end": 119,
-      "symbol": "DDGIVarianceDataPacked"
+      "end": 12,
+      "symbol": "DDGI_KEEP_DISTANCE"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
       "start": 119,
-      "end": 171,
+      "end": 143,
       "symbol": "ddgi_probe_depth_uv"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
-      "start": 185,
-      "end": 241,
+      "start": 147,
+      "end": 170,
+      "symbol": "base_grid_coord"
+    },
+    {
+      "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
+      "start": 200,
+      "end": 246,
       "symbol": "chebyshev_weight"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
-      "start": 245,
-      "end": 298,
-      "symbol": "net_irradiance"
+      "start": 253,
+      "end": 262,
+      "symbol": "crush_threshold"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
-      "start": 300,
-      "end": 317,
-      "symbol": "ApproximateDirectionalLight"
+      "start": 285,
+      "end": 297,
+      "symbol": "cosine_a1"
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
@@ -136,61 +150,49 @@
     },
     {
       "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
-      "start": 379,
-      "end": 388,
-      "symbol": "uint4"
-    },
-    {
-      "path": "WickedEngine/shaders/ShaderInterop_DDGI.h",
       "start": 390,
       "end": 443,
-      "symbol": "MultiscaleMeanEstimator"
+      "symbol": "varianceBasedBlendReduction"
     }
   ],
   "files": [
-    "WickedEngine/shaders/ddgi_rayallocationCS.hlsl#L15-L68",
-    "WickedEngine/shaders/ddgi_rayallocationCS.hlsl#L69-L81",
-    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L20-L68",
-    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L194-L251",
+    "WickedEngine/shaders/ddgi_rayallocationCS.hlsl#L39-L66",
+    "WickedEngine/shaders/ddgi_rayallocationCS.hlsl#L74-L80",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L25-L31",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L36-L52",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L63-L67",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L194-L223",
     "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L253-L278",
-    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L289-L333",
-    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L460-L511",
-    "WickedEngine/shaders/ddgi_updateCS.hlsl#L39-L94",
-    "WickedEngine/shaders/ddgi_updateCS.hlsl#L103-L160",
-    "WickedEngine/shaders/ddgi_updateCS.hlsl#L161-L212",
-    "WickedEngine/shaders/ddgi_updateCS.hlsl#L215-L251",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L6-L60",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L63-L119",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L119-L171",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L185-L241",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L245-L298",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L300-L317",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L303-L322",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl#L460-L505",
+    "WickedEngine/shaders/ddgi_updateCS.hlsl#L103-L159",
+    "WickedEngine/shaders/ddgi_updateCS.hlsl#L167-L189",
+    "WickedEngine/shaders/ddgi_updateCS.hlsl#L191-L212",
+    "WickedEngine/shaders/ddgi_updateCS.hlsl#L215-L252",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L6-L12",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L119-L143",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L147-L170",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L200-L246",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L253-L262",
+    "WickedEngine/shaders/ShaderInterop_DDGI.h#L285-L297",
     "WickedEngine/shaders/ShaderInterop_DDGI.h#L319-L378",
-    "WickedEngine/shaders/ShaderInterop_DDGI.h#L379-L388",
     "WickedEngine/shaders/ShaderInterop_DDGI.h#L390-L443"
   ],
   "blobs": {
     "WickedEngine/shaders/ddgi_rayallocationCS.hlsl": "850c04350516b731be6b9225d886818ddcd56967",
-    "WickedEngine/shaders/ddgi_raytraceCS.hlsl": "a1505736eea81eb2a133dbbe128d8748b9892eb4",
+    "WickedEngine/shaders/ddgi_raytraceCS.hlsl": "8a0d3e3ce018654639c1870254c4a2c4bd258685",
     "WickedEngine/shaders/ddgi_updateCS.hlsl": "7922640318c9a17f35ef110cf150035de0eb1063",
     "WickedEngine/shaders/ShaderInterop_DDGI.h": "0d058a306df2c69d1f98bca2ff4bbb000fe4d5de"
   },
   "verify": {
-    "score": 0.967,
-    "supported": 29,
-    "unsupported": 1,
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "differs",
-        "claim": "The existing voxel-cone entry rasterizes triangles into a premultiplied volume and selects coarser mips for larger gathers.",
-        "verdict": "unsupported",
-        "note": "The supplied lines do not include the voxel-cone rasterization or gather implementation."
-      }
-    ],
-    "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T23:19:46.918Z"
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-23T14:15:44.834Z"
   },
   "brief": "Show a single sunlit stone arch from an in-engine viewpoint, with warm bounced light under its shaded side. Float one bright GI probe beside the arch. Overlay a faint wire sphere and a sparse fan of hairline rays distributed around it: rays that hit end in tiny dots on the stone, while misses continue toward the sky. Keep the arch dominant and omit text, numbers, logos, and interface elements."
 }
