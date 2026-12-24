@@ -1,0 +1,103 @@
+{
+  "id": "mesh-lod-virtual-geometry--maxliebscher-threejs-procedural-rocks-cliffs",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "guarded QEM with Taubin smoothing",
+  "repo": "maxliebscher/threejs-procedural-rocks-cliffs",
+  "sha": "94629eade34721599755b22243a5b3766f59fa98",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-24",
+  "summary": "Clean up an indexed, extracted triangle mesh by merging the shortest edge of near-zero triangles, smoothing with alternating shrink and inflate passes, and collapsing quadric-cheapest edges under topology and flip guards.",
+  "needs": "- An indexed triangle mesh with shared vertices (not triangle soup), ideally closed, consistently wound and manifold.\n- Double-precision 3D vector math, hash sets or adjacency lists, and a binary min-heap.\n- A triangle target for each LOD tier, chosen by you.\n- No external libraries.\n- Limit of this guide: it rests on one file that defines the functions. No caller was supplied, so the pipeline order, iteration counts and tier budgets used in production are unknown.",
+  "mechanism": "**Sliver collapse (observed).** For triangle abc, let c² = |(b−a)×(c−a)|², which is four times the area squared, in length⁴ units. If c² < 1e-12 (default), the shortest edge is merged through a vertex remap table. Ties are tested in the order ab, bc, ca:\n- ab shortest: b is redirected to a.\n- bc shortest: c is redirected to b.\n- otherwise: a is redirected to c.\n\nNo position changes. Triangles with repeated indices are then dropped. At most 4 passes run, stopping early when a pass finds nothing. There is no link or flip check, so manifoldness is not guaranteed, whatever an audit later reports.\n\n**Taubin smoothing (observed).** Each vertex has uniform-weight neighbours from unique edges. One pass computes p' = p + f·(mean(neighbours) − p), reading only the previous buffer (Jacobi style). One iteration is a pass with f = λ = 0.42, then one with f = μ = −0.44. The default is 1 iteration. Isolated vertices do not move.\n\nWhy it works (derived): for a Laplacian mode with eigenvalue k in [0, 2], the gain per iteration is (1−λk)(1−μk). It equals 1 at k = 0 and at k = 1/λ + 1/μ ≈ 0.108, slightly exceeds 1 between them, and is about 0.835 at k = 1 and 0.301 at k = 2. Fine noise is damped and broad shape mostly survives. Exact volume preservation does not follow.\n\n**Quadric decimation (observed).** Each face with cross-product length at least 1e-14 has unit normal n, offset d = −n·a and weight w = area. Each of its vertices accumulates w·[n,d][n,d]ᵀ, stored as 10 symmetric coefficients. An edge's error at x is [x,1](Qa+Qb)[x,1]ᵀ. Only three placements are tried: a, b and the midpoint. A strictly lower cost replaces the best, so ties keep the earlier candidate. No matrix is solved.\n\nEdges go into a min-heap with the version numbers of both endpoints. While live faces exceed the target and the heap is nonempty, the cheapest entry is popped and must pass:\n1. Both stored versions are current.\n2. Exactly 2 live faces contain both endpoints.\n3. The endpoints have exactly 2 common neighbours (link condition).\n4. For every other face on a or b, moving that endpoint to x leaves cross length ≥ 1e-14 and a positive dot product between old and new normals.\n\nOn acceptance, a moves to x, Qa += Qb, the two shared faces die, b's faces are rewired to a, both versions increment, and all edges around a are re-queued. A rejected entry is discarded. It returns only if a later collapse re-queues that edge, so the target may not be reached.",
+  "differs": "The Bevy and niagara entries call external simplifiers and build clusters, and three.js bakes a cluster LOD chain with attribute weights and error limits. This one is a small, self-contained, position-only CPU pass for procedurally extracted meshes. It repairs and smooths geometry before reducing to a triangle count, and picks among three placements per edge. It has no attribute handling, error bound, locking or clustering. Choose it for readable bake-time cleanup of closed rock-like meshes, not for seam-aware or GPU-driven virtual geometry.",
+  "contract": "**Data.** Positions are a flat array x,y,z per vertex, in one object or world space with a uniform length unit. Indices are flat triples. Outward winding is counter-clockwise (right-hand normal).\n\n**Ownership and lifetime.**\n- Sliver collapse returns an index list. It may be the input list itself if nothing collapsed.\n- Smoothing returns new positions, or the input reference when iterations ≤ 0.\n- Decimation copies positions, keeps quadrics, heap and adjacency only for the call, and returns new positions and indices.\n\n**Boundary conditions.**\n- Vertices are never compacted. Merged vertices stay in the position array as unreferenced entries.\n- Each decimation collapse removes exactly 2 faces, so an even-faced closed mesh with an odd target T ends at T−1 if enough collapses are legal.\n- Boundary edges have one face and are never collapsed directly. Interior edges touching the boundary can still move boundary vertices, and smoothing moves them too.\n- There is no handling of normals, UVs, materials or seams.\n- The thresholds are absolute, so they depend on model scale.\n\n**Upstream input (observed).** The same file's marching-tetrahedra extractor shares vertices by grid edge and clamps the crossing parameter to [0.015, 0.985]. Your mesh source may differ.",
+  "steps": [
+    "Build an audit first. Count undirected edges whose use count is not 2, repeated directed edges (winding conflicts), triangles with squared cross length below 1e-14, and signed volume Σ a·(b×c)/6. Run it after every stage.",
+    "Implement sliver collapse with a parent array and a root-finding helper. Always redirect one current root to a different current root, so no cycle can form. Rebuild indices after each pass, for at most 4 passes.",
+    "Implement smoothing: build unique-edge adjacency once, then apply the λ pass and the μ pass with separate input and output buffers.",
+    "Build per-vertex face sets and area-weighted quadrics. Evaluate the three placements for each unique edge and push them to the heap with endpoint versions.",
+    "Implement the collapse loop with the stale, two-face, two-neighbour and flip tests, in that order. Then update positions, quadrics, faces, adjacency and versions, and re-queue the edges around the survivor.",
+    "Proposed addition: compact unreferenced vertices, recompute normals, and emit one index and vertex set per tier."
+  ],
+  "integration": "**Proposed order** (follows the task's scope description; the supplied file shows no caller): extract → sliver collapse → Taubin → decimate → audit → compact → normals → upload. Run it at load or bake time, not per frame.\n\n**Observed defaults:** sliver threshold 1e-12, 4 passes; λ = 0.42, μ = −0.44, 1 iteration; degeneracy cutoffs 1e-14. The decimator has no default target.\n\n**Proposed tuning:**\n- Scale the mesh so its largest extent is roughly 1–100 units, or scale the thresholds: squared cross length scales with s⁴, cross length with s².\n- Try 1–3 smoothing iterations.\n- Try tier targets of 100%, 40% and 12% of the cleaned face count. Generate each tier from the cleaned, smoothed mesh so that accumulated quadrics refer to it.\n\n**Proposed fallbacks:**\n- If an audit after sliver collapse reports more non-2 edges or winding conflicts than before, keep the previous indices.\n- If decimation stalls above target, accept the result and record the actual count. Do not loosen the guards.\n- Refuse any collapse that would leave two faces with the same three vertices (see risks).\n- Skip non-finite input. A NaN cost would leave no chosen placement.\n\n**Proposed LOD selection:** nothing in the file selects levels. Use your engine's projected-size or distance rule, with hysteresis. The decimator returns no error metric. To get one, record the largest accepted cost per tier, bearing in mind it is area-weighted (length⁴) and not a distance.",
+  "cost": "**Derived estimate** for a closed genus-0 mesh: F faces, V ≈ F/2, E = 1.5F.\n\n**Smoothing:** adjacency holds 2E = 3F entries, so one iteration (two passes) reads about 6F neighbour positions, plus two position buffers per iteration.\n\n**Decimation:**\n- Quadrics take 80 bytes per vertex, about 40F bytes.\n- There are about (F−T)/2 collapses for target T.\n- At about 6 re-queued edges per collapse, total pushes are roughly 1.5F + 3(F−T).\n- Time is O(pushes × log heap), plus local guard work proportional to valence squared at worst.\n\n**Example:** F = 100,000 and T = 20,000 give about 4 MB of quadrics, 40,000 collapses and about 390,000 pushes. At a packed 48 bytes per entry, that is under 19 MB even if nothing were popped. Boxed objects, per-vertex sets and face arrays cost considerably more.\n\n**Profiling plan (not run):** time adjacency, quadric setup, heap operations and guards separately. Count rejections by guard and record peak heap size. Test F at 10k, 100k and 500k.",
+  "risks": "**From reading the logic; none of these were executed.**\n- **Flat double-sided leftover:** a tetrahedron passes the two-face and two-neighbour tests, and a midpoint collapse can pass the flip test. The result is two coincident opposite faces. Edge counts still equal 2, so check duplicate faces and volume.\n- **Holes or non-manifold edges after cleanup:** sliver collapse has no link test. Audit before and after.\n- **Dents or shifted neighbours:** a cap-shaped sliver (one vertex near the middle of a long edge) still merges its shortest edge, which can move neighbouring surface noticeably.\n- **Nothing collapses, or too much does:** absolute thresholds do not match the model scale.\n- **Target missed:** check rejection counters. Causes include open boundaries, high-valence pinches and discarded entries that are never re-queued.\n- **Shrunken or inflated small features:** components with few vertices have only high or low graph frequencies. Compare volume per component.\n- **Folds despite the guard:** it only requires a normal change under 90° per collapse, and rotation can accumulate. It does not test self-intersection.\n- **Sharp edges rounded:** uniform smoothing has no crease or pin weights.",
+  "fixture": "**Input:** an octahedron with vertices ±1 on each axis, 8 outward faces, volume 4/3.\n\n**Smoothing, 1 iteration.** Each vertex's four neighbours average to the origin. The λ pass scales every vertex by 0.58, and the μ pass scales by 1.44. Every vertex ends at radius 0.8352. Volume is (4/3)·0.8352³ ≈ 0.7768017.\n\n**Decimation of the original (unsmoothed), target 6.**\n- Each face has area √3/2, normal (±1,±1,±1)/√3 and d = −1/√3.\n- A vertex error is therefore (√3/6)·Σ(s·x − 1)² over its four sign vectors s.\n- For edge +x to +y, each endpoint placement gives a squared sum of 8, so the cost is 4√3/3 ≈ 2.3094.\n- The midpoint (0.5, 0.5, 0) gives 2 from each endpoint quadric, so the cost is 2√3/3 ≈ 1.1547 and it wins.\n- All 12 edges are equivalent. Each has 2 shared faces and 2 common neighbours.\n- For the face (+x, +z, −y), the old normal is (1,−1,1). After the move it is (1.5,−0.5,0.5). The dot product is 2.5, so it passes. The other faces pass by symmetry.\n\n**Expected:** 6 faces, 5 referenced vertices (the position array still holds 6), the merged vertex at an original edge midpoint, 0 bad edges, 0 winding conflicts and volume exactly 2/3 within rounding.",
+  "test": "These are proposed checks and have not been run.\n- **Normal:** reproduce both fixture results to within 1e-12.\n- **Odd target:** target 7 on the octahedron gives 6 faces.\n- **No-op:** target ≥ face count leaves indices and positions unchanged. Zero iterations returns the input positions.\n- **Sliver:** vertices a (0,0,0), b (1,0,0), c (0.5,1e-7,0) give c² = 1e-14. bc and ca tie, and bc wins, so c merges into b and the lone triangle disappears. With c at y = 1e-5 (c² = 1e-10), it survives.\n- **Tetrahedron boundary:** target 2. Without the proposed duplicate-face guard, look for zero volume. With it, 4 faces remain.\n- **Open grid:** no boundary edge is collapsed directly, and no new non-manifold edges appear.\n- **Regression:** on a closed noisy sphere, require bad edges = 0, winding conflicts = 0, no duplicate faces, positive volume, and face count ≤ target or a logged stall. Proposed acceptance: volume within 3% after smoothing on a dense mesh.\n- **Determinism:** two identical runs give identical arrays.",
+  "evidence": [
+    {
+      "path": "src/landscaping-field.js",
+      "start": 279,
+      "end": 312,
+      "symbol": "taubinSmooth"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 320,
+      "end": 354,
+      "symbol": "collapseSlivers"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 362,
+      "end": 403,
+      "symbol": "addQuadric"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 404,
+      "end": 451,
+      "symbol": "pushEdge"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 453,
+      "end": 489,
+      "symbol": "sharedFaces"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 490,
+      "end": 510,
+      "symbol": "version"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 516,
+      "end": 548,
+      "symbol": "auditMesh"
+    },
+    {
+      "path": "src/landscaping-field.js",
+      "start": 215,
+      "end": 231,
+      "symbol": "vertexOnEdge"
+    }
+  ],
+  "files": [
+    "src/landscaping-field.js#L279-L312",
+    "src/landscaping-field.js#L320-L354",
+    "src/landscaping-field.js#L362-L403",
+    "src/landscaping-field.js#L404-L451",
+    "src/landscaping-field.js#L453-L489",
+    "src/landscaping-field.js#L490-L510",
+    "src/landscaping-field.js#L516-L548",
+    "src/landscaping-field.js#L215-L231"
+  ],
+  "blobs": {
+    "src/landscaping-field.js": "b19233e0fcb5836d1a9ada470cd493ee68dd45eb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-24T16:55:15.561Z"
+  },
+  "brief": "A single grey boulder on a neutral ground, shown split down the middle: the left half covered in a dense fine white wireframe of small triangles, the right half in a sparse wireframe of large triangles, the silhouette the same on both sides. On the boundary, one edge is highlighted in pale mint with two small white dots at its ends and a short mint arrow showing the two dots merging into one."
+}

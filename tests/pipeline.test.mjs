@@ -310,7 +310,7 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
       'solo/frontpage': few(),
       'solo/faint': few(),
       'solo/listed': few(),
-      'solo/starred': ocean({ stars: 50 }),
+      'solo/starred': ocean({ stars: 20 }),
     },
     script: () => ({}),
   })
@@ -348,7 +348,7 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   )
   assert.deepEqual(
     (await row('solo/starred')).traction.map((t) => t.text),
-    ['50 stars'],
+    ['20 stars'],
   )
   // The same quiet repository, after a post about it travels.
   await sight(ctx, {
@@ -375,6 +375,27 @@ test('A repository nobody noticed waits, and proof of traction lets it in', asyn
   assert.deepEqual(
     (await row('solo/faint')).traction.map((t) => t.text),
     ['4 stars'],
+  )
+})
+test('An author a maintainer vouches for gets in whatever the stars', async () => {
+  const { ctx, store } = context({
+    repos: {
+      'Maker/tiny': ocean({ stars: 0 }),
+      'other/tiny': ocean({ stars: 0 }),
+    },
+    script: () => ({}),
+  })
+  ctx.cfg.vouch = ['maker']
+  await sight(ctx, { repo: 'Maker/tiny', feed: 'search', url: 'u' })
+  await sight(ctx, { repo: 'other/tiny', feed: 'search', url: 'u' })
+  await triage(ctx)
+  assert.deepEqual(
+    (await store.get(repoKey('Maker/tiny'))).traction.map((t) => t.type),
+    ['vouched'],
+  )
+  assert.equal(
+    (await store.get(repoKey('other/tiny'))).reason,
+    'no traction yet',
   )
 })
 test('Triage looks for a Hacker News post about a repository nobody else vouched for', async () => {

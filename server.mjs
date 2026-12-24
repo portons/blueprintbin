@@ -31,6 +31,8 @@ const assets = {
   '/docs.js': ['public/docs.js', 'text/javascript'],
   '/changelog.js': ['public/changelog.js', 'text/javascript'],
   '/crew.js': ['public/crew.js', 'text/javascript'],
+  '/find.js': ['public/find.js', 'text/javascript'],
+  '/morph.js': ['public/morph.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
   '/icon.svg': ['public/icon.svg', 'image/svg+xml'],
   '/favicon.ico': ['public/favicon.ico', 'image/x-icon'],
@@ -61,7 +63,7 @@ export function server() {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://github.com https://avatars.githubusercontent.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
     )
     res.setHeader('Cache-Control', 'no-store')
     const send = (v, status = 200, type = 'application/json') => {

@@ -1,0 +1,162 @@
+{
+  "id": "weather-effects--maxliebscher-konstruktjs",
+  "technique": "weather-effects",
+  "variant": "Sampled wetness field material patch",
+  "repo": "maxliebscher/KonstruktJS",
+  "sha": "e5d2791fe15ea968adb7b61243984318181fc0e1",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-24",
+  "summary": "Sample a water-height function over each mesh's footprint into a small texture, then darken and reshape roughness on existing PBR materials near or below that height.",
+  "needs": "You need: a scene graph with mesh bounds and transforms; readable vertex positions; per-instance matrices if you instance; RGBA8 textures with linear filtering; a way to extend a PBR material's vertex and fragment stages; and a water query in metres, either one level or a function of (x,z) returning a height or \"no water\". No particle system, render capture or physics is needed.",
+  "mechanism": "Observed behavior follows.\n\n**Inputs.** The water input is a finite number or a function of (x,z). The function must return a finite height or null. Band defaults to 0.23 m and must be finite and non-negative. Strength defaults to 1 and must lie in [0,1].\n\n**Targets.** Meshes with at least one standard-type PBR material (which includes physical materials) are selected. Installation fails if there are none. Non-qualifying material slots stay as they are.\n\n**Bounds.** Local bounds come from all position vertices and are cached. They are transformed into the survey frame. For instanced meshes with a positive count, the transformed boxes of all instances are unioned. Invalid bounds fall back to a box extending 0.05 m each way from the mesh origin. Any axis thinner than 0.0001 m is widened by 0.05 m on each side.\n\n**Grid.** Each horizontal axis gets min(512, max(9, ceil(extent/0.105)+1)) samples. If width×height exceeds 65536, both are scaled by sqrt(65536/(width×height)), floored, kept at least 2, then the larger is decremented until the product fits. Samples include both ends of the bounds.\n\n**Encoding.** Let pad = max(0.1, 0.5·band), lo = ymin − band − pad and hi = ymax + band + pad. A valid height is clamped to [lo,hi] and quantized to q = round((h−lo)/(hi−lo)·65535). Red holds the high byte, green the low byte, blue 255 and alpha 255. A null sample has red, green and blue all zero. The clamp keeps very high water wet and very low water dry across the mesh's height range.\n\n**Why filtering works.** Invalid texels add nothing to filtered red and green. Filtered blue b is the total weight of the valid neighbors. So (256r+g)/(257b), using normalized channels, is the weighted mean of the valid heights only. A dry neighbor does not pull the water level down; it only lowers b.\n\n**Wetness.** With water height w and t = clamp((y−w)/max(band,1e-6), 0, 1), damp = 1 − t²(3−2t). The factor is f = clamp(damp·b·strength, 0, 1). At or below water damp is 1, so f equals b·strength. It reaches full wetness only when both are 1. In single-level mode b is 1.\n\n**Shading.** Base color RGB is multiplied by 1 − 0.24f. Roughness becomes a blend, by f, from R toward max(0.14, 0.68R).\n\n**Backends.** The WebGL patch returns early in single-level mode, before sampling. The node-material version builds a graph that samples the field and blends level against decoded height, and 1 against b, by the mode value. Its sample is therefore not restricted to field mode by an explicit branch.",
+  "differs": "The listed implementations deal with where precipitation lands: one captures visible surface heights from above, the other casts particle paths against geometry. This one has no particles or capture pass. It queries a water-height function on the CPU into one small field per mesh and changes PBR color and roughness. Pick it for damp shorelines, posts and banks where water height is queryable. It does not model rain exposure or shelter, and it needs explicit updates when things move.",
+  "contract": "**Frames and units.** Lengths are metres, Y is up, and the field spans X/Z. Without a local-to-world matrix, sampling and shading use world space. With one, it must be a finite rigid rotation and translation: affine bottom row, unit orthogonal axes within 1e-5, non-negative determinant. Its inverse defines the survey frame. Water queries, levels and bounds are then all in that frame. Model-to-survey matrices are composed on the CPU and refreshed per object before drawing, which avoids subtracting large coordinates in the shader.\n\n**Texture.** RGBA, unsigned bytes, no color-space conversion, linear min and mag filtering, no mipmaps, unpack alignment 1. Index is j·width+i, with i along X and j along Z. The supplied setup sets neither wrap mode nor vertical flip, and library defaults are not shown. Proposed: set clamp-to-edge and no flip explicitly.\n\n**Per-mesh state.** Mode (0 level, 1 field), level, band, strength, texture, vec4 (xmin, zmin, extentX, extentZ), vec2 size and vec2 (lo,hi). All material slots of one mesh share it. A shared 1×1 texture with bytes (0,0,0,255) serves as the placeholder.\n\n**Lookup.** u = clamp((xz − min)/extent, 0, 1). The texture coordinate is (u·(size−1)+0.5)/size, so endpoint samples land on texel centers.\n\n**Lifetime.** The effect owns its cloned materials and textures and returns update and dispose operations. Disposal is idempotent. It restores an original material only if the mesh still holds the installed one, then frees clones and textures. Updating after disposal is an error.\n\n**Output.** Modified base color and roughness only.",
+  "steps": [
+    "Validate inputs. Accept a finite level or a callback, check band and strength, and check the optional rigid matrix. Bring parent and subtree world transforms up to date, then collect qualifying meshes.",
+    "Build bounds and grid sizes. Cache local bounds, apply the model-to-survey matrix (and each instance matrix), handle invalid or flat boxes, then apply the sample limits.",
+    "Write the sampler. Loop rows over Z and columns over X, call the water function, reject values that are neither finite nor null, and pack the bytes. Sample every mesh before changing any material.",
+    "Create textures and per-mesh uniforms. Clone each qualifying material and keep its existing compile hook, cache key and pre-render hook. If installation throws, restore originals and free everything created.",
+    "Extend the vertex stage. Take the post-deformation local vertex, apply the batching and instance transforms where your engine has them, then apply the model-to-world or model-to-survey matrix. Pass the position to the fragment stage.",
+    "Extend the fragment stage. Look up and decode the field, compute f, darken base color after it is assembled, and adjust roughness after its map is applied.",
+    "Add update and dispose. Give the patched shader variant a distinct cache key, with a separate one for the local-frame variant."
+  ],
+  "integration": "**Order (observed).** Install: update transforms, sample all fields, create textures, clone materials, assign them. The shader text is patched at compile time, and a missing insertion point throws then, not at install.\n\n**Field update.** Omitting the argument reuses the current water source. Update transforms, sample all meshes, and allocate any new textures before changing uniforms, so a bad callback value leaves the previous state intact. Reuse a texture if its width and height are unchanged: overwrite its bytes and flag it for upload. Otherwise swap in a new texture and dispose the old one. Then set mode 1, bounds, size and height range, and sync backend uniforms.\n\n**Level update.** A finite number sets mode 0 and the level, binds the placeholder, syncs, and frees field textures. It does no resampling.\n\n**Triggers.** Nothing resamples automatically. Call update after water or meshes change. The survey inverse is fixed at install.\n\n**Tuning.** Observed values are band 0.23 m, spacing target 0.105 m, at least 9 and at most 512 samples per axis, 65536 per mesh, darkening 0.24, roughness scale 0.68 and floor 0.14.\n\n**Connecting outputs.** Feed f only into the two material terms. Preserve alpha, and compose with any existing color or roughness graph. The node version does this by wrapping the source's color and roughness nodes, or the material defaults.\n\n**Proposed choices.** Spread updates of many meshes over several frames only if you accept temporary mismatch between meshes; that gives up the all-at-once commit. If your engine lacks a compile hook, make a shader variant with the same formulas.",
+  "cost": "**Derived budget.** A field holds N = width·height ≤ 65536 samples at 4 bytes, so at most 256 KiB of texel data per mesh. A hundred capped meshes need about 25 MiB, before any duplicate CPU and GPU copies. A field update makes N callback calls per mesh and builds new byte arrays for all meshes before committing, even when textures are reused. Instanced bounds cost O(instance count) per survey. Local bounds cost O(vertices) once.\n\n**Fragment cost.** The WebGL path adds one texture fetch in field mode and none in level mode, plus a few arithmetic operations. The node graph includes the field sample with a mode blend; check the compiled shader for its real cost in level mode.\n\n**Profiling plan (proposed, not run).** Time sampling separately from upload for 1, 10 and 100 meshes. Log each mesh's grid size and actual spacing extent/(size−1). Compare GPU frame time with the effect off, in level mode and in field mode at the same view. Watch material and program counts.",
+  "risks": "- **Blurry or missed shorelines on large meshes.** The 512 and 65536 limits widen the sample spacing. Log it, and split large or widely instanced meshes.\n- **Faded wetness near dry areas, even below water.** Filtered b is under 1 there. Inspect b as a debug color.\n- **Wet surfaces under bridges or inside sealed rooms.** There is one water height per X/Z and no occlusion test. Use separate masks if this matters.\n- **Smooth surfaces get rougher when wet.** If R is below 0.14, the floor raises it. Proposed fix: take the minimum of R and the wet target.\n- **Stale or misplaced wetness after motion.** The field was not updated. Call update and compare bounds.\n- **Edge stretching on animated or batched geometry.** Bounds use cached geometry positions and handle only instancing specially, not skinning or batch transforms. Proposed: supply conservative bounds.\n- **Instances wrong only in the node backend.** The local-frame path uses the node system's local position, and the supplied files do not show whether that includes instance transforms. Test it.\n- **Program reuse between different host shaders.** Keep the original cache key inside the new one.\n- **Shader error after an engine upgrade.** A named shader chunk moved. Check the insertion points.",
+  "fixture": "A mesh has survey bounds x 0..1, y 0..1, z 0..0.2. Band is 0.23 and strength 1. Water returns 0.40 when x ≤ 0.5 and null otherwise.\n\n**Grid.** X: ceil(1/0.105)+1 = 11. Z: ceil(0.2/0.105)+1 = 3, raised to 9. That is 99 samples and 396 bytes.\n\n**Range.** pad = 0.115, lo = −0.345, hi = 1.345, span 1.69.\n\n**Texels.** q = round(0.745/1.69·65535) = 28890, so valid bytes are (112, 218, 255, 255). Columns i = 0..5 are valid; columns 6..10 are (0, 0, 0, 255).\n\n**Fragment** at x = 0.55, y = 0.515, with R = 0.8:\n- u = 0.55, so the grid position is 5.5, halfway between valid and invalid, and b = 0.5.\n- Decoded height = 28890/65535·1.69 − 0.345 ≈ 0.400008.\n- t ≈ 0.114992/0.23 ≈ 0.499965, so damp ≈ 0.500052.\n- f ≈ 0.250026.\n\n**Expected.** Color multiplier ≈ 0.939994. The wet roughness target is 0.544, giving final roughness ≈ 0.735993.",
+  "test": "These are proposed checks and have not been run. Use 1e-4 tolerance for a CPU reference and, initially, 0.01 for GPU readback.\n\n**Normal.** Reproduce the fixture's grid size, bytes and outputs.\n\n**Below water.** At x = 0.2, y = 0.2, expect f = 1. At x = 0.55, y = 0.2, expect f = 0.5. With strength 0.6, expect 0.6 and 0.3.\n\n**Boundaries.** At x = 0.2: y = w gives f = 1 and y = w+band gives 0, allowing for quantization. At x = 0.8 expect 0. Band 0 gives a near-step without NaN. Water at ±1000 m stays wet or dry respectively. A flat plane gets non-zero extents. A 100 m by 100 m mesh stays within 65536 samples.\n\n**Errors.** A callback returning NaN or undefined during update throws and leaves textures and uniforms unchanged. Invalid band, strength or a scaled matrix is rejected.\n\n**Regression.** Switch field → level → field and check the output and texture count. Dispose twice. Replace a mesh material externally, dispose, and confirm it is not overwritten. Render instanced and large-coordinate local-frame scenes on each backend. Non-qualifying material slots must be unchanged.",
+  "evidence": [
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 13,
+      "end": 37,
+      "symbol": "validateOptions"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 39,
+      "end": 49,
+      "symbol": "makeTexture"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 51,
+      "end": 106,
+      "symbol": "surveyBoundsFor"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 110,
+      "end": 130,
+      "symbol": "gridSize"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 134,
+      "end": 173,
+      "symbol": "heightRange"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 197,
+      "end": 206,
+      "symbol": "kjsWetFieldCell"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 208,
+      "end": 214,
+      "symbol": "kjsWetness"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 223,
+      "end": 280,
+      "symbol": "patchMaterial"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 282,
+      "end": 293,
+      "symbol": "createUniforms"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 300,
+      "end": 343,
+      "symbol": "installWetness"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 345,
+      "end": 391,
+      "symbol": "initialFields"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 395,
+      "end": 454,
+      "symbol": "nextWaterAt"
+    },
+    {
+      "path": "src/terrain/wetness.js",
+      "start": 456,
+      "end": 470,
+      "symbol": "dispose"
+    },
+    {
+      "path": "src/terrain/webgpu.js",
+      "start": 6,
+      "end": 35,
+      "symbol": "nodeMaterial"
+    },
+    {
+      "path": "src/rigid.js",
+      "start": 5,
+      "end": 19,
+      "symbol": "checkMatrix"
+    },
+    {
+      "path": "src/rigid.js",
+      "start": 24,
+      "end": 29,
+      "symbol": "updateSurveyWorld"
+    }
+  ],
+  "files": [
+    "src/terrain/wetness.js#L13-L37",
+    "src/terrain/wetness.js#L39-L49",
+    "src/terrain/wetness.js#L51-L106",
+    "src/terrain/wetness.js#L110-L130",
+    "src/terrain/wetness.js#L134-L173",
+    "src/terrain/wetness.js#L197-L206",
+    "src/terrain/wetness.js#L208-L214",
+    "src/terrain/wetness.js#L223-L280",
+    "src/terrain/wetness.js#L282-L293",
+    "src/terrain/wetness.js#L300-L343",
+    "src/terrain/wetness.js#L345-L391",
+    "src/terrain/wetness.js#L395-L454",
+    "src/terrain/wetness.js#L456-L470",
+    "src/terrain/webgpu.js#L6-L35",
+    "src/rigid.js#L5-L19",
+    "src/rigid.js#L24-L29"
+  ],
+  "blobs": {
+    "src/terrain/wetness.js": "fd837dc52ce36f7ee6f02f79e4e832711efd807d",
+    "src/terrain/webgpu.js": "d02668001bbe1d0e434fdef9f607c2abfc36ea4f",
+    "src/rigid.js": "7242408d36d2d5c565547a70acea64537c8493d2"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-24T16:45:15.801Z"
+  },
+  "brief": "Three-quarter view of a wooden garden footbridge whose posts stand in a calm shallow pond. The wood is visibly darker and glossier in a band just above the waterline and dry and matte higher up. Thin pale mint overlay: a small square grid of sample dots laid flat over the bridge footprint at water level, a mint horizontal line marking the water height on the posts and a second thin line a little above it marking the top of the wet band."
+}

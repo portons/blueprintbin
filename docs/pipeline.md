@@ -50,8 +50,8 @@ A repository gets a model's time only when there is proof that people noticed it
 - a Hacker News post that links it, with at least 30 points. The `hn` feed finds Show HN posts as they appear, and triage searches Hacker News once for a repository with no other proof
 - a Reddit post with at least 50 points
 - a place on a watched curated list or newsletter
-- at least 50 stars
-- a maintainer vouching: running it by hand, `pipeline suggest`, or the `vouched` label on a suggestion
+- at least 20 stars
+- a maintainer vouching: running it by hand, `pipeline suggest`, or the `vouched` label on a suggestion, or the owner's login in `vouch` in `pipeline.config.json`, which covers all of that owner's repositories
 
 The thresholds are `traction` in `pipeline.config.json`. A repository without proof is turned away as "no traction yet". It comes back when new proof arrives, when it is seen again after two weeks, or when it is seen again after the star threshold has come down to its star count.
 

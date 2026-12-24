@@ -25,7 +25,7 @@ A guide describes one repository's approach to one technique. It is written so t
 
 ## Hand it to an AI
 
-**Copy for AI** copies a prompt built around the guide. The arrow next to it previews the prompt and lets you pick a mode and a target language.
+**Copy for AI** copies a prompt built around the guide. The arrow next to it previews the prompt and lets you pick a mode. The prompt tells the AI to use the language and libraries your project already has.
 
 | Mode      | What the prompt asks the AI to do                             |
 | --------- | ------------------------------------------------------------- |
@@ -33,7 +33,7 @@ A guide describes one repository's approach to one technique. It is written so t
 | Implement | Build it in reversible steps and test it in the real runtime. |
 | Improve   | Fix one weakness of an implementation you already have.       |
 
-The site remembers the mode and target you used last. **Download** saves the guide as a Markdown file.
+The site remembers the mode you used last. **Download** saves the guide as a Markdown file.
 
 ## More than one implementation
 

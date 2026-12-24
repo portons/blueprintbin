@@ -1,3 +1,5 @@
+import { rank } from '/find.js'
+import { morph } from '/morph.js'
 const $ = (s) => document.querySelector(s),
   main = $('#main'),
   modal = $('#modal'),
@@ -42,6 +44,7 @@ for (const i of document.querySelectorAll('[data-lucide]'))
 let db,
   filter = 'All',
   stack = '',
+  maker = '',
   license = '',
   order = 'Featured',
   term = '',
@@ -50,20 +53,47 @@ let db,
   scan,
   query = '',
   focus = '',
-  target = localStorage.getItem('pb-target') || '',
   modalVersion = 0,
   missing,
-  spy
+  spy,
+  pager,
+  listed,
+  drawn = 0,
+  // Draws the gallery's cards down to a scroll position. Set by grid().
+  fillTo = () => {}
 const missed = new Set()
 const tech = (id) => db.techniques.find((t) => t.id === id)
 const spec = (id) => db.specs.find((s) => s.id === id)
 const pack = (id) => db.packs.find((p) => p.id === id)
 const lead = (t) => spec(t.implementations[0])
 const techOf = (s) => tech(s.technique)
+// Two addresses that show the same technique, each through its own guide.
+const related = (a, b) => {
+  const of = (id) => (tech(id) || techOf(spec(id) || {}))?.id
+  return !!of(a) && of(a) === of(b)
+}
 const goal = (id) => db.goals.find((g) => g.id === id)
 // What a guide is called: its technique, and its variant when that says more.
 const naming = (s) =>
   s.variant && s.variant !== s.title ? s.title + ' · ' + s.variant : s.title
+// Creators: the people and teams whose repositories the guides read. A
+// creator's address is their GitHub login in lower case: /by/<login>.
+const creators = () => {
+  const by = new Map()
+  for (const g of db.specs) {
+    if (g.preview || !/^[\w.-]+\/[\w.-]+$/.test(g.repo || '')) continue
+    const name = g.repo.split('/')[0],
+      id = name.toLowerCase()
+    if (!by.has(id)) by.set(id, { id, name, guides: [] })
+    by.get(id).guides.push(g)
+  }
+  return [...by.values()].sort(
+    (a, b) => b.guides.length - a.guides.length || a.id.localeCompare(b.id),
+  )
+}
+const creator = (id) => creators().find((c) => c.id === id.toLowerCase())
+const reposOf = (c) => [...new Set(c.guides.map((g) => g.repo.split('/')[1]))]
+const plural = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many)
 // A pack entry is a technique or one exact guide.
 const entryOf = (id) => spec(id) || tech(id)
 const label = (id) => (spec(id) ? naming(spec(id)) : tech(id)?.title)
@@ -354,6 +384,21 @@ async function api(path, data) {
 async function load() {
   db = await api('library')
 }
+// Draws a page. The page that is already open takes the new markup in place,
+// so counts and votes that arrive late change numbers and nothing else, and
+// so does another implementation of the technique that is open.
+let painted = {}
+function paint(html) {
+  const page = here(),
+    open = painted.page === page || related(painted.page, page)
+  if (open && painted.top === main.firstElementChild) morph(main, html)
+  else {
+    main.innerHTML = html
+    // A gallery someone arrives at starts from its first cards.
+    drawn = 0
+  }
+  painted = { page, top: main.firstElementChild }
+}
 const button = (action, text, icon = '', id = '', cls = '', label = text) =>
   `<button type="button" class="${cls}" data-a="${action}" data-id="${e(id)}" title="${e(label)}" aria-label="${e(label)}">${icon ? ic(icon) : ''}${e(text)}</button>`
 function popup(s) {
@@ -450,7 +495,10 @@ function hero() {
   ctx.fillStyle = fade
   ctx.fillRect(0, 0, w, h)
 }
-window.addEventListener('resize', hero)
+window.addEventListener('resize', () => {
+  hero()
+  measure()
+})
 // x is a technique, shown by its leading guide, or one guide. The picture
 // when the guide has one, otherwise the cited file names.
 function art(x, c = '') {
@@ -480,10 +528,15 @@ const usesFor = (x) =>
     0,
   )
 // Shared numbers on a card, shown once there is something to show.
-const stats = (x) =>
-  social() && (likesFor(x.id) || usesFor(x))
-    ? `<span class="stats">${likesFor(x.id) ? ic('heart') + likesFor(x.id) : ''}${usesFor(x) ? `<span title="Downloads, prompt copies and agent reads">${ic('download')}${usesFor(x)}</span>` : ''}</span>`
-    : ''
+const stats = (x) => {
+  const one = (n, icon, title) =>
+    n ? `<span title="${title}">${ic(icon)}${n}</span>` : ''
+  const all =
+    social() &&
+    one(likesFor(x.id), 'heart', 'People who saved it') +
+      one(usesFor(x), 'download', 'Downloads, prompt copies and agent reads')
+  return all ? `<span class="stats">${all}</span>` : ''
+}
 const heart = (x) =>
   button(
     'like',
@@ -493,14 +546,13 @@ const heart = (x) =>
     'heart' + (liked(x.id) ? ' liked' : ''),
     liked(x.id) ? 'Remove from saved' : 'Save ' + x.title,
   )
-// x is a technique or a pack.
-function actions(x) {
-  return `<div class="actions">${button('copy', 'Copy for AI', 'sparkles', x.id, 'copy')}${button('modes', '', 'chevron-down', x.id, 'mode', 'Preview prompt, choose mode and language')}${button('download', '', 'download', x.id, 'push', 'Download Markdown' + (usesFor(x) ? ' · ' + usesFor(x) + (social() ? ' downloads' : ' local downloads') : ''))}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div>`
-}
+// One line of plain facts: what it is written in, and on what terms.
+const terms = (s) =>
+  `<span>${e(s.tech.split(' / ').slice(0, 2).join(', '))}</span><span class="${s.license ? '' : 'warn'}"${s.license ? '' : ' title="GitHub names no standard license for this repository. Read its license file before you rely on it."'}>${e(s.license || 'License unclear')}</span>`
 function card(x) {
   const s = x.ids ? null : lead(x),
-    more = x.ids ? 0 : x.implementations.length - 1
-  return `<article class="card" data-item="${x.id}">${
+    n = x.ids ? x.ids.length : x.implementations.length
+  return `<article class="card" data-item="${x.id}"><div class="shot">${
     x.ids
       ? '<div class="packart">' +
         x.ids
@@ -509,18 +561,56 @@ function card(x) {
           .join('') +
         '</div>'
       : art(x)
-  }<span class="badge">${ic(icons[x.category] || 'layers')}${e(x.ids ? 'Pack' : x.local ? s.status : x.category)}</span>${heart(x)}
- <div class="body"><h3><a href="/${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}${
-   s
-     ? `<div class="tags">${s.tech
-         .split(' / ')
-         .slice(0, 2)
-         .map((k) => '<span>' + e(k) + '</span>')
-         .join(
-           '',
-         )}<span class="${s.license ? '' : 'warn'}"${s.license ? '' : ' title="GitHub names no standard license for this repository. Read its license file before you rely on it."'}>${e(s.license || 'License unclear')}</span></div>`
-     : ''
- }<div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
+  }${heart(x)}<div class="quick">${button('copy', 'Copy for AI', 'sparkles', x.id, 'primary')}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div></div>
+ <div class="body"><h3><a href="/${x.id}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}<div class="meta"><span class="count-of">${n} ${x.ids ? 'guides' : n === 1 ? 'guide' : 'guides'}</span>${s ? terms(s) : `<span>${x.local ? 'Your pack' : 'Starter pack'}</span>`}${stats(x)}</div></div></article>`
+}
+// What changed about one thing is changed where it stands. Drawing the page
+// again would drop pictures and move what someone is looking at.
+function touch(id) {
+  for (const b of document.querySelectorAll(
+    `[data-a="like"][data-id="${id}"]`,
+  )) {
+    const on = liked(id),
+      vote = b.classList.contains('vote')
+    if (on && !b.classList.contains('liked')) pulse(b, 'pop')
+    b.classList.toggle('liked', on)
+    if (b.classList.contains('heart'))
+      b.title = on ? 'Remove from saved' : 'Save ' + item(id).title
+    else
+      b.lastChild.textContent = vote
+        ? on
+          ? 'Your pick'
+          : 'Mark this one as best'
+        : on
+          ? 'Saved'
+          : 'Save'
+    b.ariaLabel = b.title
+  }
+  const t = pack(id) || tech(id) || tech(spec(id)?.technique)
+  for (const c of document.querySelectorAll(`.card[data-item="${t?.id}"]`)) {
+    c.querySelector('.stats')?.remove()
+    c.querySelector('.meta').insertAdjacentHTML('beforeend', stats(t))
+  }
+}
+// Runs a one-off animation, also when the last one has not finished.
+function pulse(el, name) {
+  el.classList.remove(name)
+  void el.offsetWidth
+  el.classList.add(name)
+  el.addEventListener('animationend', () => el.classList.remove(name), {
+    once: true,
+  })
+}
+// A button that did its job says so itself, right under the pointer.
+function done(b) {
+  if (!b?.isConnected || b.dataset.done) return
+  const was = b.innerHTML
+  b.dataset.done = '1'
+  b.innerHTML = ic('check') + (b.textContent.trim() ? 'Copied' : '')
+  setTimeout(() => {
+    b.innerHTML = was
+    delete b.dataset.done
+  }, 1700)
 }
 const empty = (title, body, btn = '') =>
   `<div class="empty"><h3>${e(title)}</h3>${e(body)}<div>${btn}</div></div>`
@@ -528,6 +618,11 @@ const stacks = (t) =>
   t.implementations.flatMap((id) => spec(id).tech.split(' / '))
 // Published techniques only. Proposals live on the Review screen.
 const shelf = () => db.techniques.filter((t) => !t.preview)
+const makerFits = (t) =>
+  !maker ||
+  t.implementations.some(
+    (id) => spec(id).repo.split('/')[0].toLowerCase() === maker,
+  )
 const licenseFits = (t) =>
   !license ||
   t.implementations.some((id) =>
@@ -535,6 +630,18 @@ const licenseFits = (t) =>
       ? permissive(spec(id).license)
       : spec(id).license === license,
   )
+// What a technique says about itself, the most telling first.
+const about = (t) => {
+  const own = t.implementations.map(spec)
+  const all = (...keys) =>
+    own.flatMap((s) => keys.map((k) => s[k] || '')).join(' ')
+  return [
+    t.title,
+    all('variant') + ' ' + t.category + ' ' + t.id,
+    t.summary + ' ' + all('repo', 'tech'),
+    all('summary', 'mechanism', 'contract', 'integration'),
+  ]
+}
 function grid() {
   let list =
     tab === 'saved'
@@ -545,36 +652,21 @@ function grid() {
             (t) =>
               (filter === 'All' || filter === t.category) &&
               (!stack || stacks(t).includes(stack)) &&
+              makerFits(t) &&
               licenseFits(t),
           )
   // The front page shows goals until someone searches.
   $('#grid').className =
     tab === 'explore' && !term.trim()
-      ? 'goals'
+      ? 'home'
       : 'grid' + (tab === 'packs' ? ' packgrid' : '')
   if (tab === 'explore' && !term.trim()) {
-    $('#grid').innerHTML = goals()
+    morph($('#grid'), goals())
     return iconize()
   }
   if (tab === 'explore') list = shelf()
-  if (tab === 'explore' && term.trim()) {
-    const words = term.toLowerCase().trim().split(/\s+/)
-    list = list.filter((t) => {
-      const text = [
-        t.title,
-        t.summary,
-        t.category,
-        t.id,
-        ...t.implementations.flatMap((id) => {
-          const s = spec(id)
-          return [s.repo, s.tech, s.mechanism, s.contract, s.integration]
-        }),
-      ]
-        .join(' ')
-        .toLowerCase()
-      return words.every((w) => text.includes(w))
-    })
-  }
+  const typed = ['explore', 'browse'].includes(tab) && term.trim()
+  if (typed) list = rank(list, term, about)
   if (order === 'Downloads') list.sort((a, b) => usesFor(b) - usesFor(a))
   if (order === 'Name') list.sort((a, b) => a.title.localeCompare(b.title))
   if (order === 'Liked')
@@ -593,17 +685,26 @@ function grid() {
     $('#count').textContent =
       list.length === shelf().length
         ? list.length + ' techniques'
-        : list.length + ' of ' + shelf().length + ' techniques'
-  $('#grid').innerHTML =
-    list.map(card).join('') ||
-    (tab === 'saved'
+        : list.length + (list.length === 1 ? ' technique' : ' techniques')
+  // Cards are drawn as the page scrolls to them. The same list drawn again,
+  // after a like or a download, keeps as many cards as it had.
+  const key = [tab, filter, stack, maker, license, order, term].join('\n')
+  if (key !== listed) drawn = 0
+  listed = key
+  drawn = Math.min(drawn, list.length)
+  pager?.disconnect()
+  fillTo = () => {}
+  const drawing = list.length
+    ? list.slice(0, drawn).map(card).join('') +
+      '<div class="more-cards" aria-hidden="true"></div>'
+    : tab === 'saved'
       ? empty(
           'Nothing saved yet',
           'Use the heart on a technique or pack to keep it here.',
           button('explore', 'Explore gallery', 'compass'),
         )
       : empty(
-          'No matching techniques',
+          typed ? 'Nothing matches “' + typed + '”' : 'No matching techniques',
           site.hosted
             ? 'Nothing in the catalog covers that yet. Searches that come up empty tell the pipeline what to look for next.'
             : 'Try a different category or research this topic on GitHub.',
@@ -612,57 +713,93 @@ function grid() {
               ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('2-request-technique.yml', { technique: term.trim() })}">${ic('message-square-plus')}Ask for this technique</a> <a class="btn" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml', { subsystem: term.trim() })}">${ic('plus')}Suggest a repository</a>`
               : ''
             : button('query', 'Research this topic', 'search'),
-        ))
+        ) + nearest(typed)
+  if (drawn) morph($('#grid'), drawing)
+  else $('#grid').innerHTML = drawing
+  const tail = $('#grid .more-cards')
+  if (tail) {
+    const add = (n) => {
+      tail.insertAdjacentHTML(
+        'beforebegin',
+        list
+          .slice(drawn, drawn + n)
+          .map(card)
+          .join(''),
+      )
+      drawn = Math.min(list.length, drawn + n)
+    }
+    // One row at a time, until the cards reach a screen below the fold, or
+    // below y for a page about to be scrolled there.
+    const fill = (y = scrollY) => {
+      const row =
+        getComputedStyle($('#grid')).gridTemplateColumns.split(' ').length || 1
+      while (
+        drawn < list.length &&
+        tail.getBoundingClientRect().top + scrollY < y + innerHeight * 2
+      )
+        add(row)
+      if (drawn >= list.length) {
+        pager.disconnect()
+        tail.remove()
+      }
+    }
+    // Watching afresh after each fill asks again where the end is, so a jump
+    // straight to the bottom of the page never leaves it waiting there.
+    pager = new IntersectionObserver(
+      (seen) => {
+        if (!seen.some((x) => x.isIntersecting)) return
+        fill()
+        if (!tail.isConnected) return
+        pager.unobserve(tail)
+        pager.observe(tail)
+      },
+      { rootMargin: '100% 0px' },
+    )
+    fillTo = (y) => tail.isConnected && fill(y)
+    fill()
+    if (tail.isConnected) pager.observe(tail)
+  }
   iconize()
   // A search that found nothing is worth remembering, once it settles.
   clearTimeout(missing)
   const q = term.trim().toLowerCase()
-  if (tab === 'explore' && !list.length && q.length > 3 && !missed.has(q))
+  if (typed && !narrowed() && !list.length && q.length > 3 && !missed.has(q))
     missing = setTimeout(() => {
       missed.add(q)
       api('miss', { q }).catch(() => {})
     }, 2500)
 }
-function filters() {
-  const cats = [
-    'All',
-    'Rendering',
-    'Physics',
-    'Terrain',
-    'Water',
-    'Atmosphere',
-    'Vegetation',
-    'Gameplay',
-    'World',
-    'Camera',
-    'Performance',
-    ...shelf().map((t) => t.category),
-  ]
-  const categories = [...new Set(cats)].filter(
-    (c) => c === 'All' || shelf().some((t) => t.category === c),
-  )
-  let top = categories.slice(0, 7),
-    rest = categories.slice(7)
-  if (rest.includes(filter)) {
-    rest.push(top.pop())
-    top.push(filter)
-    rest = rest.filter((c) => c !== filter)
-  }
-  $('#filters').innerHTML =
-    top
-      .map((c) =>
-        button(
-          'filter',
-          c,
-          c === 'All' ? 'layout-grid' : icons[c],
-          c,
-          c === filter ? 'on' : '',
-        ),
-      )
-      .join('') +
-    (rest.length
-      ? `<div class="more"><span class="chip">More ${ic('chevron-down')}</span><select aria-label="More categories" id="more"><option value="">More</option>${rest.map((c) => '<option>' + e(c) + '</option>').join('')}</select></div>`
+const narrowed = () => filter !== 'All' || !!stack || !!maker || !!license
+// A search that found nothing still points somewhere.
+function nearest(q) {
+  const close = q ? rank(shelf(), q, about, true).slice(0, 3) : []
+  return (
+    (narrowed() && tab === 'browse'
+      ? `<div class="near">${button('clear', 'Clear filters', 'x')}</div>`
+      : '') +
+    (close.length
+      ? `<div class="near"><h2>Closest matches</h2>${close.map(choice).join('')}</div>`
       : '')
+  )
+}
+// Every category, with how many techniques it holds under the other filters.
+function filters() {
+  const pool = shelf().filter(
+    (t) =>
+      (!stack || stacks(t).includes(stack)) && makerFits(t) && licenseFits(t),
+  )
+  const found = term.trim() ? rank(pool, term, about) : pool
+  const count = (c) => found.filter((t) => t.category === c).length
+  const cats = [...new Set(shelf().map((t) => t.category))].sort()
+  morph(
+    $('#filters'),
+    ['All', ...cats]
+      .map((c) => {
+        const n = c === 'All' ? found.length : count(c)
+        return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'layout-grid' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everything' : e(c)}</span><b>${n}</b></button>`
+      })
+      .join(''),
+  )
 }
 const pick = (id, label, icon, text, options) =>
   `<label class="sort">${ic(icon)}<span>${e(text)}</span>${ic('chevron-down')}<select id="${id}" aria-label="${label}">${options}</select></label>`
@@ -670,14 +807,18 @@ const pick = (id, label, icon, text, options) =>
 // guides lead; the rest show what is mapped and still missing.
 const guided = (g) =>
   g.techniques.filter((t) => tech(t.id) && !tech(t.id).preview)
+// The names of a goal's techniques, so the right card is found by reading it.
+const named = (have) =>
+  e(
+    have
+      .slice(0, 3)
+      .map((t) => tech(t.id).title)
+      .join(', '),
+  ) + (have.length > 3 ? ` <b>+${have.length - 3} more</b>` : '')
 function goals() {
   const want = (g) => e(g.title.replace(/^I want to /, ''))
   const row = (g) => {
     const have = guided(g)
-    const count = have.reduce(
-      (n, t) => n + tech(t.id).implementations.length,
-      0,
-    )
     return `<a class="goal ${have.length ? '' : 'bare'}" href="/goal/${g.id}">${
       have.length
         ? `<div class="goal-art">${have
@@ -685,36 +826,68 @@ function goals() {
             .map((t) => art(tech(t.id)))
             .join('')}</div>`
         : ''
-    }<div class="goal-body"><small>I want to</small><h3>${want(g)}</h3><div class="meta">${
+    }<div class="goal-body"><h3>${want(g)}</h3><p>${
       have.length
-        ? count +
-          (count === 1 ? ' guide' : ' guides') +
-          ' across ' +
-          have.length +
-          ' of ' +
-          g.techniques.length +
-          ' techniques'
+        ? named(have)
         : g.techniques.length + ' techniques mapped, no guide yet'
-    }</div></div></a>`
+    }</p></div></a>`
   }
-  const withGuides = db.goals.filter((g) => guided(g).length)
+  const ready = db.goals.filter((g) => guided(g).length)
   const bare = db.goals.filter((g) => !guided(g).length)
+  const groups = [...new Set(ready.map((g) => g.group || 'More'))]
+  const last = recent()
+    .slice(0, 3)
+    .map((id) => entryOf(id))
+  const again = (x) =>
+    `<a class="again" href="/${x.id}">${art(x)}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.category)}</small></span></a>`
   return (
-    withGuides.map(row).join('') +
+    (last.length
+      ? `<section class="shelf"><h2>Pick up where you left off</h2><div class="agains">${last.map(again).join('')}</div></section>`
+      : '') +
+    groups
+      .map(
+        (name) =>
+          `<section class="shelf"><h2>${e(name)}</h2><div class="goals">${ready
+            .filter((g) => (g.group || 'More') === name)
+            .map(row)
+            .join('')}</div></section>`,
+      )
+      .join('') +
     (bare.length
-      ? `<h2 class="goals-rest">Mapped, waiting for their first guide</h2>` +
-        bare.map(row).join('')
-      : '')
+      ? `<section class="shelf"><h2>Mapped, waiting for their first guide</h2><div class="goals">${bare.map(row).join('')}</div></section>`
+      : '') +
+    connect()
   )
+}
+// The other way in: the agent searches and reads the catalog by itself.
+const connect = () =>
+  social()
+    ? `<section class="connect"><div><h2>Or let your agent look things up</h2><p>Connect it once. It can then search the catalog and read guides while it works on your game.</p></div><div>${command('claude mcp add --transport http blueprintbin ' + endpoint())}<p class="fine"><a class="link inline" href="/docs/mcp">Codex, Cursor, ChatGPT and the Claude app</a> connect with the same address.</p></div></section>`
+    : ''
+// One technique of a goal: what it does, and each project's take on it.
+function way(t) {
+  return `<article class="card way" data-item="${t.id}">${art(t)}<div class="body"><h3><a href="/${t.id}">${e(t.title)}</a></h3><p class="sum">${e(t.summary)}</p><div class="takes">${t.implementations
+    .map((id) => {
+      const s = spec(id)
+      return `<a href="/${id}"><strong>${e(s.variant || s.title)}</strong><small>${e(s.repo)}</small></a>`
+    })
+    .join('')}</div></div>${heart(t)}</article>`
 }
 function goalPage(g) {
   tab = 'explore'
   chrome()
   const have = guided(g)
   const gaps = g.techniques.filter((t) => !have.includes(t))
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
- <div class="label">Goal</div><h1 class="goal-title">${e(g.title)}</h1><p class="lede">${g.techniques.length} techniques get you there. ${have.length ? have.length + (have.length === 1 ? ' has' : ' have') + ' guides so far.' : 'None has a guide yet.'}</p>
- ${have.length ? `<div class="grid goal-grid">${have.map((t) => card(tech(t.id))).join('')}</div>` : ''}
+  paint(`<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
+ <h1 class="goal-title">${e(g.title)}</h1><p class="lede">${
+   have.length
+     ? have.length === 1
+       ? 'One technique does this. Open it, or go straight to a guide.'
+       : have.length +
+         ' ways to get there. They solve different parts, so you may want more than one.'
+     : 'No technique under this goal has a guide yet.'
+ }</p>
+ ${have.length ? `<div class="ways">${have.map((t) => way(tech(t.id))).join('')}</div>` : ''}
  ${
    gaps.length
      ? `<h2 class="goals-rest">Mapped, no guide yet</h2><div class="gaps">${gaps
@@ -730,9 +903,129 @@ function goalPage(g) {
          )
          .join('')}</div>`
      : ''
- }</div>`
+ }</div>`)
   iconize()
-  scrollTo(0, 0)
+  land()
+}
+// One guide, on a creator's page: what it explains and which repository.
+function piece(g) {
+  return `<article class="card piece"><div class="shot">${art(g)}</div><div class="body"><h3><a href="/${g.id}">${e(naming(g))}</a></h3><p class="sum">${e(g.gist || g.summary)}</p><div class="meta"><span class="count-of">${e(g.repo.split('/')[1])}</span>${terms(g)}</div></div></article>`
+}
+// Everything in the catalog that reads one creator's code, at an address
+// that can be sent to someone.
+function creatorPage(c) {
+  tab = 'creators'
+  chrome()
+  const repos = reposOf(c)
+  const guides = [...c.guides].sort(
+    (a, b) =>
+      a.repo.localeCompare(b.repo) || naming(a).localeCompare(naming(b)),
+  )
+  paint(`<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
+ <h1 class="goal-title by-name">${face(c)}<span>${e(c.name)}</span></h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
+ <div class="buttons">${button('share', 'Copy link', 'link', 'by/' + c.id, 'primary')}<a class="btn" target="_blank" rel="noreferrer" href="https://github.com/${e(c.name)}">${github}${e(c.name)} on GitHub</a></div>
+ <div class="grid">${guides.map(piece).join('')}</div></div>`)
+  iconize()
+  land()
+}
+// A creator's picture is their GitHub one. Their initial shows until it
+// arrives, and stays if it never does.
+const face = (c) =>
+  `<span class="face" data-i="${e(c.name[0].toUpperCase())}"><img src="https://github.com/${e(c.name)}.png?size=96" alt="" width="40" height="40" loading="lazy" decoding="async"></span>`
+addEventListener(
+  'error',
+  (ev) => ev.target.matches?.('.face img') && ev.target.remove(),
+  true,
+)
+const makes = (c) => [...new Set(c.guides.map((g) => g.category))]
+const stacksOf = (c) => [
+  ...new Set(c.guides.flatMap((g) => g.tech.split(' / '))),
+]
+// What a search of creators reads: the name, the libraries, the guides.
+const aboutCreator = (c) => [
+  c.name,
+  reposOf(c).join(' '),
+  c.guides.map(naming).join(' ') + ' ' + makes(c).join(' '),
+]
+// A creator with several guides shows some of them. Pictures from different
+// repositories come first.
+function makerCard(c) {
+  const seen = new Set()
+  const first = c.guides.filter((g) => !seen.has(g.repo) && seen.add(g.repo))
+  const shots = [...first, ...c.guides.filter((g) => !first.includes(g))].slice(
+    0,
+    3,
+  )
+  return `<a class="maker" href="/by/${e(c.id)}"><div class="maker-art">${shots.map((g) => art(g)).join('')}</div><div class="maker-body">${face(c)}<span><strong>${e(c.name)}</strong><small>${plural(c.guides.length, 'guide')} · ${e(makes(c).join(', '))}</small></span></div></a>`
+}
+// A creator with one guide is one line: who, and what the guide is about.
+function makerRow(c) {
+  const g = c.guides[0]
+  return `<a class="maker-row" href="/by/${e(c.id)}">${face(c)}<span><strong>${e(c.name)}</strong><small>${e(naming(g))}</small></span>${art(g)}</a>`
+}
+// The creators that fit the search, the category and the stack.
+function people() {
+  const pool = creators().filter((c) => !stack || stacksOf(c).includes(stack))
+  const found = term.trim() ? rank(pool, term, aboutCreator) : pool
+  const cats = [...new Set(creators().flatMap(makes))].sort()
+  morph(
+    $('#filters'),
+    ['All', ...cats]
+      .map((c) => {
+        const n =
+          c === 'All'
+            ? found.length
+            : found.filter((x) => makes(x).includes(c)).length
+        return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'users' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everyone' : e(c)}</span><b>${n}</b></button>`
+      })
+      .join(''),
+  )
+  const list = found.filter(
+    (c) => filter === 'All' || makes(c).includes(filter),
+  )
+  const many = list.filter((c) => c.guides.length > 1),
+    one = list.filter((c) => c.guides.length === 1)
+  $('#count').textContent = plural(list.length, 'creator')
+  morph(
+    $('#people'),
+    list.length
+      ? (many.length
+          ? `<div class="makers">${many.map(makerCard).join('')}</div>`
+          : '') +
+          (one.length
+            ? `${many.length ? '<h2 class="makers-rest">One guide each</h2>' : ''}<div class="maker-rows">${one.map(makerRow).join('')}</div>`
+            : '')
+      : empty(
+          term.trim()
+            ? 'Nobody matches “' + term.trim() + '”'
+            : 'No creator fits these filters',
+          'Search reads creator names, their libraries and what the guides are about.',
+          filter !== 'All' || stack
+            ? button('clear', 'Clear filters', 'x')
+            : '',
+        ),
+  )
+  iconize()
+}
+// Every creator, the ones with the most guides first, with the gallery's
+// search, categories and stack filter.
+function creatorsPage() {
+  tab = 'creators'
+  recall()
+  // A category counts here when any creator makes it.
+  if (filter !== 'All' && !creators().some((c) => makes(c).includes(filter)))
+    filter = 'All'
+  chrome()
+  const all = [...new Set(creators().flatMap(stacksOf))].sort()
+  paint(`<div class="wrap"><div class="subhead slim"><h1>Creators</h1><div class="search">${ic('search')}<input id="search" type="search" aria-label="Search creators" placeholder="Search creators, libraries, topics…" value="${e(term)}"><kbd>/</kbd></div></div>
+ <div class="gallery"><aside class="filters" id="filters" aria-label="What they make"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}</div></div><div id="people"></div></div></div></div>`)
+  $('#search').oninput = (ev) => {
+    term = ev.target.value
+    keep()
+    people()
+  }
+  people()
+  land()
 }
 // Header state: the active tab, and Review only when something waits.
 function chrome() {
@@ -742,11 +1035,31 @@ function chrome() {
   link.textContent =
     'Review' + (db.proposals.length ? ' · ' + db.proposals.length : '')
   document
-    .querySelectorAll('nav a')
+    .querySelectorAll('header a[href^="/"]:not(.logo)')
     .forEach((a) => a.classList.toggle('on', a.pathname === '/' + tab))
   // On a narrow screen the links scroll sideways. Keep the open one in view.
-  $('nav a.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const on = $('header nav a.on'),
+    nav = $('header nav')
+  if (
+    on &&
+    (on.offsetLeft < nav.scrollLeft ||
+      on.offsetLeft + on.offsetWidth > nav.scrollLeft + nav.clientWidth)
+  )
+    nav.scrollTo({
+      left: on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2,
+      behavior: calm() ? 'auto' : 'smooth',
+    })
+  ink()
 }
+// The line under the open link slides from one to the next.
+function ink() {
+  const on = $('header nav a.on'),
+    line = $('#ink')
+  line.style.opacity = on ? 1 : 0
+  if (on)
+    line.style.transform = `translateX(${on.offsetLeft}px) scaleX(${on.offsetWidth / 100})`
+}
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 function review() {
   const kinds = {
     'new-technique': 'New technique',
@@ -778,6 +1091,8 @@ function review() {
  }</div></div>`
   iconize()
 }
+const searchBox = (hint) =>
+  `<div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="${hint}" value="${e(term)}"><kbd>/</kbd></div>`
 function render() {
   chrome()
   if (tab === 'review') return review()
@@ -791,81 +1106,116 @@ function render() {
     Liked: social() ? 'Most liked' : 'Liked first',
     Name: 'Name A–Z',
   }
-  main.innerHTML =
+  paint(
     (tab === 'explore'
-      ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>Pick a goal. It opens the techniques that get you there and, for each, the best open-source implementations, explained for your AI.</p>
- <div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="Search techniques, repos, stacks…" value="${e(term)}"><kbd>/</kbd></div></div></div>`
+      ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>See how open-source projects solved it, then hand the guide to your AI and build your own.</p>
+ ${searchBox('Search techniques, repos, stacks…')}
+ <div class="by"><span>${ic('users')}Browse by creator</span>${creators()
+   .slice(0, 5)
+   .map(
+     (c) =>
+       `<a href="/by/${e(c.id)}">${e(c.name)}<b>${c.guides.length}</b></a>`,
+   )
+   .join(
+     '',
+   )}<a class="all" href="/creators">All ${creators().length} creators${ic('arrow-right')}</a></div></div></div>`
       : '') +
-    `<div class="wrap">${
-      tab === 'explore'
-        ? '<div class="gap-top"></div>'
-        : browse
-          ? `<div class="subhead slim"><div><h1>All techniques</h1></div><span class="count" id="count"></span></div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
-              'license',
-              'Filter by upstream license',
-              'scale',
-              { '': 'Any license', permissive: 'Permissive', MIT: 'MIT only' }[
-                license
-              ],
-              [
-                ['', 'Any license'],
-                ['permissive', 'Permissive licenses'],
-                ['MIT', 'MIT only'],
-              ]
-                .map(
-                  ([v, l]) =>
-                    '<option value="' +
-                    v +
-                    '" ' +
-                    (v === license ? 'selected' : '') +
-                    '>' +
-                    l +
-                    '</option>',
-                )
-                .join(''),
-            )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
-              'sort',
-              'Sort gallery',
-              'arrow-down-wide-narrow',
-              names[order],
-              Object.entries(names)
-                .map(
-                  ([k, v]) =>
-                    '<option value="' +
-                    k +
-                    '" ' +
-                    (k === order ? 'selected' : '') +
-                    '>' +
-                    v +
-                    '</option>',
-                )
-                .join(''),
-            )}</div></div>`
-          : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs on this device.'}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
-    }
- <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots · Likes and downloads stay on this device</div></div>`
-  if (tab === 'explore') {
-    hero()
+      `<div class="wrap">${
+        tab === 'explore'
+          ? ''
+          : browse
+            ? `<div class="subhead slim"><h1>All techniques</h1>${searchBox('Search techniques, repos, stacks…')}</div><div class="gallery"><aside class="filters" id="filters" aria-label="Categories"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick(
+                'license',
+                'Filter by upstream license',
+                'scale',
+                {
+                  '': 'Any license',
+                  permissive: 'Permissive',
+                  MIT: 'MIT only',
+                }[license],
+                [
+                  ['', 'Any license'],
+                  ['permissive', 'Permissive licenses'],
+                  ['MIT', 'MIT only'],
+                ]
+                  .map(
+                    ([v, l]) =>
+                      '<option value="' +
+                      v +
+                      '" ' +
+                      (v === license ? 'selected' : '') +
+                      '>' +
+                      l +
+                      '</option>',
+                  )
+                  .join(''),
+              )}${pick(
+                'maker',
+                'Filter by creator',
+                'user-round',
+                maker ? creator(maker).name : 'Any creator',
+                '<option value="">Any creator</option>' +
+                  [...creators()]
+                    .sort((a, b) => a.id.localeCompare(b.id))
+                    .map(
+                      (c) =>
+                        '<option value="' +
+                        e(c.id) +
+                        '" ' +
+                        (c.id === maker ? 'selected' : '') +
+                        '>' +
+                        e(c.name) +
+                        ' (' +
+                        c.guides.length +
+                        ')</option>',
+                    )
+                    .join(''),
+              )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
+                'sort',
+                'Sort gallery',
+                'arrow-down-wide-narrow',
+                names[order],
+                Object.entries(names)
+                  .map(
+                    ([k, v]) =>
+                      '<option value="' +
+                      k +
+                      '" ' +
+                      (k === order ? 'selected' : '') +
+                      '>' +
+                      v +
+                      '</option>',
+                  )
+                  .join(''),
+              )}</div></div>`
+            : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs, ' + (account.user ? 'kept with your account.' : 'on this device.')}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
+      }
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div>${browse ? '</div></div>' : ''}<div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`,
+  )
+  if (tab === 'explore') hero()
+  if ($('#search'))
     $('#search').oninput = (ev) => {
       term = ev.target.value
+      keep()
+      if (tab === 'browse') filters()
       grid()
     }
-  }
   if (browse) filters()
   grid()
 }
 // Docs are their own script and file, fetched the first time they are opened.
 let manual
+const loadDocs = () =>
+  (manual ||= Promise.all([
+    import('/docs.js'),
+    fetch('/docs.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ]))
 async function docsPage(id) {
   tab = 'docs'
   chrome()
-  manual ||= Promise.all([
-    import('/docs.js'),
-    fetch('/docs.json').then((r) => (r.ok ? r.json() : Promise.reject())),
-  ])
   let docs, file
   try {
-    ;[docs, file] = await manual
+    ;[docs, file] = await loadDocs()
   } catch {
     manual = null
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>The docs did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
@@ -883,22 +1233,23 @@ async function docsPage(id) {
       hosted: site.hosted,
     },
   ).html
-  scrollTo(0, 0)
+  land()
 }
 // The changelog is its own script and file too.
 let changes,
   logArea = '',
   logPage = 0
+const loadChanges = () =>
+  (changes ||= Promise.all([
+    import('/changelog.js'),
+    fetch('/changelog.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ]))
 async function changelogPage() {
   tab = 'changelog'
   chrome()
-  changes ||= Promise.all([
-    import('/changelog.js'),
-    fetch('/changelog.json').then((r) => (r.ok ? r.json() : Promise.reject())),
-  ])
   let page, log
   try {
-    ;[page, log] = await changes
+    ;[page, log] = await loadChanges()
   } catch {
     changes = null
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>The changelog did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
@@ -923,9 +1274,13 @@ let crewKit,
   crewTurn = 0,
   crewBeat = 0,
   crewOpen = sessionStorage.getItem('pb-crew') === 'open'
-const onCrew = () => here() === 'crew'
+// Whether visitors see the crew: its page, its link in the header and its
+// pill. Off while the agents have no model credit to work with. worker/crew.mjs
+// has the same switch.
+const crewOn = false
+const onCrew = () => crewOn && here() === 'crew'
 function crewShow() {
-  if (!crewData || !crewKit) return
+  if (!crewOn || !crewData || !crewKit) return
   $('#crew-link').classList.toggle('live', crewData.working > 0)
   const box = $('#crew')
   // On its own page the crew needs no widget.
@@ -950,7 +1305,7 @@ function crewShow() {
 }
 async function crewPoll() {
   clearTimeout(crewTimer)
-  if (!social()) return
+  if (!crewOn || !social()) return
   const full = onCrew()
   if (!document.hidden)
     try {
@@ -1003,10 +1358,142 @@ const here = () => {
     return ''
   }
 }
-function go(to) {
+// from is the row of a guide's list of implementations that was clicked. The
+// list then stays where it is while the guide around it changes.
+function go(to, from) {
   const url = '/' + String(to).replace(/^[#/]+/, '')
-  if (url !== location.pathname) history.pushState(null, '', url)
-  return route()
+  if (url === location.pathname + location.search) return route()
+  leave()
+  history.pushState({ k: Date.now().toString(36) }, '', url)
+  at = history.state.k
+  return travel(0, from)
+}
+// Back and Forward return to where the page was left, not to its top.
+history.scrollRestoration = 'manual'
+const places = JSON.parse(sessionStorage.getItem('pb-places') || '{}')
+let at = history.state?.k || 'first',
+  landing = 0,
+  held,
+  trip = 0,
+  shown = ''
+function leave() {
+  places[at] = Math.round(scrollY)
+  sessionStorage.setItem('pb-places', JSON.stringify(places))
+}
+addEventListener('pagehide', leave)
+function land() {
+  // The header stays as it was too, so that nothing on screen moves.
+  if (held) {
+    const row = document.querySelector('.rank.on')
+    scrollTo(0, scrollY + row.getBoundingClientRect().top - held.top)
+    held = null
+    lastY = scrollY
+    return
+  }
+  if (landing) fillTo(landing)
+  scrollTo(0, landing)
+  landing = 0
+  lastY = scrollY
+  document.documentElement.classList.remove('up')
+}
+// What a page needs before it can be drawn, so that the change itself is
+// instant and the old page stays until the new one is ready.
+async function prepare(page) {
+  if (/^docs(\/|$)/.test(page)) await loadDocs().catch(() => {})
+  else if (page === 'changelog') await loadChanges().catch(() => {})
+  else if (page && item(page)) await ensure(page).catch(() => {})
+}
+// Moves to the address in the bar. The picture someone clicked grows into
+// the picture on the page, and shrinks back on return.
+async function travel(y, row) {
+  const mine = ++trip,
+    page = here(),
+    from = shown,
+    root = document.documentElement
+  if (modal.open) modal.close()
+  const slow = setTimeout(() => root.classList.add('loading'), 140)
+  await prepare(page)
+  clearTimeout(slow)
+  // Someone who moved on while it loaded gets the page they asked for.
+  if (mine !== trip) return
+  root.classList.remove('loading')
+  const draw = async () => {
+    landing = y
+    // Measured now: the reader may have scrolled while the guide loaded.
+    held = row?.isConnected ? { top: row.getBoundingClientRect().top } : null
+    await route()
+  }
+  if (!document.startViewTransition || calm() || document.hidden) return draw()
+  const seen = (el) => {
+    const r = el?.getBoundingClientRect()
+    return r && r.bottom > 0 && r.top < innerHeight ? el : null
+  }
+  const picture = (id) =>
+    seen(
+      document.querySelector(
+        `.card[data-item="${CSS.escape(techOf(spec(id) || {})?.id || id)}"] .art`,
+      ),
+    ) || seen($('.header-art'))
+  const old = picture(page)
+  if (old) old.style.viewTransitionName = 'art'
+  const move = document.startViewTransition(async () => {
+    await draw()
+    const now = old && picture(from)
+    if (!now) return
+    now.style.viewTransitionName = 'art'
+    await Promise.race([
+      now
+        .querySelector('img')
+        ?.decode()
+        .catch(() => {}),
+      new Promise((ok) => setTimeout(ok, 90)),
+    ])
+  })
+  // A second click cuts the first move short. That is not an error.
+  move.ready.catch(() => {})
+  move.finished
+    .catch(() => {})
+    .then(() => {
+      for (const el of document.querySelectorAll('.art'))
+        el.style.viewTransitionName = ''
+    })
+  return move.updateCallbackDone
+}
+// A search and its filters are part of the address: they survive Back and a
+// reload, and can be sent to someone.
+const knobs = {
+  q: [() => term, (v) => (term = v), ''],
+  category: [() => filter, (v) => (filter = v), 'All'],
+  stack: [() => stack, (v) => (stack = v), ''],
+  creator: [() => maker, (v) => (maker = v), ''],
+  license: [() => license, (v) => (license = v), ''],
+  sort: [() => order, (v) => (order = v), 'Featured'],
+}
+function keep() {
+  const q = new URLSearchParams()
+  for (const [k, [get, , none]] of Object.entries(knobs))
+    if (get().trim() !== none) q.set(k, get().trim())
+  history.replaceState(
+    history.state,
+    '',
+    location.pathname + (q.size ? '?' + q : ''),
+  )
+}
+function recall() {
+  const q = new URLSearchParams(location.search)
+  for (const [k, [, set, none]] of Object.entries(knobs)) set(q.get(k) || none)
+  const known = {
+    filter: filter === 'All' || shelf().some((t) => t.category === filter),
+    stack: !stack || shelf().some((t) => stacks(t).includes(stack)),
+    license: ['', 'permissive', 'MIT'].includes(license),
+    order: ['Featured', 'Newest', 'Downloads', 'Liked', 'Name'].includes(order),
+  }
+  if (!known.filter) filter = 'All'
+  if (!known.stack) stack = ''
+  if (maker && !creator(maker)) maker = ''
+  maker = maker.toLowerCase()
+  if (!known.license) license = ''
+  if (!known.order) order = 'Featured'
 }
 // Addresses used to keep the page after a "#", such as /#crew. Those links
 // still land: the address is rewritten to the plain one.
@@ -1017,33 +1504,253 @@ function legacy() {
   history.replaceState(null, '', '/' + old + location.search)
   return true
 }
+let settled
 async function route() {
+  // While the crew is hidden, its address leads home.
+  if (!crewOn && here() === 'crew') history.replaceState(null, '', '/')
   const page = here()
   if (modal.open) modal.close()
-  if (page === 'crew' && social()) {
+  // The entrance plays when someone arrives, not when data refreshes.
+  // One that is still playing is left to finish.
+  if (page !== shown) {
+    main.classList.toggle('fresh', !landing && !related(page, shown))
+    clearTimeout(settled)
+    settled = setTimeout(() => main.classList.remove('fresh'), 1600)
+  }
+  shown = page
+  name(page)
+  if (page === 'crew' && crewOn && social()) {
     await crewPage()
-    return scrollTo(0, 0)
+    return land()
   }
   if (crewData) crewShow()
   if (page === 'changelog') {
     await changelogPage()
-    return scrollTo(0, 0)
+    return land()
   }
   if (page === 'docs' || page.startsWith('docs/'))
     return docsPage(page.slice(5))
   if (page.startsWith('goal/') && goal(page.slice(5)))
     return goalPage(goal(page.slice(5)))
+  if (page === 'creators') return creatorsPage()
+  if (page.startsWith('by/') && creator(page.slice(3)))
+    return creatorPage(creator(page.slice(3)))
   if (page && item(page)) {
     if (site.hosted && !item(page).ids && !item(page).full) {
       await ensure(page).catch(() => {})
       // Someone who moved on while it loaded gets the page they asked for.
       if (here() !== page) return
     }
+    remember(page)
     return entry(page)
   }
-  tab = ['saved', 'packs', 'review', 'browse'].includes(page) ? page : 'explore'
+  if (!['', 'explore', 'browse', 'saved', 'packs', 'review'].includes(page))
+    return lost(page)
+  tab = page || 'explore'
+  recall()
   render()
-  scrollTo(0, 0)
+  land()
+}
+// The tab, the history and a bookmark say which page it is.
+function name(page) {
+  const x = page && (pack(page) || spec(page) || tech(page))
+  const own = x
+    ? x.repo
+      ? naming(x)
+      : x.title
+    : page.startsWith('goal/')
+      ? goal(page.slice(5))?.title
+      : page.startsWith('by/')
+        ? creator(page.slice(3)) &&
+          'Guides to ' + creator(page.slice(3)).name + '’s code'
+        : {
+            browse: 'All techniques',
+            packs: 'Packs',
+            saved: 'Saved',
+            docs: 'Docs',
+            changelog: 'Changelog',
+            crew: 'Crew',
+            review: 'Review',
+            creators: 'Creators',
+          }[page.split('/')[0]]
+  document.title = own
+    ? own + ' · Blueprint Bin'
+    : 'Blueprint Bin · Blueprints for game tech'
+}
+// An address with nothing behind it says so, and offers what it may have meant.
+function lost(page) {
+  tab = ''
+  chrome()
+  const close = rank(
+    shelf(),
+    page.split('/').at(-1).replace(/[-_]+/g, ' '),
+    about,
+    true,
+  ).slice(0, 4)
+  main.innerHTML = `<div class="wrap lost"><div class="empty"><h3>There is no page at this address</h3>It may have been renamed or taken out of the catalog.<div class="buttons">${button('find', 'Search', 'search', '', 'primary')}<a class="btn" href="/explore">See all goals</a></div></div>${close.length ? `<div class="near"><h2>You may be after</h2>${close.map(choice).join('')}</div>` : ''}</div>`
+  land()
+}
+// The last guides opened on this device, offered first in the search panel.
+const recent = () => {
+  try {
+    return JSON.parse(localStorage.getItem('pb-recent') || '[]').filter(entryOf)
+  } catch {
+    return []
+  }
+}
+const remember = (id) =>
+  localStorage.setItem(
+    'pb-recent',
+    JSON.stringify([id, ...recent().filter((x) => x !== id)].slice(0, 6)),
+  )
+// Search from any page: goals, techniques, single guides, packs and pages.
+function finder() {
+  const row = (href, icon, title, sub) =>
+    `<a class="hit" role="option" href="${href}">${ic(icon)}<span><strong>${e(title)}</strong>${sub ? `<small>${e(sub)}</small>` : ''}</span>${ic('corner-down-left')}</a>`
+  const block = (title, rows) =>
+    rows.length ? `<h3>${title}</h3>` + rows.join('') : ''
+  const goalRow = (g) =>
+    row('/goal/' + g.id, 'compass', g.title, guided(g).length + ' techniques')
+  const techRow = (t) =>
+    row('/' + t.id, icons[t.category] || 'layers', t.title, t.summary)
+  const specRow = (s) =>
+    row('/' + s.id, 'file-code', naming(s), s.repo + ' · ' + s.tech)
+  const places = [
+    ['/browse', 'layout-grid', 'All techniques'],
+    ['/packs', 'layers', 'Packs'],
+    ['/saved', 'heart', 'Saved'],
+    ['/creators', 'users', 'Creators'],
+    ['/docs/mcp', 'terminal', 'Connect your agent'],
+    ['/docs', 'book-open', 'Docs'],
+    ['/changelog', 'history', 'Changelog'],
+  ]
+  popup(
+    `<div class="finder"><div class="search">${ic('search')}<input id="find" type="search" role="combobox" aria-expanded="true" aria-controls="hits" aria-label="Search everything" placeholder="Search goals, techniques, repos…" autocomplete="off" spellcheck="false">${close()}</div><div id="hits" role="listbox" aria-label="Results"></div><div class="keys"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div></div>`,
+  )
+  const input = $('#find'),
+    hits = $('#hits')
+  let n = 0
+  const mark = (to) => {
+    const rows = [...hits.querySelectorAll('.hit')]
+    if (!rows.length) return
+    n = (to + rows.length) % rows.length
+    rows.forEach((r, i) => {
+      r.classList.toggle('on', i === n)
+      r.ariaSelected = i === n
+      r.id = 'hit-' + i
+    })
+    input.setAttribute('aria-activedescendant', 'hit-' + n)
+    rows[n].scrollIntoView({ block: 'nearest' })
+  }
+  const show = () => {
+    const q = input.value.trim()
+    if (!q)
+      hits.innerHTML =
+        block(
+          'Opened lately',
+          recent().map((id) => {
+            const x = entryOf(id) || pack(id)
+            return x.repo ? specRow(x) : techRow(x)
+          }),
+        ) +
+        block('Goals', db.goals.filter((g) => guided(g).length).map(goalRow))
+    else {
+      const goals = rank(db.goals, q, (g) => [
+        g.title,
+        g.techniques.map((t) => t.title).join(' '),
+      ])
+      const techs = rank(shelf(), q, about)
+      const specs = rank(
+        db.specs.filter((s) => !s.preview),
+        q,
+        (s) => [s.variant || s.title, s.repo + ' ' + s.tech],
+      )
+      hits.innerHTML =
+        block('Techniques', techs.slice(0, 6).map(techRow)) +
+          block('Goals', goals.slice(0, 3).map(goalRow)) +
+          block('Guides', specs.slice(0, 6).map(specRow)) +
+          block(
+            'Packs',
+            rank(db.packs, q, (p) => [p.title, p.summary])
+              .slice(0, 3)
+              .map((p) => row('/' + p.id, 'layers', p.title, p.summary)),
+          ) +
+          block(
+            'Creators',
+            rank(creators(), q, (c) => [c.name, reposOf(c).join(' ')])
+              .slice(0, 3)
+              .map((c) =>
+                row(
+                  '/by/' + c.id,
+                  'user-round',
+                  c.name,
+                  plural(c.guides.length, 'guide'),
+                ),
+              ),
+          ) +
+          block(
+            'Pages',
+            rank(places, q, (p) => [p[2]]).map((p) => row(...p)),
+          ) || `<p class="none">Nothing matches “${e(q)}”.</p>`
+      hits.insertAdjacentHTML(
+        'beforeend',
+        techs.length > 6
+          ? row(
+              '/browse?q=' + encodeURIComponent(q),
+              'layout-grid',
+              'See all ' + techs.length + ' techniques',
+            )
+          : '',
+      )
+    }
+    hits.scrollTop = 0
+    mark(0)
+  }
+  input.oninput = show
+  input.onkeydown = (ev) => {
+    const by = { ArrowDown: 1, ArrowUp: -1 }[ev.key]
+    if (by) mark(n + by)
+    else if (ev.key === 'Enter') hits.querySelector('.hit.on')?.click()
+    // A search box spends the first Escape on emptying itself.
+    else if (ev.key === 'Escape') modal.close()
+    else return
+    ev.preventDefault()
+  }
+  hits.onpointermove = (ev) => {
+    const hit = ev.target.closest('.hit')
+    if (hit && !hit.classList.contains('on'))
+      mark([...hits.querySelectorAll('.hit')].indexOf(hit))
+  }
+  show()
+  input.focus()
+}
+// The bar steps aside while someone reads down, and is back as soon as they
+// turn around. The crew pill does the same.
+let lastY = 0,
+  ticking = false
+addEventListener(
+  'scroll',
+  () => {
+    if (ticking) return
+    ticking = true
+    requestAnimationFrame(() => {
+      ticking = false
+      const y = Math.max(0, scrollY)
+      if (Math.abs(y - lastY) < 6) return
+      document.documentElement.classList.toggle('up', y > lastY && y > 140)
+      lastY = y
+    })
+  },
+  { passive: true },
+)
+if (!/Mac|iP(hone|ad)/.test(navigator.platform))
+  $('header kbd').textContent = 'Ctrl K'
+function measure() {
+  document.documentElement.style.setProperty(
+    '--head',
+    $('header').offsetHeight + 'px',
+  )
+  ink()
 }
 function choice(x) {
   return `<a class="choice" href="/${x.id}">${ic(icons[x.category] || 'layers')}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.summary)}</small></span>${ic('arrow-up-right')}</a>`
@@ -1087,12 +1794,36 @@ const fileUrl = (s, f) =>
   `https://github.com/${e(s.repo)}/blob/${s.sha}/${e(f.split('#')[0].split('/').map(encodeURIComponent).join('/') + (f.includes('#') ? '#' + f.split('#')[1] : ''))}`
 function facts(s) {
   const origin = {
-    curated: ['badge-check', 'Curated guide'],
-    pipeline: ['bot', 'Pipeline draft, verified'],
-    community: ['users', 'Community guide'],
+    curated: ['badge-check', 'Curated'],
+    pipeline: ['bot', 'Pipeline, verified'],
+    community: ['users', 'Community'],
   }[s.origin] || ['file-search', s.status]
-  return `<div class="facts"><span class="fact">${ic(icons[s.category] || 'layers')}${e(s.category)}</span><span class="fact">${ic('cpu')}${e(s.tech)}</span><span class="fact ${s.license ? '' : 'warn'}" title="Upstream license. It is shown as information, not as permission to copy.">${ic('scale')}${e(s.license || (s.local ? 'License not checked' : 'License unclear'))}</span><span class="fact">${ic(origin[0])}${e(origin[1])}${s.verify?.score != null ? ' · ' + Math.round(s.verify.score * 100) + '% of claims supported' : ''}</span>${s.checked || s.verified_at ? `<span class="fact" title="The last day this guide was compared with its repository. Every guide is checked daily.">${ic('calendar-check')}Checked ${e(s.checked || s.verified_at)}</span>` : ''}${s.steps ? `<span class="fact">${ic('clock')}${Math.max(1, Math.round(words(s) / 220))} min read</span>` : ''}${s.upstream ? `<span class="fact warn">${ic('triangle-alert')}Upstream ${e(s.upstream)}</span>` : ''}</div>`
+  const row = (icon, name, value, cls = '', title = '') =>
+    `<div class="${cls}"${title ? ` title="${title}"` : ''}><dt>${ic(icon)}${name}</dt><dd>${value}</dd></div>`
+  return `<dl class="facts">${row(
+    'scale',
+    'License',
+    e(s.license || (s.local ? 'Not checked' : 'Unclear')),
+    s.license ? '' : 'warn',
+    'Upstream license. It is shown as information, not as permission to copy.',
+  )}${row(origin[0], 'Origin', e(origin[1]))}${s.verify?.score != null ? row('list-checks', 'Claims confirmed', Math.round(s.verify.score * 100) + '%', '', 'A second model compared the guide with the cited lines.') : ''}${
+    s.checked || s.verified_at
+      ? row(
+          'calendar-check',
+          'Last checked',
+          e(day(s.checked || s.verified_at)),
+          '',
+          'The last day this guide was compared with its repository. Every guide is checked daily.',
+        )
+      : ''
+  }${row('git-commit-horizontal', 'Revision', `<a target="_blank" rel="noreferrer" href="https://github.com/${e(s.repo)}/tree/${s.sha}">${e(s.sha.slice(0, 8))}</a>`)}${s.steps ? row('clock', 'Reading time', Math.max(1, Math.round(words(s) / 220)) + ' min') : ''}${s.upstream ? row('triangle-alert', 'Upstream', e(s.upstream), 'warn') : ''}</dl>`
 }
+const day = (d) =>
+  new Date(String(d).slice(0, 10) + 'T12:00:00').toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })
 function sections(s) {
   const out = [['Inputs and assumptions', prose(s.needs, true)]],
     numbered = s.steps.every((x) => /^\d+[.)]\s/.test(x)),
@@ -1174,23 +1905,57 @@ function entry(id) {
       'Toggle saved',
     )
   if (p) {
-    main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
- <div class="entry-head"><div class="packart">${p.ids
+    const steps = p.ids.map((x) => entryOf(x)),
+      repos = new Set(steps.map((x) => (x.repo ? x : lead(x)).repo)),
+      unclear = [
+        ...new Set(
+          steps
+            .map((x) => (x.repo ? x : lead(x)))
+            .filter((i) => !i.license)
+            .map((i) => i.repo),
+        ),
+      ],
+      row = (icon, name, value, cls = '', title = '') =>
+        `<div class="${cls}"${title ? ` title="${title}"` : ''}><dt>${ic(icon)}${name}</dt><dd>${value}</dd></div>`
+    paint(`<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
+ <div class="entry-head set" id="overview"><div><div class="label">${p.local ? 'Your pack' : 'Starter pack'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p><div class="meta"><span>${steps.length} ${steps.length === 1 ? 'guide' : 'guides'}, built in order</span><span>${repos.size} ${repos.size === 1 ? 'repository' : 'repositories'}</span></div></div><div class="packart">${p.ids
    .slice(0, 3)
    .map((x) => art(entryOf(x)))
-   .join(
-     '',
-   )}</div><div><div class="label">Pack · ${p.ids.length} guides · ${p.local ? 'Local' : 'Starter'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p>
- <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('download', 'Download', 'download', p.id)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${save(p)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div></div></div>
- <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`
+   .join('')}</div></div>
+ <div class="entry-body set-body"><aside class="rail lead" aria-label="Use this pack"><section class="use"><h2>Give it to your AI</h2><div id="jobs">${seg(p.id)}</div>
+ ${button('copy', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('modes', 'See what it receives', '', p.id, 'plain')}</section>
+ <div class="keepers">${button('download', 'Download', 'download', p.id)}${save(p)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div>
+ <dl class="facts">${row('layers', 'Guides', steps.length)}${row('git-branch', 'Repositories', repos.size)}${row(
+   'scale',
+   'Licenses',
+   e(
+     [
+       ...new Set(
+         steps.map((x) => (x.repo ? x : lead(x)).license).filter(Boolean),
+       ),
+     ].join(', '),
+   ) +
+     (unclear.length
+       ? `<span class="unsure">${unclear.length < repos.size ? 'Unclear for ' + unclear.length + ' of ' + repos.size + ' repositories' : 'Unclear for every repository'}</span>`
+       : ''),
+   unclear.length ? 'mixed' : '',
+   'Upstream licenses. They are shown as information, not as permission to copy.',
+ )}</dl>${unclear.length ? `<p class="unsure-note">${ic('triangle-alert')}<span>GitHub names no standard license for ${unclear.map((r) => `<a target="_blank" rel="noreferrer" href="https://github.com/${e(r)}">${e(r)}</a>`).join(', ')}. Read ${unclear.length === 1 ? 'its' : 'their'} license ${unclear.length === 1 ? 'file' : 'files'} before you rely on ${unclear.length === 1 ? 'it' : 'them'}.</span></p>` : ''}</aside>
+ <article class="guide"><h2>Build it in this order</h2>${p.notes ? prose(p.notes) : ''}<ol class="order">${steps
+   .map((x, n) => {
+     const i = x.repo ? x : lead(x),
+       t = techOf(i)
+     return `<li><a class="stage" href="/${x.id}"><span class="n">${n + 1}</span>${art(x)}<span class="what"><strong>${e(t.title)}</strong>${i.variant && i.variant !== t.title ? `<em>${e(i.variant)}</em>` : ''}<span class="gist">${e((i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span><small><span>${e(i.repo)}</span><span class="${i.license ? '' : 'warn'}">${e(i.license || 'License unclear')}</span></small></span>${ic('arrow-right')}</a></li>`
+   })
+   .join('')}</ol></article></div></div>`)
     iconize()
-    return scrollTo(0, 0)
+    return land()
   }
   const parts = sections(s),
     watch = db.watches.find((x) => x.repo === s.repo),
     many = t.implementations.length > 1
   const waiting = s.preview && db.proposals.find((x) => x.id === s.preview)
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
+  paint(`<div class="wrap entry"><a class="crumb" href="/${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
  ${
    waiting
      ? `<div class="banner">${ic('hourglass')}<span><strong>Proposed, not published.</strong> Check it against the cited lines, then decide.</span>${
@@ -1201,11 +1966,13 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head" id="overview">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
- <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
+ <div class="entry-head" id="overview"><div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>${e(s.tech)}</span>${creator(s.repo.split('/')[0])?.guides.length > 1 ? `<a class="more-by" href="/by/${e(s.repo.split('/')[0].toLowerCase())}">${ic('user-round')}More from ${e(s.repo.split('/')[0])}</a>` : ''}</div></div>${art(s.thumb ? s : t, 'header-art')}</div>
+ <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
+ ${rail(s, t, many)}
+ <article class="guide">
  ${
    many
-     ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
+     ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations to choose from</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
          .map((x, n) => {
            const i = spec(x)
            return `<a class="rank ${x === s.id ? 'on' : ''}" href="/${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'license unclear')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
@@ -1213,9 +1980,8 @@ function entry(id) {
          .join('')}</div>`
      : ''
  }
- <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
- <article class="guide">${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
- ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
+ ${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
+ ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" data-id="${s.id}" class="fine">Loading…</div></section>` : ''}
  ${
    site.repo && !s.local
      ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('3-guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('6-remove-my-repo.yml', { repository: 'https://github.com/' + s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>blueprintbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
@@ -1226,9 +1992,9 @@ function entry(id) {
      ? ''
      : `<section class="local-tools"><h2>On this device</h2><div class="buttons"><a class="btn" href="/specs/${s.id}.md" target="_blank">View Markdown ${ic('arrow-up-right')}</a>${button('rescan', 'Scan repository', 'scan-search', s.id)}<select id="watch" data-id="${s.id}" aria-label="Watch repository">${[0, 1, 24].map((n, i) => `<option value="${n}" ${watch?.hours === n ? 'selected' : ''}>${['Watch for updates', 'Check hourly', 'Check daily'][i]}</option>`).join('')}</select>${s.local ? button('remove', 'Remove', 'trash-2', s.id, 'plain') : ''}</div>
  ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Blueprint Bin is open.</div>` : ''}</section>`
- }</article></div></div>`
+ }</article></div>${onward(t)}</div><i class="readbar" aria-hidden="true"></i>`)
   iconize()
-  scrollTo(0, 0)
+  land()
   const links = [...document.querySelectorAll('.toc [data-a="jump"]')]
   spy = new IntersectionObserver(
     (rows) => {
@@ -1238,9 +2004,10 @@ function entry(id) {
             const on = l.dataset.id === r.target.id
             l.classList.toggle('on', on)
             // The index is a horizontal strip on narrow screens.
-            if (on && innerWidth <= 980)
+            if (on && innerWidth < 1400)
               l.parentNode.scrollTo({
-                left: l.offsetLeft - 16,
+                // Clear of the copy button, which stays at the start.
+                left: l.offsetLeft - $('.toc-copy').offsetWidth - 34,
                 behavior: 'smooth',
               })
           })
@@ -1268,6 +2035,42 @@ function entry(id) {
       .catch(() => {})
   }
 }
+const jobs = {
+  Research: 'Compare with my project and suggest an experiment. No edits.',
+  Implement: 'Build the relevant parts and validate them.',
+  Improve: 'Target a weakness and check before and after.',
+}
+const job = () => {
+  const m = localStorage.getItem('pb-mode')
+  return jobs[m] ? m : 'Research'
+}
+const seg = (id) =>
+  `<div class="seg" role="group" aria-label="What your AI should do">${Object.keys(
+    jobs,
+  )
+    .map(
+      (m) =>
+        `<button type="button" aria-pressed="${m === job()}" class="${m === job() ? 'on' : ''}" data-a="job" data-mode="${m}" data-id="${id}">${m}</button>`,
+    )
+    .join('')}</div><small class="job">${jobs[job()]}</small>`
+// Everything someone does with a guide, beside it while they read.
+function rail(s, t, many) {
+  return `<aside class="rail lead" aria-label="Use this guide"><section class="use"><h2>Give it to your AI</h2><div id="jobs">${seg(s.id)}</div>
+ ${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', 'See what it receives', '', s.id, 'plain')}</section>
+ <div class="keepers">${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('like', liked(t.id) ? 'Saved' : 'Save', 'heart', t.id, liked(t.id) ? 'liked' : '', 'Toggle saved') + button('add', 'Add to pack', 'folder-plus', t.id)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>
+ ${facts(s)}</aside>`
+}
+// The end of a guide leads to the others under the same goal, starting with
+// the one after it.
+function onward(t) {
+  const g = goal(t.goal),
+    all = g ? guided(g).map((x) => tech(x.id)) : [],
+    i = all.findIndex((x) => x.id === t.id)
+  const next = [...all.slice(i + 1), ...all.slice(0, Math.max(i, 0))]
+  return next.length
+    ? `<section class="onward"><div class="split"><h2>${e(g.title)}</h2><a class="more-link" href="/goal/${g.id}">See all ${all.length}${ic('arrow-right')}</a></div><div class="grid">${next.slice(0, 4).map(card).join('')}</div></section>`
+    : ''
+}
 // The vote button on the published site: everyone's count, and yours.
 function ballot(s) {
   const n = votesFor(s.id),
@@ -1291,16 +2094,18 @@ async function talk(id) {
     const list = await remote('/comments?id=' + encodeURIComponent(id))
     if ($('#talk')?.dataset.id !== id) return
     box.className = ''
-    box.innerHTML =
+    morph(
+      box,
       (list
         .map(
           (c) =>
             `<article class="say">${initials(c.by)}<div><div class="by"><strong>${e(c.by.name)}</strong>${c.by.handle ? ' <span>@' + e(c.by.handle) + '</span>' : ''}${c.agent ? ' <span class="tag">through their agent</span>' : ''}${c.hidden ? ' <span class="tag">hidden</span>' : ''} <span>· ${ago(c.at)}</span>${c.mine && !c.hidden ? button('hide', 'Hide', '', c.key, 'plain small') : ''}</div><p>${e(c.text)}</p></div></article>`,
         )
         .join('') || '<p class="fine">Nobody has commented yet.</p>') +
-      (account.user || account.providers.length
-        ? `<form id="say"><textarea id="said" maxlength="2000" placeholder="What worked, what did not, what the guide got wrong. Agents can comment too, with a token from your account menu." required>${e(draft?.id === id ? draft.text : '')}</textarea><div class="buttons spacer"><button class="primary">${account.user ? 'Comment' : 'Sign in and post'}</button></div></form>`
-        : '')
+        (account.user || account.providers.length
+          ? `<form id="say"><textarea id="said" maxlength="2000" placeholder="What worked, what did not, what the guide got wrong. Agents can comment too, with a token from your account menu." required>${e(draft?.id === id ? draft.text : '')}</textarea><div class="buttons spacer"><button class="primary">${account.user ? 'Comment' : 'Sign in and post'}</button></div></form>`
+          : ''),
+    )
     iconize()
     const form = $('#say')
     if (form)
@@ -1312,6 +2117,7 @@ async function talk(id) {
         try {
           draft = null
           await remote('/comment', { id, text: $('#said').value })
+          form.reset()
           await talk(id)
           notify('Comment posted')
         } catch (err) {
@@ -1338,7 +2144,11 @@ const brand = (id) =>
 function signin(intent = null) {
   sessionStorage.setItem(
     'pb-resume',
-    JSON.stringify({ intent, path: location.pathname, y: scrollY }),
+    JSON.stringify({
+      intent,
+      path: location.pathname + location.search,
+      y: scrollY,
+    }),
   )
   panel(
     'Sign in',
@@ -1375,7 +2185,7 @@ async function resume(failed) {
   }
   if (!was || !account.user) return
   // Whatever the provider did to the address, land on the page left behind.
-  if (was.path && location.pathname !== was.path) {
+  if (was.path && location.pathname + location.search !== was.path) {
     history.replaceState(null, '', was.path)
     route()
   }
@@ -1466,10 +2276,11 @@ async function cites(s) {
   }
 }
 
-async function copy(text) {
+async function copy(text, said = 'Copied to clipboard', b) {
   try {
     await navigator.clipboard.writeText(text)
-    notify('Copied to clipboard')
+    notify(said)
+    done(b)
   } catch {
     panel(
       'Copy text',
@@ -1483,21 +2294,18 @@ async function copy(text) {
 async function handoffText(s, mode = 'Research') {
   if (site.hosted) {
     await ensure(s.id)
-    return format.prompt(s, db, mode, target)
+    return format.prompt(s, db, mode)
   }
-  const res = await fetch(
-    '/prompts/' +
-      s.id +
-      '.md?mode=' +
-      mode +
-      '&target=' +
-      encodeURIComponent(target),
-  )
+  const res = await fetch('/prompts/' + s.id + '.md?mode=' + mode)
   if (!res.ok) throw Error('Could not prepare prompt')
   return res.text()
 }
-async function handoff(s, mode) {
-  await copy(await handoffText(s, mode))
+async function handoff(s, mode, b) {
+  await copy(
+    await handoffText(s, mode),
+    'Copied. Paste it into your AI agent.',
+    b,
+  )
   // The copy is done. Counting it does not hold up the message that says so.
   if (social())
     remote('/count', { what: 'copy', id: s.id }).then(
@@ -1505,18 +2313,15 @@ async function handoff(s, mode) {
         if (!r.counted) return
         totals.copy[s.id] = (totals.copy[s.id] || 0) + 1
         db.counts[s.id] = usesOf(s.id)
-        if ($('#grid')) grid()
+        touch(s.id)
       },
       () => {},
     )
 }
 function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
   localStorage.setItem('pb-mode', mode)
-  const notes = {
-    Research: 'Compare with my project and suggest an experiment. No edits.',
-    Implement: 'Build the relevant parts and validate them.',
-    Improve: 'Target a weakness and check before and after.',
-  }
+  const notes = jobs
+  if ($('#jobs')) $('#jobs').innerHTML = seg(s.id)
   panel(
     'Copy for AI',
     `<p>${e(s.title)}${s.repo ? ' · ' + e(s.repo) : ''}</p>
@@ -1526,13 +2331,11 @@ function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
        `<button type="button" role="tab" aria-selected="${m === mode}" class="${m === mode ? 'on' : ''}" data-a="modes" data-mode="${m}" data-id="${s.id}">${m}</button>`,
    )
    .join('')}</div><small>${notes[mode]}</small>
- <label class="field" for="lang">Target language or stack</label><input id="lang" class="box" value="${e(target)}" placeholder="Use my project’s stack, or enter e.g. Rust + wgpu">
  <div class="split spacer"><span class="field flat">What your agent receives</span><span class="fine" id="size"></span></div><pre class="code preview" id="preview" tabindex="0">Preparing…</pre>
  <div class="buttons spacer">${button('mode', 'Copy prompt', 'copy', s.id, 'primary')}<span class="fine">The guide and pinned links travel with the prompt. Upstream code does not.</span></div>`,
   )
   modal.querySelector('[data-a=mode]').dataset.mode = mode
   const token = modalVersion
-  let wait
   const show = async () => {
     try {
       const text = await handoffText(s, mode)
@@ -1546,12 +2349,6 @@ function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
     } catch (err) {
       $('#preview').textContent = err.message
     }
-  }
-  $('#lang').oninput = (ev) => {
-    target = ev.target.value.slice(0, 96)
-    localStorage.setItem('pb-target', target)
-    clearTimeout(wait)
-    wait = setTimeout(show, 250)
   }
   show()
 }
@@ -1817,7 +2614,11 @@ document.addEventListener('click', async (ev) => {
         break
       }
       case 'copycmd':
-        await copy(b.closest('.cmd').querySelector('.code').textContent)
+        await copy(
+          b.closest('.cmd').querySelector('.code').textContent,
+          undefined,
+          b,
+        )
         break
       case 'explore':
         go('explore')
@@ -1897,29 +2698,60 @@ document.addEventListener('click', async (ev) => {
       case 'modes':
         modes(s, mode)
         break
+      case 'job':
+        localStorage.setItem('pb-mode', mode)
+        $('#jobs').innerHTML = seg(id)
+        break
       case 'mode':
       case 'copy':
-        await handoff(s, mode || localStorage.getItem('pb-mode') || 'Research')
+        await handoff(
+          s,
+          mode || localStorage.getItem('pb-mode') || 'Research',
+          b,
+        )
         break
       case 'share':
-        await copy(location.origin + '/#' + id)
+        await copy(location.origin + '/' + id, 'Link copied', b)
         break
       case 'like': {
-        const y = scrollY
-        await api('like', { id })
-        await load()
-        if ($('#grid')) grid()
-        else {
-          refresh()
-          scrollTo(0, y)
+        // Shown at once. If saving fails, it is taken back.
+        const flip = () => {
+          db.likes = liked(id)
+            ? db.likes.filter((x) => x !== id)
+            : [...db.likes, id]
+          touch(id)
         }
+        flip()
+        try {
+          await api('like', { id })
+        } catch (err) {
+          flip()
+          throw err
+        }
+        await load()
+        touch(id)
+        if (tab === 'saved' && !liked(id)) grid()
         notify(liked(id) ? 'Saved' : 'Removed from saved')
         break
       }
+      case 'find':
+        finder()
+        break
+      case 'clear':
+        filter = 'All'
+        stack = license = maker = ''
+        keep()
+        if (tab === 'creators') creatorsPage()
+        else render()
+        break
       case 'filter':
         filter = id
-        filters()
-        grid()
+        keep()
+        if (tab === 'creators') people()
+        else {
+          filters()
+          grid()
+        }
         break
       case 'download': {
         const result = await api('download', { id })
@@ -1931,7 +2763,7 @@ document.addEventListener('click', async (ev) => {
         link.click()
         setTimeout(() => URL.revokeObjectURL(link.href), 5000)
         db.counts[id] = result.count
-        if ($('#grid')) grid()
+        touch(id)
         notify('Markdown exported')
         break
       }
@@ -1996,17 +2828,14 @@ document.addEventListener('click', async (ev) => {
 })
 document.addEventListener('change', async (ev) => {
   const { id, value, dataset } = ev.target
-  if (id === 'more' && value) {
-    filter = value
-    filters()
-    grid()
-  }
   if (id === 'sort') {
     order = value
+    keep()
     render()
   }
   if (id === 'license') {
     license = value
+    keep()
     render()
   }
   if (ev.target.classList.contains('turn') && value) {
@@ -2017,6 +2846,13 @@ document.addEventListener('change', async (ev) => {
   }
   if (id === 'stack') {
     stack = value
+    keep()
+    if (tab === 'creators') creatorsPage()
+    else render()
+  }
+  if (id === 'maker') {
+    maker = value
+    keep()
     render()
   }
   if (id === 'watch') {
@@ -2042,7 +2878,12 @@ modal.addEventListener('click', (ev) => {
 })
 // Every page has a plain address, such as /crew or /docs/mcp. A link to one
 // swaps the page in place, and Back and Forward walk the same pages.
-window.onpopstate = route
+window.onpopstate = () => {
+  // The address already changed, and the old page is still on screen.
+  leave()
+  at = history.state?.k || 'first'
+  return travel(places[at] || 0)
+}
 window.onhashchange = () => legacy() && route()
 document.addEventListener('click', (ev) => {
   if (
@@ -2058,22 +2899,26 @@ document.addEventListener('click', (ev) => {
   // Files and the API are real requests, and so is anything for a new tab.
   if (!a || a.target || /^\/api\/|\.\w+$/.test(a.getAttribute('href'))) return
   ev.preventDefault()
-  go(a.getAttribute('href'))
+  go(a.getAttribute('href'), a.closest('.rank'))
 })
 document.addEventListener('keydown', (ev) => {
-  if (
-    !modal.open &&
-    ev.key === '/' &&
-    $('#search') &&
-    ev.target !== $('#search')
-  ) {
+  const typing = ev.target.closest?.('input, textarea, select')
+  if (ev.key.toLowerCase() === 'k' && (ev.metaKey || ev.ctrlKey)) {
     ev.preventDefault()
-    $('#search').focus()
+    if (!$('#find') || !modal.open) finder()
+  }
+  // The page's own search box when it has one, the search panel elsewhere.
+  if (!modal.open && ev.key === '/' && !typing) {
+    ev.preventDefault()
+    if ($('#search')) {
+      $('#search').focus()
+      $('#search').scrollIntoView({ block: 'nearest' })
+    } else finder()
   }
   if (ev.key === 'Enter' && ev.target.id === 'search' && term) {
     // Straight to the best match. With none, the local app offers research.
     const first = $('#grid .card h3 a')
-    if (first) go(first.getAttribute('href'))
+    if (first) first.click()
     else if (!site.hosted) {
       research(term)
       inspect(false)
@@ -2084,14 +2929,14 @@ document.addEventListener('keydown', (ev) => {
 if (site.hosted) {
   const b = $('header [data-a=research]')
   if (site.repo)
-    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span class="lbl">Suggest a repo</span></a>`
+    b.outerHTML = `<a class="btn" id="suggest" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span class="lbl">Suggest a repo</span></a>`
   else b.remove()
   const agents = $('header [data-a=cli]')
   agents.querySelector('.lbl').textContent = 'Agents'
   agents.setAttribute('aria-label', 'Agents')
 }
 // The crew is only there to see where the jobs run: on the published site.
-if (social()) {
+if (crewOn && social()) {
   $('#crew-link').hidden = false
   crewPoll()
 }
@@ -2104,7 +2949,7 @@ if (site.repo) {
     `<a id="source" target="_blank" rel="noreferrer" href="${home}" title="Source on GitHub" aria-label="Source on GitHub">${github}</a>`,
   )
   const foot = $('#foot')
-  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a><a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
+  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a>${site.hosted ? `<a target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">Suggest a repo</a>` : ''}<a href="/creators">Creators</a><a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
   foot.hidden = false
 }
 // Warm a guide while the pointer is on its way to the click.
@@ -2121,9 +2966,14 @@ for (const kind of ['pointerover', 'touchstart', 'focusin'])
   )
 try {
   legacy()
+  measure()
+  document.fonts.ready.then(measure)
   // Paint from the catalog at once. Who is signed in, and everyone's votes
   // and likes, arrive a moment later and are folded in.
   await load()
+  // A reload keeps its place. Following a link here starts at the top.
+  if (performance.getEntriesByType('navigation')[0]?.type !== 'navigate')
+    landing = places[at] || 0
   await route()
   if (social()) {
     const before = JSON.stringify([tally, hearts, totals])
@@ -2133,9 +2983,15 @@ try {
     if (location.hash === '#signin-failed') await resume(true)
     else {
       if (account.user || JSON.stringify([tally, hearts, totals]) !== before) {
-        const y = scrollY
-        await route()
-        scrollTo(0, y)
+        // The gallery takes the new numbers in place, so that a search being
+        // typed keeps its cursor. Goals show none of them.
+        if ($('#grid')) {
+          if (tab !== 'explore' || term.trim()) grid()
+        } else {
+          const y = scrollY
+          await route()
+          scrollTo(0, y)
+        }
       }
       await resume(false)
     }

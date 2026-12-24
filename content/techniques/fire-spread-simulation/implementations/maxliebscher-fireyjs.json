@@ -1,0 +1,152 @@
+{
+  "id": "fire-spread-simulation--maxliebscher-fireyjs",
+  "technique": "fire-spread-simulation",
+  "variant": "Fixed-step grid front with embers",
+  "repo": "maxliebscher/FireyJS",
+  "sha": "8bccc280a059d9cf8678e7ff6070957ed960b94d",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-24",
+  "summary": "A visual (not physical) fire spreads over a fuel grid at 60 Hz using double-buffered heat, per-cell fuel and moisture, semi-Lagrangian smoke and hashed ember hops, and a renderer turns the sampled fields into a bounded set of flames and particles.",
+  "needs": "Typed or fixed arrays, a 32-bit wrapping integer multiply for hashing, a frame clock in seconds, and any billboard or particle renderer. No external fire library is needed for the simulation. The observed flame, particle, smoothing, random and wind-history helpers were not supplied, so substitute your own.",
+  "mechanism": "**Observed.** Cells are row-major with side h metres. Each tick dt = 1/60 s. Embers advance first, then every cell updates. A cell is fuelled when fuel > 1e-6 and fuelRate > 0.\n\n**Contact spread (fuelled cells).** Exposure is the maximum, not the sum, over the 8 neighbours with positive heat of H_n·d·W·T:\n- d = 1 orthogonal, 0.7071 diagonal. L = 1 or 1.4142.\n- With offset (dx,dz) from target to neighbour and unit wind u, a = −(dx·u_x + dz·u_z)/L. W = 1 + 0.82·s·a, where s = min(1, |wind|/6) and wind is in m/s.\n- T = clamp(1 + 0.12·(y_target − y_n)/(h·L), 0.72, 1.38).\n\n**Radiation.** Over offsets with squared cell distance D from 4 to 8, R = max(H_n / D). This preheats across one-cell gaps.\n\n**Heat and burn.** With moisture m and rain r:\n- dry = clamp(1 − 0.88m, 0.12, 1)\n- k = 0.3 + 0.58m + 1.1r\n- warmed = H·e^(−k·dt) + (1.05·exposure + 0.9·radiation·R)·dry·sqrt(fuelRate)·dt\n- threshold = 0.18 + 0.48m\n- Only if warmed > threshold: consumed = min(fuel, (warmed − threshold + 0.14)·0.28·dry·v·fuelRate·dt)\n- new heat = clamp(warmed + 1.35·consumed, 0, 1)\n\nBurning feeds its own heat, while fuel depletion ends it. An unfuelled cell only decays: H·e^(−(0.3+1.1r)·dt).\n\n**All cells.** Moisture becomes clamp(m + 0.2r·dt − 0.24H·dt − 0.45·consumed, 0, 1). Smoke is sampled bilinearly from the old field at cell position minus 0.22·wind·dt/h (outside taps are zero), multiplied by e^(−0.62dt), plus 1.05·consumed, clamped to [0,1]. Fuel falls and char rises by consumed.\n\n**Counters.** active counts every cell, fuelled or not, whose new heat exceeds 0.035. burning counts cells with consumed > 0; consumption happens only in fuelled cells.\n\n**Embers.** An attempt is made for each cell that consumed fuel, if the pool exists, emission rate is nonzero and a slot is free.\n- Chance = 1 − e^(−rate·dt·I), with I = min(1.25, 220·consumed)·fuelRate.\n- The random key XORs seed, (tick index+1)·0x9e3779b1 and (cell+1)·0x85ebca6b, using wrapping multiplies.\n- The hash does two xor-shift-multiply rounds (shifts 16 then 15; multipliers 0x7feb352d, 0x846ca68b), a final 16-bit xor-shift, and divides the unsigned result by 2^32. Separate draws add 7, 11, 19, 23, 31 or 37 to the key.\n- Maximum hop M = max(1, floor(range)); minimum N = max(1, ceil(M/2)). D = N + floor(u7·(M−N+1)).\n- Direction is the unit wind, or a random angle (u11) in calm air. Sideways offset is (u19 − 0.5)·0.8·D. The displacement is rounded to cells; a zero result becomes one cell along the dominant axis.\n- Off-grid or unfuelled targets are discarded without retry.\n- Flight life = lifetime·(0.76 + 0.48u23) s; size = h·(0.045 + 0.075u31); heat = 0.68 + 0.28u37.\n- On arrival a still-fuelled target takes the maximum of its heat and ember heat. The slot is then filled by the last ember, which is processed next.",
+  "contract": "**Coordinates.** Metres on ground X/Z, Y up. Cell centre x = (col + 0.5 − cols/2)·h, likewise z; row 0 is the negative-Z edge. Lookup is half-open: x in [−cols·h/2, cols·h/2), similarly z. Outside returns an inside=false result with zeroed fields.\n\n**State, owned by the simulation.**\n- heat, fuel, moisture, char, smoke in [0,1].\n- fuelRate in [0,2].\n- elevation in metres.\n- v per cell = 0.92 + 0.16·hash(seed XOR (i+1)·0x9e3779b1).\n- Optional charredAt in seconds, −1 until char first reaches a per-cell threshold during a burning tick.\n- Ember struct-of-arrays: source and target column/row, progress in [0,1), life, size, heat, plus a live count.\n\n**Observed defaults.** 32×24 cells, h = 1, seed 1, fuel 0.82, fuelRate 1, moisture 0, elevation 0, radiation 0, ember capacity 0 (maximum 256), rate 1 /s (0–120), range 4 cells (1–12), lifetime 0.8 s (0.05–10). At most 1,000,000 cells.\n\n**Lifetime.** Reset restores the initial fields, wind and radiation, and clears heat, char, smoke, embers, clock and counters. The renderer reads the arrays and never owns them, except that extinguish zeroes heat, ember count and the active, burning and ember statistics. Smoke and fuel remain.",
+  "steps": [
+    "Build the grid, coordinate conversion and arrays. Validate sizes and ranges, store initial copies for reset, and precompute v from the seed.",
+    "Implement ignite and quench. Radius 0 targets the containing cell. Otherwise visit cell centres within radius r with weight w = 1 − 0.45·(distance/r)². Ignite sets heat to max(heat, strength·w) on fuelled cells only. Quench multiplies heat by 1 − strength·w on any cell. Strength 0 does nothing. Return the number of cells touched.",
+    "Write the tick. Read neighbour heat and smoke only from current buffers and write next values to work buffers. Fuel, moisture and char may update in place. Count active outside the fuelled branch, then copy or swap the buffers.",
+    "Add the fixed-step accumulator: accumulator += elapsed; n = floor((accumulator + 1e-12)·60); subtract n/60; clear tiny negative residue; run n ticks.",
+    "Add the fixed ember pool. Advance existing embers at the start of a tick and emit during the cell loop, so a new ember first moves on the next tick.",
+    "Add presentation: pick bounded flame sources per zone, draw ember arcs, and pool smoke into plume particles."
+  ],
+  "integration": "**Observed update order.** Set wind, rain and radiation, then run ticks, then render. Omitted rain reverts to 0 on every step call; wind and radiation persist. A step accepts 0–120 s. A tick reports work if heat, smoke or moisture changed, fuel was consumed, or embers remain. If it reports none, the remaining ticks are skipped but added to the tick count.\n\nThe area wrapper uses dt = (now − previous)·rate and feeds at most 120 s per call. With auto-stepping on, a time rewind resets.\n\n**Flame selection (observed).**\n- capacity = min(maxPorts, cells); maxPorts defaults to 196.\n- zonesX = min(cols, capacity, max(1, floor(sqrt(capacity·cols/rows)))); zonesZ = min(rows, floor(capacity/zonesX)).\n- zone = floor(col·zonesX/cols) + zonesX·floor(row·zonesZ/rows), or the cell index when capacity equals the cell count.\n- score = heat·S(0.001, 0.17, fuel). Each zone keeps its highest score above 0.101. Strength f = S(0.1, 0.91, score).\n- wave = sin(0.53(x+0.48z)/h − 1.44t) + 0.79cos(0.91z/h + 0.61t).\n- breath = 0.81 + 0.148·wave + 0.147sin(phase + 1.64t).\n- fresh = 0.489 + 0.511·S(0.07, 0.492, fuel).\n- gain = 0.01 + f·clamp(breath·fresh, 0.33, 1.08).\n- With fixed per-cell o0..o3 (intended here as uniform in [−0.5, 0.5]) and phase: position jitter is h·scatter·(o0,o1), scatter 0.63 forest or 0.38 city.\n- height = H0·(0.453+0.606f)(1+0.538·o2)(0.641+0.438·breath)(0.79+0.21·fresh), with H0 = 3.42h forest or 2.16h city.\n- width = h(1.13+0.571f)(1+0.57·o3); depth = h(1.14+0.609f)(1−0.51·o3).\n\n**Ember drawing (observed).** Interpolate X/Z by progress p. y0 = source ground + 0.41·source flame height; y1 = target ground + 0.19h. y = lerp(y0,y1,p) + 4A·p(1−p), with A = h(1.12 + 1.3·emberHeat). Alpha includes S(0,0.1,p)·(0.76 + 0.24cos 23.1p).\n\n**Smoke drawing (observed).** For each zone, sum smoke mass and first moments over cells with smoke ≥ 0.00015; skip zones with total mass < 0.002. Emit 1, 2 or 3 particles per zone by quality tier at the weighted centre. Particle life is 5.81 to 9.64 s with staggered phases. Rise is h(0.123 + 4.63a + 2.56a²) for normalized age a.\n\n**Proposed, not observed.** Define S as cubic smoothstep, since the helper is unseen. Start with one soft additive billboard per flame source and alpha-blended smoke quads, with the wind drift taken from the current wind. Cap catch-up at about 8 ticks per frame and drop the excess unless offline fast-forward is required. Tune spread first with contact only, then wind, then radiation (try 0.3), then embers (try capacity 64).",
+  "cost": "**Derived, not measured.** Per tick each cell needs up to 8 neighbour reads and 4 smoke taps, plus 16 radiation reads when enabled. Ember work is bounded by capacity plus one emission attempt per burning cell.\n\nAt 32×24 = 768 cells and 60 Hz this is about 369k neighbour reads/s, 184k smoke taps/s and 737k radiation reads/s.\n\nA layout with 12 float32 arrays and one float64 elevation array uses 56 B per cell, or 43,008 B here. Char-time tracking adds 8 B per cell. An ember pool of nine 4-byte arrays uses 36 B per slot, or 9,216 B at 256.\n\nA 120 s catch-up can require 7,200 ticks, about 5.5 million cell updates.\n\n**Profiling plan.** Time the tick, flame selection, plume pooling and GPU draw separately. Compare idle, fully burning, radiation on and embers full, at 768 cells and at your target size. Watch overdraw from smoke quads.",
+  "risks": "- **Fire moves against the wind:** the alignment sign is reversed. Log W for upwind and downwind neighbours.\n- **Fire crosses the grid in one frame or favours one direction:** neighbour heat is read from the buffer being written. Check double buffering.\n- **Spread differs by frame rate:** variable dt is in the tick. Compare tick counts and state after equal total time.\n- **Rain stops unexpectedly:** the caller omitted rain on a later step.\n- **active exceeds the number of fuelled cells:** this is expected, because hot unfuelled cells count. Do not use it as a burning count; use burning.\n- **Ember results vary between ports:** check 32-bit wrapping and unsigned conversion. Ember target fuel is checked mid-loop, so keep a fixed row-major order.\n- **Frame hitches after a pause:** uncapped catch-up. Log ticks per frame.\n- **Flames pop:** one winner per zone can change cells. Plot winner indices and consider hysteresis (a proposal).",
+  "fixture": "**Input.** 3×1 grid, h = 1, no wind, rain or radiation, no embers, flat, moisture 0, fuelRate 1. Override v = 1 for this test.\n- Cell 0: fuel 0.82, heat 1.\n- Cell 1: fuel 0.82, heat 0.\n- Cell 2: fuel 0, heat 0.5 (write it directly, since ignite skips unfuelled cells).\n\nRun one tick.\n\n**Cell 0.** Exposure is 0. warmed = e^(−0.005) = 0.995012. consumed = (0.995012 − 0.18 + 0.14)·0.28/60 = 0.0044567. New heat = 1.001029, clamped to 1. Fuel = 0.815543, char = 0.0044567, smoke = 0.0046796.\n\n**Cell 1.** Exposure = max(1, 0.5) = 1. Heat = 1.05/60 = 0.0175, below threshold, so consumption is 0.\n\n**Cell 2.** Unfuelled: heat = 0.5·e^(−0.005) = 0.497506.\n\n**Expected.** active = 2 (cells 0 and 2, one of them unfuelled), burning = 1, total consumed = 0.0044567, moisture all 0. Use tolerance 1e-6.\n\n**Wind variant [6,0].** Cell 1 gets W = 1.82 from cell 0 and 0.18 from cell 2. Its exposure is 1.82 and heat 0.03185, still not active.",
+  "test": "These are tests to run; none were executed here.\n\n**Normal.**\n- The fixture and wind variant match within 1e-6.\n- Two runs with the same seed and inputs give identical arrays and ember lists.\n- Stepping 60 × 1/60 s matches one 1 s step under constant inputs.\n\n**Boundary.**\n- Dry zero-fuel cells never consume or gain char.\n- x equal to +cols·h/2 is outside.\n- Radius 0 ignite on an unfuelled cell returns 0.\n- dt = 0 changes no fields.\n- A full ember pool never exceeds capacity.\n- All fields stay finite and within their ranges over 10,000 ticks with random weather.\n- Total consumed per cell never exceeds its initial fuel beyond float tolerance.\n\n**Regression.**\n- A hot unfuelled cell increments active but not burning.\n- With radiation 0, a two-cell offset source adds no heat; with radiation 1 it does.\n- With wind, the downwind arrival time is earlier than the upwind one.\n- After reset, a replay matches the first run.\n- Skipping idle ticks leaves the same final tick count as running them all.\n\n**Acceptance.** All checks pass, and in a visual review flames track the hot front while smoke remains after fuel burns out.",
+  "evidence": [
+    {
+      "path": "src/spread.js",
+      "start": 133,
+      "end": 150,
+      "symbol": "variation"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 16,
+      "end": 20,
+      "symbol": "hash01"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 185,
+      "end": 225,
+      "symbol": "quenching"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 238,
+      "end": 257,
+      "symbol": "advanceEmbers"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 259,
+      "end": 301,
+      "symbol": "emitEmber"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 303,
+      "end": 347,
+      "symbol": "terrainBias"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 349,
+      "end": 384,
+      "symbol": "radiantExposure"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 385,
+      "end": 409,
+      "symbol": "burning"
+    },
+    {
+      "path": "src/spread.js",
+      "start": 428,
+      "end": 457,
+      "symbol": "accumulator"
+    },
+    {
+      "path": "src/area.js",
+      "start": 69,
+      "end": 75,
+      "symbol": "zonesX"
+    },
+    {
+      "path": "src/area.js",
+      "start": 88,
+      "end": 108,
+      "symbol": "autoStep"
+    },
+    {
+      "path": "src/area.js",
+      "start": 109,
+      "end": 136,
+      "symbol": "breath"
+    },
+    {
+      "path": "src/area.js",
+      "start": 157,
+      "end": 176,
+      "symbol": "apex"
+    },
+    {
+      "path": "src/area.js",
+      "start": 198,
+      "end": 239,
+      "symbol": "plume"
+    },
+    {
+      "path": "src/area.js",
+      "start": 260,
+      "end": 265,
+      "symbol": "extinguish"
+    }
+  ],
+  "files": [
+    "src/spread.js#L133-L150",
+    "src/spread.js#L16-L20",
+    "src/spread.js#L185-L225",
+    "src/spread.js#L238-L257",
+    "src/spread.js#L259-L301",
+    "src/spread.js#L303-L347",
+    "src/spread.js#L349-L384",
+    "src/spread.js#L385-L409",
+    "src/spread.js#L428-L457",
+    "src/area.js#L69-L75",
+    "src/area.js#L88-L108",
+    "src/area.js#L109-L136",
+    "src/area.js#L157-L176",
+    "src/area.js#L198-L239",
+    "src/area.js#L260-L265"
+  ],
+  "blobs": {
+    "src/spread.js": "4ba0868219386aae5dcf0e93b2409236ff64fbc1",
+    "src/area.js": "8f3128d856f253564cb77b5f08a80bb298698563"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-24T16:50:50.599Z"
+  },
+  "brief": "High three-quarter view of a dry grass field with a curved line of low fire advancing from left to right, black burnt ground behind it, unburnt straw-coloured grass ahead. A thin pale mint square grid is laid flat over the ground. Cells at the fire front are outlined in white. Two thin mint dashed arcs hop from the front over unburnt cells to small glowing ember dots that land further downwind, and one mint arrow shows the wind direction."
+}

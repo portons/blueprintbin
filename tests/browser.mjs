@@ -179,23 +179,23 @@ try {
     document.querySelector('#size')?.textContent.includes('tokens'),
   )
   await click('dialog [data-mode=Implement]')
-  await p.fill('#lang', 'Rust + wgpu')
   await p.waitForFunction(() =>
-    document
-      .querySelector('#preview')
-      ?.textContent.includes('Target Rust + wgpu'),
+    /^Implement/.test(document.querySelector('#preview')?.textContent),
   )
   await click('dialog ' + act('mode'))
   await check('dialog #toast.show')
   assert.match(await clip(), /^Implement/)
-  assert.match(await clip(), /Target Rust \+ wgpu/)
+  assert.match(
+    await clip(),
+    /Use the target project’s existing programming language/,
+  )
   assert.match(await clip(), /Never copy, paste or transliterate upstream code/)
   assert.match(await clip(), /Erosion\.compute/)
   await p.keyboard.press('Escape')
   // Save, then build a pack that survives a reload and exports both guides.
   await click('.lead ' + act('like'))
   await toast()
-  await click('nav a[href="/saved"]')
+  await click('header a[href="/saved"]')
   await check('.heart.liked')
   assert.equal(await p.locator('.card').count(), 1)
   await click('.card ' + act('add'))
@@ -258,7 +258,7 @@ try {
   await check('.doc h1:text("Command line")')
   await shot('docs')
   // Changelog: the written lines, and one part at a time.
-  await click('nav a[href="/changelog"]')
+  await click('#foot a[href="/changelog"]')
   await check('.log h1:text("Changelog")')
   assert.ok((await p.locator('.logrows li').count()) >= 10)
   await click(act('logarea') + '[data-id="MCP"]')
@@ -292,6 +292,60 @@ try {
       assert.match(await p.locator('.entry').innerText(), /Water\.js/)
     console.log((await p.locator('.entry-head').innerText()).slice(0, 300))
   }
+  // Back returns to the card someone left from, and a search is part of the
+  // address.
+  await p.goto(origin + '/browse')
+  await check('.card')
+  await p.evaluate(() => scrollTo(0, 400))
+  const left = await p.evaluate(() => scrollY)
+  await p.locator('.card h3 a').nth(3).click()
+  await check('.entry-head')
+  assert.equal(await p.evaluate(() => scrollY), 0)
+  await p.goBack()
+  await check('#filters')
+  await p.waitForFunction((y) => Math.abs(scrollY - y) < 3, left)
+  await p.fill('#search', 'erosion')
+  await p.waitForURL(/\/browse\?q=erosion$/)
+  await click('.card h3 a')
+  await check('.entry-head')
+  await p.goBack()
+  await check('#filters')
+  assert.equal(await p.inputValue('#search'), 'erosion')
+  // Picking another implementation keeps the list where it is on screen.
+  // A guide opened from anywhere else starts at its top.
+  await p.goto(origin + '/volumetric-clouds')
+  await check('.rank.on')
+  const rows = await p.locator('.rank').count()
+  for (const n of [rows - 1, 1, 0]) {
+    const row = p.locator('.rank').nth(n)
+    await row.evaluate((r) =>
+      scrollTo(0, scrollY + r.getBoundingClientRect().top - 150),
+    )
+    const href = await row.getAttribute('href')
+    const top = await p.evaluate(
+      (n) => document.querySelectorAll('.rank')[n].getBoundingClientRect().top,
+      n,
+    )
+    await p.evaluate((n) => document.querySelectorAll('.rank')[n].click(), n)
+    await check(`.rank.on[href="${href}"]`)
+    await p.waitForTimeout(500)
+    const now = await p.evaluate(
+      () => document.querySelector('.rank.on').getBoundingClientRect().top,
+    )
+    assert.ok(Math.abs(now - top) < 2, `row ${n} moved from ${top} to ${now}`)
+  }
+  // The search panel opens anywhere and goes where the first hit points.
+  await p.goto(origin + '/docs')
+  await check('.doc')
+  await p.keyboard.press('/')
+  await p.fill('#find', 'how do I make erosion')
+  await p.keyboard.press('Enter')
+  await check('h1:text("Terrain generation and erosion")')
+  // An address with nothing behind it says so.
+  await p.goto(origin + '/volumetric-cloudz')
+  await check('h3:text("There is no page at this address")')
+  await check('.near a[href="/volumetric-clouds"]')
+  console.log('Back, shared searches, search panel, unknown address passed')
   await p.setViewportSize({ width: 390, height: 830 })
   await p.goto(origin + '/volumetric-clouds')
   await check('.guide')
@@ -301,8 +355,53 @@ try {
       () => document.documentElement.scrollWidth <= innerWidth + 1,
     ),
   )
+  // The gallery draws the cards near the screen, and the rest on the way down.
+  await p.setViewportSize({ width: 1000, height: 300 })
+  await p.goto(origin + '/browse')
+  await check('.card')
+  const all = parseInt(await p.locator('#count').innerText())
+  const first = await p.locator('.card').count()
+  assert.ok(first < all, `${first} of ${all} cards drawn before any scroll`)
+  // A like draws the list again and keeps the cards it had.
+  // Pressed in the page: a driven pointer scrolls by itself to get clear of
+  // the bar at the top, and that is not what is measured here.
+  await p.evaluate(() => scrollTo(0, 180))
+  const y = await p.evaluate(() => scrollY)
+  assert.equal(y, 180)
+  await p.evaluate(() =>
+    document.querySelector('.card [data-a="like"]').click(),
+  )
+  await toast()
+  assert.ok((await p.locator('.card').count()) >= first)
+  assert.equal(await p.evaluate(() => scrollY), y)
+  await p.waitForFunction(() => {
+    scrollTo(0, document.documentElement.scrollHeight)
+    return !document.querySelector('.more-cards')
+  })
+  assert.equal(await p.locator('.card').count(), all)
+  // Drawing an open page again, as happens when fresh counts arrive, keeps
+  // what is on screen and does not play its entrance a second time.
+  for (const [path, what] of [
+    ['/browse', '.card'],
+    ['/creators', '#people a'],
+    ['/goal/add-water', 'main a[href^="/"]:not(.crumb)'],
+  ]) {
+    await p.goto(origin + path)
+    await check(what)
+    await p.waitForFunction(() => !document.querySelector('main.fresh'))
+    const again = await p.evaluate(async (what) => {
+      const was = [...document.querySelectorAll(what)]
+      let played = 0
+      main.addEventListener('animationstart', () => played++)
+      await onpopstate()
+      await new Promise((r) => setTimeout(r, 300))
+      const now = [...document.querySelectorAll(what)]
+      return { played, kept: was.every((x, i) => x === now[i]) }
+    }, what)
+    assert.deepEqual(again, { played: 0, kept: true }, path)
+  }
   assert.deepEqual(errors, [])
-  console.log('Phone entry page passed. No page errors.')
+  console.log('Phone entry page and gallery scroll passed. No page errors.')
 } finally {
   await browser.close()
   app.close()
