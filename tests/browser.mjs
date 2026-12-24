@@ -301,8 +301,27 @@ try {
       () => document.documentElement.scrollWidth <= innerWidth + 1,
     ),
   )
+  // The gallery draws the cards near the screen, and the rest on the way down.
+  await p.setViewportSize({ width: 1000, height: 300 })
+  await p.goto(origin + '/browse')
+  await check('.card')
+  const all = parseInt(await p.locator('#count').innerText())
+  const first = await p.locator('.card').count()
+  assert.ok(first < all, `${first} of ${all} cards drawn before any scroll`)
+  // A like draws the list again and keeps the cards it had.
+  await p.locator('.card').first().hover()
+  const y = await p.evaluate(() => scrollY)
+  await click('.card ' + act('like'))
+  await toast()
+  assert.ok((await p.locator('.card').count()) >= first)
+  assert.ok((await p.evaluate(() => scrollY)) >= y)
+  await p.waitForFunction(() => {
+    scrollTo(0, document.documentElement.scrollHeight)
+    return !document.querySelector('.more-cards')
+  })
+  assert.equal(await p.locator('.card').count(), all)
   assert.deepEqual(errors, [])
-  console.log('Phone entry page passed. No page errors.')
+  console.log('Phone entry page and gallery scroll passed. No page errors.')
 } finally {
   await browser.close()
   app.close()

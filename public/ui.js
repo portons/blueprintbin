@@ -53,7 +53,12 @@ let db,
   target = localStorage.getItem('pb-target') || '',
   modalVersion = 0,
   missing,
-  spy
+  spy,
+  pager,
+  listed,
+  drawn = 0,
+  // Draws the gallery's cards down to a scroll position. Set by grid().
+  fillTo = () => {}
 const missed = new Set()
 const tech = (id) => db.techniques.find((t) => t.id === id)
 const spec = (id) => db.specs.find((s) => s.id === id)
@@ -594,8 +599,17 @@ function grid() {
       list.length === shelf().length
         ? list.length + ' techniques'
         : list.length + ' of ' + shelf().length + ' techniques'
+  // Cards are drawn as the page scrolls to them. The same list drawn again,
+  // after a like or a download, keeps as many cards as it had.
+  const key = [tab, filter, stack, license, order, term].join('\n')
+  if (key !== listed) drawn = 0
+  listed = key
+  const had = drawn
+  drawn = 0
+  pager?.disconnect()
+  fillTo = () => {}
   $('#grid').innerHTML =
-    list.map(card).join('') ||
+    (list.length ? '<div class="more-cards" aria-hidden="true"></div>' : '') ||
     (tab === 'saved'
       ? empty(
           'Nothing saved yet',
@@ -613,6 +627,50 @@ function grid() {
               : ''
             : button('query', 'Research this topic', 'search'),
         ))
+  const tail = $('#grid .more-cards')
+  if (tail) {
+    const add = (n) => {
+      tail.insertAdjacentHTML(
+        'beforebegin',
+        list
+          .slice(drawn, drawn + n)
+          .map(card)
+          .join(''),
+      )
+      drawn = Math.min(list.length, drawn + n)
+    }
+    // One row at a time, until the cards reach a screen below the fold, or
+    // below y for a page about to be scrolled there.
+    const fill = (y = scrollY) => {
+      const row =
+        getComputedStyle($('#grid')).gridTemplateColumns.split(' ').length || 1
+      while (
+        drawn < list.length &&
+        tail.getBoundingClientRect().top + scrollY < y + innerHeight * 2
+      )
+        add(row)
+      if (drawn >= list.length) {
+        pager.disconnect()
+        tail.remove()
+      }
+    }
+    // Watching afresh after each fill asks again where the end is, so a jump
+    // straight to the bottom of the page never leaves it waiting there.
+    pager = new IntersectionObserver(
+      (seen) => {
+        if (!seen.some((x) => x.isIntersecting)) return
+        fill()
+        if (!tail.isConnected) return
+        pager.unobserve(tail)
+        pager.observe(tail)
+      },
+      { rootMargin: '100% 0px' },
+    )
+    fillTo = (y) => tail.isConnected && fill(y)
+    add(had)
+    fill()
+    if (tail.isConnected) pager.observe(tail)
+  }
   iconize()
   // A search that found nothing is worth remembering, once it settles.
   clearTimeout(missing)
@@ -780,6 +838,7 @@ function review() {
 }
 function render() {
   chrome()
+  drawn = 0
   if (tab === 'review') return review()
   const packs = tab === 'packs',
     browse = tab === 'browse'
