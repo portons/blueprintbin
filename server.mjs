@@ -32,6 +32,7 @@ const assets = {
   '/changelog.js': ['public/changelog.js', 'text/javascript'],
   '/crew.js': ['public/crew.js', 'text/javascript'],
   '/find.js': ['public/find.js', 'text/javascript'],
+  '/morph.js': ['public/morph.js', 'text/javascript'],
   '/style.css': ['public/style.css', 'text/css'],
   '/icon.svg': ['public/icon.svg', 'image/svg+xml'],
   '/favicon.ico': ['public/favicon.ico', 'image/x-icon'],

@@ -1,4 +1,5 @@
 import { rank } from '/find.js'
+import { morph } from '/morph.js'
 const $ = (s) => document.querySelector(s),
   main = $('#main'),
   modal = $('#modal'),
@@ -379,6 +380,20 @@ async function api(path, data) {
 async function load() {
   db = await api('library')
 }
+// Draws a page. The page that is already open takes the new markup in place,
+// so counts and votes that arrive late change numbers and nothing else.
+let painted = {}
+function paint(html) {
+  const page = here()
+  if (painted.page === page && painted.top === main.firstElementChild)
+    morph(main, html)
+  else {
+    main.innerHTML = html
+    // A gallery someone arrives at starts from its first cards.
+    drawn = 0
+  }
+  painted = { page, top: main.firstElementChild }
+}
 const button = (action, text, icon = '', id = '', cls = '', label = text) =>
   `<button type="button" class="${cls}" data-a="${action}" data-id="${e(id)}" title="${e(label)}" aria-label="${e(label)}">${icon ? ic(icon) : ''}${e(text)}</button>`
 function popup(s) {
@@ -508,10 +523,15 @@ const usesFor = (x) =>
     0,
   )
 // Shared numbers on a card, shown once there is something to show.
-const stats = (x) =>
-  social() && (likesFor(x.id) || usesFor(x))
-    ? `<span class="stats">${likesFor(x.id) ? ic('heart') + likesFor(x.id) : ''}${usesFor(x) ? `<span title="Downloads, prompt copies and agent reads">${ic('download')}${usesFor(x)}</span>` : ''}</span>`
-    : ''
+const stats = (x) => {
+  const one = (n, icon, title) =>
+    n ? `<span title="${title}">${ic(icon)}${n}</span>` : ''
+  const all =
+    social() &&
+    one(likesFor(x.id), 'heart', 'People who saved it') +
+      one(usesFor(x), 'download', 'Downloads, prompt copies and agent reads')
+  return all ? `<span class="stats">${all}</span>` : ''
+}
 const heart = (x) =>
   button(
     'like',
@@ -636,7 +656,7 @@ function grid() {
       ? 'home'
       : 'grid' + (tab === 'packs' ? ' packgrid' : '')
   if (tab === 'explore' && !term.trim()) {
-    $('#grid').innerHTML = goals()
+    morph($('#grid'), goals())
     return iconize()
   }
   if (tab === 'explore') list = shelf()
@@ -666,13 +686,13 @@ function grid() {
   const key = [tab, filter, stack, maker, license, order, term].join('\n')
   if (key !== listed) drawn = 0
   listed = key
-  const had = drawn
-  drawn = 0
+  drawn = Math.min(drawn, list.length)
   pager?.disconnect()
   fillTo = () => {}
-  $('#grid').innerHTML =
-    (list.length ? '<div class="more-cards" aria-hidden="true"></div>' : '') ||
-    (tab === 'saved'
+  const drawing = list.length
+    ? list.slice(0, drawn).map(card).join('') +
+      '<div class="more-cards" aria-hidden="true"></div>'
+    : tab === 'saved'
       ? empty(
           'Nothing saved yet',
           'Use the heart on a technique or pack to keep it here.',
@@ -688,7 +708,9 @@ function grid() {
               ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('2-request-technique.yml', { technique: term.trim() })}">${ic('message-square-plus')}Ask for this technique</a> <a class="btn" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml', { subsystem: term.trim() })}">${ic('plus')}Suggest a repository</a>`
               : ''
             : button('query', 'Research this topic', 'search'),
-        ) + nearest(typed))
+        ) + nearest(typed)
+  if (drawn) morph($('#grid'), drawing)
+  else $('#grid').innerHTML = drawing
   const tail = $('#grid .more-cards')
   if (tail) {
     const add = (n) => {
@@ -729,7 +751,6 @@ function grid() {
       { rootMargin: '100% 0px' },
     )
     fillTo = (y) => tail.isConnected && fill(y)
-    add(had)
     fill()
     if (tail.isConnected) pager.observe(tail)
   }
@@ -765,12 +786,15 @@ function filters() {
   const found = term.trim() ? rank(pool, term, about) : pool
   const count = (c) => found.filter((t) => t.category === c).length
   const cats = [...new Set(shelf().map((t) => t.category))].sort()
-  $('#filters').innerHTML = ['All', ...cats]
-    .map((c) => {
-      const n = c === 'All' ? found.length : count(c)
-      return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'layout-grid' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everything' : e(c)}</span><b>${n}</b></button>`
-    })
-    .join('')
+  morph(
+    $('#filters'),
+    ['All', ...cats]
+      .map((c) => {
+        const n = c === 'All' ? found.length : count(c)
+        return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'layout-grid' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everything' : e(c)}</span><b>${n}</b></button>`
+      })
+      .join(''),
+  )
 }
 const pick = (id, label, icon, text, options) =>
   `<label class="sort">${ic(icon)}<span>${e(text)}</span>${ic('chevron-down')}<select id="${id}" aria-label="${label}">${options}</select></label>`
@@ -849,7 +873,7 @@ function goalPage(g) {
   chrome()
   const have = guided(g)
   const gaps = g.techniques.filter((t) => !have.includes(t))
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
+  paint(`<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
  <h1 class="goal-title">${e(g.title)}</h1><p class="lede">${
    have.length
      ? have.length === 1
@@ -874,7 +898,7 @@ function goalPage(g) {
          )
          .join('')}</div>`
      : ''
- }</div>`
+ }</div>`)
   iconize()
   land()
 }
@@ -892,10 +916,10 @@ function creatorPage(c) {
     (a, b) =>
       a.repo.localeCompare(b.repo) || naming(a).localeCompare(naming(b)),
   )
-  main.innerHTML = `<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
+  paint(`<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
  <h1 class="goal-title by-name">${face(c)}<span>${e(c.name)}</span></h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
  <div class="buttons">${button('share', 'Copy link', 'link', 'by/' + c.id, 'primary')}<a class="btn" target="_blank" rel="noreferrer" href="https://github.com/${e(c.name)}">${github}${e(c.name)} on GitHub</a></div>
- <div class="grid">${guides.map(piece).join('')}</div></div>`
+ <div class="grid">${guides.map(piece).join('')}</div></div>`)
   iconize()
   land()
 }
@@ -939,35 +963,43 @@ function people() {
   const pool = creators().filter((c) => !stack || stacksOf(c).includes(stack))
   const found = term.trim() ? rank(pool, term, aboutCreator) : pool
   const cats = [...new Set(creators().flatMap(makes))].sort()
-  $('#filters').innerHTML = ['All', ...cats]
-    .map((c) => {
-      const n =
-        c === 'All'
-          ? found.length
-          : found.filter((x) => makes(x).includes(c)).length
-      return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'users' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everyone' : e(c)}</span><b>${n}</b></button>`
-    })
-    .join('')
+  morph(
+    $('#filters'),
+    ['All', ...cats]
+      .map((c) => {
+        const n =
+          c === 'All'
+            ? found.length
+            : found.filter((x) => makes(x).includes(c)).length
+        return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'users' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everyone' : e(c)}</span><b>${n}</b></button>`
+      })
+      .join(''),
+  )
   const list = found.filter(
     (c) => filter === 'All' || makes(c).includes(filter),
   )
   const many = list.filter((c) => c.guides.length > 1),
     one = list.filter((c) => c.guides.length === 1)
   $('#count').textContent = plural(list.length, 'creator')
-  $('#people').innerHTML = list.length
-    ? (many.length
-        ? `<div class="makers">${many.map(makerCard).join('')}</div>`
-        : '') +
-      (one.length
-        ? `${many.length ? '<h2 class="makers-rest">One guide each</h2>' : ''}<div class="maker-rows">${one.map(makerRow).join('')}</div>`
-        : '')
-    : empty(
-        term.trim()
-          ? 'Nobody matches “' + term.trim() + '”'
-          : 'No creator fits these filters',
-        'Search reads creator names, their libraries and what the guides are about.',
-        filter !== 'All' || stack ? button('clear', 'Clear filters', 'x') : '',
-      )
+  morph(
+    $('#people'),
+    list.length
+      ? (many.length
+          ? `<div class="makers">${many.map(makerCard).join('')}</div>`
+          : '') +
+          (one.length
+            ? `${many.length ? '<h2 class="makers-rest">One guide each</h2>' : ''}<div class="maker-rows">${one.map(makerRow).join('')}</div>`
+            : '')
+      : empty(
+          term.trim()
+            ? 'Nobody matches “' + term.trim() + '”'
+            : 'No creator fits these filters',
+          'Search reads creator names, their libraries and what the guides are about.',
+          filter !== 'All' || stack
+            ? button('clear', 'Clear filters', 'x')
+            : '',
+        ),
+  )
   iconize()
 }
 // Every creator, the ones with the most guides first, with the gallery's
@@ -980,8 +1012,8 @@ function creatorsPage() {
     filter = 'All'
   chrome()
   const all = [...new Set(creators().flatMap(stacksOf))].sort()
-  main.innerHTML = `<div class="wrap"><div class="subhead slim"><h1>Creators</h1><div class="search">${ic('search')}<input id="search" type="search" aria-label="Search creators" placeholder="Search creators, libraries, topics…" value="${e(term)}"><kbd>/</kbd></div></div>
- <div class="gallery"><aside class="filters" id="filters" aria-label="What they make"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}</div></div><div id="people"></div></div></div></div>`
+  paint(`<div class="wrap"><div class="subhead slim"><h1>Creators</h1><div class="search">${ic('search')}<input id="search" type="search" aria-label="Search creators" placeholder="Search creators, libraries, topics…" value="${e(term)}"><kbd>/</kbd></div></div>
+ <div class="gallery"><aside class="filters" id="filters" aria-label="What they make"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}</div></div><div id="people"></div></div></div></div>`)
   $('#search').oninput = (ev) => {
     term = ev.target.value
     keep()
@@ -1058,7 +1090,6 @@ const searchBox = (hint) =>
   `<div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="${hint}" value="${e(term)}"><kbd>/</kbd></div>`
 function render() {
   chrome()
-  drawn = 0
   if (tab === 'review') return review()
   const packs = tab === 'packs',
     browse = tab === 'browse'
@@ -1070,7 +1101,7 @@ function render() {
     Liked: social() ? 'Most liked' : 'Liked first',
     Name: 'Name A–Z',
   }
-  main.innerHTML =
+  paint(
     (tab === 'explore'
       ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>See how open-source projects solved it, then hand the guide to your AI and build your own.</p>
  ${searchBox('Search techniques, repos, stacks…')}
@@ -1084,75 +1115,78 @@ function render() {
      '',
    )}<a class="all" href="/creators">All ${creators().length} creators${ic('arrow-right')}</a></div></div></div>`
       : '') +
-    `<div class="wrap">${
-      tab === 'explore'
-        ? ''
-        : browse
-          ? `<div class="subhead slim"><h1>All techniques</h1>${searchBox('Search techniques, repos, stacks…')}</div><div class="gallery"><aside class="filters" id="filters" aria-label="Categories"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick(
-              'license',
-              'Filter by upstream license',
-              'scale',
-              { '': 'Any license', permissive: 'Permissive', MIT: 'MIT only' }[
-                license
-              ],
-              [
-                ['', 'Any license'],
-                ['permissive', 'Permissive licenses'],
-                ['MIT', 'MIT only'],
-              ]
-                .map(
-                  ([v, l]) =>
-                    '<option value="' +
-                    v +
-                    '" ' +
-                    (v === license ? 'selected' : '') +
-                    '>' +
-                    l +
-                    '</option>',
-                )
-                .join(''),
-            )}${pick(
-              'maker',
-              'Filter by creator',
-              'user-round',
-              maker ? creator(maker).name : 'Any creator',
-              '<option value="">Any creator</option>' +
-                [...creators()]
-                  .sort((a, b) => a.id.localeCompare(b.id))
+      `<div class="wrap">${
+        tab === 'explore'
+          ? ''
+          : browse
+            ? `<div class="subhead slim"><h1>All techniques</h1>${searchBox('Search techniques, repos, stacks…')}</div><div class="gallery"><aside class="filters" id="filters" aria-label="Categories"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick(
+                'license',
+                'Filter by upstream license',
+                'scale',
+                {
+                  '': 'Any license',
+                  permissive: 'Permissive',
+                  MIT: 'MIT only',
+                }[license],
+                [
+                  ['', 'Any license'],
+                  ['permissive', 'Permissive licenses'],
+                  ['MIT', 'MIT only'],
+                ]
                   .map(
-                    (c) =>
+                    ([v, l]) =>
                       '<option value="' +
-                      e(c.id) +
+                      v +
                       '" ' +
-                      (c.id === maker ? 'selected' : '') +
+                      (v === license ? 'selected' : '') +
                       '>' +
-                      e(c.name) +
-                      ' (' +
-                      c.guides.length +
-                      ')</option>',
+                      l +
+                      '</option>',
                   )
                   .join(''),
-            )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
-              'sort',
-              'Sort gallery',
-              'arrow-down-wide-narrow',
-              names[order],
-              Object.entries(names)
-                .map(
-                  ([k, v]) =>
-                    '<option value="' +
-                    k +
-                    '" ' +
-                    (k === order ? 'selected' : '') +
-                    '>' +
-                    v +
-                    '</option>',
-                )
-                .join(''),
-            )}</div></div>`
-          : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs, ' + (account.user ? 'kept with your account.' : 'on this device.')}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
-    }
- <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div>${browse ? '</div></div>' : ''}<div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`
+              )}${pick(
+                'maker',
+                'Filter by creator',
+                'user-round',
+                maker ? creator(maker).name : 'Any creator',
+                '<option value="">Any creator</option>' +
+                  [...creators()]
+                    .sort((a, b) => a.id.localeCompare(b.id))
+                    .map(
+                      (c) =>
+                        '<option value="' +
+                        e(c.id) +
+                        '" ' +
+                        (c.id === maker ? 'selected' : '') +
+                        '>' +
+                        e(c.name) +
+                        ' (' +
+                        c.guides.length +
+                        ')</option>',
+                    )
+                    .join(''),
+              )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
+                'sort',
+                'Sort gallery',
+                'arrow-down-wide-narrow',
+                names[order],
+                Object.entries(names)
+                  .map(
+                    ([k, v]) =>
+                      '<option value="' +
+                      k +
+                      '" ' +
+                      (k === order ? 'selected' : '') +
+                      '>' +
+                      v +
+                      '</option>',
+                  )
+                  .join(''),
+              )}</div></div>`
+            : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs, ' + (account.user ? 'kept with your account.' : 'on this device.')}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
+      }
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div>${browse ? '</div></div>' : ''}<div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`,
+  )
   if (tab === 'explore') hero()
   if ($('#search'))
     $('#search').oninput = (ev) => {
@@ -1459,9 +1493,12 @@ async function route() {
   const page = here()
   if (modal.open) modal.close()
   // The entrance plays when someone arrives, not when data refreshes.
-  main.classList.toggle('fresh', page !== shown && !landing)
-  clearTimeout(settled)
-  settled = setTimeout(() => main.classList.remove('fresh'), 1600)
+  // One that is still playing is left to finish.
+  if (page !== shown) {
+    main.classList.toggle('fresh', !landing)
+    clearTimeout(settled)
+    settled = setTimeout(() => main.classList.remove('fresh'), 1600)
+  }
   shown = page
   name(page)
   if (page === 'crew' && crewOn && social()) {
@@ -1850,7 +1887,7 @@ function entry(id) {
       'Toggle saved',
     )
   if (p) {
-    main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
+    paint(`<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
  <div class="entry-head"><div class="packart">${p.ids
    .slice(0, 3)
    .map((x) => art(entryOf(x)))
@@ -1858,7 +1895,7 @@ function entry(id) {
      '',
    )}</div><div><div class="label">Pack · ${p.ids.length} guides · ${p.local ? 'Local' : 'Starter'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p>
  <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('download', 'Download', 'download', p.id)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${save(p)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div></div></div>
- <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`
+ <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`)
     iconize()
     return land()
   }
@@ -1866,7 +1903,7 @@ function entry(id) {
     watch = db.watches.find((x) => x.repo === s.repo),
     many = t.implementations.length > 1
   const waiting = s.preview && db.proposals.find((x) => x.id === s.preview)
-  main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
+  paint(`<div class="wrap entry"><a class="crumb" href="/${waiting ? 'review' : goal(t.goal) ? 'goal/' + t.goal : 'explore'}">${ic('arrow-left')}${waiting ? 'Review' : goal(t.goal) ? e(goal(t.goal).title) : 'Goals'}</a>
  ${
    waiting
      ? `<div class="banner">${ic('hourglass')}<span><strong>Proposed, not published.</strong> Check it against the cited lines, then decide.</span>${
@@ -1903,7 +1940,7 @@ function entry(id) {
      ? ''
      : `<section class="local-tools"><h2>On this device</h2><div class="buttons"><a class="btn" href="/specs/${s.id}.md" target="_blank">View Markdown ${ic('arrow-up-right')}</a>${button('rescan', 'Scan repository', 'scan-search', s.id)}<select id="watch" data-id="${s.id}" aria-label="Watch repository">${[0, 1, 24].map((n, i) => `<option value="${n}" ${watch?.hours === n ? 'selected' : ''}>${['Watch for updates', 'Check hourly', 'Check daily'][i]}</option>`).join('')}</select>${s.local ? button('remove', 'Remove', 'trash-2', s.id, 'plain') : ''}</div>
  ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Blueprint Bin is open.</div>` : ''}</section>`
- }</article></div>${onward(t)}</div><i class="readbar" aria-hidden="true"></i>`
+ }</article></div>${onward(t)}</div><i class="readbar" aria-hidden="true"></i>`)
   iconize()
   land()
   const links = [...document.querySelectorAll('.toc [data-a="jump"]')]
@@ -2010,16 +2047,18 @@ async function talk(id) {
     const list = await remote('/comments?id=' + encodeURIComponent(id))
     if ($('#talk')?.dataset.id !== id) return
     box.className = ''
-    box.innerHTML =
+    morph(
+      box,
       (list
         .map(
           (c) =>
             `<article class="say">${initials(c.by)}<div><div class="by"><strong>${e(c.by.name)}</strong>${c.by.handle ? ' <span>@' + e(c.by.handle) + '</span>' : ''}${c.agent ? ' <span class="tag">through their agent</span>' : ''}${c.hidden ? ' <span class="tag">hidden</span>' : ''} <span>· ${ago(c.at)}</span>${c.mine && !c.hidden ? button('hide', 'Hide', '', c.key, 'plain small') : ''}</div><p>${e(c.text)}</p></div></article>`,
         )
         .join('') || '<p class="fine">Nobody has commented yet.</p>') +
-      (account.user || account.providers.length
-        ? `<form id="say"><textarea id="said" maxlength="2000" placeholder="What worked, what did not, what the guide got wrong. Agents can comment too, with a token from your account menu." required>${e(draft?.id === id ? draft.text : '')}</textarea><div class="buttons spacer"><button class="primary">${account.user ? 'Comment' : 'Sign in and post'}</button></div></form>`
-        : '')
+        (account.user || account.providers.length
+          ? `<form id="say"><textarea id="said" maxlength="2000" placeholder="What worked, what did not, what the guide got wrong. Agents can comment too, with a token from your account menu." required>${e(draft?.id === id ? draft.text : '')}</textarea><div class="buttons spacer"><button class="primary">${account.user ? 'Comment' : 'Sign in and post'}</button></div></form>`
+          : ''),
+    )
     iconize()
     const form = $('#say')
     if (form)
@@ -2031,6 +2070,7 @@ async function talk(id) {
         try {
           draft = null
           await remote('/comment', { id, text: $('#said').value })
+          form.reset()
           await talk(id)
           notify('Comment posted')
         } catch (err) {

@@ -356,6 +356,27 @@ try {
     return !document.querySelector('.more-cards')
   })
   assert.equal(await p.locator('.card').count(), all)
+  // Drawing an open page again, as happens when fresh counts arrive, keeps
+  // what is on screen and does not play its entrance a second time.
+  for (const [path, what] of [
+    ['/browse', '.card'],
+    ['/creators', '#people a'],
+    ['/goal/add-water', 'main a[href^="/"]:not(.crumb)'],
+  ]) {
+    await p.goto(origin + path)
+    await check(what)
+    await p.waitForFunction(() => !document.querySelector('main.fresh'))
+    const again = await p.evaluate(async (what) => {
+      const was = [...document.querySelectorAll(what)]
+      let played = 0
+      main.addEventListener('animationstart', () => played++)
+      await onpopstate()
+      await new Promise((r) => setTimeout(r, 300))
+      const now = [...document.querySelectorAll(what)]
+      return { played, kept: was.every((x, i) => x === now[i]) }
+    }, what)
+    assert.deepEqual(again, { played: 0, kept: true }, path)
+  }
   assert.deepEqual(errors, [])
   console.log('Phone entry page and gallery scroll passed. No page errors.')
 } finally {
