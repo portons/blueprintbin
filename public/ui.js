@@ -502,14 +502,13 @@ const heart = (x) =>
     'heart' + (liked(x.id) ? ' liked' : ''),
     liked(x.id) ? 'Remove from saved' : 'Save ' + x.title,
   )
-// x is a technique or a pack.
-function actions(x) {
-  return `<div class="actions">${button('copy', 'Copy for AI', 'sparkles', x.id, 'copy')}${button('modes', '', 'chevron-down', x.id, 'mode', 'Preview prompt, choose mode and language')}${button('download', '', 'download', x.id, 'push', 'Download Markdown' + (usesFor(x) ? ' · ' + usesFor(x) + (social() ? ' downloads' : ' local downloads') : ''))}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div>`
-}
+// One line of plain facts: what it is written in, and on what terms.
+const terms = (s) =>
+  `<span>${e(s.tech.split(' / ').slice(0, 2).join(', '))}</span><span class="${s.license ? '' : 'warn'}"${s.license ? '' : ' title="GitHub names no standard license for this repository. Read its license file before you rely on it."'}>${e(s.license || 'License unclear')}</span>`
 function card(x) {
   const s = x.ids ? null : lead(x),
-    more = x.ids ? 0 : x.implementations.length - 1
-  return `<article class="card" data-item="${x.id}">${
+    n = x.ids ? x.ids.length : x.implementations.length
+  return `<article class="card" data-item="${x.id}"><div class="shot">${
     x.ids
       ? '<div class="packart">' +
         x.ids
@@ -518,18 +517,8 @@ function card(x) {
           .join('') +
         '</div>'
       : art(x)
-  }<span class="badge">${ic(icons[x.category] || 'layers')}${e(x.ids ? 'Pack' : x.local ? s.status : x.category)}</span>${heart(x)}
- <div class="body"><h3><a href="/${x.id}" title="${e(x.title)}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}${
-   s
-     ? `<div class="tags">${s.tech
-         .split(' / ')
-         .slice(0, 2)
-         .map((k) => '<span>' + e(k) + '</span>')
-         .join(
-           '',
-         )}<span class="${s.license ? '' : 'warn'}"${s.license ? '' : ' title="GitHub names no standard license for this repository. Read its license file before you rely on it."'}>${e(s.license || 'License unclear')}</span></div>`
-     : ''
- }<div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
+  }${heart(x)}<div class="quick">${button('copy', 'Copy for AI', 'sparkles', x.id, 'primary')}${button(x.ids ? 'edit' : 'add', '', x.ids ? 'square-pen' : 'folder-plus', x.id, '', x.ids ? (x.local ? 'Edit pack' : 'Duplicate and edit') : 'Add to pack')}</div></div>
+ <div class="body"><h3><a href="/${x.id}">${e(x.title)}</a></h3>${x.summary ? `<p class="sum">${e(x.summary)}</p>` : ''}<div class="meta"><span class="count-of">${n} ${x.ids ? 'guides' : n === 1 ? 'guide' : 'guides'}</span>${s ? terms(s) : `<span>${x.local ? 'Your pack' : 'Starter pack'}</span>`}${stats(x)}</div></div></article>`
 }
 // What changed about one thing is changed where it stands. Drawing the page
 // again would drop pictures and move what someone is looking at.
@@ -619,7 +608,7 @@ function grid() {
   // The front page shows goals until someone searches.
   $('#grid').className =
     tab === 'explore' && !term.trim()
-      ? 'goals'
+      ? 'home'
       : 'grid' + (tab === 'packs' ? ' packgrid' : '')
   if (tab === 'explore' && !term.trim()) {
     $('#grid').innerHTML = goals()
@@ -646,7 +635,7 @@ function grid() {
     $('#count').textContent =
       list.length === shelf().length
         ? list.length + ' techniques'
-        : list.length + ' of ' + shelf().length + ' techniques'
+        : list.length + (list.length === 1 ? ' technique' : ' techniques')
   // Cards are drawn as the page scrolls to them. The same list drawn again,
   // after a like or a download, keeps as many cards as it had.
   const key = [tab, filter, stack, license, order, term].join('\n')
@@ -742,46 +731,20 @@ function nearest(q) {
       : '')
   )
 }
+// Every category, with how many techniques it holds under the other filters.
 function filters() {
-  const cats = [
-    'All',
-    'Rendering',
-    'Physics',
-    'Terrain',
-    'Water',
-    'Atmosphere',
-    'Vegetation',
-    'Gameplay',
-    'World',
-    'Camera',
-    'Performance',
-    ...shelf().map((t) => t.category),
-  ]
-  const categories = [...new Set(cats)].filter(
-    (c) => c === 'All' || shelf().some((t) => t.category === c),
+  const pool = shelf().filter(
+    (t) => (!stack || stacks(t).includes(stack)) && licenseFits(t),
   )
-  let top = categories.slice(0, 7),
-    rest = categories.slice(7)
-  if (rest.includes(filter)) {
-    rest.push(top.pop())
-    top.push(filter)
-    rest = rest.filter((c) => c !== filter)
-  }
-  $('#filters').innerHTML =
-    top
-      .map((c) =>
-        button(
-          'filter',
-          c,
-          c === 'All' ? 'layout-grid' : icons[c],
-          c,
-          c === filter ? 'on' : '',
-        ),
-      )
-      .join('') +
-    (rest.length
-      ? `<div class="more"><span class="chip">More ${ic('chevron-down')}</span><select aria-label="More categories" id="more"><option value="">More</option>${rest.map((c) => '<option>' + e(c) + '</option>').join('')}</select></div>`
-      : '')
+  const found = term.trim() ? rank(pool, term, about) : pool
+  const count = (c) => found.filter((t) => t.category === c).length
+  const cats = [...new Set(shelf().map((t) => t.category))].sort()
+  $('#filters').innerHTML = ['All', ...cats]
+    .map((c) => {
+      const n = c === 'All' ? found.length : count(c)
+      return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'layout-grid' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everything' : e(c)}</span><b>${n}</b></button>`
+    })
+    .join('')
 }
 const pick = (id, label, icon, text, options) =>
   `<label class="sort">${ic(icon)}<span>${e(text)}</span>${ic('chevron-down')}<select id="${id}" aria-label="${label}">${options}</select></label>`
@@ -789,14 +752,18 @@ const pick = (id, label, icon, text, options) =>
 // guides lead; the rest show what is mapped and still missing.
 const guided = (g) =>
   g.techniques.filter((t) => tech(t.id) && !tech(t.id).preview)
+// The names of a goal's techniques, so the right card is found by reading it.
+const named = (have) =>
+  e(
+    have
+      .slice(0, 3)
+      .map((t) => tech(t.id).title)
+      .join(', '),
+  ) + (have.length > 3 ? ` <b>+${have.length - 3} more</b>` : '')
 function goals() {
   const want = (g) => e(g.title.replace(/^I want to /, ''))
   const row = (g) => {
     const have = guided(g)
-    const count = have.reduce(
-      (n, t) => n + tech(t.id).implementations.length,
-      0,
-    )
     return `<a class="goal ${have.length ? '' : 'bare'}" href="/goal/${g.id}">${
       have.length
         ? `<div class="goal-art">${have
@@ -804,27 +771,52 @@ function goals() {
             .map((t) => art(tech(t.id)))
             .join('')}</div>`
         : ''
-    }<div class="goal-body"><small>I want to</small><h3>${want(g)}</h3><div class="meta">${
+    }<div class="goal-body"><h3>${want(g)}</h3><p>${
       have.length
-        ? count +
-          (count === 1 ? ' guide' : ' guides') +
-          ' across ' +
-          have.length +
-          ' of ' +
-          g.techniques.length +
-          ' techniques'
+        ? named(have)
         : g.techniques.length + ' techniques mapped, no guide yet'
-    }</div></div></a>`
+    }</p></div></a>`
   }
-  const withGuides = db.goals.filter((g) => guided(g).length)
+  const ready = db.goals.filter((g) => guided(g).length)
   const bare = db.goals.filter((g) => !guided(g).length)
+  const groups = [...new Set(ready.map((g) => g.group || 'More'))]
+  const last = recent()
+    .slice(0, 3)
+    .map((id) => entryOf(id))
+  const again = (x) =>
+    `<a class="again" href="/${x.id}">${art(x)}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.category)}</small></span></a>`
   return (
-    withGuides.map(row).join('') +
+    (last.length
+      ? `<section class="shelf"><h2>Pick up where you left off</h2><div class="agains">${last.map(again).join('')}</div></section>`
+      : '') +
+    groups
+      .map(
+        (name) =>
+          `<section class="shelf"><h2>${e(name)}</h2><div class="goals">${ready
+            .filter((g) => (g.group || 'More') === name)
+            .map(row)
+            .join('')}</div></section>`,
+      )
+      .join('') +
     (bare.length
-      ? `<h2 class="goals-rest">Mapped, waiting for their first guide</h2>` +
-        bare.map(row).join('')
-      : '')
+      ? `<section class="shelf"><h2>Mapped, waiting for their first guide</h2><div class="goals">${bare.map(row).join('')}</div></section>`
+      : '') +
+    connect()
   )
+}
+// The other way in: the agent searches and reads the catalog by itself.
+const connect = () =>
+  social()
+    ? `<section class="connect"><div><h2>Or let your agent look things up</h2><p>Connect it once. It can then search the catalog and read guides while it works on your game.</p></div><div>${command('claude mcp add --transport http blueprintbin ' + endpoint())}<p class="fine"><a class="link inline" href="/docs/mcp">Codex, Cursor, ChatGPT and the Claude app</a> connect with the same address.</p></div></section>`
+    : ''
+// One technique of a goal: what it does, and each project's take on it.
+function way(t) {
+  return `<article class="card way" data-item="${t.id}">${art(t)}<div class="body"><h3><a href="/${t.id}">${e(t.title)}</a></h3><p class="sum">${e(t.summary)}</p><div class="takes">${t.implementations
+    .map((id) => {
+      const s = spec(id)
+      return `<a href="/${id}"><strong>${e(s.variant || s.title)}</strong><small>${e(s.repo)}</small></a>`
+    })
+    .join('')}</div></div>${heart(t)}</article>`
 }
 function goalPage(g) {
   tab = 'explore'
@@ -832,8 +824,15 @@ function goalPage(g) {
   const have = guided(g)
   const gaps = g.techniques.filter((t) => !have.includes(t))
   main.innerHTML = `<div class="wrap entry"><a class="crumb" href="/explore">${ic('arrow-left')}Goals</a>
- <div class="label">Goal</div><h1 class="goal-title">${e(g.title)}</h1><p class="lede">${g.techniques.length} techniques get you there. ${have.length ? have.length + (have.length === 1 ? ' has' : ' have') + ' guides so far.' : 'None has a guide yet.'}</p>
- ${have.length ? `<div class="grid goal-grid">${have.map((t) => card(tech(t.id))).join('')}</div>` : ''}
+ <h1 class="goal-title">${e(g.title)}</h1><p class="lede">${
+   have.length
+     ? have.length === 1
+       ? 'One technique does this. Open it, or go straight to a guide.'
+       : have.length +
+         ' ways to get there. They solve different parts, so you may want more than one.'
+     : 'No technique under this goal has a guide yet.'
+ }</p>
+ ${have.length ? `<div class="ways">${have.map((t) => way(tech(t.id))).join('')}</div>` : ''}
  ${
    gaps.length
      ? `<h2 class="goals-rest">Mapped, no guide yet</h2><div class="gaps">${gaps
@@ -861,7 +860,7 @@ function chrome() {
   link.textContent =
     'Review' + (db.proposals.length ? ' · ' + db.proposals.length : '')
   document
-    .querySelectorAll('nav a')
+    .querySelectorAll('header a[href^="/"]:not(.logo)')
     .forEach((a) => a.classList.toggle('on', a.pathname === '/' + tab))
   // On a narrow screen the links scroll sideways. Keep the open one in view.
   const on = $('header nav a.on'),
@@ -935,14 +934,14 @@ function render() {
   }
   main.innerHTML =
     (tab === 'explore'
-      ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>Pick a goal. It opens the techniques that get you there and, for each, the best open-source implementations, explained for your AI.</p>
+      ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>See how open-source projects solved it, then hand the guide to your AI and build your own.</p>
  ${searchBox('Search techniques, repos, stacks…')}</div></div>`
       : '') +
     `<div class="wrap">${
       tab === 'explore'
-        ? '<div class="gap-top"></div>'
+        ? ''
         : browse
-          ? `<div class="subhead slim"><div><h1>All techniques</h1><span class="count" id="count"></span></div>${searchBox('Search techniques, repos, stacks…')}</div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
+          ? `<div class="subhead slim"><h1>All techniques</h1>${searchBox('Search techniques, repos, stacks…')}</div><div class="gallery"><aside class="filters" id="filters" aria-label="Categories"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick(
               'license',
               'Filter by upstream license',
               'scale',
@@ -985,12 +984,13 @@ function render() {
             )}</div></div>`
           : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs, ' + (account.user ? 'kept with your account.' : 'on this device.')}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
     }
- <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div>${browse ? '</div></div>' : ''}<div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`
   if (tab === 'explore') hero()
   if ($('#search'))
     $('#search').oninput = (ev) => {
       term = ev.target.value
       keep()
+      if (tab === 'browse') filters()
       grid()
     }
   if (browse) filters()
@@ -1496,6 +1496,8 @@ addEventListener(
   },
   { passive: true },
 )
+if (!/Mac|iP(hone|ad)/.test(navigator.platform))
+  $('header kbd').textContent = 'Ctrl K'
 function measure() {
   document.documentElement.style.setProperty(
     '--head',
@@ -1545,12 +1547,36 @@ const fileUrl = (s, f) =>
   `https://github.com/${e(s.repo)}/blob/${s.sha}/${e(f.split('#')[0].split('/').map(encodeURIComponent).join('/') + (f.includes('#') ? '#' + f.split('#')[1] : ''))}`
 function facts(s) {
   const origin = {
-    curated: ['badge-check', 'Curated guide'],
-    pipeline: ['bot', 'Pipeline draft, verified'],
-    community: ['users', 'Community guide'],
+    curated: ['badge-check', 'Curated'],
+    pipeline: ['bot', 'Pipeline, verified'],
+    community: ['users', 'Community'],
   }[s.origin] || ['file-search', s.status]
-  return `<div class="facts"><span class="fact">${ic(icons[s.category] || 'layers')}${e(s.category)}</span><span class="fact">${ic('cpu')}${e(s.tech)}</span><span class="fact ${s.license ? '' : 'warn'}" title="Upstream license. It is shown as information, not as permission to copy.">${ic('scale')}${e(s.license || (s.local ? 'License not checked' : 'License unclear'))}</span><span class="fact">${ic(origin[0])}${e(origin[1])}${s.verify?.score != null ? ' · ' + Math.round(s.verify.score * 100) + '% of claims supported' : ''}</span>${s.checked || s.verified_at ? `<span class="fact" title="The last day this guide was compared with its repository. Every guide is checked daily.">${ic('calendar-check')}Checked ${e(s.checked || s.verified_at)}</span>` : ''}${s.steps ? `<span class="fact">${ic('clock')}${Math.max(1, Math.round(words(s) / 220))} min read</span>` : ''}${s.upstream ? `<span class="fact warn">${ic('triangle-alert')}Upstream ${e(s.upstream)}</span>` : ''}</div>`
+  const row = (icon, name, value, cls = '', title = '') =>
+    `<div class="${cls}"${title ? ` title="${title}"` : ''}><dt>${ic(icon)}${name}</dt><dd>${value}</dd></div>`
+  return `<dl class="facts">${row(
+    'scale',
+    'License',
+    e(s.license || (s.local ? 'Not checked' : 'Unclear')),
+    s.license ? '' : 'warn',
+    'Upstream license. It is shown as information, not as permission to copy.',
+  )}${row(origin[0], 'Origin', e(origin[1]))}${s.verify?.score != null ? row('list-checks', 'Claims confirmed', Math.round(s.verify.score * 100) + '%', '', 'A second model compared the guide with the cited lines.') : ''}${
+    s.checked || s.verified_at
+      ? row(
+          'calendar-check',
+          'Last checked',
+          e(day(s.checked || s.verified_at)),
+          '',
+          'The last day this guide was compared with its repository. Every guide is checked daily.',
+        )
+      : ''
+  }${row('git-commit-horizontal', 'Revision', `<a target="_blank" rel="noreferrer" href="https://github.com/${e(s.repo)}/tree/${s.sha}">${e(s.sha.slice(0, 8))}</a>`)}${s.steps ? row('clock', 'Reading time', Math.max(1, Math.round(words(s) / 220)) + ' min') : ''}${s.upstream ? row('triangle-alert', 'Upstream', e(s.upstream), 'warn') : ''}</dl>`
 }
+const day = (d) =>
+  new Date(String(d).slice(0, 10) + 'T12:00:00').toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  })
 function sections(s) {
   const out = [['Inputs and assumptions', prose(s.needs, true)]],
     numbered = s.steps.every((x) => /^\d+[.)]\s/.test(x)),
@@ -1659,11 +1685,13 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head" id="overview">${art(s.thumb ? s : t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>
- <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>${facts(s)}</div></div>
+ <div class="entry-head" id="overview"><div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>${e(s.tech)}</span></div></div>${art(s.thumb ? s : t, 'header-art')}</div>
+ <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
+ ${rail(s, t, many)}
+ <article class="guide">
  ${
    many
-     ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
+     ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations to choose from</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
          .map((x, n) => {
            const i = spec(x)
            return `<a class="rank ${x === s.id ? 'on' : ''}" href="/${x}" ${x === s.id ? 'aria-current="true"' : ''}><span class="n">${n + 1}</span><span class="what"><strong>${e(i.variant || i.repo)}</strong><small>${e(i.repo)} · ${e(i.tech)} · ${e(i.license || 'license unclear')}${i.preview ? ' · proposed' : ''}${social() && votesFor(x) ? ' · ' + votesFor(x) + (votesFor(x) === 1 ? ' vote' : ' votes') : ''}</small></span><span class="diff">${e((i.gist || i.differs || i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span></a>`
@@ -1671,8 +1699,7 @@ function entry(id) {
          .join('')}</div>`
      : ''
  }
- <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
- <article class="guide">${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
+ ${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
  ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
  ${
    site.repo && !s.local
@@ -1696,7 +1723,7 @@ function entry(id) {
             const on = l.dataset.id === r.target.id
             l.classList.toggle('on', on)
             // The index is a horizontal strip on narrow screens.
-            if (on && innerWidth <= 980)
+            if (on && innerWidth < 1400)
               l.parentNode.scrollTo({
                 // Clear of the copy button, which stays at the start.
                 left: l.offsetLeft - $('.toc-copy').offsetWidth - 34,
@@ -1709,6 +1736,10 @@ function entry(id) {
   document
     .querySelectorAll('#overview, .guide section[id]')
     .forEach((x) => spy.observe(x))
+  $('#stack-for').oninput = (ev) => {
+    target = ev.target.value.trim().slice(0, 96)
+    localStorage.setItem('pb-target', target)
+  }
   if (permissive(s.license) && s.evidence?.length) cites(s)
   if (social()) {
     talk(s.id)
@@ -1726,6 +1757,32 @@ function entry(id) {
       })
       .catch(() => {})
   }
+}
+const jobs = {
+  Research: 'Compare with my project and suggest an experiment. No edits.',
+  Implement: 'Build the relevant parts and validate them.',
+  Improve: 'Target a weakness and check before and after.',
+}
+const job = () => {
+  const m = localStorage.getItem('pb-mode')
+  return jobs[m] ? m : 'Research'
+}
+const seg = (id) =>
+  `<div class="seg" role="group" aria-label="What your AI should do">${Object.keys(
+    jobs,
+  )
+    .map(
+      (m) =>
+        `<button type="button" aria-pressed="${m === job()}" class="${m === job() ? 'on' : ''}" data-a="job" data-mode="${m}" data-id="${id}">${m}</button>`,
+    )
+    .join('')}</div><small class="job">${jobs[job()]}</small>`
+// Everything someone does with a guide, beside it while they read.
+function rail(s, t, many) {
+  return `<aside class="rail lead" aria-label="Use this guide"><section class="use"><h2>Give it to your AI</h2><div id="jobs">${seg(s.id)}</div>
+ <label class="field" for="stack-for">Your language or stack</label><input id="stack-for" class="box" value="${e(target)}" maxlength="96" placeholder="Taken from your project">
+ ${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', 'See what it receives', '', s.id, 'plain')}</section>
+ <div class="keepers">${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('like', liked(t.id) ? 'Saved' : 'Save', 'heart', t.id, liked(t.id) ? 'liked' : '', 'Toggle saved') + button('add', 'Add to pack', 'folder-plus', t.id)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>
+ ${facts(s)}</aside>`
 }
 // The end of a guide leads to the others under the same goal, starting with
 // the one after it.
@@ -1991,11 +2048,8 @@ async function handoff(s, mode, b) {
 }
 function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
   localStorage.setItem('pb-mode', mode)
-  const notes = {
-    Research: 'Compare with my project and suggest an experiment. No edits.',
-    Implement: 'Build the relevant parts and validate them.',
-    Improve: 'Target a weakness and check before and after.',
-  }
+  const notes = jobs
+  if ($('#jobs')) $('#jobs').innerHTML = seg(s.id)
   panel(
     'Copy for AI',
     `<p>${e(s.title)}${s.repo ? ' · ' + e(s.repo) : ''}</p>
@@ -2029,6 +2083,7 @@ function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
   $('#lang').oninput = (ev) => {
     target = ev.target.value.slice(0, 96)
     localStorage.setItem('pb-target', target)
+    if ($('#stack-for')) $('#stack-for').value = target
     clearTimeout(wait)
     wait = setTimeout(show, 250)
   }
@@ -2380,6 +2435,10 @@ document.addEventListener('click', async (ev) => {
       case 'modes':
         modes(s, mode)
         break
+      case 'job':
+        localStorage.setItem('pb-mode', mode)
+        $('#jobs').innerHTML = seg(id)
+        break
       case 'mode':
       case 'copy':
         await handoff(
@@ -2502,12 +2561,6 @@ document.addEventListener('click', async (ev) => {
 })
 document.addEventListener('change', async (ev) => {
   const { id, value, dataset } = ev.target
-  if (id === 'more' && value) {
-    filter = value
-    keep()
-    filters()
-    grid()
-  }
   if (id === 'sort') {
     order = value
     keep()
@@ -2603,7 +2656,7 @@ document.addEventListener('keydown', (ev) => {
 if (site.hosted) {
   const b = $('header [data-a=research]')
   if (site.repo)
-    b.outerHTML = `<a class="btn primary" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span class="lbl">Suggest a repo</span></a>`
+    b.outerHTML = `<a class="btn" id="suggest" target="_blank" rel="noreferrer" aria-label="Suggest a repo" href="${issue('1-suggest-repo.yml')}">${ic('plus')}<span class="lbl">Suggest a repo</span></a>`
   else b.remove()
   const agents = $('header [data-a=cli]')
   agents.querySelector('.lbl').textContent = 'Agents'
@@ -2623,7 +2676,7 @@ if (site.repo) {
     `<a id="source" target="_blank" rel="noreferrer" href="${home}" title="Source on GitHub" aria-label="Source on GitHub">${github}</a>`,
   )
   const foot = $('#foot')
-  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a><a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
+  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a>${site.hosted ? `<a target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">Suggest a repo</a>` : ''}<a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
   foot.hidden = false
 }
 // Warm a guide while the pointer is on its way to the click.

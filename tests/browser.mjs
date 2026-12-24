@@ -195,7 +195,7 @@ try {
   // Save, then build a pack that survives a reload and exports both guides.
   await click('.lead ' + act('like'))
   await toast()
-  await click('nav a[href="/saved"]')
+  await click('header a[href="/saved"]')
   await check('.heart.liked')
   assert.equal(await p.locator('.card').count(), 1)
   await click('.card ' + act('add'))
@@ -258,7 +258,7 @@ try {
   await check('.doc h1:text("Command line")')
   await shot('docs')
   // Changelog: the written lines, and one part at a time.
-  await click('nav a[href="/changelog"]')
+  await click('#foot a[href="/changelog"]')
   await check('.log h1:text("Changelog")')
   assert.ok((await p.locator('.logrows li').count()) >= 10)
   await click(act('logarea') + '[data-id="MCP"]')
