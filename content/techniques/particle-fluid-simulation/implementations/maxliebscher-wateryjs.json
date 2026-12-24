@@ -1,0 +1,178 @@
+{
+  "id": "particle-fluid-simulation--maxliebscher-wateryjs",
+  "technique": "particle-fluid-simulation",
+  "variant": "shallow-water beach swash solver",
+  "repo": "maxliebscher/WateryJS",
+  "sha": "3218d932d4525248f0940272cbab082c363b7e18",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-24",
+  "summary": "A fixed-step staggered-grid shallow-water solver with outflow-limited fluxes runs bores up and down a beach, carrying foam density, two resettable material-coordinate charts and wet-ground history.",
+  "needs": "- A bed height per cell (metres, Y up), with +z pointing landward.\n- An offshore wave function giving, per column and time, incoming surface elevation (m) and foam density. The source imports its wave train from elsewhere, so you must write your own.\n- Optional obstacle tops, merged into the bed by taking the maximum.\n- A per-cell dry-film time constant (s). The source's formula for it is in an unsupplied file.\n- A CPU with double-precision arrays, or GPU compute with float storage buffers. The observed GPU path requires at least 8 storage buffers and 3 storage textures per stage.",
+  "mechanism": "**Layout (observed).** Depth h and foam sit at cell centres. u is on x-faces, (nx+1)·nz values. w is on z-faces, nx·(nz+1) values. Index k = j·nx+i, and row j=0 is offshore. g=9.81. Surface e = b+h.\n\n**Momentum, per interior face, from old values only.** Face depth is hf = max(eL,eR) − max(bL,bR). If hf ≤ 1e-4 m, velocity and face depth are zero. This keeps a lake at rest against a higher dry bed.\n\nThe advection sum A is first-order upwind and undivided by cell size:\n- Along-axis: u(u − u_behind) if u>0, else u(u_ahead − u).\n- Cross: wa is the mean of the four surrounding w. If wa>0 and a row exists below, add wa(u − u_below). If wa≤0 and a row exists above, add wa(u_above − u).\n\nThen v = u − (dt/dx)(g(eR−eL) + A) + E.\n\n**Roller term E.** Let s = roller·dt/dx. Let back and on be the previous and next face velocities along the same axis. Replace either by u if its adjacent cell has h ≤ 1e-4. Then E = min(0.2, s·max(0, back−on)) · [P(hBack)(back−u) + P(hOn)(on−u)], with P(h) = 1 − 0.3·max(0, 1 − h/hf). It acts only in converging flow. hBack and hOn are the depths of the face's two cells. The code passes zero for some outermost cells: on x-faces the left cell when i=1 and the right cell when i=nx−1; on z-faces only the north cell when j=nz−1.\n\n**Drag, implicit.** v ← v / (1 + dt(Cf·√(v²+wa²)/hf + ν/hf²)), then clamp to ±vmax. The z-faces are symmetric, with u averaged as the cross velocity.\n\n**Continuity.** Face flux q = v·hf. Each cell's outflow depth is O = (dt/dx)·Σ outgoing |q|. If O>h, its factor is h/O. Each face takes its donor's factor, on both q and the stored velocity. This stops outflow exceeding content. Then h += (dt/dx)(q_w − q_e + q_s − q_n). A positive result loses dt·sink, and anything below 1e-5 m becomes 0.\n\n**Foam.** An areal density F moves by donor-cell upwinding with the limited face velocities. Let c = dt/dx and o = c·Σ outgoing speeds, with α = min(1, 1/o) (α=1 if o=0). Then F' = F(1−oα) + c·Σ_in |vel|·F_donor·α_donor. Offshore inflow uses the wave's foam value with α=1.\n\nWhen any face velocity is nonzero, a source is added:\n- div = (u_e−u_w+w_n−w_s)/dx and S = |u_w+u_e| + |w_s+w_n|.\n- If h>0.004, src = breaking·max(0, −div−0.55)·min(1, h/0.03).\n- Always add stir·near·max(0, 0.5S−0.3).\n- F' += dt·src·(1.9−F').\n\nThen, in all cells, multiply by exp(−dt/6) if h>6e-4, else exp(−dt/5.5). Subtract 0.06·dt·F'², and clamp to [0, 1.9].\n\n**Material charts.** Two offset fields (metres) are traced semi-Lagrangially and reset half a period apart, which bounds texture stretching. The exposed blend weight 0.5−0.5·cos(2π(tick mod P)/P) is 0 when chart A resets and 1 when B resets. So it evidently weights A, with B taking the complement. The consuming renderer is not supplied.",
+  "differs": "The listed implementations are particle or particle-grid fluids: SPlisHSPlasH iterates pressure solves, WebGPU-Ocean transfers particle momentum through a grid, and SebLague uses SPH neighbour densities. This one is a 2D height field with explicit face velocities, no pressure iteration and no particles. It cannot represent overturning or splashing water. Pick it for thin run-up and backwash over a known bed, where wetting and drying, stranded foam and damp sand matter more than 3D motion.",
+  "contract": "**Units.** Metres and seconds. h, b, e in m; u, w, vmax in m/s; sink in m/s; ν (laminar) in m²/s; Cf and foam are dimensionless.\n\n**Ownership and lifetime.** The domain owns the static fields: bed, sink, stone proximity, drying constant and damp floor. The solver owns all dynamic state across frames. Momentum reads the old velocity buffers and writes new ones, then swaps. Foam and charts are also double-buffered.\n\n**Boundaries.**\n- Side faces and the landward face are closed.\n- The offshore face j=0 is closed if b > level−0.03.\n- Otherwise, with d0 = level−b, η0 = b+h−level and incoming elevation η: w = clamp(√(g·d0)/d0 · (2η − η0), ±vmax), and face depth = max(0, d0 + (η+η0)/2).\n- Offshore inflow is not limited; offshore outflow is.\n\n**Time.** Fixed dt = 1/rate. The wave function is sampled at the pre-step time origin+tick·dt. Reported physical time subtracts the warm-up.\n\n**Outputs.** Depth, u, w, foam, both charts, wetness, sheen, crest, and a display-smoothed depth and foam. The GPU path stores bed and crest relative to still level. Its 64-byte cell is four 4-vectors: (h, u_west, w_south, foam), (wet, sheen, crest, age), chart offsets (A xz, B xz), and the two depth and two foam smoothing stages.",
+  "steps": [
+    "Build static fields. Average the bed over a 2×2 sub-sample of each cell, then take the maximum with obstacle tops. With above = b−level: sink = 0.0023·clamp((above−0.01)/0.11, 0, 1) and damp = 0.55·exp(−max(0,above)/0.16). For each non-stone cell, near = the maximum over stone cells in its 5×5 neighbourhood of 1 − distance_in_cells/3 (floor 0). Stone cells get 0.",
+    "Initialise: h = max(0, level−b); velocities, foam and chart offsets zero; wet = 1 if h>0, else damp; sheen 0; age = 0 if wet, else 600; crest = b+h; both smoothing stages = h for depth and 0 for foam.",
+    "Implement momentum over all x and z faces, including walls and the offshore edge, writing into separate arrays. Swap only after both directions finish.",
+    "Implement the three flux sub-passes in order: compute every cell's limiter, scale every face by its donor's limiter, then update depth. Test conservation before adding foam.",
+    "Implement foam: compute all α first, then update into a second buffer using the old foam values.",
+    "Add charts, display smoothing and ground memory, in that order, after incrementing the tick.",
+    "Add the warm start: run round(9·rate) ticks and snapshot all state. Then advance by replaying whole ticks to the target.",
+    "For a GPU port, use four compute passes per tick with ping-pong cell buffers: momentum writes raw velocity and flux; limit writes h/O; continuity writes new depth, limited west and south velocities and α; evolve writes foam, charts, smoothing and memory. Run a publish pass once after a batch."
+  ],
+  "integration": "**Observed defaults.** cell 0.07 m (x from −4.2 to 4.2, z from −4.3 to 3.85, giving 120×116), rate 120 Hz, warm 9 s, Cf 0.0042, ν 6e-6, infiltration 0.0023, drying 18, breaking 1.1, stir 0.5, vmax 3.6, roller 0.5, foam lifetimes 6 s wet and 5.5 s stranded. Grid sizes are limited to at least 8 per side and at most 90000 cells.\n\n**Per-tick order.** Momentum → continuity → foam → tick++ → charts (when tick is a multiple of the stride) → smoothing → memory (every even tick, span 2dt).\n\n**Charts.** stride = max(1, floor(rate/120)) and P = 2·stride·max(2, round(0.7·rate/stride)), which is 168 ticks at 120 Hz. Reset A when tick mod P = 0, and B when (tick+P/2) mod P = 0. Span τ = stride·dt.\n- Cell velocity is the mean of its two faces. If the neighbour behind (lower index) has h≤1e-4, use the far face only; else if the one ahead is dry, use the near face only. Out-of-grid neighbours count as wet.\n- Trace back to index (i − uc·τ/dx, j − wc·τ/dx), clamped to the grid. Bilinearly sample the old offset, then subtract (uc·τ, wc·τ).\n- A dry cell (h≤1e-4) whose four neighbours' depths sum to more than 1e-4 instead takes their depth-weighted old offsets, without advection. Scheduled resets still apply.\n\n**Bore speed for charts only (z direction, roller>0, 2 ≤ j ≤ nz−3).** Sample rows j−2 (S) and j+2 (N): centre w and surface e, using the own cell's bed as e if that sample is dry.\n- J = e_S − e_N and σ = −1 if J<0, else 1.\n- behind is the w on the higher-surface side and ahead is the other.\n- share = smooth(0.012, 0.04, |J|)·smooth(0.12, 0.45, σ(behind−ahead)), where smooth is the Hermite ramp.\n- If share>0: L = σ·behind and C = clamp(σ(h_S·w_S − h_N·w_N)/J, L, L + 1.4σ(behind−ahead)). Set wc += (σC − wc)·share.\n\n**Display smoothing.** r = 1−exp(−dt/glide), with glide = 0.75·cell taken as seconds (r = 1 if glide is 0). Apply d1 += r(h−d1), then d2 += r(d1−d2); do the same for foam. Physics never reads these.\n\n**Ground memory, driven by d2.**\n- If d2 > 6e-4: age = 0, wet = 1−0.8(1−wet), sheen = 1, crest = max(crest, b+d2).\n- Otherwise: age += 2dt, wet = max(damp, exp(−age/life)), sheen = exp(−age/0.85) while age<6 and 0 after, crest = max(b, crest−0.02·2dt).\n\n**Replay and fallback.** target = warmTicks + floor((t−origin)·rate + 1e-6). An earlier target restores the snapshot. Replays over 16384 ticks are rejected; a priming call moves the origin and rebuilds the warm-up. The automatic backend uses the CPU when WebGPU limits are not met. For display, interpolate the last two states by the fractional tick.\n\n**Proposed choices (not from the source).** Use life = 18 s uniformly until you have a drying model. Use η = 0.05·sin(2πt/4) with zero foam as a first wave source.",
+  "cost": "Work is O(cells) per tick with fixed stencils. At 120×116 = 13,920 cells and 120 Hz this is about 1.67 million cell updates per simulated second. The 9 s warm start is 1,080 ticks, about 15.0 million cell updates.\n\n**Observed GPU layout, bytes per cell.** Two state buffers 128, snapshot 64, terrain 16, drying 8, raw flux 16, limiter 4, intermediate 16: 252 total, or about 3.51 MB. Three half-float RGBA textures add 24 per cell, about 0.33 MB.\n\nThe boundary buffer is batch·nx·8 bytes, where batch = min(128, floor(262144/nx)). Here that is 122,880 bytes. At an assumed 256-byte uniform alignment, the time buffer adds 32,768 bytes.\n\nWith 8×8 workgroups, each pass dispatches 15×15 = 225 groups, four passes per tick.\n\n**Profiling plan.** Time the CPU passes separately over 1,000 ticks. On GPU, use timestamp queries around a batch and compare the cost per tick with the 8.33 ms simulated interval. Measure warm-up and reset on their own. No performance has been measured here.",
+  "risks": "- **Volume drifts in a closed tank.** Causes: the 1e-5 m cutoff discards thin films, and infiltration is on. Diagnose by logging both removals separately.\n- **Negative depth or lost conservation.** A face may be using the receiver's limiter, or limiters and depth are updated in one sweep.\n- **Checkerboarding or blow-up.** Check that continuity uses the new velocities. Monitor (|v|+√(gh))·dt/dx, since a smaller cell or deeper water raises it. The velocity cap does not limit gravity-wave speed.\n- **The front sticks at each cell.** roller may be 0, or the dry-side velocity substitution is missing. The roller term is tuned artificial dissipation, not a derived turbulence model.\n- **Foam is wrong at the swash edge.** Foam is an areal density moved by velocity, not by volume flux. It should not be read as a concentration per unit water volume.\n- **Texture pops.** A chart is being reset at nonzero weight.\n- **Wetness jumps upward on drying.** The dry rule restarts from exp(−age/life), about 1, whatever level wetting had reached. This is observed behaviour; blend if it is unwanted.\n- **CPU and GPU differ.** The GPU uses 32-bit floats and the CPU mostly 64-bit, so compare with tolerances.\n- **Waves reflect offshore.** Check the sign of η0 and that the edge depth is below level−0.03.",
+  "fixture": "**Kernel case.** Two cells with walls all round, flat bed b=0, dx=0.07, dt=1/120, so c = dt/dx = 0.119048. h = (0.10, 0.08), foam = (1, 0), all velocities zero, sink and near zero. This is a kernel test, below the source's minimum grid size.\n\n**Momentum.** hf = 0.10. v = −c·9.81·(−0.02) = 0.0233571. The drag denominator is 1 + dt(0.0042·0.0233571/0.1 + 6e-6/0.01) = 1.00001318, giving v = 0.0233568. The roller term is 0.\n\n**Continuity.** q = 0.00233568 and left outflow is 0.000278057 < h, so no limiting. h = (0.099721943, 0.080278057), and the sum is 0.18.\n\n**Foam.** o_left = c·v = 0.00278057, giving transported values (0.99721943, 0.00278057). Both divergences have magnitude 0.3337, so there is no source. Multiply by exp(−1/720) = 0.998612, then subtract 0.0005·F². Expected foam is (0.995340, 0.002777), within 2e-6.\n\n**Limiter case.** A cell with h=0.001 has one outgoing q=0.02. O = 0.00238095, the factor is 0.42, the limited q is 0.0084, the velocity is also scaled by 0.42, and the depth becomes 0.",
+  "test": "These are proposed checks; none has been run.\n1. **Lake at rest.** Sloping bed crossing still level, zero incoming wave, 10 s. Require maximum |u|,|w| < 1e-10 m/s (CPU) and unchanged depths.\n2. **Closed tank.** Offshore edge shallow or walled, sink 0, a dam break over a bed that stays wet. Require relative volume change < 1e-10 in doubles and no negative depth.\n3. **Wet/dry dam break up a slope.** Require finite values, speeds ≤ vmax, h ≥ 0 and an advancing then retreating front. With a dry bed, account for cutoff losses.\n4. **Foam bounds.** Uniform and convergent flows. Require 0 ≤ F ≤ 1.9 everywhere, and F to stay 0 with zero initial foam, inflow and source coefficients.\n5. **Charts.** Uniform wet flow u=1 m/s: one step from zero gives x-offset −1/120 m away from boundaries. Resets occur at ticks 0 and 84 modulo 168.\n6. **Memory.** Wet a cell from wet=0 and require 0.2, then 0.36, on successive memory updates. Sheen must be 0 once age reaches 6 s.\n7. **Determinism.** advance(t) in many frames and in one call must give identical CPU state. Seeking backwards then forwards must match too.\n8. **Regression.** Store the two fixtures and, at a few ticks, total volume, total foam and front position. To find the front, flood-fill from the offshore row through h>0.002.",
+  "evidence": [
+    {
+      "path": "src/swash/solver.js",
+      "start": 101,
+      "end": 118,
+      "symbol": "swashDomain"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 119,
+      "end": 146,
+      "symbol": "sink"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 239,
+      "end": 253,
+      "symbol": "initial"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 259,
+      "end": 268,
+      "symbol": "spreading"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 270,
+      "end": 309,
+      "symbol": "momentum"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 310,
+      "end": 324,
+      "symbol": "inflow"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 326,
+      "end": 365,
+      "symbol": "continuity"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 367,
+      "end": 407,
+      "symbol": "transport"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 413,
+      "end": 462,
+      "symbol": "material"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 91,
+      "end": 99,
+      "symbol": "rollerSpeed"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 156,
+      "end": 158,
+      "symbol": "chartStride"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 468,
+      "end": 505,
+      "symbol": "memory"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 525,
+      "end": 544,
+      "symbol": "advance"
+    },
+    {
+      "path": "src/swash/solver.js",
+      "start": 598,
+      "end": 605,
+      "symbol": "blend"
+    },
+    {
+      "path": "src/swash/compute-shader.js",
+      "start": 190,
+      "end": 228,
+      "symbol": "limitFlux"
+    },
+    {
+      "path": "src/swash/compute-shader.js",
+      "start": 350,
+      "end": 401,
+      "symbol": "evolve"
+    },
+    {
+      "path": "src/swash/compute.js",
+      "start": 62,
+      "end": 74,
+      "symbol": "snapshot"
+    },
+    {
+      "path": "src/swash/compute.js",
+      "start": 95,
+      "end": 123,
+      "symbol": "integrate"
+    }
+  ],
+  "files": [
+    "src/swash/solver.js#L101-L118",
+    "src/swash/solver.js#L119-L146",
+    "src/swash/solver.js#L239-L253",
+    "src/swash/solver.js#L259-L268",
+    "src/swash/solver.js#L270-L309",
+    "src/swash/solver.js#L310-L324",
+    "src/swash/solver.js#L326-L365",
+    "src/swash/solver.js#L367-L407",
+    "src/swash/solver.js#L413-L462",
+    "src/swash/solver.js#L91-L99",
+    "src/swash/solver.js#L156-L158",
+    "src/swash/solver.js#L468-L505",
+    "src/swash/solver.js#L525-L544",
+    "src/swash/solver.js#L598-L605",
+    "src/swash/compute-shader.js#L190-L228",
+    "src/swash/compute-shader.js#L350-L401",
+    "src/swash/compute.js#L62-L74",
+    "src/swash/compute.js#L95-L123"
+  ],
+  "blobs": {
+    "src/swash/solver.js": "e938da374623ab72c83387c3b7802298fd1114a9",
+    "src/swash/compute-shader.js": "24b4bd2965e2e2c37e23e99deaf6461e298580ff",
+    "src/swash/compute.js": "addf286e94bc0f39acd8a5644aa63f83c76ba4cc",
+    "src/swash/beach.js": "be1ba470a13b6102f683ac9b5653078ea051c7dc"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-24T16:41:58.851Z"
+  },
+  "brief": "Low three-quarter view of a sandy beach with a thin sheet of foamy swash running up the wet sand from a small breaking bore, darker wet sand marking where earlier water reached. Thin pale mint overlay: a flat square grid lying on the beach and water, a white dot at the centre of a few cells, short mint arrows on the cell faces pointing up the beach in the swash and back down seaward at the retreating edge."
+}

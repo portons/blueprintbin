@@ -1,0 +1,163 @@
+{
+  "id": "ocean-waves--maxliebscher-wateryjs",
+  "technique": "ocean-waves",
+  "variant": "baked GPU FFT wave atlas",
+  "repo": "maxliebscher/WateryJS",
+  "sha": "3218d932d4525248f0940272cbab082c363b7e18",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-24",
+  "summary": "Precompute a seamlessly looping set of periodic height tiles by inverse FFT, derive slopes and a ray-splatted light-focusing map, pack each texel into four bytes, and sample the same bytes on the CPU for gameplay height.",
+  "needs": "You need compute shaders with storage buffers, shared workgroup memory, workgroup barriers and integer atomics, with workgroups of up to N invocations; N is a power of two from 8 to 256. You also need buffer readback (or direct writes to a texture array), a CPU random generator, and familiarity with complex numbers and the FFT. The observed spectrum generator lives in a file that was not supplied, so this guide proposes its own.",
+  "mechanism": "**Observed.**\n\n**Looping time.** Each Fourier mode carries a complex amplitude a and an integer c, the number of cycles it completes per loop. At frame f of F, the mode is a·exp(−2πi·c·f/F). Because c is an integer, frame F equals frame 0. The shader reduces c·f modulo F in signed 32-bit integers, adds F if the result is negative, and reads the rotation from a table. The validator limits |c| so the product cannot overflow.\n\n**Transform.** An unnormalized inverse FFT runs along rows, then along columns. Only the real part of the result is kept as height h. The update uses no mirrored conjugate term. Taking the real part already gives a real travelling field.\n\nEach line is one workgroup of N threads. Every thread writes its input to the bit-reversed slot of a shared array and waits at a barrier. Then log2 N stages follow, with span = 1, 2, …, N/2. Threads below N/2 each do one butterfly: j = i mod span, a = (i/span)·2·span + j (integer division), twiddle exp(+2πi·j/(2·span)). A barrier follows every stage. Twiddles and time rotations come from CPU-made tables, which avoids shader sin/cos accuracy differences.\n\n**Slopes.** Periodic central differences: sx = (h[x+1] − h[x−1])·N/(2L), and likewise sz, where L is the tile length.\n\n**Focusing.** Each cell emits four rays from offsets (±0.25, ±0.25) cells. The slope at each ray is a bilinear mix of neighbouring slopes with weights 9/16, 3/16, 3/16 and 1/16. The ray lands at cell position + offset + slope·R, where R = (1 − 1/1.333)·D·N/L. D is the band's focus value (a depth, in the length unit of L, by dimensional analysis). Its unit weight is split bilinearly over four bed cells, with wraparound. Rays converging on a cell brighten it. A flat surface gives every cell exactly four rays' worth.\n\n**Bands (observed values).** N = 128. Two main bands:\n\n| Band | Loop period | Frames | Focus D | Height scale |\n|---|---|---|---|---|\n| 0 | 6.4 s | 96 | 2.8 | 700 |\n| 1 | 5.6 s | 96 | 0.76 | 5600 |\n\nThe two periods realign after 44.8 s. An optional detail band has period 2.4 s, 64 frames, focus 0.16 and scale 8000. Tile lengths are imported from an unsupplied file.\n\n**Limits.** The spectrum's energy law, dispersion relation and cycle assignment are not visible. The renderer that samples the atlas is not supplied either.",
+  "differs": "Unlike the listed implementations, which evolve spectra for live simulation, this one bakes a finite loop into an RGBA8 atlas, using integer cycle counts per mode. It transforms height alone, takes slopes by central differences, and replaces horizontal displacement and Jacobian foam with a ray-splatted light-focusing channel. Choose it for calm, small-scale water where per-frame cost and matching CPU buoyancy matter most. The price is atlas memory, 8-bit precision, a visible repeat period, and a sea state fixed at bake time apart from sampling gains.",
+  "contract": "**Input, per band.** N² entries of four floats: (Re a, Im a, c, unused by the transform), at index mx + N·my. In the unnormalized inverse FFT, index m above N/2 acts as frequency m − N. The amplitudes are therefore direct height contributions in length units.\n\n**Tables.** max(N/2, F_max) four-float entries. Entry i holds (cos 2πi/N, sin 2πi/N, cos(−2πi/F), sin(−2πi/F)). The first pair is needed for i < N/2, the second for i < F. The observed code appends the table to the spectrum buffer. Rewrite it whenever F changes.\n\n**Output.** One N×N RGBA8 layer per frame. Layers are ordered band by band, then by frame. The channels are:\n- R = 128 + 346·sx\n- G = 128 + 346·sz\n- B = 128 + heightScale·h\n- A = 52·beam, where beam averages 1\n\nValues are clamped to 0–255. Representable slope is about ±0.37. Light saturates near beam 4.9. Height range is about ±127/heightScale.\n\n**Space.** The tile is periodic in x and z. Cell (i, j) is the FFT sample at (i, j)·L/N. The CPU query samples at x·N/L − 0.5, the texel-centre convention, so its world origin sits half a cell from the FFT origin. Keep the GPU and CPU samplers consistent.\n\n**Ownership.** The CPU owns the returned byte array, and gameplay treats it as read-only. The baker destroys its scratch buffers, and destroys the device only if it created it. A borrowed device stays alive.",
+  "steps": [
+    "Generate spectra on the CPU (proposed generator in Integration). Validate 4·N² length, finite amplitudes, integer c, and |c| ≤ 2147483647 / max(1, F−1).",
+    "Write a CPU reference bake first: rotate the amplitudes, inverse FFT rows then columns, take the real part, compute slopes, splat rays with weight 0.25 each into a float grid, and pack bytes.",
+    "Allocate scratch for B = min(8, longest F) frames: complex row results (8·N²·B bytes), height (4·N²·B), atomic light (4·N²·B), packed output (4·N²·B), a readback buffer of the same size, and a small uniform holding first frame, N/L, R, heightScale and F.",
+    "Pass 1, dispatch (N rows, frames in batch): each thread loads its mode, rotates it by the table entry for (c·frame) mod F, and runs the shared-memory FFT along x.",
+    "Pass 2, same dispatch: FFT along z, store the real part as height, and clear the light counter for that cell.",
+    "Pass 3, 8×8 workgroups over (N/8, N/8, frames): for each of four rays, interpolate slope, find the landing point, and atomically add round(16384·bilinear weight) to each of four cells.",
+    "Pass 4, same dispatch: recompute the central-difference slope, set beam = counter/65536, and pack the four bytes.",
+    "For each band and batch, upload, encode the four passes, copy to readback, map, and copy into the atlas at (bandStart + frame)·4N². Check for abort between batches and release resources on every exit."
+  ],
+  "integration": "**Observed control flow.**\n- The backend is auto, webgpu or cpu.\n- In auto, a missing adapter, a software fallback adapter or a GPU error falls back to a full CPU bake.\n- Forced webgpu accepts a fallback adapter and throws on failure.\n- Abort and errors raised by the progress callback are never swallowed.\n- Progress is reported only when it increases, including across a CPU restart.\n- Validation, out-of-memory and internal error scopes are popped before the code yields.\n\n**Observed CPU height sample.** Let f = (t mod period, made non-negative)·F/period, i = round(f) and d = f − i. Bilinearly sample channel B, with wrapping, in layers i−1, i and i+1 (mod F), giving p, q and r. The result is q + (p − q)·0.5·(0.5 − d)² + (r − q)·0.5·(0.5 + d)² − 128. This is a quadratic B-spline in time, so it smooths slightly. The result is in byte units.\n\nThe observed game then applies its own gains: swell × (0.00032 + 0.00038·wind), ripples × 0.00012·weatherGain. It also adds drift, shore damping and other terms that depend on unsupplied modules.\n\nWhen local current is significant (|v|² ≥ 0.00001), ripples are advected with two samples. With a = frac(t/0.81) and b = frac(a + 0.5), each samples at position − v·(phase − 0.5)·0.81. The result blends from the a sample toward the b sample with weight smoothstep(|2a − 1|).\n\n**Proposed (not observed).**\n- **Tiles:** L = 4.0 m for band 0 and 1.1 m for band 1.\n- **Modes:** use signed m and k = 2πm/L. Skip k = 0, the Nyquist row and column, and modes with cos θ ≤ 0 relative to the wind.\n- **Energy:** E = exp(−1/(|k|·U²/9.81)²)·cos²θ/|k|⁴, with U = 3 m/s initially.\n- **Amplitude:** a = (g1 + i·g2)·sqrt(E), with g1 and g2 standard normals from a seeded generator.\n- **Cycles:** c = max(1, round(sqrt(9.81·|k|)·period/2π)).\n- **Normalization:** rescale all a so that sqrt(Σ|a|²/2) equals σ, with σ = 0.03 m for band 0 and 0.004 m for band 1.\n- **Tuning:** lower σ if more than 0.5 % of bytes clip. Tune D until the light channel shows filaments without saturating.\n- **Height query:** return (filtered byte − 128)/heightScale per band and sum the bands, so gameplay matches rendering.\n- **Rendering:** use the same three-frame time filter, or linear frame interpolation on both sides. Decode slopes as (byte − 128)/346 and build the normal from (−sx, 1, −sz). Decode light as byte/52.\n- **Update order:** bake at load, upload as a texture array, then only advance time each frame.",
+  "cost": "**Derived, not measured. N = 128.**\n- **Atlas:** 64 KiB per layer. The 192 main layers take 12 MiB. With the 64 detail layers it is 16 MiB.\n- **Working GPU memory at B = 8:**\n  - spectrum and table: 263,680 B\n  - rows: 1 MiB\n  - height, light and output: 1.5 MiB\n  - readback: 0.5 MiB\n  - total: about 3.25 MiB\n- **FFT work per frame:** 2 × 128 × 64 × 7 = 114,688 butterflies.\n- **Splat work per frame:** 16,384 cells × 4 rays × 4 = 262,144 atomic adds. About 11 slope evaluations (44 height reads) per cell before compiler optimization.\n- **Submissions:** 12 per 96-frame band, or 32 for all three bands.\n\n**Profiling plan.** Time total bake, per-batch submit-to-map, and the CPU path separately. Use timestamp queries, where available, to split the four passes. Compare batch sizes 1, 4 and 8. Measure on the weakest target device before choosing whether to bake at load or offline.",
+  "risks": "- **Jump at loop wrap:** c was not an integer, or time was wrapped with the wrong period. Compare frame F against frame 0.\n- **Waves travel backwards:** the sign of the time rotation or the FFT twiddle is flipped. Run the single-mode fixture at frames 0 and 1.\n- **Garbage lines or flicker:** a missing barrier or wrong bit reversal. Compare with a direct DFT at N = 8.\n- **Flat plateaus:** height, slope or light bytes are clipping. Histogram each channel and reduce σ or the scale.\n- **Grainy still water:** tiny heights are lost to 8-bit steps. Raise heightScale for that band.\n- **Short-wave slopes too weak:** central differences scale a mode by sin(2πm/N)/(2πm/N). Cut off high m, or compute spectral slopes at the cost of extra transforms.\n- **Stale or accumulating light:** the counters were not cleared before splatting.\n- **Gameplay objects float above or below the surface:** CPU and GPU use different gains, half-texel offsets or time filters.\n- **Visible tiling:** combine bands of unrelated length, or blend rotated samples. The observed CPU query supports a weighted pair of rotated samples.\n- **GPU device limits:** N = 256 needs 256 invocations per workgroup. Query limits and keep the CPU path.",
+  "fixture": "**Input.** N = 8, L = 8, F = 4, D = 0, heightScale = 700. The only nonzero mode is index 1 (mx = 1, my = 0), with a = (0.1, 0) and c = 1. Evaluate frame 1.\n\n**Intermediate values.**\n- The rotation is exp(−iπ/2) = −i, so a becomes (0, −0.1).\n- h(x) = Re(−0.1i·exp(iπx/4)) = 0.1·sin(πx/4), the same for every z.\n- h at x = 0, 1, 2, 3, 7 is 0, 0.070711, 0.1, 0.070711, −0.070711.\n- N/(2L) = 0.5, so sx at x = 0, 1, 2 is 0.070711, 0.05, 0. sz = 0.\n- D = 0 gives R = 0. A ray at ±0.25 puts 0.75 and 0.25 on two cells along each axis. The fixed-point weights are exactly 9216, 3072 or 1024. Each cell totals 65536, so beam = 1.\n\n**Expected RGBA.**\n- Cell (0,0): (152, 128, 128, 52)\n- Cell (1,0): (145, 128, 177, 52)\n- Cell (2,0): (128, 128, 198, 52)\n\n**Time filter.** With d = 0 and three layer samples 100, 128 and 180, the result is 128 − 3.5 + 6.5 − 128 = 3.0 byte units.",
+  "test": "These are tests to run. None have been executed for this guide.\n\n**Normal.**\n- The fixture bytes match exactly on CPU and GPU.\n- Frame 0 has its crest at x = 0 and frame 1 at x = 2.\n- For random spectra, the FFT height agrees with a direct DFT within 1e-4 of peak amplitude.\n- CPU and GPU atlases differ by at most 1 per byte, allowing for float precision and rounding ties.\n\n**Boundary.**\n- A zero spectrum gives (128, 128, 128, 52) everywhere.\n- N = 8 and N = 256 both run.\n- F = 1 and F = 9 (a partial batch) run.\n- Negative c wraps correctly.\n- Large D keeps rays wrapping around the tile. The light-counter sum stays within 8·N² units of 65536·N².\n- Invalid N, non-integer c, NaN and wrong array length are rejected.\n- Huge heights clamp to 0 or 255.\n\n**Regression.**\n- Baking a band alone gives the same bytes as baking it inside the atlas.\n- Bands with different F each use the correct table.\n- Aborting mid-bake destroys all buffers, and a borrowed device stays usable.\n- Forcing a GPU failure in auto mode yields the CPU result, with progress never decreasing.\n- The CPU height at time t equals that at t + period.",
+  "evidence": [
+    {
+      "path": "src/wave-compute.js",
+      "start": 11,
+      "end": 22,
+      "symbol": "roots"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 41,
+      "end": 56,
+      "symbol": "ifft"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 58,
+      "end": 71,
+      "symbol": "cycle"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 73,
+      "end": 89,
+      "symbol": "gradient"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 90,
+      "end": 110,
+      "symbol": "focusRays"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 111,
+      "end": 119,
+      "symbol": "beam"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 125,
+      "end": 135,
+      "symbol": "pushErrorScope"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 159,
+      "end": 182,
+      "symbol": "packSize"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 183,
+      "end": 224,
+      "symbol": "layerBytes"
+    },
+    {
+      "path": "src/wave-compute.js",
+      "start": 229,
+      "end": 254,
+      "symbol": "bakeWaveAtlas"
+    },
+    {
+      "path": "src/spectrum.js",
+      "start": 5,
+      "end": 13,
+      "symbol": "waterBands"
+    },
+    {
+      "path": "src/spectrum.js",
+      "start": 16,
+      "end": 24,
+      "symbol": "maxCycles"
+    },
+    {
+      "path": "src/spectrum.js",
+      "start": 28,
+      "end": 48,
+      "symbol": "waveLayout"
+    },
+    {
+      "path": "src/spectrum.js",
+      "start": 111,
+      "end": 150,
+      "symbol": "bakeBand"
+    },
+    {
+      "path": "src/wave-height.js",
+      "start": 14,
+      "end": 33,
+      "symbol": "bandAt"
+    },
+    {
+      "path": "src/wave-height.js",
+      "start": 77,
+      "end": 87,
+      "symbol": "ripples"
+    }
+  ],
+  "files": [
+    "src/wave-compute.js#L11-L22",
+    "src/wave-compute.js#L41-L56",
+    "src/wave-compute.js#L58-L71",
+    "src/wave-compute.js#L73-L89",
+    "src/wave-compute.js#L90-L110",
+    "src/wave-compute.js#L111-L119",
+    "src/wave-compute.js#L125-L135",
+    "src/wave-compute.js#L159-L182",
+    "src/wave-compute.js#L183-L224",
+    "src/wave-compute.js#L229-L254",
+    "src/spectrum.js#L5-L13",
+    "src/spectrum.js#L16-L24",
+    "src/spectrum.js#L28-L48",
+    "src/spectrum.js#L111-L150",
+    "src/wave-height.js#L14-L33",
+    "src/wave-height.js#L77-L87"
+  ],
+  "blobs": {
+    "src/wave-compute.js": "97a72ef3e4fe91d597051bd0ad8773379cfd628f",
+    "src/spectrum.js": "c7021ffe74985f74078e015e0bd6ab52142327b9",
+    "src/wave-height.js": "b2c57289a0778b5c8b19a3382ac41a62dff514b8"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-24T16:44:06.649Z"
+  },
+  "brief": "Low aerial three-quarter view of open deep-blue ocean with medium wind waves in overcast daylight. Thin pale mint overlay: the water surface divided by straight mint lines into a three by three set of identical square tiles whose wave pattern repeats seamlessly across the lines, with one tile outlined more boldly in white and a small buoy floating in it with a short vertical mint line from the buoy down to the surface."
+}
