@@ -1073,7 +1073,7 @@ let crewKit,
 const crewOn = false
 const onCrew = () => crewOn && here() === 'crew'
 function crewShow() {
-  if (!crewData || !crewKit) return
+  if (!crewOn || !crewData || !crewKit) return
   $('#crew-link').classList.toggle('live', crewData.working > 0)
   const box = $('#crew')
   // On its own page the crew needs no widget.
@@ -1098,7 +1098,7 @@ function crewShow() {
 }
 async function crewPoll() {
   clearTimeout(crewTimer)
-  if (!social()) return
+  if (!crewOn || !social()) return
   const full = onCrew()
   if (!document.hidden)
     try {
