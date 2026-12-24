@@ -3,26 +3,26 @@
   "technique": "restir-lighting",
   "variant": "Reservoir resampling with radiance cache",
   "repo": "bevyengine/bevy",
-  "sha": "a4caf9f0a0975d18427011840ffe9dd5792e4459",
+  "sha": "d2fc31555b83946e641488450dc06eb7e3c47538",
   "tech": "WESL",
   "license": "Apache-2.0",
   "origin": "pipeline",
-  "verified_at": "2026-12-15",
+  "verified_at": "2026-12-24",
   "needs": "A current and previous G-buffer, camera transforms and motion vectors, ray intersection and visibility queries, material and light sampling, an environment lookup, and persistent storage for reservoirs and cache cells.",
-  "mechanism": "At the primary surface x1, the path samples direct light and traces a BRDF ray. For its first hit x2, it factors out the primary BRDF-times-cosine B1 by dividing the sampled throughput by max(B1, 0.0001) per channel. Subsequent throughput factors remain intact. This lets another pixel reevaluate B1 toward the same x2 without replaying the suffix. Reuse requires a finite BRDF PDF p, a diffuse selection or primary perceptual roughness ≥0.6, and t²/[p max(cos₂, 0.0001)] ≥ 0.0002 × 4π cameraDistance²/max(cos₁, 0.0001). The endpoint must be emissive or have metallicity-interpolated roughness (from 1 to perceptual roughness) ≥0.6 × saturate(1 world unit/t). Rejected suffixes are shaded locally. After accounting for front-facing emission, a single-sided back hit stops the path. Otherwise the cache is eligible when 1/p ≥π steradians or this is the last bounce, and only when t exceeds the cell diagonal √3·s. A query then ends the path even if it returns zero. It contributes baseColor × cachedRGB/π before path throughput. Continuing paths apply roulette after bounce index zero, with survival equal to saturated luminance of throughput after restoring the primary factor.",
+  "mechanism": "At the primary surface x1, the path samples direct light and traces a BRDF ray. Before tracing that first ray, it factors out the primary BRDF-times-cosine B1 by dividing the sampled throughput by max(B1, 0.0001) per channel. Subsequent throughput factors remain intact. This lets another pixel reevaluate B1 toward the same first hit x2 without replaying the suffix. With t the first segment's length, cos₁ taken at x1 toward the camera and cos₂ at x2 toward x1, reuse requires a finite BRDF PDF p, a diffuse selection or primary perceptual roughness ≥0.6, and t²/[p max(cos₂, 0.0001)] ≥ 0.0002 × 4π cameraDistance²/max(cos₁, 0.0001). The endpoint must be emissive or have metallicity-interpolated roughness (from 1 to perceptual roughness) ≥0.6 × saturate(1 world unit/t). Rejected suffixes are shaded locally. A primary ray that escapes to the sky needs only the PDF and lobe tests. After accounting for front-facing emission, a single-sided back hit stops the path. Otherwise the cache is eligible when 1/p ≥π steradians or this is the last bounce, and only when t exceeds the cell diagonal √3·s. A query then ends the path even if it returns zero. It contributes baseColor × cachedRGB/π before path throughput. Continuing paths apply roulette after bounce index zero, with survival equal to saturated luminance of throughput after restoring the primary factor; survivors are divided by that probability.",
   "differs": "ZetaRay retains a selectable anchor and lobe information for prefix replay and suffix reconnection. This implementation fixes the indirect anchor at x2 and shifts stored RGB by reevaluating primary shading and applying a geometric Jacobian, without replaying a prefix. It also shows the final confidence-weighted temporal and spatial merges and trades some traced continuation for a persistent diffuse cache. Pick this approach when fixed-anchor reuse and cache maintenance suit the engine; retain replay when reconnection needs explicit lobe and path information.",
-  "contract": "Use world-space positions and unit normals; distances and cell sizes are in scene units, BRDF PDFs in inverse steradians, and emitter area PDFs in inverse squared scene units. Keep RGB linear and unexposed until shading. A reservoir owns one light ID/seed or one world endpoint with an octahedral normal and RGB, plus confidence and a contribution multiplier. For a null ID, a nonzero seed stores a first-hit emitter area PDF; zero denotes suffix or sky data. Pixel history persists one frame; cache cells are shared across pixels and refreshed on query, normally to 10 frames. Exact buffer layouts, helper implementations, host dispatch, cache eviction, and runtime tuning are not supplied.",
+  "contract": "Use world-space positions and unit normals; distances and cell sizes are in scene units, BRDF PDFs in inverse steradians, and emitter area PDFs in inverse squared scene units. Keep RGB linear and unexposed until shading. A reservoir owns one light ID/seed or one world endpoint with an octahedral normal and RGB, plus confidence and a contribution multiplier. For a null ID, a nonzero seed stores a first-hit emitter area PDF; zero denotes suffix or sky data. Pixel history persists one frame; cache cells are shared across pixels and refreshed on query, normally to 10 frames; a query made while updating a cell passes on that cell's remaining life, and never lowers the life the queried cell already has. Life drops by one each frame, and reaching zero (or a reset) frees the slot and clears its radiance, sample count and luminance trend. BRDF internals, random-number helpers, scene bindings and acceleration-structure builds are not described here.",
   "steps": [
     "1. Presample 128 addressable tiles of 1,024 local draws. Seed each lane with tile × 0x9E3779B9 + lane + frame seed using wrapping integers; skip writes with zero local lights. Store the reference beside eight resolved 32-bit words: position bits, octahedral normal, RGB9E5 of log₂(1 + exposure × RGB), inverse-PDF bits, octahedral emission axis, and cone flags. Each cone cosine uses 15 bits of quantized sine-half-angle; the top two bits mark exponent equal to one and BRDF hittability. Decode with (2^decodedRGB − 1)/exposure.",
-    "2. At each path vertex, draw directional and local candidates; share the tile choice by workgroup and bounce, with individual light draws per path. In direct-light RIS, accumulate luminance(BRDF-times-cosine × light RGB) × inverse proposal PDF, replacing the winner with probability weight/running sum. Test only the winner's visibility. The NEE probability interpolates from 1 to perceptual roughness by metallicity, with zero for near-pure delta metals. A zero probability skips NEE; otherwise only BRDF-hittable winners are thinned, with surviving weights divided by keep probability. Apply power MIS against the BRDF PDF. For a BRDF emitter hit, convert area PDF to solid-angle PDF by multiplying by t²/cos₂ and weight against the NEE strategy.",
-    "3. Stream primary direct samples by light reference, reusable first-hit emission by endpoint and area PDF, and reusable primary sky misses by a point at the ray limit. Deeper offers store RGB at x2 with B1 excluded; their target and offer weight are both luminance(B1 × stored RGB). Start confidence at 1; finalize the multiplier as total offer weight divided by the chosen target when positive.",
-    "4. Index the cache by position floored after division by cell size, componentwise floored normal, and cell size; add 0.0001 before flooring. With L = log₂(1 + cameraDistance/LODScale), size is baseSize × 2^floor(L), doubled with probability fract(L)³. Use separate slot and checksum hashes and 16 wrapping linear probes. An optional tangent-plane jitter of ±half a cell per axis tries lookup only; on miss, use the base key. Refresh a hit; atomically claim a vacant base slot and record geometry on a miss. A new cell or exhausted probe returns zero."
+    "2. At each path vertex, draw one directional candidate if any such light exists, plus the requested number of local candidates if any local light exists. Share the tile choice by workgroup and bounce; each path then picks one random starting slot and reads consecutive entries, wrapping inside the tile. In direct-light RIS, accumulate luminance(BRDF-times-cosine × light RGB) × inverse proposal PDF, which includes the uniform light choice and division by the trial count for that light class. Replace the winner with probability weight/running sum. During the loop, remember only the winner's target and either its tile slot or the random state that produced it, then rebuild the full sample once afterwards. Test only the winner's visibility. The NEE probability interpolates from 1 to perceptual roughness by metallicity, with zero for near-pure delta metals (roughness ≤0.001 and metallicity >0.9999). A zero probability skips NEE; otherwise only BRDF-hittable winners are thinned, with surviving weights divided by keep probability. Apply power MIS against the BRDF PDF. For a BRDF emitter hit, convert area PDF to solid-angle PDF by multiplying by t²/cos₂, scale it by the NEE probability and local trial count, and use that as the competing NEE density.",
+    "3. Stream primary direct samples by light reference, reusable first-hit emission by endpoint and area PDF, and reusable primary sky misses by a point at the 100,000-unit ray limit whose normal faces back along the ray. Cache lookups, and light or sky contributions gathered from x2 onward, store RGB at x2 with B1 excluded; their target and offer weight are both luminance(B1 × stored RGB). Start confidence at 1; finalize the multiplier as total offer weight divided by the chosen target when positive.",
+    "4. Index the cache by position floored after division by cell size, componentwise floored normal, and cell size; add 0.0001 before flooring. With L = log₂(1 + cameraDistance/LODScale), size is baseSize × 2^floor(L), doubled with probability fract(L)³. Use separate slot and checksum hashes and 16 wrapping linear probes. An optional tangent-plane jitter of ±half a cell per axis tries lookup only; on miss, use the base key. Refresh a hit; on a miss, atomically claim the first vacant slot in the base key's probe run and record the querying position and normal there. A new cell or exhausted probe returns zero."
   ],
-  "integration": "Observed pixel data flow: initial writes local RGB and reservoir B; temporal merges B with previous A back into B; spatial reads B, writes A, and shades. Reproject by round(pixel − motion × viewportSize); off-screen uses the same pixel before permutation. Reject reset history, dissimilar surfaces, or deleted light IDs; translate surviving IDs and cap temporal confidence. Spatial tries up to five clamped offsets from a 30-pixel disk and takes the first compatible non-self neighbor. Depth zero clears the applicable reservoir without shading. For merge, let T_ij be sample i's luminance target at surface j, with a canonical and b neighbor. Resolve light IDs in the current scene and reevaluate BRDF and applicable direct-light MIS at each surface. Cross targets include visibility, using the previous scene only for the temporal a-to-b test. Endpoint shifts use J = cosNew·distanceOld²/(cosOld·distanceNew²), with saturated cosines; invalid values or values outside [0.125, 8] become zero. Light references use J=1. For each sample i, balance its own c_i T_ii against c_j T_ij J_ij, where c is confidence. Spatially blend the resulting balance factors toward 1 for a and 0 for b by c_a/(c_a+c_b). Offer weights are those factors times T_ia times the stored multiplier, with an extra J_ba for b. Sum confidences and divide total weight by the winner's positive destination target; bypass an empty neighbor. Output exposure × (winner RGB × multiplier + primary emission + local RGB). Cache update: process a capped rotating active window. Estimate cosine-weighted direct RGB via RIS, then add one cosine-hemisphere ray's hit baseColor × cached RGB, or π × environment on miss. For stored sample count n, cap N, update interval F=ceil(activeCount/updateBudget), and running luminance delta Δ, blend by max(1/min(min(n+1,N), lerp(N,1,saturate(|Δ| min(16/F,8)/max(luma(oldRGB),0.001))^(1/8))), saturate(F/N)). Smooth Δ toward the actual blended luminance change by 1/8. Proposed offline defaults, not upstream settings: start with Lambertian surfaces, three bounces, four/two primary/secondary local trials, confidence cap 8, base cell size 1, LOD scale 8, and N=16. For K IID proposals use inverse weight 1/(K·PDF). Start with empty history, barrier between passes, and update a snapshot of last frame's active cells before tracing pixels; age and recycle slots between frames.",
-  "cost": "128 × 1,024 × 32 bytes is 4 MiB of resolved tiles, plus 1 MiB assuming 8-byte references. Two tightly packed 48-byte reservoirs cost 96 bytes/pixel. With B bounces, budget at most 2B path/NEE rays and four cross-visibility rays per shaded pixel, plus two rays per updated cell. A jittered miss can visit 48 cache slots across lookup and insertion. Profile each pass separately and count rays, rejected shifts, cache probe lengths, and update lag.",
-  "risks": "Fireflies: inspect cross Jacobians and PDF units. Corner leaks: check the strict cell-diagonal gate and whether a truncated cache ray is being counted as sky. Ghosting: log reprojection, light-ID translation, confidence, and cache age. Dark first frames: distinguish cold-cell zeros from probe exhaustion. With no local lights, ensure the candidate generator cannot read stale tile entries; clear or compose background separately because the depth-zero branches do not shade it.",
-  "fixture": "Use grayscale RGB with luminance equal to the scalar. A front-facing diffuse ray with t=2, p=1/π, both cosines 1, camera distance to x1 of 1, and cell size 1 passes the footprint and diagonal tests. Cached RGB=4π and base color=0.5 give outgoing RGB=2. Factored throughput 2 gives stored RGB=4; B1=0.5 gives target 2 and sole-offer multiplier 1. For a spatial merge, give the neighbor target 6 at both surfaces, keep the canonical target 2 at both, and set both confidences, multipliers, Jacobians, and visibilities to 1. The spatial MIS factors are 0.75 and 0.25; both offer weights are 1.5. A draw of 0.25 picks the neighbor, yielding confidence 2 and multiplier 0.5. With primary emission 0.25, local RGB 0.75 and exposure 2, expect RGBA (8,8,8,1).",
-  "test": "Run the fixture with injected random draws and assert its intermediate weights and output. At t=√3·s, assert no cache lookup, including on the last bounce. Assert acceptance at Jacobians 0.125 and 8 and rejection just outside. Block the neighbor-to-current ray and verify it cannot win. Reset history or delete its referenced light and verify the temporal pass preserves the canonical reservoir. Fill all 16 probe slots with nonmatching checksums and check for zero and no overwrite. For an empty cell receiving its first update, verify full replacement and sample count 1. These are proposed checks, not executed results.",
+  "integration": "Observed: pixel reuse is a per-camera option, off by default; without it, the same path loop adds every light contribution straight to local RGB. Each frame fills light tiles, ages and compacts the cache, updates cells, and then runs the pixel passes. Observed pixel data flow with reuse on: initial writes local RGB and reservoir B; temporal merges B with previous A back into B; spatial reads B, writes A, and shades. Reproject by round(pixel − motion × viewportSize); off-screen uses the same pixel before permutation. Reject reset history, deleted light IDs, or dissimilar surfaces, meaning a tangent-plane offset above 0.003 × view depth or normals more than 90° apart; translate surviving IDs and cap temporal confidence. Spatial tries up to five clamped offsets from a 30-pixel disk and takes the first compatible non-self neighbor. At depth zero the initial pass clears reservoir B, the spatial pass clears reservoir A, and the temporal pass returns without a change; none of them shades. For merge, let T_ij be sample i's luminance target at surface j, with a canonical and b neighbor. Resolve light IDs in the current scene and reevaluate BRDF and applicable direct-light MIS at each surface. Cross targets include visibility, using the previous scene only for the temporal a-to-b test. Endpoint shifts use J = cosNew·distanceOld²/(cosOld·distanceNew²), with saturated cosines; invalid values or values outside [0.125, 8] become zero. Light references use J=1. For each sample i, balance its own c_i T_ii against c_j T_ij J_ij, where c is confidence. Spatially blend the resulting balance factors toward 1 for a and 0 for b by c_a/(c_a+c_b). Offer weights are those factors times T_ia times the stored multiplier, with an extra J_ba for b. Sum confidences and divide total weight by the winner's positive destination target; bypass an empty neighbor. Output exposure × (winner RGB × multiplier + primary emission + local RGB). Cache update: process a capped rotating active window. When active cells exceed the cap, rescale the old start by the change in active count and advance it by the cap; otherwise start at zero. Estimate cosine-weighted direct RGB with the RIS routine from step 2, using the clamped cosine as the BRDF term. If its winner is an emissive surface nearer than the maximum cache-ray distance, apply power MIS against the cosine PDF cos/π. Then trace one cosine-hemisphere ray. A miss adds π × environment. A front-facing emissive hit adds π × emission × the opposite power weight, whose light density is the solid-angle PDF times the local trial count. A front-face or double-sided hit also adds baseColor × cached RGB. For stored sample count n, cap N, update interval F=ceil(activeCount/updateBudget), and running luminance delta Δ, blend by max(1/min(min(n+1,N), lerp(N,1,saturate(|Δ| min(16/F,8)/max(luma(oldRGB),0.001))^(1/8))), saturate(F/N)). Smooth Δ toward the actual blended luminance change by 1/8. Upstream defaults are confidence cap 8, 8/4 primary/secondary local trials, three bounces, N=24, 32 cache light trials, 50-unit cache rays, 40,000 cell updates per frame, base cell size 0.15 and LOD scale 15. Proposed offline defaults, not upstream settings: start with Lambertian surfaces, three bounces, four/two primary/secondary local trials, confidence cap 8, base cell size 1, LOD scale 8, and N=16. For K IID proposals use inverse weight 1/(K·PDF). Start with empty history, barrier between passes, and update a snapshot of last frame's active cells before tracing pixels; age and recycle slots between frames.",
+  "cost": "128 × 1,024 × 32 bytes is 4 MiB of resolved tiles, plus 1 MiB of 8-byte references. Two 48-byte reservoirs cost 96 bytes/pixel. Upstream's 2²⁰ cache cells at 68 bytes each take 68 MiB, plus small arrays of block sums and counters. With B bounces, budget at most 2B path/NEE rays and four cross-visibility rays per shaded pixel, plus two rays per updated cell. A jittered miss can visit 48 cache slots across lookup and insertion. Profile each pass separately and count rays, rejected shifts, cache probe lengths, and update lag.",
+  "risks": "Fireflies: inspect cross Jacobians and PDF units. Corner leaks: check the strict cell-diagonal gate and whether a truncated cache ray is being counted as sky. Emitters counted twice in the cache: confirm that the light trial and the traced ray use complementary weights and the same distance limit. Ghosting: log reprojection, light-ID translation, confidence, and cache age. Dark first frames: distinguish cold-cell zeros from probe exhaustion. With no local lights, ensure the candidate generator cannot read stale tile entries; clear or compose background separately because the depth-zero branches do not shade it.",
+  "fixture": "Use grayscale RGB with luminance equal to the scalar. Let x1 be Lambertian with albedo 0.5 and x2 a rough, non-emissive surface. A front-facing diffuse ray with t=2, p=1/π, all cosines 1, camera distance to x1 of 1, and cell size 1 passes the footprint test (4π against about 0.0025), the lobe-width test (1/p=π) and the diagonal test (2 against 1.732). B1=0.5/π, so sampled throughput B1/p=0.5 and factored throughput is π. Cached RGB=8π and base color=0.5 at x2 give outgoing RGB=4 and stored RGB=4π. The target is 2 and the sole-offer multiplier is 1. For a spatial merge, give the neighbor target 6 at both surfaces, keep the canonical target 2 at both, and set both confidences, multipliers, Jacobians, and visibilities to 1. The spatial MIS factors are 0.75 and 0.25; both offer weights are 1.5. A draw of 0.25 picks the neighbor, yielding confidence 2 and multiplier 0.5. With primary emission 0.25, local RGB 0.75 and exposure 2, expect RGBA (8,8,8,1).",
+  "test": "Run the fixture with injected random draws and assert its intermediate weights and output. At t=√3·s, assert no cache lookup, including on the last bounce. Assert acceptance at Jacobians 0.125 and 8 and rejection just outside. Block the ray from the current surface to the neighbor's sample point and verify it cannot win. Reset history or delete its referenced light and verify the temporal pass preserves the canonical reservoir. Fill all 16 probe slots with nonmatching checksums and check for zero and no overwrite. For an empty cell receiving its first update, verify full replacement and sample count 1. For a cache cell whose ray hits an emitter of RGB 2 with a black base color, set both strategy PDFs to 1/π and check that the ray term adds π. These are proposed checks, not executed results.",
   "evidence": [
     {
       "path": "crates/bevy_solari/src/realtime/presample_light_tiles.wesl",
@@ -37,117 +37,171 @@
       "symbol": "unpack_resolved_light_sample"
     },
     {
+      "path": "crates/bevy_solari/src/realtime/light_candidates.wesl",
+      "start": 21,
+      "end": 60,
+      "symbol": "sample_light_ris"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/light_candidates.wesl",
+      "start": 62,
+      "end": 97,
+      "symbol": "recover_selected_candidate"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/light_candidates.wesl",
+      "start": 99,
+      "end": 147,
+      "symbol": "generate_local_light_candidate"
+    },
+    {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 18,
-      "end": 22,
+      "start": 19,
+      "end": 55,
       "symbol": "CACHE_TERMINATION_MIN_SOLID_ANGLE"
     },
     {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 60,
-      "end": 108,
-      "symbol": "generate_initial_path"
+      "start": 84,
+      "end": 131,
+      "symbol": "factor_out_x1_brdf"
     },
     {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 110,
-      "end": 163,
-      "symbol": "x2_reusable"
+      "start": 133,
+      "end": 173,
+      "symbol": "capture_x2"
     },
     {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 164,
-      "end": 214,
-      "symbol": "unbiased_contribution_weight"
+      "start": 175,
+      "end": 202,
+      "symbol": "full_throughput"
     },
     {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 220,
-      "end": 273,
+      "start": 204,
+      "end": 211,
       "symbol": "nee_probability"
     },
     {
       "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 274,
-      "end": 317,
-      "symbol": "sample_light_ris"
-    },
-    {
-      "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 332,
-      "end": 389,
-      "symbol": "generate_emissive_candidate"
-    },
-    {
-      "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 390,
-      "end": 439,
-      "symbol": "generate_environment_map_light_candidate"
-    },
-    {
-      "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 442,
-      "end": 501,
+      "start": 260,
+      "end": 304,
       "symbol": "terminate_into_cache"
     },
     {
-      "path": "crates/bevy_solari/src/realtime/initial_path.wesl",
-      "start": 508,
-      "end": 536,
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 17,
+      "end": 63,
+      "symbol": "finish_initial_reservoir"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 65,
+      "end": 116,
+      "symbol": "generate_nee_candidate"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 118,
+      "end": 155,
+      "symbol": "generate_environment_map_light_candidate"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 157,
+      "end": 188,
+      "symbol": "generate_emissive_candidate"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 190,
+      "end": 210,
+      "symbol": "resample_reconnection_candidate"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 212,
+      "end": 242,
       "symbol": "reconnection_reusable"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 16,
-      "end": 57,
-      "symbol": "temporal"
-    },
-    {
-      "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 59,
-      "end": 88,
-      "symbol": "spatial_and_shade"
-    },
-    {
-      "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 90,
-      "end": 133,
+      "start": 244,
+      "end": 287,
       "symbol": "load_temporal_reservoir"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 135,
-      "end": 186,
+      "start": 289,
+      "end": 314,
+      "symbol": "load_spatial_reservoir"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir.wesl",
+      "start": 327,
+      "end": 341,
       "symbol": "jacobian"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 194,
-      "end": 253,
+      "start": 348,
+      "end": 407,
       "symbol": "merge_reservoirs"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 255,
-      "end": 297,
+      "start": 409,
+      "end": 450,
       "symbol": "defensive_t_c"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 298,
-      "end": 324,
+      "start": 452,
+      "end": 478,
       "symbol": "combined_reservoir"
     },
     {
       "path": "crates/bevy_solari/src/realtime/restir.wesl",
-      "start": 332,
-      "end": 378,
+      "start": 486,
+      "end": 532,
       "symbol": "reservoir_contribution"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir_entry.wesl",
+      "start": 9,
+      "end": 26,
+      "symbol": "initial"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir_entry.wesl",
+      "start": 28,
+      "end": 48,
+      "symbol": "temporal"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/restir_entry.wesl",
+      "start": 50,
+      "end": 75,
+      "symbol": "spatial_and_shade"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/bindings.wesl",
+      "start": 99,
+      "end": 118,
+      "symbol": "empty_reservoir"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/gbuffer_utils.wesl",
+      "start": 38,
+      "end": 57,
+      "symbol": "pixel_dissimilar"
     },
     {
       "path": "crates/bevy_solari/src/realtime/world_cache_query.wesl",
       "start": 11,
-      "end": 55,
+      "end": 56,
       "symbol": "WORLD_CACHE_CELL_LIFETIME"
     },
     {
@@ -170,83 +224,187 @@
     },
     {
       "path": "crates/bevy_solari/src/realtime/world_cache_update.wesl",
-      "start": 16,
-      "end": 48,
+      "start": 18,
+      "end": 50,
       "symbol": "update_world_cache"
     },
     {
       "path": "crates/bevy_solari/src/realtime/world_cache_update.wesl",
-      "start": 50,
-      "end": 76,
-      "symbol": "get_active_cell"
+      "start": 54,
+      "end": 80,
+      "symbol": "sample_random_light_ris"
     },
     {
       "path": "crates/bevy_solari/src/realtime/world_cache_update.wesl",
-      "start": 78,
-      "end": 124,
-      "symbol": "sample_random_light_ris"
+      "start": 82,
+      "end": 111,
+      "symbol": "trace_gi_ray"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/world_cache_compact.wesl",
+      "start": 21,
+      "end": 34,
+      "symbol": "decay_world_cache"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/world_cache_compact.wesl",
+      "start": 71,
+      "end": 99,
+      "symbol": "update_window_start"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/prepare.rs",
+      "start": 33,
+      "end": 65,
+      "symbol": "RESERVOIR_STRUCT_SIZE"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/mod.rs",
+      "start": 113,
+      "end": 133,
+      "symbol": "restir"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/mod.rs",
+      "start": 247,
+      "end": 265,
+      "symbol": "world_cache_max_temporal_samples"
+    },
+    {
+      "path": "crates/bevy_solari/src/realtime/node.rs",
+      "start": 357,
+      "end": 415,
+      "symbol": "update_world_cache_pipeline"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/sampling.wesl",
+      "start": 10,
+      "end": 22,
+      "symbol": "balance_heuristic"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/sampling.wesl",
+      "start": 154,
+      "end": 160,
+      "symbol": "area_to_solid_angle_pdf"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/sampling.wesl",
+      "start": 177,
+      "end": 195,
+      "symbol": "generate_random_local_light_sample"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/sampling.wesl",
+      "start": 324,
+      "end": 351,
+      "symbol": "calculate_resolved_light_contribution"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/brdf.wesl",
+      "start": 160,
+      "end": 184,
+      "symbol": "cosine_eval_context"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/bindings.wesl",
+      "start": 68,
+      "end": 68,
+      "symbol": "MIRROR_ROUGHNESS_THRESHOLD"
+    },
+    {
+      "path": "crates/bevy_solari/src/scene/bindings.wesl",
+      "start": 151,
+      "end": 152,
+      "symbol": "RAY_T_MAX"
     }
   ],
   "files": [
     "crates/bevy_solari/src/realtime/presample_light_tiles.wesl#L10-L42",
     "crates/bevy_solari/src/realtime/presample_light_tiles.wesl#L45-L74",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L18-L22",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L60-L108",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L110-L163",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L164-L214",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L220-L273",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L274-L317",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L332-L389",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L390-L439",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L442-L501",
-    "crates/bevy_solari/src/realtime/initial_path.wesl#L508-L536",
-    "crates/bevy_solari/src/realtime/restir.wesl#L16-L57",
-    "crates/bevy_solari/src/realtime/restir.wesl#L59-L88",
-    "crates/bevy_solari/src/realtime/restir.wesl#L90-L133",
-    "crates/bevy_solari/src/realtime/restir.wesl#L135-L186",
-    "crates/bevy_solari/src/realtime/restir.wesl#L194-L253",
-    "crates/bevy_solari/src/realtime/restir.wesl#L255-L297",
-    "crates/bevy_solari/src/realtime/restir.wesl#L298-L324",
-    "crates/bevy_solari/src/realtime/restir.wesl#L332-L378",
-    "crates/bevy_solari/src/realtime/world_cache_query.wesl#L11-L55",
+    "crates/bevy_solari/src/realtime/light_candidates.wesl#L21-L60",
+    "crates/bevy_solari/src/realtime/light_candidates.wesl#L62-L97",
+    "crates/bevy_solari/src/realtime/light_candidates.wesl#L99-L147",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L19-L55",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L84-L131",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L133-L173",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L175-L202",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L204-L211",
+    "crates/bevy_solari/src/realtime/initial_path.wesl#L260-L304",
+    "crates/bevy_solari/src/realtime/restir.wesl#L17-L63",
+    "crates/bevy_solari/src/realtime/restir.wesl#L65-L116",
+    "crates/bevy_solari/src/realtime/restir.wesl#L118-L155",
+    "crates/bevy_solari/src/realtime/restir.wesl#L157-L188",
+    "crates/bevy_solari/src/realtime/restir.wesl#L190-L210",
+    "crates/bevy_solari/src/realtime/restir.wesl#L212-L242",
+    "crates/bevy_solari/src/realtime/restir.wesl#L244-L287",
+    "crates/bevy_solari/src/realtime/restir.wesl#L289-L314",
+    "crates/bevy_solari/src/realtime/restir.wesl#L327-L341",
+    "crates/bevy_solari/src/realtime/restir.wesl#L348-L407",
+    "crates/bevy_solari/src/realtime/restir.wesl#L409-L450",
+    "crates/bevy_solari/src/realtime/restir.wesl#L452-L478",
+    "crates/bevy_solari/src/realtime/restir.wesl#L486-L532",
+    "crates/bevy_solari/src/realtime/restir_entry.wesl#L9-L26",
+    "crates/bevy_solari/src/realtime/restir_entry.wesl#L28-L48",
+    "crates/bevy_solari/src/realtime/restir_entry.wesl#L50-L75",
+    "crates/bevy_solari/src/realtime/bindings.wesl#L99-L118",
+    "crates/bevy_solari/src/realtime/gbuffer_utils.wesl#L38-L57",
+    "crates/bevy_solari/src/realtime/world_cache_query.wesl#L11-L56",
     "crates/bevy_solari/src/realtime/world_cache_query.wesl#L58-L104",
     "crates/bevy_solari/src/realtime/world_cache_query.wesl#L106-L142",
     "crates/bevy_solari/src/realtime/world_cache_query.wesl#L162-L164",
-    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L16-L48",
-    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L50-L76",
-    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L78-L124"
+    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L18-L50",
+    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L54-L80",
+    "crates/bevy_solari/src/realtime/world_cache_update.wesl#L82-L111",
+    "crates/bevy_solari/src/realtime/world_cache_compact.wesl#L21-L34",
+    "crates/bevy_solari/src/realtime/world_cache_compact.wesl#L71-L99",
+    "crates/bevy_solari/src/realtime/prepare.rs#L33-L65",
+    "crates/bevy_solari/src/realtime/mod.rs#L113-L133",
+    "crates/bevy_solari/src/realtime/mod.rs#L247-L265",
+    "crates/bevy_solari/src/realtime/node.rs#L357-L415",
+    "crates/bevy_solari/src/scene/sampling.wesl#L10-L22",
+    "crates/bevy_solari/src/scene/sampling.wesl#L154-L160",
+    "crates/bevy_solari/src/scene/sampling.wesl#L177-L195",
+    "crates/bevy_solari/src/scene/sampling.wesl#L324-L351",
+    "crates/bevy_solari/src/scene/brdf.wesl#L160-L184",
+    "crates/bevy_solari/src/scene/bindings.wesl#L68-L68",
+    "crates/bevy_solari/src/scene/bindings.wesl#L151-L152"
   ],
   "blobs": {
     "crates/bevy_solari/src/realtime/presample_light_tiles.wesl": "db48e0f75c1ad0f077a8877041502238f24ad6dc",
-    "crates/bevy_solari/src/realtime/initial_path.wesl": "5f689721c7a0d8df86203eec346621660a0a5c5e",
-    "crates/bevy_solari/src/realtime/restir.wesl": "81178c0c1dbab15af5ff231bb78435892db9ce6c",
+    "crates/bevy_solari/src/realtime/light_candidates.wesl": "6645cf94db9aed27be3eb5419a52f0cc2310b70b",
+    "crates/bevy_solari/src/realtime/initial_path.wesl": "9fdef4d5c4c975240f7109f06c4c38dff46e1c21",
+    "crates/bevy_solari/src/realtime/restir.wesl": "c7b5fd73d9de97fc3ce9e7403a992d2a4f6342dc",
+    "crates/bevy_solari/src/realtime/restir_entry.wesl": "52c8df1e5dfa23b68cf251b1ffd271e0acd2a190",
+    "crates/bevy_solari/src/realtime/bindings.wesl": "35a88106d4e8bb895c83ea9c98afaeecd8ff7386",
+    "crates/bevy_solari/src/realtime/gbuffer_utils.wesl": "faefb1a33c5ab6b4415356040b547a36667368ad",
     "crates/bevy_solari/src/realtime/world_cache_query.wesl": "ea420421876eb44260dc1710c45e8ab2fe872d8e",
-    "crates/bevy_solari/src/realtime/world_cache_update.wesl": "83133d25fe53a6403ea3abcbc2be6d3a2bacdabc"
+    "crates/bevy_solari/src/realtime/world_cache_update.wesl": "38db5f1c866f5c716331ce1a41a79e3498d54c02",
+    "crates/bevy_solari/src/realtime/world_cache_compact.wesl": "3ee27deb4e83f80921cf61c31862d953fc3b34ca",
+    "crates/bevy_solari/src/realtime/prepare.rs": "9fb9df13b6224f5a3262aca6f1be399624da93af",
+    "crates/bevy_solari/src/realtime/mod.rs": "7ce4fcd641ab1a9ea89f839ff19b12f959684416",
+    "crates/bevy_solari/src/realtime/node.rs": "0603c296fa524b737a94a0c4771f6fa7e8717c67",
+    "crates/bevy_solari/src/scene/sampling.wesl": "eadec7334b8dcd983dab9371f03eb2b21c8671ef",
+    "crates/bevy_solari/src/scene/brdf.wesl": "28e308839550a0b6e850533409f993501106338c",
+    "crates/bevy_solari/src/scene/bindings.wesl": "3427e7955e073b743a17038ee7272f601eeef333"
   },
   "verify": {
-    "score": 0.935,
+    "score": 0.967,
     "supported": 29,
-    "unsupported": 2,
+    "unsupported": 1,
     "contradicted": 0,
     "flagged": [
       {
-        "section": "integration",
-        "claim": "The cache update window rotates across frames.",
+        "section": "differs",
+        "claim": "ZetaRay retains a selectable anchor and lobe information for prefix replay and suffix reconnection.",
         "verdict": "unsupported",
-        "note": "The supplied shader reads update_window_start but does not show when or how another pass advances it."
-      },
-      {
-        "section": "fixture",
-        "claim": "The fixture's equal per-sample self and cross terms produce exact spatial MIS factors of 0.75 and 0.25, giving offer weights of 1.5 each.",
-        "verdict": "unsupported",
-        "note": "The mix and offer formulas give these values if equal positive inputs yield 0.5, but the imported balance_heuristic implementation is not supplied."
+        "note": "The sentence is unchanged and no supplied file covers ZetaRay."
       }
     ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-15T13:14:34.536Z"
+    "auditor": "claude",
+    "at": "2026-12-24T06:38:26.010Z"
   },
   "brief": "Show a single matte sphere in a dark in-engine scene, with one bright foreground pixel as the focal point. Two thin overlay strands converge there: a short amber strand adds local light directly, while a cyan strand carries one highlighted reservoir sample from a shared bounce point, leaving faint rejected dots behind. At the receiving pixel, a tiny surface normal and cosine arc show the cyan contribution being reevaluated against the sphere’s own surface. No text, numbers, logos, or interface.",
-  "summary": "Presample local lights into shared tiles, reuse one path candidate per pixel across time and space, and replace eligible path continuations with cached diffuse lighting.",
-  "upstream": "changed"
+  "summary": "Presample local lights into shared tiles, reuse one path candidate per pixel across time and space, and replace eligible path continuations with cached diffuse lighting."
 }

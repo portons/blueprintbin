@@ -3,195 +3,331 @@
   "technique": "grass-rendering",
   "variant": "Mesh-shader tile grass",
   "repo": "corporateshark/lightweightvk_ai",
-  "sha": "22a5556f019da1846d4d19a4419694cd7f1df1ea",
+  "sha": "39997dfe6b6da974c3a6c9587495e36becd603e0",
   "tech": "C++ / Vulkan / GLSL",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-19",
+  "verified_at": "2026-12-24",
   "needs": "A Y-up terrain height sampler, a perspective camera and viewport height, wrapping 32-bit integer arithmetic, and a renderer that accepts indexed triangles. Task and mesh shaders are the observed path; CPU generation into a transient mesh is a proposed offline fallback.",
-  "mechanism": "The host moves a square dispatch window, not the roots. Each task lane samples the four tile corners and center for height and maximum cover. Its camera-relative box spans the tile in XZ and the sampled height interval padded by −0.3 m and +1.3 m. Reject zero sampled cover, box distance dMin ≥ range, or a box wholly outside any one clip plane. For a passing tile, let T be tile side, ρ base density, B target blades per pixel, and α angular pixel scale. The footprint F is (dα)²/max(c, 0.15), where c is the absolute vertical view cosine. The keep fraction K is min(1, B/(ρF + 1e−9)). At fixed c, doubling d quadruples F, not the epsilon: in the unsaturated regime the target-density ratio is (ρF + 1e−9)/(4ρF + 1e−9), approximately one quarter when epsilon is negligible or rounds away. The task budgets candidates using dMin and cMax = min(1, max absolute box Y / max(dMin, 0.001 m)). The mesh stage repeats the density calculation at each actual root. Lower indices survive longer, while a height fade reduces the visibility of candidates near the cutoff.",
-  "differs": "In the supplied catalog summaries, Folio is the single-triangle, tip-wind comparison; this implementation instead emits ribbons with one to three segments and applies bend along their height. WeedsJS is a scatter-focused comparison with a candidate budget and spacing controls. This implementation's distinguishing controls are blades per pixel, vertical view cosine, and a widening cap. Pick it when screen-dependent geometry cost and stateless world-tile regeneration matter more than reproducing another renderer's scatter pattern.",
-  "contract": "Persistent blade identity is a signed world XZ tile pair and a zero-based candidate index. Reinterpret signed coordinates modulo 2³² for hashing. Random offsets are half-open, but float32 addition can round a root onto its tile's upper edge; there is no correction or reassignment. The host owns the per-frame camera and draw settings; the terrain and wind providers own sampled fields. Task payloads hold tile ID, candidate count, segment count and first mesh-group offset for one dispatch. Mesh outputs are transient indexed triangles with clip positions and world position, normal, color, normalized height and bend varyings. Positions and dimensions are in meters; coverage and normalized height are unitless.",
+  "mechanism": "The host moves a square dispatch window, not the hashed candidates. Each task lane samples the four tile corners and center for height and maximum cover. Its camera-relative box spans the tile in XZ and the sampled height interval padded by −0.3 m and +1.8 m. Reject zero sampled cover, box distance dMin ≥ range, or a box wholly outside any one clip plane. For a passing tile, let T be tile side, ρ the near density, ρb the base density, B target blades per pixel, and α angular pixel scale. The footprint F is (dα)²/max(c, 0.15), where c is the absolute vertical view cosine. The near cap C(d) blends from 1 to ρb/ρ with a smoothstep from 4 m to 12 m, so the extra density exists only where single blades can be told apart. The keep fraction K is min(B/(ρF + 1e−9), C(d)). At fixed c, doubling d quadruples F, not the epsilon: while the screen term is the smaller one, the target-density ratio is (ρF + 1e−9)/(4ρF + 1e−9), approximately one quarter when epsilon is negligible or rounds away. The task budgets candidates using dMin and cMax = min(1, max absolute box Y / max(dMin, 0.001 m)). The mesh stage repeats the density calculation at each actual root. Lower indices survive longer, while a height fade reduces the visibility of candidates near the cutoff. Close to the camera about 70% of the candidates are drawn toward the center of a hashed clump, so the field reads as tufts instead of an even scatter.",
+  "differs": "In the supplied catalog summaries, Folio is the single-triangle, tip-wind comparison; this implementation instead emits ribbons with one to three segments, adds a midrib fold to the nearest ones, and applies bend along their height. WeedsJS is a scatter-focused comparison with a candidate budget and spacing controls. This implementation's distinguishing controls are blades per pixel, vertical view cosine, a separate near density, and a widening cap. Pick it when screen-dependent geometry cost and regenerating blades from world tiles, with no stored blade list, matter more than reproducing another renderer's scatter pattern.",
+  "contract": "Persistent blade identity is a signed world XZ tile pair and a zero-based candidate index. Reinterpret signed coordinates modulo 2³² for hashing. Random offsets are half-open, but float32 addition can round a hashed root onto its tile's upper edge; there is no correction or reassignment. The clump pull then moves some roots by less than 0.6 m, possibly across a tile edge, and depends on horizontal camera distance, so only the hashed root is independent of the camera. The host owns the per-frame camera and draw settings; the terrain and wind providers own sampled fields. No blade is stored between frames, but the observed path keeps a small ground-motion field that is. Task payloads hold tile ID, candidate count, segment count with a fold flag, first mesh-group offset, and one dryness and one gust value per tile, for one dispatch. Mesh outputs are transient indexed triangles with clip positions and world position, normal, color, normalized height, bend and gust varyings. Positions and dimensions are in meters; coverage and normalized height are unitless.",
   "steps": [
     "1. Enumerate world tiles. Set half-width n = ceil(range/T), side = 2n+1 and origin = floor(cameraXZ/T) − n componentwise. Map a linear index to X by remainder and Z by quotient. Use floor, not truncation, for negative coordinates.",
-    "2. Evaluate terrain. The observed path queries height at 1 m spacing and reads near attributes and ecology at mip zero. Cover multiplies a rock gate, an altitude gate, a snow-line gate, canopy and alpine reductions, clamped spatial noise, the complement of the near-to-far blend, and a seasonal-snow reduction. Wetness changes height, not cover. Proposed offline baseline: supply constant height, cover and height multiplier, then replace them with your engine's terrain callbacks.",
-    "3. Compact passing tiles. Allocate ceil(ρT² K(dMin,cMax) min(1,1.25·coverMax)) candidates. Select S = 3, 2 or 1 segments using strict box-center distance thresholds. Batch 32 tiles; each tile needs the ceiling of its candidate count divided by floor(vertex limit/(2S+1)). Assign mesh-group offsets by prefix sum.",
-    "4. Regenerate candidates independently of batch order. Seed the observed two-word mixer from tile X and Z multiplied by 1597334677 and 3812015801, respectively, plus offsets i and i XOR 0x5bd1e995. The mixer applies a componentwise multiply-add with 1664525 and 1013904223, then twice adds 1664525 times Y into X, feeds updated X into Y the same way, and XORs each word with itself shifted right 16. For each of five draws, XOR the state with (0x9e3779b9, 0x85ebca6b), remix, and divide each upper 24-bit value by 2²⁴. The first pair offsets the tile before scaling by T; later draws drive blade class, shape, phase and color.",
-    "5. At each root, compute M = ρT²K·cover and multiply height by the terrain height multiplier, clamp((M−i)/max(0.25M,1),0,1), and the complement of smoothstep from 0.75·range to range. Widen by min(1/sqrt(max(K,1e−4)), maxWidening), then floor the full width at 0.75dα. Compact only in-budget lanes with final height > 0.01 m. Emit S paired cross-sections along horizontal camera-right and one tip; consecutive triples with alternating winding yield 2S+1 vertices and 2S−1 triangles."
+    "2. Evaluate terrain. The observed path queries height at 1 m spacing and reads near attributes and ecology at mip zero. Cover multiplies a rock gate, an altitude gate, a snow-line gate, canopy and alpine reductions, clamped spatial noise, the complement of the near-to-far blend, a seasonal-snow reduction and the complement of the puddle share. Wetness scales blade height; it affects cover only through the puddles. Proposed offline baseline: supply constant height, cover and height multiplier, then replace them with your engine's terrain callbacks.",
+    "3. Compact passing tiles. Allocate ceil(ρT² K(dMin,cMax) min(1,1.25·coverMax)) candidates. Select S = 3, 2 or 1 segments using strict box-center distance thresholds, and fold the three-segment blades of tiles whose box center is under 6 m away. A flat blade has 2S+1 vertices and 2S−1 triangles; a folded one has 3S+1 and 4S−2. Batch 32 tiles. A mesh group holds as many blades as fit both its vertex and its triangle limit, and each tile needs its candidate count divided by that number, rounded up. Assign mesh-group offsets by prefix sum.",
+    "4. Regenerate candidates independently of batch order. Seed the observed two-word mixer from tile X and Z multiplied by 1597334677 and 3812015801, respectively, plus offsets i and i XOR 0x5bd1e995. The mixer applies a componentwise multiply-add with 1664525 and 1013904223, then twice adds 1664525 times Y into X, feeds updated X into Y the same way, and XORs each word with itself shifted right 16. For each of six draws, XOR the state with (0x9e3779b9, 0x85ebca6b), remix, and divide each upper 24-bit value by 2²⁴. The first pair offsets the tile before scaling by T; later draws drive blade class, shape, phase, color, clump membership and twist.",
+    "5. Pull near roots into clumps. A candidate takes part when the first value of its sixth draw is below 0.7, with a weight that falls from 1 to 0 between 10 m and 30 m of horizontal camera distance. Divide the ground into 0.35 m cells, search the 3×3 cells around the root, and hash each cell to one randomly placed center; a quarter of the cells hold none. Scale the root's offset from the nearest center by a factor between 0.4 and 0.9, which returns to 1 as the weight falls. Blades of one clump share its wind sample and fan outward, the outer ones most. Evaluate terrain, cover and distance at the moved root.",
+    "6. At each root, compute M = ρT²K·cover and multiply height by the terrain height multiplier, clamp((M−i)/max(0.25M,1),0,1), and the complement of smoothstep from 0.75·range to range. Widen by min(1/sqrt(max(K/C(d),1e−4)), maxWidening), so thinning by the near cap alone widens nothing. Some near blades get a rounded or strap-like outline instead of a linear taper, the rounded ones up to 1.3 times as wide, fading out between 6 m and 12 m. Then floor the full width at 0.75dα. Compact only in-budget lanes with final height > 0.01 m. Emit S cross-sections of two vertices, or three with a sunken midrib when folded, and one tip. For flat blades, consecutive triples with alternating winding form the triangles. Beyond 15 m the cross-sections lie along horizontal camera-right; from there down to 6 m they turn toward the blade's own side direction, keeping a 0.35 blend of camera-right.",
+    "7. Hide the segment switches. Before its tile drops a segment, each blade slides its rows, widths and tangents onto the shape with one segment less. With thresholds D1 and D2, the three-to-two blend runs from (D1−T)/2 to D1−T, and the two-to-one blend from max((D2−T)/2, D1−T) to D2−T. With the defaults that is 4–8 m and 16–32 m, using blade distance. Over the same spans the largest arc angle falls from 1.3 to 0.9 and then to 0.45 radians, because a strongly bent blade would lie flat with a single segment."
   ],
-  "integration": "Observed defaults: T=4 m, ρ=400 blades/m², B=1, range=400 m, segment thresholds 12/36 m and widening cap 4. Compute α as 2/(vertical projection scale × viewport height in pixels). Update camera and wind before drawing; wind is sampled in world XZ with a 128 m period. The observed ribbon tapers with height and combines rest curvature, lean, cubic wind, flutter and a distance-gated bend away from the camera. Near shadows use min(main range, 40 m) by default, 0.3B, light-facing geometry and no Hi-Z. Camera depth precedes equal-depth color; both regenerate the same geometry with different batch capacities. Optional previous-frame Hi-Z is used only with valid history, translation <20 m and forward-vector dot >0.9. Proposed first port: use straight tapered ribbons, fixed base dimensions, zero wind, no shadows or Hi-Z, and a two-sided material. Submit one depth-writing color draw until the geometry agrees across passes.",
-  "cost": "At default range, each camera pass scans 201² = 40,401 tiles and performs 202,005 paired height/cover evaluations before visibility rejection. At three segments, a full-cover unthinned tile budgets 6,400 candidates; the color variant packs 18 per group, so it launches 356 groups or 22,784 lanes. Padded lanes can evaluate attributes before rejection. On a replayable camera path, timestamp grass depth and color separately and log passing tiles, launched lanes, surviving blades and triangles; repeat with Hi-Z off.",
-  "risks": "Missing patches can come from five-point cover sampling or undersized bounds: compare against full-budget generation with tile culling disabled. If holes appear after rapid camera movement, disable history and check reprojection. For depth/color speckle, compare clip positions by blade ID, not output slot: atomic compaction need not preserve order.",
-  "fixture": "Inject a flat tile (0,0) with cover and height multiplier 1; stub every candidate root to (2,0,2). Use camera (2,8,2) looking down, no occlusion, T=4, ρ=1, B=0.25, α=0.125, range=40, thresholds 12/36 m, cap 4, base height 0.25 m and width 0.02 m. The box passes, dMin≈6.7 and cMax=1, giving ceil(16·0.25/(6.7²/64+1e−9))=6 candidates and S=3. At the roots d=8, K=0.25 in float32 and M=4. Exactly indices 0–3 emit: 28 vertices, 20 triangles, and base width 0.75 m after the width floor.",
-  "test": "Run the fixture and require exact IDs and topology counts, all indices in bounds, and base width within 1e−6 m. For boundaries, require zero output for zero cover or at the range endpoint, and two segments at exactly 12 m. Inject X tile 1 and offset 1−2⁻²⁴: round-to-nearest-even float32 gives X=8 m, with tile ID unchanged. For regression, shift the grid across zero and change batch capacity; for IDs enumerated in both runs, require byte-identical roots on the same backend. With frame inputs frozen, require identical camera-pass clip positions by ID. These checks are proposed, not executed.",
+  "integration": "Observed defaults: T=4 m, ρ=1200 and ρb=400 blades/m², B=1, range=600 m, segment thresholds 12/36 m and widening cap 4. The host passes the larger of the two densities as ρ. Compute α as 2/(vertical projection scale × viewport height in pixels). Update camera, wind and the motion field, in that order, before drawing; wind is sampled in world XZ with a 128 m period. The motion field is a camera-centered grid of 256×256 cells of 0.25 m. Each cell keeps a tip displacement on a damped 1.2 Hz spring that chases the wind, plus a push from a walking camera that wears off over about 5 s. Blades read it bilinearly and return to the raw wind between 24 m and 30 m from the field's center, measured on the larger axis. The observed ribbon tapers with height and combines rest curvature, lean, clump fanning, the walker's push, cubic wind, flutter and a distance-gated bend away from the camera. Near shadows use min(main range, 40 m) by default, 0.3B, light-facing geometry and no Hi-Z; they also skip tiles whose swept shadow misses the main view. Camera depth precedes equal-depth color; both regenerate the same geometry with different batch capacities. Optional previous-frame Hi-Z is used only with valid history, translation <20 m and forward-vector dot >0.9. Proposed first port: use straight tapered ribbons without folds, fixed base dimensions, ρ=ρb, no clumps, zero wind, no shadows or Hi-Z, and a two-sided material. Submit one depth-writing color draw until the geometry agrees across passes. Then add clumps, the near density and the segment blend, one at a time.",
+  "cost": "At default range, each camera pass scans 301² = 90,601 tiles and performs 453,005 paired height/cover evaluations before visibility rejection. A full-cover tile that nothing thins budgets 19,200 candidates, three times what the base density alone would. If it is folded, the color variant packs 12 blades per 64-lane group, so it launches 1,600 groups or 102,400 lanes; the depth variant packs 25 per 96-lane group, giving 768 groups or 73,728 lanes. Padded lanes evaluate attributes before rejection, and each clump candidate adds nine cell hashes. The two motion-field images take 2 MiB at 16 bytes per cell. On a replayable camera path, timestamp grass depth and color separately and log passing tiles, launched lanes, surviving blades and triangles; repeat with Hi-Z off and with ρ=ρb.",
+  "risks": "Missing patches can come from five-point cover sampling or undersized bounds: the tile box has no XZ margin, although clumping and bending can carry a blade over the edge. Compare against full-budget generation with tile culling disabled. If holes appear after rapid camera movement, disable history and check reprojection. If roots creep while the camera approaches, look at the clump weight between 10 m and 30 m; freeze it to confirm. If blades pop at a segment threshold, check that the blend ends before the tile can switch. For depth/color speckle, compare clip positions by blade ID, not output slot: atomic compaction need not preserve order.",
+  "fixture": "Inject a flat tile (0,0) with cover and height multiplier 1; stub every final root, after clumping, to (2,0,2). Use camera (2,8,2) looking down, no occlusion, T=4, ρ=1, ρb=0.5, B=0.25, α=0.125, range=40, thresholds 12/36 m, cap 4, base height 0.25 m and width 0.02 m. The box passes with dMin≈6.2 and cMax=1. There C≈0.907 and the screen term is 0.25/(6.2²/64+1e−9)≈0.416, giving ceil(16·0.416)=7 candidates. The box center is 7.25 m away, so S=3 without a fold. At the roots d=8 and C=0.75, so K=0.25 in float32 and M=4. Exactly indices 0–3 emit: 28 vertices, 20 triangles, and base width 0.75 m after the width floor. Repeat with α=0.01 so that the near cap decides: 15 candidates, K=0.75, M=12, and indices 0–11 emit with 84 vertices and 60 triangles. Indices 0–9 keep 0.25 m of height, index 10 gets two thirds of it and index 11 one third. The widening factor is 1 and the floor sets base width to 0.06 m.",
+  "test": "Run both fixture cases and require exact IDs and topology counts, all indices in bounds, and base width within 1e−6 m. For boundaries, require zero output for zero cover or at the range endpoint, no fold at exactly 6 m, and two segments at exactly 12 m. Inject X tile 1 and offset 1−2⁻²⁴: round-to-nearest-even float32 gives a hashed root at X=8 m, with tile ID unchanged. For regression, hold the camera still, shift the grid across zero and change batch capacity; for IDs enumerated in both runs, require byte-identical roots on the same backend. With frame inputs frozen, require identical camera-pass clip positions by ID. Move a flat blade through each blend span and require that its shape at the end matches the next lower segment count, within 5% of the blade width for the three-to-two blend, because cross-section twist is not blended there. These checks are proposed, not executed.",
   "evidence": [
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 248,
-      "end": 280,
-      "symbol": "PerFrame"
+      "path": "samples/001_GrassField.h",
+      "start": 33,
+      "end": 35,
+      "symbol": "kGrassFieldCell"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 456,
-      "end": 464,
+      "path": "samples/001_GrassField.h",
+      "start": 209,
+      "end": 240,
+      "symbol": "cameraPos"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 474,
+      "end": 482,
       "symbol": "sampleWind"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 889,
-      "end": 919,
+      "path": "samples/001_GrassField.h",
+      "start": 941,
+      "end": 972,
       "symbol": "pcg2d"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 1014,
-      "end": 1035,
+      "path": "samples/001_GrassField.h",
+      "start": 993,
+      "end": 1014,
+      "symbol": "puddleShare"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 1024,
+      "end": 1042,
+      "symbol": "terrainFarBlend"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 1095,
+      "end": 1118,
       "symbol": "terrainHeight"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3359,
-      "end": 3376,
-      "symbol": "codeGrassPC"
+      "path": "samples/001_GrassField.h",
+      "start": 3954,
+      "end": 3972,
+      "symbol": "baseDensity"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3383,
-      "end": 3438,
-      "symbol": "grassKeep"
+      "path": "samples/001_GrassField.h",
+      "start": 3980,
+      "end": 4016,
+      "symbol": "bladesPerGroup"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3461,
-      "end": 3515,
+      "path": "samples/001_GrassField.h",
+      "start": 4018,
+      "end": 4056,
+      "symbol": "grassNearCap"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4080,
+      "end": 4095,
       "symbol": "boxVisible"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3516,
-      "end": 3547,
+      "path": "samples/001_GrassField.h",
+      "start": 4097,
+      "end": 4147,
+      "symbol": "cosViewMax"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4149,
+      "end": 4169,
       "symbol": "EmitMeshTasksEXT"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3551,
-      "end": 3574,
-      "symbol": "codeGrassMesh"
+      "path": "samples/001_GrassField.h",
+      "start": 4174,
+      "end": 4185,
+      "symbol": "v_Gust"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3580,
-      "end": 3632,
+      "path": "samples/001_GrassField.h",
+      "start": 4205,
+      "end": 4223,
+      "symbol": "grassMotion"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4225,
+      "end": 4251,
+      "symbol": "bladeRow"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4253,
+      "end": 4280,
       "symbol": "rand2"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3634,
-      "end": 3677,
+      "path": "samples/001_GrassField.h",
+      "start": 4281,
+      "end": 4315,
+      "symbol": "tuftPull"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4316,
+      "end": 4343,
+      "symbol": "shapeRnd"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4345,
+      "end": 4373,
       "symbol": "SetMeshOutputsEXT"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3708,
-      "end": 3761,
+      "path": "samples/001_GrassField.h",
+      "start": 4375,
+      "end": 4410,
+      "symbol": "ownOrientation"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4438,
+      "end": 4465,
+      "symbol": "morphEnd3"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4467,
+      "end": 4525,
+      "symbol": "midCenter"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 4526,
+      "end": 4544,
       "symbol": "gl_PrimitiveTriangleIndicesEXT"
     },
     {
-      "path": "samples/001_GrassField.cpp",
-      "start": 5533,
-      "end": 5573,
+      "path": "samples/001_GrassField.h",
+      "start": 4904,
+      "end": 4959,
+      "symbol": "omega"
+    },
+    {
+      "path": "samples/001_GrassField.h",
+      "start": 6858,
+      "end": 6907,
       "symbol": "boxOccluded"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 8660,
-      "end": 8673,
+      "start": 828,
+      "end": 835,
+      "symbol": "grassField"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 931,
+      "end": 942,
       "symbol": "kGrassMeshMain"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 9098,
-      "end": 9106,
-      "symbol": "grassDensity"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10282,
-      "end": 10327,
-      "symbol": "drawGrass"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10367,
-      "end": 10379,
-      "symbol": "hizValid"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10678,
-      "end": 10699,
-      "symbol": "pipelineShadowGrass"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 10738,
-      "end": 10763,
+      "start": 1095,
+      "end": 1143,
       "symbol": "pipelineDepthGrass"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 10914,
-      "end": 10934,
+      "start": 1425,
+      "end": 1434,
+      "symbol": "grassNearDensity"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3130,
+      "end": 3140,
+      "symbol": "perFrameFromLight"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3166,
+      "end": 3182,
+      "symbol": "fieldOrigin"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3200,
+      "end": 3227,
+      "symbol": "drawGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3230,
+      "end": 3249,
+      "symbol": "pipelineWind"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3251,
+      "end": 3284,
+      "symbol": "walking"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3335,
+      "end": 3347,
+      "symbol": "hizValid"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3667,
+      "end": 3670,
+      "symbol": "pipelineShadowGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3730,
+      "end": 3735,
+      "symbol": "pipelineDepthGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 3942,
+      "end": 3950,
       "symbol": "pipelineGrass"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 4071,
+      "end": 4104,
+      "symbol": "hizValid"
     }
   ],
   "files": [
-    "samples/001_GrassField.cpp#L248-L280",
-    "samples/001_GrassField.cpp#L456-L464",
-    "samples/001_GrassField.cpp#L889-L919",
-    "samples/001_GrassField.cpp#L1014-L1035",
-    "samples/001_GrassField.cpp#L3359-L3376",
-    "samples/001_GrassField.cpp#L3383-L3438",
-    "samples/001_GrassField.cpp#L3461-L3515",
-    "samples/001_GrassField.cpp#L3516-L3547",
-    "samples/001_GrassField.cpp#L3551-L3574",
-    "samples/001_GrassField.cpp#L3580-L3632",
-    "samples/001_GrassField.cpp#L3634-L3677",
-    "samples/001_GrassField.cpp#L3708-L3761",
-    "samples/001_GrassField.cpp#L5533-L5573",
-    "samples/001_GrassField.cpp#L8660-L8673",
-    "samples/001_GrassField.cpp#L9098-L9106",
-    "samples/001_GrassField.cpp#L10282-L10327",
-    "samples/001_GrassField.cpp#L10367-L10379",
-    "samples/001_GrassField.cpp#L10678-L10699",
-    "samples/001_GrassField.cpp#L10738-L10763",
-    "samples/001_GrassField.cpp#L10914-L10934"
+    "samples/001_GrassField.h#L33-L35",
+    "samples/001_GrassField.h#L209-L240",
+    "samples/001_GrassField.h#L474-L482",
+    "samples/001_GrassField.h#L941-L972",
+    "samples/001_GrassField.h#L993-L1014",
+    "samples/001_GrassField.h#L1024-L1042",
+    "samples/001_GrassField.h#L1095-L1118",
+    "samples/001_GrassField.h#L3954-L3972",
+    "samples/001_GrassField.h#L3980-L4016",
+    "samples/001_GrassField.h#L4018-L4056",
+    "samples/001_GrassField.h#L4080-L4095",
+    "samples/001_GrassField.h#L4097-L4147",
+    "samples/001_GrassField.h#L4149-L4169",
+    "samples/001_GrassField.h#L4174-L4185",
+    "samples/001_GrassField.h#L4205-L4223",
+    "samples/001_GrassField.h#L4225-L4251",
+    "samples/001_GrassField.h#L4253-L4280",
+    "samples/001_GrassField.h#L4281-L4315",
+    "samples/001_GrassField.h#L4316-L4343",
+    "samples/001_GrassField.h#L4345-L4373",
+    "samples/001_GrassField.h#L4375-L4410",
+    "samples/001_GrassField.h#L4438-L4465",
+    "samples/001_GrassField.h#L4467-L4525",
+    "samples/001_GrassField.h#L4526-L4544",
+    "samples/001_GrassField.h#L4904-L4959",
+    "samples/001_GrassField.h#L6858-L6907",
+    "samples/001_GrassField.cpp#L828-L835",
+    "samples/001_GrassField.cpp#L931-L942",
+    "samples/001_GrassField.cpp#L1095-L1143",
+    "samples/001_GrassField.cpp#L1425-L1434",
+    "samples/001_GrassField.cpp#L3130-L3140",
+    "samples/001_GrassField.cpp#L3166-L3182",
+    "samples/001_GrassField.cpp#L3200-L3227",
+    "samples/001_GrassField.cpp#L3230-L3249",
+    "samples/001_GrassField.cpp#L3251-L3284",
+    "samples/001_GrassField.cpp#L3335-L3347",
+    "samples/001_GrassField.cpp#L3667-L3670",
+    "samples/001_GrassField.cpp#L3730-L3735",
+    "samples/001_GrassField.cpp#L3942-L3950",
+    "samples/001_GrassField.cpp#L4071-L4104"
   ],
   "excerpted": [
+    "samples/001_GrassField.h",
     "samples/001_GrassField.cpp"
   ],
   "blobs": {
-    "samples/001_GrassField.cpp": "0a067d999c9b1b130eef089c4f08c6b5341fe9f2"
+    "samples/001_GrassField.h": "3d1f1cae871132f7acd1881663d85d20a71858a8",
+    "samples/001_GrassField.cpp": "c96eb0710079d01dffc2e1a7f82aef0048ce89bc"
   },
   "verify": {
-    "score": 0.967,
-    "supported": 29,
-    "unsupported": 1,
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "differs",
-        "claim": "The catalog describes Folio as a single-triangle renderer with tip wind and WeedsJS as a scatter-focused renderer with a candidate budget and spacing controls.",
-        "verdict": "unsupported",
-        "note": "The supplied lines contain neither catalog descriptions nor implementations for Folio or WeedsJS."
-      }
-    ],
+    "flagged": [],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@high",
-    "at": "2026-12-19T11:09:03.710Z"
+    "auditor": "claude",
+    "at": "2026-12-24T06:38:24.906Z"
   },
   "brief": "Low three-quarter view over a rolling alpine meadow toward distant peaks. A grid of square ground tiles is drawn in thin pale mint lines around the camera; tiles near the viewer are packed with fine individual grass blades, tiles farther away hold visibly fewer but wider blades, fading out at a soft outer ring. One near tile is lifted slightly as a wireframe box with a few wireframe blades of three, two and one segments beside it.",
-  "summary": "Regenerate grass from stable world-tile IDs, thin it by estimated ground area per pixel, and emit geometry only for surviving blades.",
-  "upstream": "changed"
+  "summary": "Regenerate grass from stable world-tile IDs, thin it by estimated ground area per pixel, and emit geometry only for surviving blades."
 }
