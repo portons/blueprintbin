@@ -1659,7 +1659,7 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head" id="overview">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>
+ <div class="entry-head" id="overview">${art(s.thumb ? s : t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>
  <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>${facts(s)}</div></div>
  ${
    many
