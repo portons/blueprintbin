@@ -179,16 +179,16 @@ try {
     document.querySelector('#size')?.textContent.includes('tokens'),
   )
   await click('dialog [data-mode=Implement]')
-  await p.fill('#lang', 'Rust + wgpu')
   await p.waitForFunction(() =>
-    document
-      .querySelector('#preview')
-      ?.textContent.includes('Target Rust + wgpu'),
+    /^Implement/.test(document.querySelector('#preview')?.textContent),
   )
   await click('dialog ' + act('mode'))
   await check('dialog #toast.show')
   assert.match(await clip(), /^Implement/)
-  assert.match(await clip(), /Target Rust \+ wgpu/)
+  assert.match(
+    await clip(),
+    /Use the target project’s existing programming language/,
+  )
   assert.match(await clip(), /Never copy, paste or transliterate upstream code/)
   assert.match(await clip(), /Erosion\.compute/)
   await p.keyboard.press('Escape')
@@ -311,6 +311,29 @@ try {
   await p.goBack()
   await check('#filters')
   assert.equal(await p.inputValue('#search'), 'erosion')
+  // Picking another implementation keeps the list where it is on screen.
+  // A guide opened from anywhere else starts at its top.
+  await p.goto(origin + '/volumetric-clouds')
+  await check('.rank.on')
+  const rows = await p.locator('.rank').count()
+  for (const n of [rows - 1, 1, 0]) {
+    const row = p.locator('.rank').nth(n)
+    await row.evaluate((r) =>
+      scrollTo(0, scrollY + r.getBoundingClientRect().top - 150),
+    )
+    const href = await row.getAttribute('href')
+    const top = await p.evaluate(
+      (n) => document.querySelectorAll('.rank')[n].getBoundingClientRect().top,
+      n,
+    )
+    await p.evaluate((n) => document.querySelectorAll('.rank')[n].click(), n)
+    await check(`.rank.on[href="${href}"]`)
+    await p.waitForTimeout(500)
+    const now = await p.evaluate(
+      () => document.querySelector('.rank.on').getBoundingClientRect().top,
+    )
+    assert.ok(Math.abs(now - top) < 2, `row ${n} moved from ${top} to ${now}`)
+  }
   // The search panel opens anywhere and goes where the first hit points.
   await p.goto(origin + '/docs')
   await check('.doc')

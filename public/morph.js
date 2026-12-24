@@ -6,7 +6,8 @@ export function morph(el, html) {
   next.innerHTML = html
   children(el, next.content)
 }
-// These draw their own contents after the page is there.
+// These draw their own contents after the page is there. They are left alone
+// unless they are about something else now.
 const own = '#grid, #people, #filters, #cites, #comments, .face'
 // What an element is about, so that it is found again when the order changes.
 const key = (n) =>
@@ -41,11 +42,12 @@ function become(old, n) {
   }
   // A canvas goes blank when its size is set, even to the same size.
   if (n.nodeName === 'CANVAS') return
+  const filled = n.matches(own) && old.dataset.id === n.dataset.id
   for (const { name, value } of n.attributes)
     if (old.getAttribute(name) !== value) old.setAttribute(name, value)
   for (const { name } of [...old.attributes])
     if (!n.hasAttribute(name) && name !== 'style') old.removeAttribute(name)
-  if (!n.matches(own)) children(old, n)
+  if (!filled) children(old, n)
   if (/^(INPUT|SELECT)$/.test(n.nodeName) && old.value !== n.value)
     old.value = n.value
 }

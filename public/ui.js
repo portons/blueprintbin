@@ -53,7 +53,6 @@ let db,
   scan,
   query = '',
   focus = '',
-  target = localStorage.getItem('pb-target') || '',
   modalVersion = 0,
   missing,
   spy,
@@ -68,6 +67,11 @@ const spec = (id) => db.specs.find((s) => s.id === id)
 const pack = (id) => db.packs.find((p) => p.id === id)
 const lead = (t) => spec(t.implementations[0])
 const techOf = (s) => tech(s.technique)
+// Two addresses that show the same technique, each through its own guide.
+const related = (a, b) => {
+  const of = (id) => (tech(id) || techOf(spec(id) || {}))?.id
+  return !!of(a) && of(a) === of(b)
+}
 const goal = (id) => db.goals.find((g) => g.id === id)
 // What a guide is called: its technique, and its variant when that says more.
 const naming = (s) =>
@@ -381,12 +385,13 @@ async function load() {
   db = await api('library')
 }
 // Draws a page. The page that is already open takes the new markup in place,
-// so counts and votes that arrive late change numbers and nothing else.
+// so counts and votes that arrive late change numbers and nothing else, and
+// so does another implementation of the technique that is open.
 let painted = {}
 function paint(html) {
-  const page = here()
-  if (painted.page === page && painted.top === main.firstElementChild)
-    morph(main, html)
+  const page = here(),
+    open = painted.page === page || related(painted.page, page)
+  if (open && painted.top === main.firstElementChild) morph(main, html)
   else {
     main.innerHTML = html
     // A gallery someone arrives at starts from its first cards.
@@ -1353,19 +1358,22 @@ const here = () => {
     return ''
   }
 }
-function go(to) {
+// from is the row of a guide's list of implementations that was clicked. The
+// list then stays where it is while the guide around it changes.
+function go(to, from) {
   const url = '/' + String(to).replace(/^[#/]+/, '')
   if (url === location.pathname + location.search) return route()
   leave()
   history.pushState({ k: Date.now().toString(36) }, '', url)
   at = history.state.k
-  return travel(0)
+  return travel(0, from)
 }
 // Back and Forward return to where the page was left, not to its top.
 history.scrollRestoration = 'manual'
 const places = JSON.parse(sessionStorage.getItem('pb-places') || '{}')
 let at = history.state?.k || 'first',
   landing = 0,
+  held,
   trip = 0,
   shown = ''
 function leave() {
@@ -1374,6 +1382,14 @@ function leave() {
 }
 addEventListener('pagehide', leave)
 function land() {
+  // The header stays as it was too, so that nothing on screen moves.
+  if (held) {
+    const row = document.querySelector('.rank.on')
+    scrollTo(0, scrollY + row.getBoundingClientRect().top - held.top)
+    held = null
+    lastY = scrollY
+    return
+  }
   if (landing) fillTo(landing)
   scrollTo(0, landing)
   landing = 0
@@ -1389,7 +1405,7 @@ async function prepare(page) {
 }
 // Moves to the address in the bar. The picture someone clicked grows into
 // the picture on the page, and shrinks back on return.
-async function travel(y) {
+async function travel(y, row) {
   const mine = ++trip,
     page = here(),
     from = shown,
@@ -1403,6 +1419,8 @@ async function travel(y) {
   root.classList.remove('loading')
   const draw = async () => {
     landing = y
+    // Measured now: the reader may have scrolled while the guide loaded.
+    held = row?.isConnected ? { top: row.getBoundingClientRect().top } : null
     await route()
   }
   if (!document.startViewTransition || calm() || document.hidden) return draw()
@@ -1495,7 +1513,7 @@ async function route() {
   // The entrance plays when someone arrives, not when data refreshes.
   // One that is still playing is left to finish.
   if (page !== shown) {
-    main.classList.toggle('fresh', !landing)
+    main.classList.toggle('fresh', !landing && !related(page, shown))
     clearTimeout(settled)
     settled = setTimeout(() => main.classList.remove('fresh'), 1600)
   }
@@ -1929,7 +1947,7 @@ function entry(id) {
      : ''
  }
  ${parts.map(([h, body]) => `<section id="${anchor(h)}"><h2>${e(h)}</h2>${body}</section>`).join('')}
- ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" class="fine">Loading…</div></section>` : ''}
+ ${social() ? `<section id="talk" class="talk" data-id="${s.id}"><h2>Comments</h2><div id="comments" data-id="${s.id}" class="fine">Loading…</div></section>` : ''}
  ${
    site.repo && !s.local
      ? `<section class="local-tools"><h2>About this entry</h2><div class="buttons"><a class="btn" target="_blank" rel="noreferrer" href="${issue('3-guide-problem.yml', { entry: s.id })}">${ic('message-square-warning')}Report a problem with this guide</a><a class="btn" target="_blank" rel="noreferrer" href="${issue('6-remove-my-repo.yml', { repository: 'https://github.com/' + s.repo })}">${ic('shield-x')}I maintain ${e(s.repo.split('/')[1])}: flag or remove it</a></div>${social() && account.user?.provider === 'github' && account.user.handle.toLowerCase() === s.repo.split('/')[0].toLowerCase() ? button('removal', 'Remove my repository now', 'trash-2', s.repo, 'plain') : ''}<p class="fine">Maintainers can also add the topic <code>blueprintbin-optout</code> to their repository. The next upstream check then removes it without anyone asking.</p></section>`
@@ -1965,10 +1983,6 @@ function entry(id) {
   document
     .querySelectorAll('#overview, .guide section[id]')
     .forEach((x) => spy.observe(x))
-  $('#stack-for').oninput = (ev) => {
-    target = ev.target.value.trim().slice(0, 96)
-    localStorage.setItem('pb-target', target)
-  }
   if (permissive(s.license) && s.evidence?.length) cites(s)
   if (social()) {
     talk(s.id)
@@ -2008,7 +2022,6 @@ const seg = (id) =>
 // Everything someone does with a guide, beside it while they read.
 function rail(s, t, many) {
   return `<aside class="rail lead" aria-label="Use this guide"><section class="use"><h2>Give it to your AI</h2><div id="jobs">${seg(s.id)}</div>
- <label class="field" for="stack-for">Your language or stack</label><input id="stack-for" class="box" value="${e(target)}" maxlength="96" placeholder="Taken from your project">
  ${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', 'See what it receives', '', s.id, 'plain')}</section>
  <div class="keepers">${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('like', liked(t.id) ? 'Saved' : 'Save', 'heart', t.id, liked(t.id) ? 'liked' : '', 'Toggle saved') + button('add', 'Add to pack', 'folder-plus', t.id)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>
  ${facts(s)}</aside>`
@@ -2247,16 +2260,9 @@ async function copy(text, said = 'Copied to clipboard', b) {
 async function handoffText(s, mode = 'Research') {
   if (site.hosted) {
     await ensure(s.id)
-    return format.prompt(s, db, mode, target)
+    return format.prompt(s, db, mode)
   }
-  const res = await fetch(
-    '/prompts/' +
-      s.id +
-      '.md?mode=' +
-      mode +
-      '&target=' +
-      encodeURIComponent(target),
-  )
+  const res = await fetch('/prompts/' + s.id + '.md?mode=' + mode)
   if (!res.ok) throw Error('Could not prepare prompt')
   return res.text()
 }
@@ -2291,13 +2297,11 @@ function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
        `<button type="button" role="tab" aria-selected="${m === mode}" class="${m === mode ? 'on' : ''}" data-a="modes" data-mode="${m}" data-id="${s.id}">${m}</button>`,
    )
    .join('')}</div><small>${notes[mode]}</small>
- <label class="field" for="lang">Target language or stack</label><input id="lang" class="box" value="${e(target)}" placeholder="Use my project’s stack, or enter e.g. Rust + wgpu">
  <div class="split spacer"><span class="field flat">What your agent receives</span><span class="fine" id="size"></span></div><pre class="code preview" id="preview" tabindex="0">Preparing…</pre>
  <div class="buttons spacer">${button('mode', 'Copy prompt', 'copy', s.id, 'primary')}<span class="fine">The guide and pinned links travel with the prompt. Upstream code does not.</span></div>`,
   )
   modal.querySelector('[data-a=mode]').dataset.mode = mode
   const token = modalVersion
-  let wait
   const show = async () => {
     try {
       const text = await handoffText(s, mode)
@@ -2311,13 +2315,6 @@ function modes(s, mode = localStorage.getItem('pb-mode') || 'Research') {
     } catch (err) {
       $('#preview').textContent = err.message
     }
-  }
-  $('#lang').oninput = (ev) => {
-    target = ev.target.value.slice(0, 96)
-    localStorage.setItem('pb-target', target)
-    if ($('#stack-for')) $('#stack-for').value = target
-    clearTimeout(wait)
-    wait = setTimeout(show, 250)
   }
   show()
 }
@@ -2868,7 +2865,7 @@ document.addEventListener('click', (ev) => {
   // Files and the API are real requests, and so is anything for a new tab.
   if (!a || a.target || /^\/api\/|\.\w+$/.test(a.getAttribute('href'))) return
   ev.preventDefault()
-  go(a.getAttribute('href'))
+  go(a.getAttribute('href'), a.closest('.rank'))
 })
 document.addEventListener('keydown', (ev) => {
   const typing = ev.target.closest?.('input, textarea, select')
