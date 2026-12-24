@@ -25,7 +25,10 @@ export const defaults = {
   ],
   // What counts as proof that people noticed a repository. One is enough.
   // Curated lists and a maintainer's vouching always count.
-  traction: { stars: 50, x: 50, hn: 30, reddit: 50 },
+  traction: { stars: 20, x: 50, hn: 30, reddit: 50 },
+  // Owners whose repositories a maintainer vouches for as a whole, whatever
+  // their stars. GitHub logins, any case.
+  vouch: [],
   // Recent-search queries for the X feed. Used only when X_BEARER_TOKEN is set.
   xQueries: [
     '(gamedev OR "game engine" OR webgpu OR threejs OR "three.js") url:github.com -is:retweet',

@@ -23,6 +23,15 @@ export function weigh(cfg, row, meta) {
       text: meta.stargazers_count + ' stars',
       url: 'https://github.com/' + meta.full_name + '/stargazers',
     })
+  const owner = String(meta.full_name || '')
+    .split('/')[0]
+    .toLowerCase()
+  if ((cfg.vouch || []).some((o) => String(o).toLowerCase() === owner))
+    proofs.push({
+      type: 'vouched',
+      text: 'vouched for by a maintainer, for all of ' + owner + "'s work",
+      url: 'https://github.com/' + owner,
+    })
   for (const e of row.evidence || []) {
     const enough =
       e.type === 'curated' ||

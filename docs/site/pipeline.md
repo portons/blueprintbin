@@ -17,8 +17,8 @@ A repository gets a model's time only when there is proof that people noticed it
 - a Hacker News post with at least 30 points
 - a Reddit post with at least 50 points
 - a place on a watched curated list or newsletter
-- at least 50 stars
-- a maintainer vouching for it
+- at least 20 stars
+- a maintainer vouching for it, or for everything its author publishes
 
 A repository without proof is turned away as "no traction yet". It comes back when new proof arrives.
 
