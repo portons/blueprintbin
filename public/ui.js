@@ -70,6 +70,24 @@ const goal = (id) => db.goals.find((g) => g.id === id)
 // What a guide is called: its technique, and its variant when that says more.
 const naming = (s) =>
   s.variant && s.variant !== s.title ? s.title + ' · ' + s.variant : s.title
+// Creators: the people and teams whose repositories the guides read. A
+// creator's address is their GitHub login in lower case: /by/<login>.
+const creators = () => {
+  const by = new Map()
+  for (const g of db.specs) {
+    if (g.preview || !/^[\w.-]+\/[\w.-]+$/.test(g.repo || '')) continue
+    const name = g.repo.split('/')[0],
+      id = name.toLowerCase()
+    if (!by.has(id)) by.set(id, { id, name, guides: [] })
+    by.get(id).guides.push(g)
+  }
+  return [...by.values()].sort(
+    (a, b) => b.guides.length - a.guides.length || a.id.localeCompare(b.id),
+  )
+}
+const creator = (id) => creators().find((c) => c.id === id.toLowerCase())
+const reposOf = (c) => [...new Set(c.guides.map((g) => g.repo.split('/')[1]))]
+const plural = (n, one, many = one + 's') => n + ' ' + (n === 1 ? one : many)
 // A pack entry is a technique or one exact guide.
 const entryOf = (id) => spec(id) || tech(id)
 const label = (id) => (spec(id) ? naming(spec(id)) : tech(id)?.title)
@@ -852,6 +870,42 @@ function goalPage(g) {
   iconize()
   land()
 }
+// One guide, on a creator's page: what it explains and which repository.
+function piece(g) {
+  return `<article class="card piece"><div class="shot">${art(g)}</div><div class="body"><h3><a href="/${g.id}">${e(naming(g))}</a></h3><p class="sum">${e(g.gist || g.summary)}</p><div class="meta"><span class="count-of">${e(g.repo.split('/')[1])}</span>${terms(g)}</div></div></article>`
+}
+// Everything in the catalog that reads one creator's code, at an address
+// that can be sent to someone.
+function creatorPage(c) {
+  tab = ''
+  chrome()
+  const repos = reposOf(c)
+  const guides = [...c.guides].sort(
+    (a, b) =>
+      a.repo.localeCompare(b.repo) || naming(a).localeCompare(naming(b)),
+  )
+  main.innerHTML = `<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
+ <h1 class="goal-title">${e(c.name)}</h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
+ <div class="buttons">${button('share', 'Copy link', 'link', 'by/' + c.id, 'primary')}<a class="btn" target="_blank" rel="noreferrer" href="https://github.com/${e(c.name)}">${github}${e(c.name)} on GitHub</a></div>
+ <div class="grid">${guides.map(piece).join('')}</div></div>`
+  iconize()
+  land()
+}
+// Every creator, the ones with the most guides first.
+function creatorsPage() {
+  tab = ''
+  chrome()
+  const all = creators()
+  main.innerHTML = `<div class="wrap entry creator"><h1 class="goal-title">Creators</h1><p class="lede">The ${all.length} people and teams whose open-source code the guides read. Open one to see every guide to their work.</p>
+ <div class="creators">${all
+   .map((c) => {
+     const repos = reposOf(c)
+     return `<a class="choice" href="/by/${e(c.id)}">${ic('user-round')}<span><strong>${e(c.name)}</strong><small>${plural(c.guides.length, 'guide')} · ${e(repos.slice(0, 3).join(', '))}${repos.length > 3 ? ' and ' + (repos.length - 3) + ' more' : ''}</small></span>${ic('arrow-right')}</a>`
+   })
+   .join('')}</div></div>`
+  iconize()
+  land()
+}
 // Header state: the active tab, and Review only when something waits.
 function chrome() {
   spy?.disconnect()
@@ -1306,6 +1360,9 @@ async function route() {
     return docsPage(page.slice(5))
   if (page.startsWith('goal/') && goal(page.slice(5)))
     return goalPage(goal(page.slice(5)))
+  if (page === 'creators') return creatorsPage()
+  if (page.startsWith('by/') && creator(page.slice(3)))
+    return creatorPage(creator(page.slice(3)))
   if (page && item(page)) {
     if (site.hosted && !item(page).ids && !item(page).full) {
       await ensure(page).catch(() => {})
@@ -1331,15 +1388,19 @@ function name(page) {
       : x.title
     : page.startsWith('goal/')
       ? goal(page.slice(5))?.title
-      : {
-          browse: 'All techniques',
-          packs: 'Packs',
-          saved: 'Saved',
-          docs: 'Docs',
-          changelog: 'Changelog',
-          crew: 'Crew',
-          review: 'Review',
-        }[page.split('/')[0]]
+      : page.startsWith('by/')
+        ? creator(page.slice(3)) &&
+          'Guides to ' + creator(page.slice(3)).name + '’s code'
+        : {
+            browse: 'All techniques',
+            packs: 'Packs',
+            saved: 'Saved',
+            docs: 'Docs',
+            changelog: 'Changelog',
+            crew: 'Crew',
+            review: 'Review',
+            creators: 'Creators',
+          }[page.split('/')[0]]
   document.title = own
     ? own + ' · Blueprint Bin'
     : 'Blueprint Bin · Blueprints for game tech'
@@ -1386,6 +1447,7 @@ function finder() {
     ['/browse', 'layout-grid', 'All techniques'],
     ['/packs', 'layers', 'Packs'],
     ['/saved', 'heart', 'Saved'],
+    ['/creators', 'users', 'Creators'],
     ['/docs/mcp', 'terminal', 'Connect your agent'],
     ['/docs', 'book-open', 'Docs'],
     ['/changelog', 'history', 'Changelog'],
@@ -1440,6 +1502,19 @@ function finder() {
             rank(db.packs, q, (p) => [p.title, p.summary])
               .slice(0, 3)
               .map((p) => row('/' + p.id, 'layers', p.title, p.summary)),
+          ) +
+          block(
+            'Creators',
+            rank(creators(), q, (c) => [c.name, reposOf(c).join(' ')])
+              .slice(0, 3)
+              .map((c) =>
+                row(
+                  '/by/' + c.id,
+                  'user-round',
+                  c.name,
+                  plural(c.guides.length, 'guide'),
+                ),
+              ),
           ) +
           block(
             'Pages',
@@ -1685,7 +1760,7 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head" id="overview"><div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>${e(s.tech)}</span></div></div>${art(s.thumb ? s : t, 'header-art')}</div>
+ <div class="entry-head" id="overview"><div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>${e(s.tech)}</span>${creator(s.repo.split('/')[0])?.guides.length > 1 ? `<a class="more-by" href="/by/${e(s.repo.split('/')[0].toLowerCase())}">${ic('user-round')}More from ${e(s.repo.split('/')[0])}</a>` : ''}</div></div>${art(s.thumb ? s : t, 'header-art')}</div>
  <div class="entry-body"><nav class="toc" aria-label="Sections"><button type="button" class="top" data-a="jump" data-id="overview">Overview</button>${parts.map(([h]) => `<button type="button" data-a="jump" data-id="${anchor(h)}">${e(h)}</button>`).join('')}${social() ? '<button type="button" class="top" data-a="jump" data-id="talk">Comments</button>' : ''}${button('copy', 'Copy for AI', 'sparkles', s.id, 'toc-copy')}</nav>
  ${rail(s, t, many)}
  <article class="guide">
@@ -2676,7 +2751,7 @@ if (site.repo) {
     `<a id="source" target="_blank" rel="noreferrer" href="${home}" title="Source on GitHub" aria-label="Source on GitHub">${github}</a>`,
   )
   const foot = $('#foot')
-  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a>${site.hosted ? `<a target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">Suggest a repo</a>` : ''}<a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
+  foot.innerHTML = `<div class="wrap"><p>Blueprint Bin is open source.</p><div class="links"><a target="_blank" rel="noreferrer" href="${home}">${github}${e(site.repo)}</a>${site.hosted ? `<a target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml')}">Suggest a repo</a>` : ''}<a href="/creators">Creators</a><a href="/docs">Docs</a><a href="/changelog">Changelog</a></div></div>`
   foot.hidden = false
 }
 // Warm a guide while the pointer is on its way to the click.
