@@ -1907,7 +1907,14 @@ function entry(id) {
   if (p) {
     const steps = p.ids.map((x) => entryOf(x)),
       repos = new Set(steps.map((x) => (x.repo ? x : lead(x)).repo)),
-      unclear = steps.filter((x) => !(x.repo ? x : lead(x)).license).length,
+      unclear = [
+        ...new Set(
+          steps
+            .map((x) => (x.repo ? x : lead(x)))
+            .filter((i) => !i.license)
+            .map((i) => i.repo),
+        ),
+      ],
       row = (icon, name, value, cls = '', title = '') =>
         `<div class="${cls}"${title ? ` title="${title}"` : ''}><dt>${ic(icon)}${name}</dt><dd>${value}</dd></div>`
     paint(`<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
@@ -1926,11 +1933,14 @@ function entry(id) {
        ...new Set(
          steps.map((x) => (x.repo ? x : lead(x)).license).filter(Boolean),
        ),
-     ].join(', ') || 'Unclear',
-   ),
-   '',
+     ].join(', '),
+   ) +
+     (unclear.length
+       ? `<span class="unsure">${unclear.length < repos.size ? 'Unclear for ' + unclear.length + ' of ' + repos.size + ' repositories' : 'Unclear for every repository'}</span>`
+       : ''),
+   unclear.length ? 'mixed' : '',
    'Upstream licenses. They are shown as information, not as permission to copy.',
- )}${unclear ? row('triangle-alert', 'License unclear', unclear + (unclear === 1 ? ' guide' : ' guides'), 'warn', 'GitHub names no standard license for these repositories. Read them to understand the mechanism, and write your own.') : ''}</dl></aside>
+ )}</dl>${unclear.length ? `<p class="unsure-note">${ic('triangle-alert')}<span>GitHub names no standard license for ${unclear.map((r) => `<a target="_blank" rel="noreferrer" href="https://github.com/${e(r)}">${e(r)}</a>`).join(', ')}. Read ${unclear.length === 1 ? 'its' : 'their'} license ${unclear.length === 1 ? 'file' : 'files'} before you rely on ${unclear.length === 1 ? 'it' : 'them'}.</span></p>` : ''}</aside>
  <article class="guide"><h2>Build it in this order</h2>${p.notes ? prose(p.notes) : ''}<ol class="order">${steps
    .map((x, n) => {
      const i = x.repo ? x : lead(x),
