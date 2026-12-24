@@ -292,6 +292,37 @@ try {
       assert.match(await p.locator('.entry').innerText(), /Water\.js/)
     console.log((await p.locator('.entry-head').innerText()).slice(0, 300))
   }
+  // Back returns to the card someone left from, and a search is part of the
+  // address.
+  await p.goto(origin + '/browse')
+  await check('.card')
+  await p.evaluate(() => scrollTo(0, 400))
+  const left = await p.evaluate(() => scrollY)
+  await p.locator('.card h3 a').nth(3).click()
+  await check('.entry-head')
+  assert.equal(await p.evaluate(() => scrollY), 0)
+  await p.goBack()
+  await check('#filters')
+  await p.waitForFunction((y) => Math.abs(scrollY - y) < 3, left)
+  await p.fill('#search', 'erosion')
+  await p.waitForURL(/\/browse\?q=erosion$/)
+  await click('.card h3 a')
+  await check('.entry-head')
+  await p.goBack()
+  await check('#filters')
+  assert.equal(await p.inputValue('#search'), 'erosion')
+  // The search panel opens anywhere and goes where the first hit points.
+  await p.goto(origin + '/docs')
+  await check('.doc')
+  await p.keyboard.press('/')
+  await p.fill('#find', 'how do I make erosion')
+  await p.keyboard.press('Enter')
+  await check('h1:text("Terrain generation and erosion")')
+  // An address with nothing behind it says so.
+  await p.goto(origin + '/volumetric-cloudz')
+  await check('h3:text("There is no page at this address")')
+  await check('.near a[href="/volumetric-clouds"]')
+  console.log('Back, shared searches, search panel, unknown address passed')
   await p.setViewportSize({ width: 390, height: 830 })
   await p.goto(origin + '/volumetric-clouds')
   await check('.guide')
@@ -309,12 +340,17 @@ try {
   const first = await p.locator('.card').count()
   assert.ok(first < all, `${first} of ${all} cards drawn before any scroll`)
   // A like draws the list again and keeps the cards it had.
-  await p.locator('.card').first().hover()
+  // Pressed in the page: a driven pointer scrolls by itself to get clear of
+  // the bar at the top, and that is not what is measured here.
+  await p.evaluate(() => scrollTo(0, 180))
   const y = await p.evaluate(() => scrollY)
-  await click('.card ' + act('like'))
+  assert.equal(y, 180)
+  await p.evaluate(() =>
+    document.querySelector('.card [data-a="like"]').click(),
+  )
   await toast()
   assert.ok((await p.locator('.card').count()) >= first)
-  assert.ok((await p.evaluate(() => scrollY)) >= y)
+  assert.equal(await p.evaluate(() => scrollY), y)
   await p.waitForFunction(() => {
     scrollTo(0, document.documentElement.scrollHeight)
     return !document.querySelector('.more-cards')

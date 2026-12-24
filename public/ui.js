@@ -1,3 +1,4 @@
+import { rank } from '/find.js'
 const $ = (s) => document.querySelector(s),
   main = $('#main'),
   modal = $('#modal'),
@@ -455,7 +456,10 @@ function hero() {
   ctx.fillStyle = fade
   ctx.fillRect(0, 0, w, h)
 }
-window.addEventListener('resize', hero)
+window.addEventListener('resize', () => {
+  hero()
+  measure()
+})
 // x is a technique, shown by its leading guide, or one guide. The picture
 // when the guide has one, otherwise the cited file names.
 function art(x, c = '') {
@@ -527,6 +531,54 @@ function card(x) {
      : ''
  }<div class="meta">${x.ids ? x.ids.length + ' guides · ' + (x.local ? 'Local pack' : 'Starter pack') : (more ? '<span class="more-impl">' + (more + 1) + ' implementations</span>' : '') + repoLink(s)}${stats(x)}</div>${actions(x)}</div></article>`
 }
+// What changed about one thing is changed where it stands. Drawing the page
+// again would drop pictures and move what someone is looking at.
+function touch(id) {
+  for (const b of document.querySelectorAll(
+    `[data-a="like"][data-id="${id}"]`,
+  )) {
+    const on = liked(id),
+      vote = b.classList.contains('vote')
+    if (on && !b.classList.contains('liked')) pulse(b, 'pop')
+    b.classList.toggle('liked', on)
+    if (b.classList.contains('heart'))
+      b.title = on ? 'Remove from saved' : 'Save ' + item(id).title
+    else
+      b.lastChild.textContent = vote
+        ? on
+          ? 'Your pick'
+          : 'Mark this one as best'
+        : on
+          ? 'Saved'
+          : 'Save'
+    b.ariaLabel = b.title
+  }
+  const t = pack(id) || tech(id) || tech(spec(id)?.technique)
+  for (const c of document.querySelectorAll(`.card[data-item="${t?.id}"]`)) {
+    c.querySelector('.stats')?.remove()
+    c.querySelector('.meta').insertAdjacentHTML('beforeend', stats(t))
+  }
+}
+// Runs a one-off animation, also when the last one has not finished.
+function pulse(el, name) {
+  el.classList.remove(name)
+  void el.offsetWidth
+  el.classList.add(name)
+  el.addEventListener('animationend', () => el.classList.remove(name), {
+    once: true,
+  })
+}
+// A button that did its job says so itself, right under the pointer.
+function done(b) {
+  if (!b?.isConnected || b.dataset.done) return
+  const was = b.innerHTML
+  b.dataset.done = '1'
+  b.innerHTML = ic('check') + (b.textContent.trim() ? 'Copied' : '')
+  setTimeout(() => {
+    b.innerHTML = was
+    delete b.dataset.done
+  }, 1700)
+}
 const empty = (title, body, btn = '') =>
   `<div class="empty"><h3>${e(title)}</h3>${e(body)}<div>${btn}</div></div>`
 const stacks = (t) =>
@@ -540,6 +592,18 @@ const licenseFits = (t) =>
       ? permissive(spec(id).license)
       : spec(id).license === license,
   )
+// What a technique says about itself, the most telling first.
+const about = (t) => {
+  const own = t.implementations.map(spec)
+  const all = (...keys) =>
+    own.flatMap((s) => keys.map((k) => s[k] || '')).join(' ')
+  return [
+    t.title,
+    all('variant') + ' ' + t.category + ' ' + t.id,
+    t.summary + ' ' + all('repo', 'tech'),
+    all('summary', 'mechanism', 'contract', 'integration'),
+  ]
+}
 function grid() {
   let list =
     tab === 'saved'
@@ -562,24 +626,8 @@ function grid() {
     return iconize()
   }
   if (tab === 'explore') list = shelf()
-  if (tab === 'explore' && term.trim()) {
-    const words = term.toLowerCase().trim().split(/\s+/)
-    list = list.filter((t) => {
-      const text = [
-        t.title,
-        t.summary,
-        t.category,
-        t.id,
-        ...t.implementations.flatMap((id) => {
-          const s = spec(id)
-          return [s.repo, s.tech, s.mechanism, s.contract, s.integration]
-        }),
-      ]
-        .join(' ')
-        .toLowerCase()
-      return words.every((w) => text.includes(w))
-    })
-  }
+  const typed = ['explore', 'browse'].includes(tab) && term.trim()
+  if (typed) list = rank(list, term, about)
   if (order === 'Downloads') list.sort((a, b) => usesFor(b) - usesFor(a))
   if (order === 'Name') list.sort((a, b) => a.title.localeCompare(b.title))
   if (order === 'Liked')
@@ -617,7 +665,7 @@ function grid() {
           button('explore', 'Explore gallery', 'compass'),
         )
       : empty(
-          'No matching techniques',
+          typed ? 'Nothing matches “' + typed + '”' : 'No matching techniques',
           site.hosted
             ? 'Nothing in the catalog covers that yet. Searches that come up empty tell the pipeline what to look for next.'
             : 'Try a different category or research this topic on GitHub.',
@@ -626,7 +674,7 @@ function grid() {
               ? `<a class="btn" target="_blank" rel="noreferrer" href="${issue('2-request-technique.yml', { technique: term.trim() })}">${ic('message-square-plus')}Ask for this technique</a> <a class="btn" target="_blank" rel="noreferrer" href="${issue('1-suggest-repo.yml', { subsystem: term.trim() })}">${ic('plus')}Suggest a repository</a>`
               : ''
             : button('query', 'Research this topic', 'search'),
-        ))
+        ) + nearest(typed))
   const tail = $('#grid .more-cards')
   if (tail) {
     const add = (n) => {
@@ -675,11 +723,24 @@ function grid() {
   // A search that found nothing is worth remembering, once it settles.
   clearTimeout(missing)
   const q = term.trim().toLowerCase()
-  if (tab === 'explore' && !list.length && q.length > 3 && !missed.has(q))
+  if (typed && !narrowed() && !list.length && q.length > 3 && !missed.has(q))
     missing = setTimeout(() => {
       missed.add(q)
       api('miss', { q }).catch(() => {})
     }, 2500)
+}
+const narrowed = () => filter !== 'All' || !!stack || !!license
+// A search that found nothing still points somewhere.
+function nearest(q) {
+  const close = q ? rank(shelf(), q, about, true).slice(0, 3) : []
+  return (
+    (narrowed() && tab === 'browse'
+      ? `<div class="near">${button('clear', 'Clear filters', 'x')}</div>`
+      : '') +
+    (close.length
+      ? `<div class="near"><h2>Closest matches</h2>${close.map(choice).join('')}</div>`
+      : '')
+  )
 }
 function filters() {
   const cats = [
@@ -790,7 +851,7 @@ function goalPage(g) {
      : ''
  }</div>`
   iconize()
-  scrollTo(0, 0)
+  land()
 }
 // Header state: the active tab, and Review only when something waits.
 function chrome() {
@@ -803,8 +864,28 @@ function chrome() {
     .querySelectorAll('nav a')
     .forEach((a) => a.classList.toggle('on', a.pathname === '/' + tab))
   // On a narrow screen the links scroll sideways. Keep the open one in view.
-  $('nav a.on')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const on = $('header nav a.on'),
+    nav = $('header nav')
+  if (
+    on &&
+    (on.offsetLeft < nav.scrollLeft ||
+      on.offsetLeft + on.offsetWidth > nav.scrollLeft + nav.clientWidth)
+  )
+    nav.scrollTo({
+      left: on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2,
+      behavior: calm() ? 'auto' : 'smooth',
+    })
+  ink()
 }
+// The line under the open link slides from one to the next.
+function ink() {
+  const on = $('header nav a.on'),
+    line = $('#ink')
+  line.style.opacity = on ? 1 : 0
+  if (on)
+    line.style.transform = `translateX(${on.offsetLeft}px) scaleX(${on.offsetWidth / 100})`
+}
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
 function review() {
   const kinds = {
     'new-technique': 'New technique',
@@ -836,6 +917,8 @@ function review() {
  }</div></div>`
   iconize()
 }
+const searchBox = (hint) =>
+  `<div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="${hint}" value="${e(term)}"><kbd>/</kbd></div>`
 function render() {
   chrome()
   drawn = 0
@@ -853,13 +936,13 @@ function render() {
   main.innerHTML =
     (tab === 'explore'
       ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>Pick a goal. It opens the techniques that get you there and, for each, the best open-source implementations, explained for your AI.</p>
- <div class="search">${ic('search')}<input id="search" type="search" aria-label="Search techniques" placeholder="Search techniques, repos, stacks…" value="${e(term)}"><kbd>/</kbd></div></div></div>`
+ ${searchBox('Search techniques, repos, stacks…')}</div></div>`
       : '') +
     `<div class="wrap">${
       tab === 'explore'
         ? '<div class="gap-top"></div>'
         : browse
-          ? `<div class="subhead slim"><div><h1>All techniques</h1></div><span class="count" id="count"></span></div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
+          ? `<div class="subhead slim"><div><h1>All techniques</h1><span class="count" id="count"></span></div>${searchBox('Search techniques, repos, stacks…')}</div><div class="tools"><div class="filters" id="filters"></div><div class="picks">${pick(
               'license',
               'Filter by upstream license',
               'scale',
@@ -900,31 +983,32 @@ function render() {
                 )
                 .join(''),
             )}</div></div>`
-          : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs on this device.'}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
+          : `<div class="subhead"><div><h1>${packs ? 'Packs' : 'Saved'}</h1><p>${packs ? 'Ordered sets of techniques for one AI handoff.' : 'Your saved techniques and packs, ' + (account.user ? 'kept with your account.' : 'on this device.')}</p></div>${packs ? button('newpack', 'New pack', 'plus', '', 'primary') : ''}</div>`
     }
- <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots · Likes and downloads stay on this device</div></div>`
-  if (tab === 'explore') {
-    hero()
+ <div class="grid ${packs ? 'packgrid' : ''}" id="grid"></div><div class="fine foot">Blueprint Bin · ${db.goals.length} goals · ${shelf().length} techniques · ${db.specs.filter((s) => !s.preview).length} implementations · ${new Set(db.specs.filter((s) => !s.preview).map((s) => s.repo)).size} repositories · Illustrations are generated, not upstream screenshots${social() ? '' : ' · Likes and downloads stay on this device'}</div></div>`
+  if (tab === 'explore') hero()
+  if ($('#search'))
     $('#search').oninput = (ev) => {
       term = ev.target.value
+      keep()
       grid()
     }
-  }
   if (browse) filters()
   grid()
 }
 // Docs are their own script and file, fetched the first time they are opened.
 let manual
+const loadDocs = () =>
+  (manual ||= Promise.all([
+    import('/docs.js'),
+    fetch('/docs.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ]))
 async function docsPage(id) {
   tab = 'docs'
   chrome()
-  manual ||= Promise.all([
-    import('/docs.js'),
-    fetch('/docs.json').then((r) => (r.ok ? r.json() : Promise.reject())),
-  ])
   let docs, file
   try {
-    ;[docs, file] = await manual
+    ;[docs, file] = await loadDocs()
   } catch {
     manual = null
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>The docs did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
@@ -942,22 +1026,23 @@ async function docsPage(id) {
       hosted: site.hosted,
     },
   ).html
-  scrollTo(0, 0)
+  land()
 }
 // The changelog is its own script and file too.
 let changes,
   logArea = '',
   logPage = 0
+const loadChanges = () =>
+  (changes ||= Promise.all([
+    import('/changelog.js'),
+    fetch('/changelog.json').then((r) => (r.ok ? r.json() : Promise.reject())),
+  ]))
 async function changelogPage() {
   tab = 'changelog'
   chrome()
-  changes ||= Promise.all([
-    import('/changelog.js'),
-    fetch('/changelog.json').then((r) => (r.ok ? r.json() : Promise.reject())),
-  ])
   let page, log
   try {
-    ;[page, log] = await changes
+    ;[page, log] = await loadChanges()
   } catch {
     changes = null
     main.innerHTML = `<div class="wrap"><div class="empty"><h3>The changelog did not load</h3><p>Check the connection, then try again.</p>${button('docs', 'Try again', 'rotate-cw')}</div></div>`
@@ -1064,8 +1149,124 @@ const here = () => {
 }
 function go(to) {
   const url = '/' + String(to).replace(/^[#/]+/, '')
-  if (url !== location.pathname) history.pushState(null, '', url)
-  return route()
+  if (url === location.pathname + location.search) return route()
+  leave()
+  history.pushState({ k: Date.now().toString(36) }, '', url)
+  at = history.state.k
+  return travel(0)
+}
+// Back and Forward return to where the page was left, not to its top.
+history.scrollRestoration = 'manual'
+const places = JSON.parse(sessionStorage.getItem('pb-places') || '{}')
+let at = history.state?.k || 'first',
+  landing = 0,
+  trip = 0,
+  shown = ''
+function leave() {
+  places[at] = Math.round(scrollY)
+  sessionStorage.setItem('pb-places', JSON.stringify(places))
+}
+addEventListener('pagehide', leave)
+function land() {
+  if (landing) fillTo(landing)
+  scrollTo(0, landing)
+  landing = 0
+  lastY = scrollY
+  document.documentElement.classList.remove('up')
+}
+// What a page needs before it can be drawn, so that the change itself is
+// instant and the old page stays until the new one is ready.
+async function prepare(page) {
+  if (/^docs(\/|$)/.test(page)) await loadDocs().catch(() => {})
+  else if (page === 'changelog') await loadChanges().catch(() => {})
+  else if (page && item(page)) await ensure(page).catch(() => {})
+}
+// Moves to the address in the bar. The picture someone clicked grows into
+// the picture on the page, and shrinks back on return.
+async function travel(y) {
+  const mine = ++trip,
+    page = here(),
+    from = shown,
+    root = document.documentElement
+  if (modal.open) modal.close()
+  const slow = setTimeout(() => root.classList.add('loading'), 140)
+  await prepare(page)
+  clearTimeout(slow)
+  // Someone who moved on while it loaded gets the page they asked for.
+  if (mine !== trip) return
+  root.classList.remove('loading')
+  const draw = async () => {
+    landing = y
+    await route()
+  }
+  if (!document.startViewTransition || calm() || document.hidden) return draw()
+  const seen = (el) => {
+    const r = el?.getBoundingClientRect()
+    return r && r.bottom > 0 && r.top < innerHeight ? el : null
+  }
+  const picture = (id) =>
+    seen(
+      document.querySelector(
+        `.card[data-item="${CSS.escape(techOf(spec(id) || {})?.id || id)}"] .art`,
+      ),
+    ) || seen($('.header-art'))
+  const old = picture(page)
+  if (old) old.style.viewTransitionName = 'art'
+  const move = document.startViewTransition(async () => {
+    await draw()
+    const now = old && picture(from)
+    if (!now) return
+    now.style.viewTransitionName = 'art'
+    await Promise.race([
+      now
+        .querySelector('img')
+        ?.decode()
+        .catch(() => {}),
+      new Promise((ok) => setTimeout(ok, 90)),
+    ])
+  })
+  // A second click cuts the first move short. That is not an error.
+  move.ready.catch(() => {})
+  move.finished
+    .catch(() => {})
+    .then(() => {
+      for (const el of document.querySelectorAll('.art'))
+        el.style.viewTransitionName = ''
+    })
+  return move.updateCallbackDone
+}
+// A search and its filters are part of the address: they survive Back and a
+// reload, and can be sent to someone.
+const knobs = {
+  q: [() => term, (v) => (term = v), ''],
+  category: [() => filter, (v) => (filter = v), 'All'],
+  stack: [() => stack, (v) => (stack = v), ''],
+  license: [() => license, (v) => (license = v), ''],
+  sort: [() => order, (v) => (order = v), 'Featured'],
+}
+function keep() {
+  const q = new URLSearchParams()
+  for (const [k, [get, , none]] of Object.entries(knobs))
+    if (get().trim() !== none) q.set(k, get().trim())
+  history.replaceState(
+    history.state,
+    '',
+    location.pathname + (q.size ? '?' + q : ''),
+  )
+}
+function recall() {
+  const q = new URLSearchParams(location.search)
+  for (const [k, [, set, none]] of Object.entries(knobs)) set(q.get(k) || none)
+  const known = {
+    filter: filter === 'All' || shelf().some((t) => t.category === filter),
+    stack: !stack || shelf().some((t) => stacks(t).includes(stack)),
+    license: ['', 'permissive', 'MIT'].includes(license),
+    order: ['Featured', 'Newest', 'Downloads', 'Liked', 'Name'].includes(order),
+  }
+  if (!known.filter) filter = 'All'
+  if (!known.stack) stack = ''
+  if (!known.license) license = ''
+  if (!known.order) order = 'Featured'
 }
 // Addresses used to keep the page after a "#", such as /#crew. Those links
 // still land: the address is rewritten to the plain one.
@@ -1076,17 +1277,24 @@ function legacy() {
   history.replaceState(null, '', '/' + old + location.search)
   return true
 }
+let settled
 async function route() {
   const page = here()
   if (modal.open) modal.close()
+  // The entrance plays when someone arrives, not when data refreshes.
+  main.classList.toggle('fresh', page !== shown && !landing)
+  clearTimeout(settled)
+  settled = setTimeout(() => main.classList.remove('fresh'), 1600)
+  shown = page
+  name(page)
   if (page === 'crew' && social()) {
     await crewPage()
-    return scrollTo(0, 0)
+    return land()
   }
   if (crewData) crewShow()
   if (page === 'changelog') {
     await changelogPage()
-    return scrollTo(0, 0)
+    return land()
   }
   if (page === 'docs' || page.startsWith('docs/'))
     return docsPage(page.slice(5))
@@ -1098,11 +1306,196 @@ async function route() {
       // Someone who moved on while it loaded gets the page they asked for.
       if (here() !== page) return
     }
+    remember(page)
     return entry(page)
   }
-  tab = ['saved', 'packs', 'review', 'browse'].includes(page) ? page : 'explore'
+  if (!['', 'explore', 'browse', 'saved', 'packs', 'review'].includes(page))
+    return lost(page)
+  tab = page || 'explore'
+  recall()
   render()
-  scrollTo(0, 0)
+  land()
+}
+// The tab, the history and a bookmark say which page it is.
+function name(page) {
+  const x = page && (pack(page) || spec(page) || tech(page))
+  const own = x
+    ? x.repo
+      ? naming(x)
+      : x.title
+    : page.startsWith('goal/')
+      ? goal(page.slice(5))?.title
+      : {
+          browse: 'All techniques',
+          packs: 'Packs',
+          saved: 'Saved',
+          docs: 'Docs',
+          changelog: 'Changelog',
+          crew: 'Crew',
+          review: 'Review',
+        }[page.split('/')[0]]
+  document.title = own
+    ? own + ' · Blueprint Bin'
+    : 'Blueprint Bin · Blueprints for game tech'
+}
+// An address with nothing behind it says so, and offers what it may have meant.
+function lost(page) {
+  tab = ''
+  chrome()
+  const close = rank(
+    shelf(),
+    page.split('/').at(-1).replace(/[-_]+/g, ' '),
+    about,
+    true,
+  ).slice(0, 4)
+  main.innerHTML = `<div class="wrap lost"><div class="empty"><h3>There is no page at this address</h3>It may have been renamed or taken out of the catalog.<div class="buttons">${button('find', 'Search', 'search', '', 'primary')}<a class="btn" href="/explore">See all goals</a></div></div>${close.length ? `<div class="near"><h2>You may be after</h2>${close.map(choice).join('')}</div>` : ''}</div>`
+  land()
+}
+// The last guides opened on this device, offered first in the search panel.
+const recent = () => {
+  try {
+    return JSON.parse(localStorage.getItem('pb-recent') || '[]').filter(entryOf)
+  } catch {
+    return []
+  }
+}
+const remember = (id) =>
+  localStorage.setItem(
+    'pb-recent',
+    JSON.stringify([id, ...recent().filter((x) => x !== id)].slice(0, 6)),
+  )
+// Search from any page: goals, techniques, single guides, packs and pages.
+function finder() {
+  const row = (href, icon, title, sub) =>
+    `<a class="hit" role="option" href="${href}">${ic(icon)}<span><strong>${e(title)}</strong>${sub ? `<small>${e(sub)}</small>` : ''}</span>${ic('corner-down-left')}</a>`
+  const block = (title, rows) =>
+    rows.length ? `<h3>${title}</h3>` + rows.join('') : ''
+  const goalRow = (g) =>
+    row('/goal/' + g.id, 'compass', g.title, guided(g).length + ' techniques')
+  const techRow = (t) =>
+    row('/' + t.id, icons[t.category] || 'layers', t.title, t.summary)
+  const specRow = (s) =>
+    row('/' + s.id, 'file-code', naming(s), s.repo + ' · ' + s.tech)
+  const places = [
+    ['/browse', 'layout-grid', 'All techniques'],
+    ['/packs', 'layers', 'Packs'],
+    ['/saved', 'heart', 'Saved'],
+    ['/docs/mcp', 'terminal', 'Connect your agent'],
+    ['/docs', 'book-open', 'Docs'],
+    ['/changelog', 'history', 'Changelog'],
+  ]
+  popup(
+    `<div class="finder"><div class="search">${ic('search')}<input id="find" type="search" role="combobox" aria-expanded="true" aria-controls="hits" aria-label="Search everything" placeholder="Search goals, techniques, repos…" autocomplete="off" spellcheck="false">${close()}</div><div id="hits" role="listbox" aria-label="Results"></div><div class="keys"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>↵</kbd> open</span><span><kbd>esc</kbd> close</span></div></div>`,
+  )
+  const input = $('#find'),
+    hits = $('#hits')
+  let n = 0
+  const mark = (to) => {
+    const rows = [...hits.querySelectorAll('.hit')]
+    if (!rows.length) return
+    n = (to + rows.length) % rows.length
+    rows.forEach((r, i) => {
+      r.classList.toggle('on', i === n)
+      r.ariaSelected = i === n
+      r.id = 'hit-' + i
+    })
+    input.setAttribute('aria-activedescendant', 'hit-' + n)
+    rows[n].scrollIntoView({ block: 'nearest' })
+  }
+  const show = () => {
+    const q = input.value.trim()
+    if (!q)
+      hits.innerHTML =
+        block(
+          'Opened lately',
+          recent().map((id) => {
+            const x = entryOf(id) || pack(id)
+            return x.repo ? specRow(x) : techRow(x)
+          }),
+        ) +
+        block('Goals', db.goals.filter((g) => guided(g).length).map(goalRow))
+    else {
+      const goals = rank(db.goals, q, (g) => [
+        g.title,
+        g.techniques.map((t) => t.title).join(' '),
+      ])
+      const techs = rank(shelf(), q, about)
+      const specs = rank(
+        db.specs.filter((s) => !s.preview),
+        q,
+        (s) => [s.variant || s.title, s.repo + ' ' + s.tech],
+      )
+      hits.innerHTML =
+        block('Techniques', techs.slice(0, 6).map(techRow)) +
+          block('Goals', goals.slice(0, 3).map(goalRow)) +
+          block('Guides', specs.slice(0, 6).map(specRow)) +
+          block(
+            'Packs',
+            rank(db.packs, q, (p) => [p.title, p.summary])
+              .slice(0, 3)
+              .map((p) => row('/' + p.id, 'layers', p.title, p.summary)),
+          ) +
+          block(
+            'Pages',
+            rank(places, q, (p) => [p[2]]).map((p) => row(...p)),
+          ) || `<p class="none">Nothing matches “${e(q)}”.</p>`
+      hits.insertAdjacentHTML(
+        'beforeend',
+        techs.length > 6
+          ? row(
+              '/browse?q=' + encodeURIComponent(q),
+              'layout-grid',
+              'See all ' + techs.length + ' techniques',
+            )
+          : '',
+      )
+    }
+    hits.scrollTop = 0
+    mark(0)
+  }
+  input.oninput = show
+  input.onkeydown = (ev) => {
+    const by = { ArrowDown: 1, ArrowUp: -1 }[ev.key]
+    if (by) mark(n + by)
+    else if (ev.key === 'Enter') hits.querySelector('.hit.on')?.click()
+    // A search box spends the first Escape on emptying itself.
+    else if (ev.key === 'Escape') modal.close()
+    else return
+    ev.preventDefault()
+  }
+  hits.onpointermove = (ev) => {
+    const hit = ev.target.closest('.hit')
+    if (hit && !hit.classList.contains('on'))
+      mark([...hits.querySelectorAll('.hit')].indexOf(hit))
+  }
+  show()
+  input.focus()
+}
+// The bar steps aside while someone reads down, and is back as soon as they
+// turn around. The crew pill does the same.
+let lastY = 0,
+  ticking = false
+addEventListener(
+  'scroll',
+  () => {
+    if (ticking) return
+    ticking = true
+    requestAnimationFrame(() => {
+      ticking = false
+      const y = Math.max(0, scrollY)
+      if (Math.abs(y - lastY) < 6) return
+      document.documentElement.classList.toggle('up', y > lastY && y > 140)
+      lastY = y
+    })
+  },
+  { passive: true },
+)
+function measure() {
+  document.documentElement.style.setProperty(
+    '--head',
+    $('header').offsetHeight + 'px',
+  )
+  ink()
 }
 function choice(x) {
   return `<a class="choice" href="/${x.id}">${ic(icons[x.category] || 'layers')}<span><strong>${e(x.repo ? naming(x) : x.title)}</strong><small>${e(x.repo || x.summary)}</small></span>${ic('arrow-up-right')}</a>`
@@ -1243,7 +1636,7 @@ function entry(id) {
  <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('download', 'Download', 'download', p.id)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${save(p)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div></div></div>
  <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`
     iconize()
-    return scrollTo(0, 0)
+    return land()
   }
   const parts = sections(s),
     watch = db.watches.find((x) => x.repo === s.repo),
@@ -1260,8 +1653,8 @@ function entry(id) {
        }</div>`
      : ''
  }
- <div class="entry-head" id="overview">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>${facts(s)}
- <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div></div></div>
+ <div class="entry-head" id="overview">${art(t, 'header-art')}<div><div class="label">${e(s.status)}</div><h1>${e(t.title)}</h1>${s.variant && s.variant !== t.title ? `<div class="variant">${e(s.variant)}</div>` : ''}<p class="lede">${e(s.summary)}</p><div class="meta">${repoLink(s)}<span>· ${e(s.sha.slice(0, 8))}</span></div>
+ <div class="buttons lead"><span class="pair">${button('copy', 'Copy for AI', 'sparkles', s.id, 'primary')}${button('modes', '', 'chevron-down', s.id, 'primary', 'Preview the prompt, choose mode and language')}</span>${button('download', 'Download', 'download', s.id)}${s.preview ? '' : button('add', 'Add to pack', 'folder-plus', t.id) + save(t)}${button('share', 'Copy link', 'link', s.id)}${social() && !many ? ballot(s) : ''}</div>${facts(s)}</div></div>
  ${
    many
      ? `<div class="ranked"><div class="split"><h2>${t.implementations.length} implementations, ranked</h2>${social() ? ballot(s) : button('like', liked(s.id) ? 'Your pick' : 'Mark this one as best', 'thumbs-up', s.id, 'vote' + (liked(s.id) ? ' liked' : ''), 'Vote for this implementation')}</div>${t.implementations
@@ -1285,9 +1678,9 @@ function entry(id) {
      ? ''
      : `<section class="local-tools"><h2>On this device</h2><div class="buttons"><a class="btn" href="/specs/${s.id}.md" target="_blank">View Markdown ${ic('arrow-up-right')}</a>${button('rescan', 'Scan repository', 'scan-search', s.id)}<select id="watch" data-id="${s.id}" aria-label="Watch repository">${[0, 1, 24].map((n, i) => `<option value="${n}" ${watch?.hours === n ? 'selected' : ''}>${['Watch for updates', 'Check hourly', 'Check daily'][i]}</option>`).join('')}</select>${s.local ? button('remove', 'Remove', 'trash-2', s.id, 'plain') : ''}</div>
  ${watch ? `<div class="fine spacer">${e(watch.error || (!watch.checked ? 'Checking on the next server cycle.' : watch.latest !== s.sha ? 'A different revision is available. Scan to review it.' : 'Up to date.'))} Checks run while Blueprint Bin is open.</div>` : ''}</section>`
- }</article></div></div>`
+ }</article></div>${onward(t)}</div><i class="readbar" aria-hidden="true"></i>`
   iconize()
-  scrollTo(0, 0)
+  land()
   const links = [...document.querySelectorAll('.toc [data-a="jump"]')]
   spy = new IntersectionObserver(
     (rows) => {
@@ -1299,7 +1692,8 @@ function entry(id) {
             // The index is a horizontal strip on narrow screens.
             if (on && innerWidth <= 980)
               l.parentNode.scrollTo({
-                left: l.offsetLeft - 16,
+                // Clear of the copy button, which stays at the start.
+                left: l.offsetLeft - $('.toc-copy').offsetWidth - 34,
                 behavior: 'smooth',
               })
           })
@@ -1326,6 +1720,17 @@ function entry(id) {
       })
       .catch(() => {})
   }
+}
+// The end of a guide leads to the others under the same goal, starting with
+// the one after it.
+function onward(t) {
+  const g = goal(t.goal),
+    all = g ? guided(g).map((x) => tech(x.id)) : [],
+    i = all.findIndex((x) => x.id === t.id)
+  const next = [...all.slice(i + 1), ...all.slice(0, Math.max(i, 0))]
+  return next.length
+    ? `<section class="onward"><div class="split"><h2>${e(g.title)}</h2><a class="more-link" href="/goal/${g.id}">See all ${all.length}${ic('arrow-right')}</a></div><div class="grid">${next.slice(0, 4).map(card).join('')}</div></section>`
+    : ''
 }
 // The vote button on the published site: everyone's count, and yours.
 function ballot(s) {
@@ -1397,7 +1802,11 @@ const brand = (id) =>
 function signin(intent = null) {
   sessionStorage.setItem(
     'pb-resume',
-    JSON.stringify({ intent, path: location.pathname, y: scrollY }),
+    JSON.stringify({
+      intent,
+      path: location.pathname + location.search,
+      y: scrollY,
+    }),
   )
   panel(
     'Sign in',
@@ -1434,7 +1843,7 @@ async function resume(failed) {
   }
   if (!was || !account.user) return
   // Whatever the provider did to the address, land on the page left behind.
-  if (was.path && location.pathname !== was.path) {
+  if (was.path && location.pathname + location.search !== was.path) {
     history.replaceState(null, '', was.path)
     route()
   }
@@ -1525,10 +1934,11 @@ async function cites(s) {
   }
 }
 
-async function copy(text) {
+async function copy(text, said = 'Copied to clipboard', b) {
   try {
     await navigator.clipboard.writeText(text)
-    notify('Copied to clipboard')
+    notify(said)
+    done(b)
   } catch {
     panel(
       'Copy text',
@@ -1555,8 +1965,12 @@ async function handoffText(s, mode = 'Research') {
   if (!res.ok) throw Error('Could not prepare prompt')
   return res.text()
 }
-async function handoff(s, mode) {
-  await copy(await handoffText(s, mode))
+async function handoff(s, mode, b) {
+  await copy(
+    await handoffText(s, mode),
+    'Copied. Paste it into your AI agent.',
+    b,
+  )
   // The copy is done. Counting it does not hold up the message that says so.
   if (social())
     remote('/count', { what: 'copy', id: s.id }).then(
@@ -1564,7 +1978,7 @@ async function handoff(s, mode) {
         if (!r.counted) return
         totals.copy[s.id] = (totals.copy[s.id] || 0) + 1
         db.counts[s.id] = usesOf(s.id)
-        if ($('#grid')) grid()
+        touch(s.id)
       },
       () => {},
     )
@@ -1876,7 +2290,11 @@ document.addEventListener('click', async (ev) => {
         break
       }
       case 'copycmd':
-        await copy(b.closest('.cmd').querySelector('.code').textContent)
+        await copy(
+          b.closest('.cmd').querySelector('.code').textContent,
+          undefined,
+          b,
+        )
         break
       case 'explore':
         go('explore')
@@ -1958,25 +2376,48 @@ document.addEventListener('click', async (ev) => {
         break
       case 'mode':
       case 'copy':
-        await handoff(s, mode || localStorage.getItem('pb-mode') || 'Research')
+        await handoff(
+          s,
+          mode || localStorage.getItem('pb-mode') || 'Research',
+          b,
+        )
         break
       case 'share':
-        await copy(location.origin + '/#' + id)
+        await copy(location.origin + '/' + id, 'Link copied', b)
         break
       case 'like': {
-        const y = scrollY
-        await api('like', { id })
-        await load()
-        if ($('#grid')) grid()
-        else {
-          refresh()
-          scrollTo(0, y)
+        // Shown at once. If saving fails, it is taken back.
+        const flip = () => {
+          db.likes = liked(id)
+            ? db.likes.filter((x) => x !== id)
+            : [...db.likes, id]
+          touch(id)
         }
+        flip()
+        try {
+          await api('like', { id })
+        } catch (err) {
+          flip()
+          throw err
+        }
+        await load()
+        touch(id)
+        if (tab === 'saved' && !liked(id)) grid()
         notify(liked(id) ? 'Saved' : 'Removed from saved')
         break
       }
+      case 'find':
+        finder()
+        break
+      case 'clear':
+        filter = 'All'
+        stack = license = ''
+        keep()
+        render()
+        break
       case 'filter':
         filter = id
+        keep()
         filters()
         grid()
         break
@@ -1990,7 +2431,7 @@ document.addEventListener('click', async (ev) => {
         link.click()
         setTimeout(() => URL.revokeObjectURL(link.href), 5000)
         db.counts[id] = result.count
-        if ($('#grid')) grid()
+        touch(id)
         notify('Markdown exported')
         break
       }
@@ -2057,15 +2498,18 @@ document.addEventListener('change', async (ev) => {
   const { id, value, dataset } = ev.target
   if (id === 'more' && value) {
     filter = value
+    keep()
     filters()
     grid()
   }
   if (id === 'sort') {
     order = value
+    keep()
     render()
   }
   if (id === 'license') {
     license = value
+    keep()
     render()
   }
   if (ev.target.classList.contains('turn') && value) {
@@ -2076,6 +2520,7 @@ document.addEventListener('change', async (ev) => {
   }
   if (id === 'stack') {
     stack = value
+    keep()
     render()
   }
   if (id === 'watch') {
@@ -2101,7 +2546,12 @@ modal.addEventListener('click', (ev) => {
 })
 // Every page has a plain address, such as /crew or /docs/mcp. A link to one
 // swaps the page in place, and Back and Forward walk the same pages.
-window.onpopstate = route
+window.onpopstate = () => {
+  // The address already changed, and the old page is still on screen.
+  leave()
+  at = history.state?.k || 'first'
+  return travel(places[at] || 0)
+}
 window.onhashchange = () => legacy() && route()
 document.addEventListener('click', (ev) => {
   if (
@@ -2120,19 +2570,23 @@ document.addEventListener('click', (ev) => {
   go(a.getAttribute('href'))
 })
 document.addEventListener('keydown', (ev) => {
-  if (
-    !modal.open &&
-    ev.key === '/' &&
-    $('#search') &&
-    ev.target !== $('#search')
-  ) {
+  const typing = ev.target.closest?.('input, textarea, select')
+  if (ev.key.toLowerCase() === 'k' && (ev.metaKey || ev.ctrlKey)) {
     ev.preventDefault()
-    $('#search').focus()
+    if (!$('#find') || !modal.open) finder()
+  }
+  // The page's own search box when it has one, the search panel elsewhere.
+  if (!modal.open && ev.key === '/' && !typing) {
+    ev.preventDefault()
+    if ($('#search')) {
+      $('#search').focus()
+      $('#search').scrollIntoView({ block: 'nearest' })
+    } else finder()
   }
   if (ev.key === 'Enter' && ev.target.id === 'search' && term) {
     // Straight to the best match. With none, the local app offers research.
     const first = $('#grid .card h3 a')
-    if (first) go(first.getAttribute('href'))
+    if (first) first.click()
     else if (!site.hosted) {
       research(term)
       inspect(false)
@@ -2180,9 +2634,14 @@ for (const kind of ['pointerover', 'touchstart', 'focusin'])
   )
 try {
   legacy()
+  measure()
+  document.fonts.ready.then(measure)
   // Paint from the catalog at once. Who is signed in, and everyone's votes
   // and likes, arrive a moment later and are folded in.
   await load()
+  // A reload keeps its place. Following a link here starts at the top.
+  if (performance.getEntriesByType('navigation')[0]?.type !== 'navigate')
+    landing = places[at] || 0
   await route()
   if (social()) {
     const before = JSON.stringify([tally, hearts, totals])
@@ -2192,9 +2651,15 @@ try {
     if (location.hash === '#signin-failed') await resume(true)
     else {
       if (account.user || JSON.stringify([tally, hearts, totals]) !== before) {
-        const y = scrollY
-        await route()
-        scrollTo(0, y)
+        // The gallery takes the new numbers in place, so that a search being
+        // typed keeps its cursor. Goals show none of them.
+        if ($('#grid')) {
+          if (tab !== 'explore' || term.trim()) grid()
+        } else {
+          const y = scrollY
+          await route()
+          scrollTo(0, y)
+        }
       }
       await resume(false)
     }
