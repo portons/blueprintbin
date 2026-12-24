@@ -250,7 +250,8 @@ export async function handle(request, env, { store, fetch }) {
   const is = (method, route) => request.method === method && path === route
   const body = () => request.json().catch(() => ({}))
   // The crew's page has an address that is easy to say.
-  if (is('GET', '/agents')) return Response.redirect(url.origin + '/crew', 302)
+  if (is('GET', '/agents'))
+    return Response.redirect(url.origin + (crew.shown ? '/crew' : '/'), 302)
   // Every page of the site is the same document, which reads its address:
   // /crew, /docs/mcp, /<guide id>. Files are served before this code runs,
   // so what arrives here without an extension is a page.

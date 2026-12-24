@@ -6,7 +6,8 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, createSign } from 'node:crypto'
 const { handle } = await import('../worker/index.mjs')
 const { memoryStore } = await import('../pipeline/store.mjs')
-const { crew, recorder, roster, next } = await import('../worker/crew.mjs')
+const { crew, shown, recorder, roster, next } =
+  await import('../worker/crew.mjs')
 const { reporter } = await import('../pipeline/crew.mjs')
 const { parts, widget, rich, span, clock } = await import('../public/crew.js')
 const origin = 'https://blueprintbin.example'
@@ -230,11 +231,11 @@ test('a workflow reports with a token GitHub signed, and only for its agent', as
     ['not set', 'not set', ''],
   )
 })
-test('/agents leads to the crew page', async () => {
+test('/agents leads home while the crew is hidden', async () => {
   const { call } = site()
   const r = await call('/agents')
   assert.equal(r.status, 302)
-  assert.equal(r.headers.get('Location'), origin + '/crew')
+  assert.equal(r.headers.get('Location'), origin + (shown ? '/crew' : '/'))
 })
 test('a page address is answered with the site, and a missing file is not', async () => {
   const { call } = site({

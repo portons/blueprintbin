@@ -1067,7 +1067,11 @@ let crewKit,
   crewTurn = 0,
   crewBeat = 0,
   crewOpen = sessionStorage.getItem('pb-crew') === 'open'
-const onCrew = () => here() === 'crew'
+// Whether visitors see the crew: its page, its link in the header and its
+// pill. Off while the agents have no model credit to work with. worker/crew.mjs
+// has the same switch.
+const crewOn = false
+const onCrew = () => crewOn && here() === 'crew'
 function crewShow() {
   if (!crewData || !crewKit) return
   $('#crew-link').classList.toggle('live', crewData.working > 0)
@@ -1279,6 +1283,8 @@ function legacy() {
 }
 let settled
 async function route() {
+  // While the crew is hidden, its address leads home.
+  if (!crewOn && here() === 'crew') history.replaceState(null, '', '/')
   const page = here()
   if (modal.open) modal.close()
   // The entrance plays when someone arrives, not when data refreshes.
@@ -1287,7 +1293,7 @@ async function route() {
   settled = setTimeout(() => main.classList.remove('fresh'), 1600)
   shown = page
   name(page)
-  if (page === 'crew' && social()) {
+  if (page === 'crew' && crewOn && social()) {
     await crewPage()
     return land()
   }
@@ -2604,7 +2610,7 @@ if (site.hosted) {
   agents.setAttribute('aria-label', 'Agents')
 }
 // The crew is only there to see where the jobs run: on the published site.
-if (social()) {
+if (crewOn && social()) {
   $('#crew-link').hidden = false
   crewPoll()
 }

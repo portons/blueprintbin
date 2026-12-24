@@ -7,6 +7,10 @@
 //
 //   agent/<id>                 where one agent stands, and its recent runs
 //   agentlog/<time>-<id>       one line of the activity feed
+// Whether visitors see the crew. Off while the agents have no model credit
+// to work with: the jobs still report, and the page comes back by turning
+// this on here and in public/ui.js.
+export const shown = false
 export const crew = [
   {
     id: 'scout',
