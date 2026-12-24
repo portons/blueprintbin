@@ -893,7 +893,7 @@ function creatorPage(c) {
       a.repo.localeCompare(b.repo) || naming(a).localeCompare(naming(b)),
   )
   main.innerHTML = `<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
- <h1 class="goal-title who">${face(c)}${e(c.name)}</h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
+ <h1 class="goal-title by-name">${face(c)}<span>${e(c.name)}</span></h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
  <div class="buttons">${button('share', 'Copy link', 'link', 'by/' + c.id, 'primary')}<a class="btn" target="_blank" rel="noreferrer" href="https://github.com/${e(c.name)}">${github}${e(c.name)} on GitHub</a></div>
  <div class="grid">${guides.map(piece).join('')}</div></div>`
   iconize()
