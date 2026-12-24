@@ -43,6 +43,7 @@ for (const i of document.querySelectorAll('[data-lucide]'))
 let db,
   filter = 'All',
   stack = '',
+  maker = '',
   license = '',
   order = 'Featured',
   term = '',
@@ -592,6 +593,11 @@ const stacks = (t) =>
   t.implementations.flatMap((id) => spec(id).tech.split(' / '))
 // Published techniques only. Proposals live on the Review screen.
 const shelf = () => db.techniques.filter((t) => !t.preview)
+const makerFits = (t) =>
+  !maker ||
+  t.implementations.some(
+    (id) => spec(id).repo.split('/')[0].toLowerCase() === maker,
+  )
 const licenseFits = (t) =>
   !license ||
   t.implementations.some((id) =>
@@ -621,6 +627,7 @@ function grid() {
             (t) =>
               (filter === 'All' || filter === t.category) &&
               (!stack || stacks(t).includes(stack)) &&
+              makerFits(t) &&
               licenseFits(t),
           )
   // The front page shows goals until someone searches.
@@ -656,7 +663,7 @@ function grid() {
         : list.length + (list.length === 1 ? ' technique' : ' techniques')
   // Cards are drawn as the page scrolls to them. The same list drawn again,
   // after a like or a download, keeps as many cards as it had.
-  const key = [tab, filter, stack, license, order, term].join('\n')
+  const key = [tab, filter, stack, maker, license, order, term].join('\n')
   if (key !== listed) drawn = 0
   listed = key
   const had = drawn
@@ -736,7 +743,7 @@ function grid() {
       api('miss', { q }).catch(() => {})
     }, 2500)
 }
-const narrowed = () => filter !== 'All' || !!stack || !!license
+const narrowed = () => filter !== 'All' || !!stack || !!maker || !!license
 // A search that found nothing still points somewhere.
 function nearest(q) {
   const close = q ? rank(shelf(), q, about, true).slice(0, 3) : []
@@ -752,7 +759,8 @@ function nearest(q) {
 // Every category, with how many techniques it holds under the other filters.
 function filters() {
   const pool = shelf().filter(
-    (t) => (!stack || stacks(t).includes(stack)) && licenseFits(t),
+    (t) =>
+      (!stack || stacks(t).includes(stack)) && makerFits(t) && licenseFits(t),
   )
   const found = term.trim() ? rank(pool, term, about) : pool
   const count = (c) => found.filter((t) => t.category === c).length
@@ -877,7 +885,7 @@ function piece(g) {
 // Everything in the catalog that reads one creator's code, at an address
 // that can be sent to someone.
 function creatorPage(c) {
-  tab = ''
+  tab = 'creators'
   chrome()
   const repos = reposOf(c)
   const guides = [...c.guides].sort(
@@ -885,25 +893,101 @@ function creatorPage(c) {
       a.repo.localeCompare(b.repo) || naming(a).localeCompare(naming(b)),
   )
   main.innerHTML = `<div class="wrap entry creator"><a class="crumb" href="/creators">${ic('arrow-left')}Creators</a>
- <h1 class="goal-title">${e(c.name)}</h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
+ <h1 class="goal-title who">${face(c)}${e(c.name)}</h1><p class="lede">${plural(guides.length, 'guide')} to the open-source code in ${plural(repos.length, 'repository', 'repositories')} by ${e(c.name)}. Each one explains how a technique works, so you can build your own.</p>
  <div class="buttons">${button('share', 'Copy link', 'link', 'by/' + c.id, 'primary')}<a class="btn" target="_blank" rel="noreferrer" href="https://github.com/${e(c.name)}">${github}${e(c.name)} on GitHub</a></div>
  <div class="grid">${guides.map(piece).join('')}</div></div>`
   iconize()
   land()
 }
-// Every creator, the ones with the most guides first.
-function creatorsPage() {
-  tab = ''
-  chrome()
-  const all = creators()
-  main.innerHTML = `<div class="wrap entry creator"><h1 class="goal-title">Creators</h1><p class="lede">The ${all.length} people and teams whose open-source code the guides read. Open one to see every guide to their work.</p>
- <div class="creators">${all
-   .map((c) => {
-     const repos = reposOf(c)
-     return `<a class="choice" href="/by/${e(c.id)}">${ic('user-round')}<span><strong>${e(c.name)}</strong><small>${plural(c.guides.length, 'guide')} · ${e(repos.slice(0, 3).join(', '))}${repos.length > 3 ? ' and ' + (repos.length - 3) + ' more' : ''}</small></span>${ic('arrow-right')}</a>`
-   })
-   .join('')}</div></div>`
+// A creator's picture is their GitHub one. Their initial shows until it
+// arrives, and stays if it never does.
+const face = (c) =>
+  `<span class="face" data-i="${e(c.name[0].toUpperCase())}"><img src="https://github.com/${e(c.name)}.png?size=96" alt="" width="40" height="40" loading="lazy" decoding="async"></span>`
+addEventListener(
+  'error',
+  (ev) => ev.target.matches?.('.face img') && ev.target.remove(),
+  true,
+)
+const makes = (c) => [...new Set(c.guides.map((g) => g.category))]
+const stacksOf = (c) => [
+  ...new Set(c.guides.flatMap((g) => g.tech.split(' / '))),
+]
+// What a search of creators reads: the name, the libraries, the guides.
+const aboutCreator = (c) => [
+  c.name,
+  reposOf(c).join(' '),
+  c.guides.map(naming).join(' ') + ' ' + makes(c).join(' '),
+]
+// A creator with several guides shows some of them. Pictures from different
+// repositories come first.
+function makerCard(c) {
+  const seen = new Set()
+  const first = c.guides.filter((g) => !seen.has(g.repo) && seen.add(g.repo))
+  const shots = [...first, ...c.guides.filter((g) => !first.includes(g))].slice(
+    0,
+    3,
+  )
+  return `<a class="maker" href="/by/${e(c.id)}"><div class="maker-art">${shots.map((g) => art(g)).join('')}</div><div class="maker-body">${face(c)}<span><strong>${e(c.name)}</strong><small>${plural(c.guides.length, 'guide')} · ${e(makes(c).join(', '))}</small></span></div></a>`
+}
+// A creator with one guide is one line: who, and what the guide is about.
+function makerRow(c) {
+  const g = c.guides[0]
+  return `<a class="maker-row" href="/by/${e(c.id)}">${face(c)}<span><strong>${e(c.name)}</strong><small>${e(naming(g))}</small></span>${art(g)}</a>`
+}
+// The creators that fit the search, the category and the stack.
+function people() {
+  const pool = creators().filter((c) => !stack || stacksOf(c).includes(stack))
+  const found = term.trim() ? rank(pool, term, aboutCreator) : pool
+  const cats = [...new Set(creators().flatMap(makes))].sort()
+  $('#filters').innerHTML = ['All', ...cats]
+    .map((c) => {
+      const n =
+        c === 'All'
+          ? found.length
+          : found.filter((x) => makes(x).includes(c)).length
+      return `<button type="button" class="${c === filter ? 'on' : ''}${n ? '' : ' none'}" data-a="filter" data-id="${e(c)}" aria-pressed="${c === filter}">${ic(c === 'All' ? 'users' : icons[c] || 'layers')}<span>${c === 'All' ? 'Everyone' : e(c)}</span><b>${n}</b></button>`
+    })
+    .join('')
+  const list = found.filter(
+    (c) => filter === 'All' || makes(c).includes(filter),
+  )
+  const many = list.filter((c) => c.guides.length > 1),
+    one = list.filter((c) => c.guides.length === 1)
+  $('#count').textContent = plural(list.length, 'creator')
+  $('#people').innerHTML = list.length
+    ? (many.length
+        ? `<div class="makers">${many.map(makerCard).join('')}</div>`
+        : '') +
+      (one.length
+        ? `${many.length ? '<h2 class="makers-rest">One guide each</h2>' : ''}<div class="maker-rows">${one.map(makerRow).join('')}</div>`
+        : '')
+    : empty(
+        term.trim()
+          ? 'Nobody matches “' + term.trim() + '”'
+          : 'No creator fits these filters',
+        'Search reads creator names, their libraries and what the guides are about.',
+        filter !== 'All' || stack ? button('clear', 'Clear filters', 'x') : '',
+      )
   iconize()
+}
+// Every creator, the ones with the most guides first, with the gallery's
+// search, categories and stack filter.
+function creatorsPage() {
+  tab = 'creators'
+  recall()
+  // A category counts here when any creator makes it.
+  if (filter !== 'All' && !creators().some((c) => makes(c).includes(filter)))
+    filter = 'All'
+  chrome()
+  const all = [...new Set(creators().flatMap(stacksOf))].sort()
+  main.innerHTML = `<div class="wrap"><div class="subhead slim"><h1>Creators</h1><div class="search">${ic('search')}<input id="search" type="search" aria-label="Search creators" placeholder="Search creators, libraries, topics…" value="${e(term)}"><kbd>/</kbd></div></div>
+ <div class="gallery"><aside class="filters" id="filters" aria-label="What they make"></aside><div><div class="tools"><span class="count" id="count"></span><div class="picks">${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}</div></div><div id="people"></div></div></div></div>`
+  $('#search').oninput = (ev) => {
+    term = ev.target.value
+    keep()
+    people()
+  }
+  people()
   land()
 }
 // Header state: the active tab, and Review only when something waits.
@@ -989,7 +1073,16 @@ function render() {
   main.innerHTML =
     (tab === 'explore'
       ? `<div class="hero"><canvas aria-hidden="true"></canvas><div class="wrap"><h1>What do you want to build?</h1><p>See how open-source projects solved it, then hand the guide to your AI and build your own.</p>
- ${searchBox('Search techniques, repos, stacks…')}</div></div>`
+ ${searchBox('Search techniques, repos, stacks…')}
+ <div class="by"><span>${ic('users')}Browse by creator</span>${creators()
+   .slice(0, 5)
+   .map(
+     (c) =>
+       `<a href="/by/${e(c.id)}">${e(c.name)}<b>${c.guides.length}</b></a>`,
+   )
+   .join(
+     '',
+   )}<a class="all" href="/creators">All ${creators().length} creators${ic('arrow-right')}</a></div></div></div>`
       : '') +
     `<div class="wrap">${
       tab === 'explore'
@@ -1018,6 +1111,27 @@ function render() {
                     '</option>',
                 )
                 .join(''),
+            )}${pick(
+              'maker',
+              'Filter by creator',
+              'user-round',
+              maker ? creator(maker).name : 'Any creator',
+              '<option value="">Any creator</option>' +
+                [...creators()]
+                  .sort((a, b) => a.id.localeCompare(b.id))
+                  .map(
+                    (c) =>
+                      '<option value="' +
+                      e(c.id) +
+                      '" ' +
+                      (c.id === maker ? 'selected' : '') +
+                      '>' +
+                      e(c.name) +
+                      ' (' +
+                      c.guides.length +
+                      ')</option>',
+                  )
+                  .join(''),
             )}${pick('stack', 'Filter by stack', 'cpu', stack || 'Any stack', '<option value="">Any stack</option>' + all.map((x) => '<option ' + (x === stack ? 'selected' : '') + '>' + e(x) + '</option>').join(''))}${pick(
               'sort',
               'Sort gallery',
@@ -1299,6 +1413,7 @@ const knobs = {
   q: [() => term, (v) => (term = v), ''],
   category: [() => filter, (v) => (filter = v), 'All'],
   stack: [() => stack, (v) => (stack = v), ''],
+  creator: [() => maker, (v) => (maker = v), ''],
   license: [() => license, (v) => (license = v), ''],
   sort: [() => order, (v) => (order = v), 'Featured'],
 }
@@ -1323,6 +1438,8 @@ function recall() {
   }
   if (!known.filter) filter = 'All'
   if (!known.stack) stack = ''
+  if (maker && !creator(maker)) maker = ''
+  maker = maker.toLowerCase()
   if (!known.license) license = ''
   if (!known.order) order = 'Featured'
 }
@@ -2551,15 +2668,19 @@ document.addEventListener('click', async (ev) => {
         break
       case 'clear':
         filter = 'All'
-        stack = license = ''
+        stack = license = maker = ''
         keep()
-        render()
+        if (tab === 'creators') creatorsPage()
+        else render()
         break
       case 'filter':
         filter = id
         keep()
-        filters()
-        grid()
+        if (tab === 'creators') people()
+        else {
+          filters()
+          grid()
+        }
         break
       case 'download': {
         const result = await api('download', { id })
@@ -2654,6 +2775,12 @@ document.addEventListener('change', async (ev) => {
   }
   if (id === 'stack') {
     stack = value
+    keep()
+    if (tab === 'creators') creatorsPage()
+    else render()
+  }
+  if (id === 'maker') {
+    maker = value
     keep()
     render()
   }

@@ -62,7 +62,7 @@ export function server() {
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://github.com https://avatars.githubusercontent.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
     )
     res.setHeader('Cache-Control', 'no-store')
     const send = (v, status = 200, type = 'application/json') => {

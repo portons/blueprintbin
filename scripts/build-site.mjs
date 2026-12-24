@@ -122,10 +122,8 @@ for (const s of catalog.specs) {
 async function collage(guides, file) {
   const seen = new Set()
   const drawn = guides.filter((s) => s.thumb)
-  const shots = [
-    ...drawn.filter((s) => !seen.has(s.repo) && seen.add(s.repo)),
-    ...drawn.filter((s) => !seen.has(s.id) && seen.add(s.id)),
-  ]
+  const first = drawn.filter((s) => !seen.has(s.repo) && seen.add(s.repo))
+  const shots = [...first, ...drawn.filter((s) => !first.includes(s))]
     .slice(0, drawn.length === 3 ? 2 : 4)
     .map((s) => picture(s.id))
   if (!shots.length) return false
@@ -275,7 +273,7 @@ fs.writeFileSync(
     // Cloudflare Web Analytics counts visits: Cloudflare adds its script to
     // the page as it serves it, and the script reports to Cloudflare. It sets
     // no cookie.
-    "  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://raw.githubusercontent.com https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+    "  Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://github.com https://avatars.githubusercontent.com; connect-src 'self' https://raw.githubusercontent.com https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
     '/thumbs/*',
     '  Cache-Control: public, max-age=604800',
     // The in-chat cards load the fonts from inside a chat app's own page.
