@@ -1905,15 +1905,39 @@ function entry(id) {
       'Toggle saved',
     )
   if (p) {
+    const steps = p.ids.map((x) => entryOf(x)),
+      repos = new Set(steps.map((x) => (x.repo ? x : lead(x)).repo)),
+      unclear = steps.filter((x) => !(x.repo ? x : lead(x)).license).length,
+      row = (icon, name, value, cls = '', title = '') =>
+        `<div class="${cls}"${title ? ` title="${title}"` : ''}><dt>${ic(icon)}${name}</dt><dd>${value}</dd></div>`
     paint(`<div class="wrap entry"><a class="crumb" href="/packs">${ic('arrow-left')}Packs</a>
- <div class="entry-head"><div class="packart">${p.ids
+ <div class="entry-head set" id="overview"><div><div class="label">${p.local ? 'Your pack' : 'Starter pack'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p><div class="meta"><span>${steps.length} ${steps.length === 1 ? 'guide' : 'guides'}, built in order</span><span>${repos.size} ${repos.size === 1 ? 'repository' : 'repositories'}</span></div></div><div class="packart">${p.ids
    .slice(0, 3)
    .map((x) => art(entryOf(x)))
-   .join(
-     '',
-   )}</div><div><div class="label">Pack · ${p.ids.length} guides · ${p.local ? 'Local' : 'Starter'}</div><h1>${e(p.title)}</h1><p class="lede">${e(p.summary)}</p>
- <div class="buttons lead">${button('modes', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('download', 'Download', 'download', p.id)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${save(p)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div></div></div>
- <div class="entry-body single"><article class="guide"><h2>Integration order</h2>${p.notes ? prose(p.notes) : ''}<div class="picklist tall">${p.ids.map((x) => choice(entryOf(x))).join('')}</div></article></div></div>`)
+   .join('')}</div></div>
+ <div class="entry-body set-body"><aside class="rail lead" aria-label="Use this pack"><section class="use"><h2>Give it to your AI</h2><div id="jobs">${seg(p.id)}</div>
+ ${button('copy', 'Copy for AI', 'sparkles', p.id, 'primary')}${button('modes', 'See what it receives', '', p.id, 'plain')}</section>
+ <div class="keepers">${button('download', 'Download', 'download', p.id)}${save(p)}${button('edit', p.local ? 'Edit' : 'Duplicate', p.local ? 'square-pen' : 'copy', p.id)}${button('share', 'Copy link', 'link', p.id)}${p.local ? button('remove', 'Remove', 'trash-2', p.id, 'plain') : ''}</div>
+ <dl class="facts">${row('layers', 'Guides', steps.length)}${row('git-branch', 'Repositories', repos.size)}${row(
+   'scale',
+   'Licenses',
+   e(
+     [
+       ...new Set(
+         steps.map((x) => (x.repo ? x : lead(x)).license).filter(Boolean),
+       ),
+     ].join(', ') || 'Unclear',
+   ),
+   '',
+   'Upstream licenses. They are shown as information, not as permission to copy.',
+ )}${unclear ? row('triangle-alert', 'License unclear', unclear + (unclear === 1 ? ' guide' : ' guides'), 'warn', 'GitHub names no standard license for these repositories. Read them to understand the mechanism, and write your own.') : ''}</dl></aside>
+ <article class="guide"><h2>Build it in this order</h2>${p.notes ? prose(p.notes) : ''}<ol class="order">${steps
+   .map((x, n) => {
+     const i = x.repo ? x : lead(x),
+       t = techOf(i)
+     return `<li><a class="stage" href="/${x.id}"><span class="n">${n + 1}</span>${art(x)}<span class="what"><strong>${e(t.title)}</strong>${i.variant && i.variant !== t.title ? `<em>${e(i.variant)}</em>` : ''}<span class="gist">${e((i.summary || '').match(/^.*?[.!?](?=\s|$)/)?.[0] || '')}</span><small><span>${e(i.repo)}</span><span class="${i.license ? '' : 'warn'}">${e(i.license || 'License unclear')}</span></small></span>${ic('arrow-right')}</a></li>`
+   })
+   .join('')}</ol></article></div></div>`)
     iconize()
     return land()
   }
