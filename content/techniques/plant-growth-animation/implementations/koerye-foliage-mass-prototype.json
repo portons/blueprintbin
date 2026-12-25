@@ -1,0 +1,282 @@
+{
+  "id": "plant-growth-animation--koerye-foliage-mass-prototype",
+  "technique": "plant-growth-animation",
+  "variant": "fixed-topology rig with sigmoid curves",
+  "repo": "koerye/foliage-mass-prototype",
+  "sha": "b8f8d3c2c2e2c5661220911f47c0603d213f7ba2",
+  "tech": "TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Allocate every stem, leaf, flower and fruit once, then recompute only positions and normals from a stage value in [0,5], after a build-time pass has spread overlapping leaves.",
+  "needs": "You need indexed triangle meshes with CPU-writable position and normal buffers, 3D vector maths, a seeded random generator and a parent-first organ list. The convention here is metres, radians and Y up, with the plant root near the origin.\n\nNotation:\n- C(x) clamps x to [0,1].\n- lerp(a,b,t) = a+(b−a)t.\n- S(a,b,x) is cubic smoothstep: h²(3−2h), with h=C((x−a)/(b−a)).\n- q(t) = h³(10−15h+6h²), with h=C(t).\n- Q(a,b,s) = q((s−a)/(b−a)).\n\nThe supplied main file is partial. It omits node integration, part of leaf surface writing, the fruit surface writer and much of the final pass. Replacements below are marked PROPOSED.",
+  "mechanism": "OBSERVED unless marked otherwise.\n\n**Why it works.** All triangles exist from the start. Growth changes the lengths, radii and angles fed to a fixed vertex layout, so indices, UVs and vertex identity stay valid at every stage. An unborn organ usually collapses to a point.\n\n**Growth curve.** Let z=q(t) and r(z)=(1+exp(−6.2(z−0.38)))^(−1/0.68). The Richards curve is R(t)=(r(z)−r(0))/(r(1)−r(0)), with exact endpoints 0 and 1.\n\n**Elastic curve P(u,A).**\n- It returns 0 for u≤0, 1 for u≥1, and R(u) when A≤0.0001.\n- Otherwise carrier = lerp(R(u), 1−(1−u)^3.8, min(1,2.8A)·S(0,0.14,u)).\n- P = max(0, carrier + 1.18A·sin(2πu^1.38)·(1−u)^0.92·S(0,0.16,u)). It may exceed 1.\n\n**Birth rules differ by organ.** The growth curve is zero up to the organ's start, but fruit size is not always zero there. Fruit size is 0 before stage 2.05. After that it is B·max(m, P), where B=Q(0,0.06,s). The minimum m is 0 for corn and pumpkin and 0.032 for other fruits. Cabbage has start stage 2.28, so it is already at least 0.032 of full size from 2.05.\n\n**Two-zone withering.** Leaves and stems each own a green ring band and an ochre ring band. Moving their shared boundary changes how much surface each band covers without changing topology. The leaf boundary is 0.986−0.951·Q(wiltStart,wiltEnd,s), so ochre advances from tip to base. The stem boundary is 0.04+0.93·Q(wiltStart,wiltEnd,s), with ochre below it.\n\n**Hierarchy.** Fruit sizes are computed first because their mass bends stems. Axes follow, then leaves and flowers read the live axis nodes.\n\n**Leaf spacing.** A planner spreads leaves around the rear arc and alternates height tiers. A relaxer then evaluates the real rig at several stages, measures oriented-box overlap and nudges azimuth, pitch and roll.",
+  "differs": "AstrobotanyJS builds the plant at full size, gives each vertex a static birth value from what supports it, and replays growth by comparing one age value with that birth. This entry does not time vertices of a finished mesh. It allocates every stem, leaf, flower and fruit once and recomputes positions and normals from a stage value, feeding growth curves into lengths, radii and angles, so an organ can overshoot, and a moving band boundary withers leaves and stems without changing topology. Pick it for crops that pass through named stages and then wilt; pick the birth-value replay when any finished plant mesh should simply appear to grow.",
+  "contract": "**Input**\n- Stage s is clamped to [0,5].\n- Overshoot is clamped to [0,0.75]. General organs use half of it (call this ov). Fruits use the full value, except sunflower, which uses half.\n\n**Static data**\n- Axis: parent axis and node, segment lengths, unit rest directions, per-segment start and full stages, node radii, horizontal bend direction, compliances and wilt window.\n- Leaf: axis node, azimuth, roll, length, width, thickness, bud and mature pitch, growth, wilt and optional abscission windows, first vertex and ring counts.\n- Fruit: axis node, radius, set and full-size stages, wilt window and first vertex.\n\n**Ownership and lifetime**\n- The rig owns immutable topology and reusable scratch arrays for nodes, tangents, sides, arc lengths and fruit dimensions.\n- The caller owns the output buffers.\n- Relaxation may edit leaf angles and branch directions during build only.\n- PROPOSED: do not evaluate one rig concurrently, because the scratch is shared.\n\n**Space and output**\n- Evaluation writes plant-root coordinates for one master mesh, plus optional unit normals.\n- Separable parts hold a local-to-master vertex map and subtract their local origin.\n- The part cache re-evaluates when stage or overshoot changes by more than 1e−6, or when normals are newly required.\n\n**Floor limits**\n- Seeds, stakes, stem tubes and ordinary leaf tips visibly apply a minimum Y.\n- The corn-husk writer does not; it writes Y directly.\n- Do not treat a floor clamp as a universal guarantee of this evaluator. A partly omitted final pass also contains a clamp, but its scope cannot be established from the supplied lines.",
+  "steps": [
+    "Implement C, S, q, Q, R and P. Precompute r(0) and r(1). Check the endpoints before adding geometry.",
+    "Create axes parent-first. Normalize rest directions and allocate two tube bands per axis. The observed defaults for N segments are max(4,N+1) ochre rings and max(5,N+2) green rings.",
+    "Plan rosette azimuths and tiers, then attach leaves. For each leaf allocate (g+1) green rings, (w+1) ochre rings, eight vertices per ring and one tip. Connect rings only within a band and close the last ochre ring to the tip.",
+    "Allocate fruits and flowers at axis nodes. Give each fruit a list index and register it on its axis and every ancestor, so ancestors can sum its load.",
+    "Write the evaluator in this order: fruit dimensions, axes parent-first, leaves, flowers, fruit surfaces. Overwrite every vertex on every call and allocate nothing inside it.",
+    "Run the relaxer against that evaluator with overshoot 0. Evaluate stage 4 once more to fill the base pose and bounds, then freeze the static data.",
+    "At runtime advance s, evaluate once per changed stage, copy results to any separable parts and upload positions and normals. Never rebuild indices."
+  ],
+  "integration": "**1. Wilt (OBSERVED)**\n\nFor window [a,b], u=C((s−a)/(b−a)). Then w = C(q(u)+0.24·ov·sin(2.2πu^1.15)(1−u)S(0,0.2,u)), with exact endpoints 0 and 1.\n\n**2. Fruits (OBSERVED)**\n- u=C((s−set)/(full−set)). A=0.24·fruitOvershoot for corn and pumpkin, otherwise 1.08·fruitOvershoot.\n- scale = size·(1−k·w), with k=0.16 for pumpkin and 0.25 otherwise. Here size follows the birth rule in the mechanism section.\n- jelly J = 1+0.34A·sin(2.4πu^1.05)(1−u)^0.95.\n- Width radius = radius·scale·J. Height radius = radius·scale/J². Mass = scale³.\n\n**3. Ordinary axis segments (OBSERVED)**\n\nlength = matureLength · B · parentAlive · P(u,A) · wiltShrink · spentScape\n\n- parentAlive is 1 if the parent's live length exceeds 0.0001, else 0. Root axes use 1.\n- A is 0.45·ov for the root axis's first segment and 0.72·ov elsewhere.\n- wiltShrink is 1 for that first root segment. Otherwise it is 1−0.72w for pedicels and 1−0.05w for other axes.\n- spentScape is 1−Q(3.28,3.86,s) for carrot and cabbage pedicels, otherwise 1. Those flower stalks therefore reach zero length by 3.86, before their wilt begins.\n- Pumpkin fruit-stalk axes use a separate path derived from fruit size. They skip both wiltShrink and spentScape.\n\n**4. Bending (OBSERVED)**\n- Rotate a child's rest direction by the minimal rotation from its parent's rest direction to the parent's live tangent. Skip this when their dot product is ≤−0.995.\n- Then rotate about horizontal axis (bendZ,0,−bendX) by the sum of load and wilt terms.\n- load = bowCompliance·fruitSag·M·arm. M is summed downstream mass, divided by count^0.55 when count>1. For non-main axes arm=((j+1)/N)^1.15.\n- wilt = wiltCompliance·intensity·w·progress^1.25. For j≥anchor, progress=(j−anchor+1)/max(1,N−anchor).\n- The first root segment ignores both terms. Except for corn, it has a separate early hook of 0.85·1.25·Q(0.01,0.22,s)·(1−P((s−0.14)/0.72,0.65ov)).\n\nPROPOSED integration: node[j+1]=node[j]+length·direction. Use averaged adjacent directions as node tangents, project the previous side vector off the tangent, and interpolate rings by live arc length.\n\n**5. Ordinary leaves (OBSERVED)**\n\nLet t=C((s−start)/(full−start)) and p=P(t,0.70ov).\n\nbase pitch = lerp(bud, mature, q(t)) − ageDrift·age − wiltDrop·w − huskPeel − 0.55·abscise\n\n- abscise=Q(abscStart,abscEnd,s), or 0 if there is no abscission window.\n- huskPeel is 0 unless the leaf defines a peel angle; then it is P((s−3.22)/0.72,0.85ov)·peelAngle. Corn husks take their own writer and do not reach the pitch formula.\n- For true leaves, age=Q(max(3.02,full),4,s).\n- Life scale = parentAlive·B·(1−abscise), and is zero while t≤0.\n- While abscising, the anchor moves outward by 0.30·length·abscise, and its Y moves toward the target by q(abscise).\n- With ov=0, live length = length·life·p·(1−0.08w). Live width = width·life·p·(0.34+0.66q((t−0.1)/0.9))·(1−0.18w). Live thickness = thickness·life·min(1.15,p)·(1−0.25w).\n- At station v∈[0,1], let g=q((t−0.22v)/0.78). With ov=0, local pitch = base+0.36v(1−g)+arch·g·cos(0.85πv)−v²(droop+0.82w). For ov>0 the source adds whip and squash terms.\n\nPROPOSED surface:\n- Use outward=(cos az,0,sin az), side=(−sin az,0,cos az) and up=side×outward. Roll side and up around outward.\n- Integrate 14 equal steps along cos(pitch)·outward+sin(pitch)·up.\n- At ring angle φ=2πc/8, offset by side·(width/2)·profile(v)·sinφ + localUp·(thickness/2)·cosφ. LocalUp is side×localTangent.\n- Use the observed fallback profile max(0.08, sin(πv^0.56)^0.66).\n- Draw fruits as ellipsoids with the two radii from step 2.\n\n**6. Rosette planner (OBSERVED)**\n\nFor N slots and hero azimuth H, clamp half-window W to [0,1.25]. Then:\n\nazimuth_i = H+π+((i+0.5)/N−0.5)(2π−2W)+0.045·sin(2.3(i+1)+seed)\n\n- Tier is 2 at i=floor(N/2) when N≥4. It is 0 at either end.\n- Other slots use tier 1 at odd distance from centre and tier 0 at even distance.\n- Sort by tier ascending, then distance from centre descending.\n- Strawberry tiers start at 0.94, 1.40 and 1.82, with W=0.74.\n\n**7. Relaxer (OBSERVED)**\n- Exit if there are at most two leaves. Otherwise run up to 14 iterations over stages 4.0, 3.1 and 2.3, with gain=0.68(1−i/18).\n- Build each blade box from evaluated vertices. Half-length is 0.48 of the base-to-tip span and half-width is 0.46 of the mid span. Half-thickness is max(0.008, 1.35·thickness+0.035·span).\n- Test separation on both boxes' three axes. Penetration D is the smallest overlap, or zero if any axis separates them. Ignore D≤0.002.\n- Push azimuths apart by half of min(0.11,1.45D)·gain each.\n- For E=min(0.095,1.35D)·gain, raise the higher or later leaf by 0.68E and lower the other by 0.32E.\n- Apply opposite rolls of min(0.06,0.75D)·gain.\n- Strawberry and tomato leaflets on one axis share azimuth and pitch deltas and are not tested against each other. Cabbage blades pitched above 0.82 are skipped.\n- A second rule moves blades out of a camera-facing cone around fruits and, at the two earlier checkpoints, flowers. A minimal build may omit it.\n- After all three stages, clamp accumulated azimuth change to ±0.44 and pitch change to [−0.28,0.46]. Final pitch is limited to [−0.32,1.26] and roll to ±0.62.\n- Apply to the original values, rotating a branch petiole by the same azimuth change. Stop early when no rule fired.\n\n**Fallbacks (PROPOSED).** Replace a zero-length tangent with the previous valid one. Reject non-finite stage input. If overlap remains after 14 iterations, keep the clamped result and log it.",
+  "cost": "**Derived, not measured**\n- A leaf with 10 green and 4 ochre segments has (11+5)·8+1=129 vertices and 10·16+4·16+8=232 triangles.\n- Float32 positions and normals use 129·24=3,096 bytes per copy. Forty such leaves use 123,840 bytes, excluding UVs, colours and indices.\n- Runtime work is linear in axis segments, downstream fruit references and vertices.\n- Relaxation performs at most 14·3=42 full evaluations. With 15 eligible, ungrouped blades there are at most 105 pairs per checkpoint, or 4,410 pair tests.\n\n**Profiling plan**\n- Time fruit and axis solving, leaf writing, normals, upload and build-time relaxation separately.\n- Record vertices, evaluations and allocations at stages 1, 2.5, 3.5 and 4.5, with cold and warm caches.\n- Test many plants changing stage together. If upload dominates, PROPOSED options are staggered updates or baked morph targets. Baked poses interpolate linearly, so compare them with direct evaluation between keys.",
+  "risks": "- **Cabbage head is missing between 2.05 and 2.28:** the code assumes zero size before the set stage. Log size at 2.10; the zero-overshoot result must be 0.032.\n- **Old flower stalks poke through carrot or cabbage:** spentScape is missing. Log pedicel length at 3.28, 3.57 and 3.86.\n- **Falling leaves have the wrong angle:** the 0.55·abscise term is missing. Print each pitch term separately.\n- **Husk goes below ground:** its writer has no floor clamp. Check minimum Y by organ type. A clamp in your port is a design choice and may flatten the husk.\n- **Leaves or fruits detach from stems:** tube rings use mature arc fractions while sockets use live nodes. Draw both and sample by live arc length.\n- **Children lag by one update:** an axis was evaluated before its parent. Assert parent index < child index.\n- **Cracks or spikes appear while withering:** the bands use different boundary values or stale vertices. Compare the last green and first ochre rings.\n- **Relaxation oscillates or bends leaves too far:** deltas are applied to already modified values. Keep the originals and plot clamped deltas per iteration.\n- **Normals turn black on unborn organs:** collapsed geometry was normalized. Return a stable default normal when length is near zero.",
+  "fixture": "Use overshoot 0. Round results to six decimals unless stated.\n\n**A. Growth midpoint.** For t=0.5, q=0.5. The raw values are r(0)≈0.027381, r(0.5)≈0.564529 and r(1)≈0.969330. So R(0.5)=(0.564529−0.027381)/(0.969330−0.027381)≈0.57025.\n\n**B. Cabbage fruit.** Set=2.28, full=3.82, B=1.\n- s=2.04: size 0.\n- s=2.10: P=0, so size=max(0.032,0)=0.032.\n- s=3.05: t=0.77/1.54=0.5, so size≈0.57025.\n\n**C. Cabbage pedicel, first segment.** Choose head radius 0.10 m. Mature length is 0.106 m, growth runs 2.14–2.74 and wilt starts at 4.10. Assume a live parent.\n- s=3.28: length 0.106 m.\n- s=3.57: spentScape=1−q(0.29/0.58)=0.5, so length 0.053 m. In an isolated axis with vertical direction and origin (0,0,0), the segment end is (0,0.053,0).\n- s=3.86: length 0.\n\n**D. Corn seed leaf.** Bud=1.45, mature=0.84, growth 0.14–0.90, wilt 1.30–1.64, wiltDrop=1.08, abscission 1.62–1.92 and no peel.\n- At s=1.77: q(t)=1, age=0, w=1 and abscise=0.5.\n- Pitch=0.84−0−1.08−0−0.275=−0.515 rad. Life scale with a live parent is 0.5.\n\n**E. Rosette.** N=5, H=0, W=0.74, seed=0. Usable arc is 4.803185. Slot 0 has base azimuth 1.220319 and jitter 0.033557, giving 1.253876 rad. Slot tiers are [0,1,2,1,0]. Sorted tiers are [0,0,1,1,2].\n\n**F. Overlap response.** Two parallel blades have half-extents (0.10,0.04,0.008) m and centres 0.01 m apart along their normal.\n- D=0.016−0.010=0.006 m. First-iteration gain is 0.68.\n- Azimuth change per blade is 0.002958 rad in magnitude.\n- Pitch changes are +0.003745 and −0.001763 rad. Roll changes are 0.00306 rad in magnitude.",
+  "test": "These are checks to implement; none has been run here.\n\n**Normal**\n- Reproduce fixture A within 0.00001 and B–F within 0.000002, except the 0.57025 value in B, which uses 0.00001.\n- Sample s from 0 to 5 in steps of 0.01. Require finite positions, unit normals within 0.0001, and identical index buffers and vertex counts.\n\n**Boundary**\n- P must be exactly 0 and 1 at its endpoints for A=0, 0.2 and 0.81.\n- Stages −1 and 6 must match stages 0 and 5.\n- Cabbage size must be 0 just below 2.05 and 0.032 at 2.05. Corn and pumpkin must remain 0 until their own set stages.\n- At abscise=1, leaf life scale must be 0.\n- If porting the husk writer, use a low test socket and confirm the writer itself performs no floor clamp.\n\n**Regression**\n- Evaluate 4.5, then 1.0, then 4.5. The two 4.5 results must be byte-identical on the same platform.\n- Remove spentScape and confirm C fails. Remove the abscise pitch term and confirm D returns −0.24, proving the tests detect both errors.\n- Run relaxation twice from identical fresh rigs. Results must match, stay finite and respect every clamp.\n- For two overlapping movable blades, record D before and after. Investigate an increase; zero overlap is not guaranteed.\n- Reconstruct each separable part by adding its origin. Every vertex must match the master within 0.000001 m.",
+  "evidence": [
+    {
+      "path": "src/tree/crop.ts",
+      "start": 859,
+      "end": 883,
+      "symbol": "richardsUnit"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 885,
+      "end": 898,
+      "symbol": "evalMgPop"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 1254,
+      "end": 1311,
+      "symbol": "allocatePlumpLeafTopology"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 1677,
+      "end": 1723,
+      "symbol": "ochreRings"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 1845,
+      "end": 1853,
+      "symbol": "registerDownstreamFruit"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 2873,
+      "end": 2880,
+      "symbol": "sAbsciseStart"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 3304,
+      "end": 3321,
+      "symbol": "pedId"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 3345,
+      "end": 3356,
+      "symbol": "sSizeFull"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 3817,
+      "end": 3821,
+      "symbol": "relaxCropSpatialLayout"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4004,
+      "end": 4052,
+      "symbol": "sampleAxisAtLiveU"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4115,
+      "end": 4119,
+      "symbol": "MG_BOUNCE_SCALE"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4176,
+      "end": 4212,
+      "symbol": "writeCornHusk"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4214,
+      "end": 4244,
+      "symbol": "evalWiltMg"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4247,
+      "end": 4275,
+      "symbol": "floorY"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4321,
+      "end": 4337,
+      "symbol": "fruitMass"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4340,
+      "end": 4381,
+      "symbol": "axisBoundary"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4404,
+      "end": 4436,
+      "symbol": "spentScape"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4438,
+      "end": 4462,
+      "symbol": "pitchBend"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4513,
+      "end": 4555,
+      "symbol": "emitTubeBand"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4568,
+      "end": 4595,
+      "symbol": "huskPeel"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4597,
+      "end": 4644,
+      "symbol": "theta0"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 4737,
+      "end": 4746,
+      "symbol": "emitPlumpZone"
+    },
+    {
+      "path": "src/tree/crop.ts",
+      "start": 5128,
+      "end": 5168,
+      "symbol": "masterVerts"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 70,
+      "end": 84,
+      "symbol": "heroWindowHalfAngleRad"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 237,
+      "end": 284,
+      "symbol": "planRosetteLeafMosaic"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 374,
+      "end": 421,
+      "symbol": "measureOrientedBladeOverlap"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 438,
+      "end": 495,
+      "symbol": "halfThk"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 549,
+      "end": 601,
+      "symbol": "CHECKPOINTS"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 603,
+      "end": 648,
+      "symbol": "elevPush"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 650,
+      "end": 682,
+      "symbol": "safeConeR"
+    },
+    {
+      "path": "src/tree/crop-architecture.ts",
+      "start": 684,
+      "end": 716,
+      "symbol": "groupDeltaAz"
+    }
+  ],
+  "files": [
+    "src/tree/crop.ts#L859-L883",
+    "src/tree/crop.ts#L885-L898",
+    "src/tree/crop.ts#L1254-L1311",
+    "src/tree/crop.ts#L1677-L1723",
+    "src/tree/crop.ts#L1845-L1853",
+    "src/tree/crop.ts#L2873-L2880",
+    "src/tree/crop.ts#L3304-L3321",
+    "src/tree/crop.ts#L3345-L3356",
+    "src/tree/crop.ts#L3817-L3821",
+    "src/tree/crop.ts#L4004-L4052",
+    "src/tree/crop.ts#L4115-L4119",
+    "src/tree/crop.ts#L4176-L4212",
+    "src/tree/crop.ts#L4214-L4244",
+    "src/tree/crop.ts#L4247-L4275",
+    "src/tree/crop.ts#L4321-L4337",
+    "src/tree/crop.ts#L4340-L4381",
+    "src/tree/crop.ts#L4404-L4436",
+    "src/tree/crop.ts#L4438-L4462",
+    "src/tree/crop.ts#L4513-L4555",
+    "src/tree/crop.ts#L4568-L4595",
+    "src/tree/crop.ts#L4597-L4644",
+    "src/tree/crop.ts#L4737-L4746",
+    "src/tree/crop.ts#L5128-L5168",
+    "src/tree/crop-architecture.ts#L70-L84",
+    "src/tree/crop-architecture.ts#L237-L284",
+    "src/tree/crop-architecture.ts#L374-L421",
+    "src/tree/crop-architecture.ts#L438-L495",
+    "src/tree/crop-architecture.ts#L549-L601",
+    "src/tree/crop-architecture.ts#L603-L648",
+    "src/tree/crop-architecture.ts#L650-L682",
+    "src/tree/crop-architecture.ts#L684-L716"
+  ],
+  "excerpted": [
+    "src/tree/crop.ts"
+  ],
+  "blobs": {
+    "src/tree/crop.ts": "850ec06d7cc30d5f91a8a34b9c72e98097eb1194",
+    "src/tree/crop-architecture.ts": "9c0fd20ce8b72c87f2d31e7d5c7438771a039352"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "Carrot and cabbage pedicels reach zero length by 3.86, before their wilt begins.",
+        "verdict": "unsupported",
+        "note": "The zero length by 3.86 and the cabbage default wilt start of 4.10 are shown, but the carrot pedicel definition and its wilt window are not supplied."
+      },
+      {
+        "section": "integration",
+        "claim": "With zero overshoot, live leaf length, width and thickness are each the static dimension times the stated life, growth and wilt factors.",
+        "verdict": "unsupported",
+        "note": "Lines 4629-4632 show the matching scale factors, but the lines that apply them to length, width and thickness are omitted."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T12:07:30.046Z"
+  },
+  "brief": "A single pumpkin vine in a Three.js viewport, three-quarter view, with a ripe fruit weighing down its stem and leaves yellowing from the tips inward. Behind it, faint ghosted copies of the same plant at younger stages shrink leftward, unborn organs collapsed to points. A thin white wireframe covers one leaf and its ghosts, identical triangle layout stretching, with a fine S-curve arcing through the fruit sizes. Dark neutral backdrop, no text or interface."
+}
