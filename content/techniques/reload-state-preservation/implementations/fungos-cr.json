@@ -1,0 +1,179 @@
+{
+  "id": "reload-state-preservation--fungos-cr",
+  "technique": "reload-state-preservation",
+  "variant": "Binary section copy across reloads",
+  "repo": "fungos/cr",
+  "sha": "1c3f8302320dee8206cf85d6aeb9e9a9cd78b527",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Find the state and zero-init sections of a loaded module, snapshot their bytes before unload, check the next image's layout, and copy the bytes into it, keeping a second snapshot for rollback.",
+  "needs": "You need:\n- A native host that can load and unload shared libraries (LoadLibrary or dlopen) and call an exported entry point with LOAD, STEP, UNLOAD and CLOSE operations.\n- A guest toolchain that can place variables in a named section: `.state` for PE and ELF, `__DATA,__state` for Mach-O.\n- Access to the platform's image headers or loader queries.\n- A host heap for snapshots.\n- Versioned copies of the library, so that each build loads from a distinct path.\n- Optional crash trapping, if rollback should also cover faults.",
+  "mechanism": "Static variables are bytes at fixed offsets inside a module image. If the next build keeps a compatible layout, copying those bytes keeps their values. No types are inspected, so reordered or retyped variables are not detected. Heap objects are not copied. Pointers into the old image are copied unchanged and may dangle.\n\n**Finding sections (observed)**\n- **PE:** Walk the section headers that follow the NT headers of the loaded module and match `.state` and `.bss`. The live address is header ImageBase plus VirtualAddress. The size is SizeOfRawData.\n- **ELF:** Enumerate loaded objects and match the file path case-insensitively. Take the first writable PT_LOAD segment and let E = load bias + p_vaddr + p_filesz. Separately map the file, check the four magic bytes, and read section names through e_shoff, e_shnum and e_shstrndx. The `.state` live address is assumed to be E − sh_size, and `.bss` is assumed to start at E. The recorded base is sh_addr.\n- **Mach-O:** Resolve the real path and find the matching MH_DYLIB with the expected magic. Ask getsectiondata for `__DATA,__bss`, then `__DATA,__state`. Zero address or size is skipped. The recorded base is 0.\n\n**Two snapshots (observed)**\nEach section kind has a `current` slot and a `backup` slot.\n- On a normal unload, UNLOAD (or CLOSE) runs first. Only if it returns a non-negative value is live memory copied to `current`, and `current` then copied to `backup` along with its pointer, size and base.\n- The library is closed whatever that return value is. A negative value aborts the load.\n- A rollback unload calls nothing and stores nothing, so `backup` stays intact.\n\n**Load order (observed)**\n1. Unload the old module.\n2. Pick the version. A normal load uses next_version. A rollback uses version.\n3. In a rollback, version 0 fails with CR_INITIAL_FAILURE. Otherwise last_working_version is set to version − 1. This happens **before** the library is opened or validated, so it stays changed even if the load then fails.\n4. In a normal load, set last_working_version to version, copy the file and advance next_version.\n5. Open the library. Failure sets CR_BAD_IMAGE.\n6. Parse and validate the sections.\n7. Restore: from `backup` on rollback, or from `current` if version is nonzero.\n8. Look up the entry point, then commit the handle and version.\n\n**Validation (observed)**\nValidation runs when version is nonzero or on rollback, and always compares against the `backup` slot:\n- SAFEST: base and size both equal.\n- SAFE: size equal.\n- UNSAFE (the host default): old size ≤ new size.\n- DISABLE: all section handling is skipped.\n\nELF also skips `.bss` validation when the backed-up `.bss` is empty or all zero. Mach-O passes base 0, so SAFEST there effectively checks only size.",
+  "contract": "**Record per (kind, slot)**\n- `live_ptr`: address in the loaded image, valid only while that image is loaded.\n- `base`: a layout fingerprint. Its meaning differs by format, as described above.\n- `size`: bytes.\n- `buffer`: host-owned heap bytes.\n\n**Ownership and lifetime**\nThe host owns all four buffers. They survive guest reloads and are freed at close. The guest owns the live section.\n\n**Allocation rule (observed)**\nWhen a section is recorded in `current`, its buffer is reallocated to the new size. Any growth is zero-filled, and the existing prefix is preserved.\n\n**Consequence**\nRestoring a grown section writes zeros over the new variables' static initializers. Appended variables therefore start at 0, not at their declared values. This assumes they really are laid out after the old ones.\n\n**Output**\nThe new module's section bytes equal the chosen snapshot over the copied length, before its LOAD call. Addresses are ordinary process virtual addresses; no other coordinate space is involved.",
+  "steps": [
+    "Define the records (proposed): kinds {state, bss} and slots {backup, current}. Before parsing each new image, clear every current live_ptr so that a section missing from the new build cannot leave a stale destination.",
+    "Write one locate function per platform that returns (live_ptr, size, fingerprint) for each kind, using the lookups in the mechanism. Proposed for ELF: compute live_ptr as load_bias + sh_addr instead of assuming the section sits next to the file-backed segment end. Proposed for PE: use the section's virtual size, since from general format knowledge raw size can be 0 or file-aligned.",
+    "Implement store(): for each located section, copy live bytes to current.buffer, then resize backup and copy current into it. Call it only after a successful UNLOAD or CLOSE.",
+    "Implement validate() for all kinds before modifying any slot (proposed, so a failure on the second section cannot leave a half-updated current). Then record the new sections, zero-filling any growth.",
+    "Implement restore(slot): for each kind with a buffer and a non-null current.live_ptr, copy the bytes into current.live_ptr. Proposed: copy min(slot.size, current.size).",
+    "Wire the load, rollback and update sequence, and close any library that fails validation or symbol lookup (proposed; the observed code returns without closing it)."
+  ],
+  "integration": "**Update order (observed)**\n1. If a failure is pending, roll back. A successful rollback calls LOAD and clears the failure if LOAD returns ≥ 0.\n2. Otherwise, if reload checking is on and the file's write time (seconds) is newer than the stored one, load and call LOAD. A negative result sets CR_USER if no failure is set.\n3. If a failure is now set, return −2.\n4. Call STEP. A negative result sets CR_USER if no failure is set.\n\n**Initial values**\nversion = 0, next_version = 1, last_working_version = 0, failure = none, stored timestamp = 0.\n\n**Fallback (observed)**\n- A trapped crash sets version = last_working_version and records the failure. On Windows with SEH, a crash while version is 1 is not handled.\n- A successful load stores the file's timestamp unless the pending failure is CR_BAD_IMAGE. So a bad image is retried after rollback, while a state-invalidated build is not retried until the file changes.\n- Only the ELF path sets CR_STATE_INVALIDATED itself. The PE and Mach-O paths just return failure. With the old module already closed, the following STEP finds no entry point, returns −1 and becomes CR_USER.\n\n**Proposed**\n- Set CR_STATE_INVALIDATED on every platform and skip STEP when no module is loaded.\n- Start with SAFE while developing the locator. Allow UNSAFE only if the team accepts append-only state with zeroed new fields.\n- Connect the output by having the guest keep persistent variables in the state section and rebuild pointers and callbacks in its LOAD handler.",
+  "cost": "Derived from the copy rules, not measured. Let S be state bytes and B zero-init bytes.\n- **Host memory:** two snapshots, 2(S+B) bytes.\n- **Normal reload:** live→current, current→backup and current→live, so 3(S+B) bytes copied.\n- **Rollback:** S+B bytes copied.\n- **ELF extra:** up to B bytes scanned for the all-zero test, plus mapping the image file.\n- **Per frame:** no section copying. A reload check costs one file-status query.\n\nExample with S = 4096 and B = 1,048,576: 2,105,344 bytes of snapshots and 3,158,016 bytes copied per reload.\n\n**Profiling plan:** time unload callback, store, file copy, library open, parse and restore separately. Repeat with B at 64 KiB, 1 MiB and 64 MiB. Log section sizes on every load.",
+  "risks": "| Symptom | Likely cause | Diagnostic or fix |\n|---|---|---|\n| Values scrambled after reload | Variables reordered or retyped at the same size | Compare symbol maps between builds; add a layout version word |\n| New variable is 0 instead of its initializer | Growth tail zeroed, then restored | Initialize it in LOAD, guarded by a version flag |\n| Crash on first call through a pointer | Stored pointer into the old image | Re-register pointers in LOAD |\n| Garbage or fault on ELF | Adjacency assumption or wrong writable segment | Compare computed addresses with the addresses of guest sentinel variables |\n| Fault during restore after removing a section | Stale current.live_ptr | Clear pointers before parsing |\n| Restore overruns the destination on rollback | ELF skipped `.bss` validation and the sizes differ | Clamp the copy length |\n| State not preserved, no error | Path match failed, or the section is absent | Log each located (address, size); fail loudly |\n| SAFEST accepts a moved layout on macOS | Fingerprint is always 0 | Compare a section offset relative to the image header |",
+  "fixture": "**Setup:** UNSAFE mode, POSIX-style crash handling, one state section of little-endian int32 values, no `.bss`.\n\n1. **First load.** version 0→1, next_version = 2, last_working_version = 0. No validation or restore. `current` is 8 zero bytes and the live section holds its initializers. STEP sets the values to [7, 3].\n2. **Build v2** with a third int32 initialized to 100.\n3. **Store.** `current` = [7, 3] and `backup` = [7, 3], both 8 bytes.\n4. **Load v2.** last_working_version = 1, next_version = 3. Check 8 ≤ 12 passes. `current` grows to [7, 3, 0]. Restore copies 12 bytes. The live values are **[7, 3, 0]**, not 100. version = 2.\n5. **Crash in v2 STEP.** The handler sets version = 1.\n6. **Rollback.** No store. last_working_version = 0. Check 8 ≤ 8 passes. Restore from backup. v1 reads **[7, 3]** and version = 1.\n\n**SAFE variant at step 4 (ELF):** 8 ≠ 12, so the load fails with CR_STATE_INVALIDATED and version stays 1. That update returns −2. The next update rolls back to v1 with [7, 3].",
+  "test": "These tests are proposed and have not been run.\n\n- **Normal:** reload an identical layout 100 times, incrementing a counter in STEP. Accept if the counter never resets and no new failure appears.\n- **Zero-init:** write a pattern into an uninitialized static array. Accept if it is byte-identical after reload.\n- **Growth:** run the fixture. Accept exactly [7, 3, 0] under UNSAFE, and rejection under SAFE.\n- **Shrink:** go from 12 to 8 bytes. UNSAFE must reject it, and rollback must give the three old values.\n- **Disable:** after reload, values equal the new initializers.\n- **Failing UNLOAD:** return −1 from it. Verify that `backup` still holds the earlier snapshot.\n- **Bad image:** replace the library with a truncated file. Accept if the old version resumes and a later valid build loads.\n- **Missing section:** remove all state variables. Accept if nothing faults.\n- **Regression:** fail a rollback load after version 2 (make the v1 copy unopenable). Verify that last_working_version has already become 0 although the load failed.\n- **Locator:** on every platform, check that sentinel variable addresses fall inside the reported ranges.",
+  "evidence": [
+    {
+      "path": "cr/cr.h",
+      "start": 530,
+      "end": 540,
+      "symbol": "CR_STATE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 604,
+      "end": 608,
+      "symbol": "CR_OP_MODE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1068,
+      "end": 1083,
+      "symbol": "cr_pe_section_save"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1085,
+      "end": 1128,
+      "symbol": "cr_plugin_validate_sections"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1187,
+      "end": 1213,
+      "symbol": "cr_seh_filter"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1357,
+      "end": 1370,
+      "symbol": "cr_elf_section_save"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1378,
+      "end": 1419,
+      "symbol": "cr_elf_validate_sections"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1442,
+      "end": 1469,
+      "symbol": "cr_dl_header_handler"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1471,
+      "end": 1520,
+      "symbol": "CR_STATE_INVALIDATED"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1581,
+      "end": 1628,
+      "symbol": "getsectiondata"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1719,
+      "end": 1734,
+      "symbol": "last_working_version"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1738,
+      "end": 1773,
+      "symbol": "last_working_version"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1775,
+      "end": 1803,
+      "symbol": "cr_plugin_sections_reload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1811,
+      "end": 1830,
+      "symbol": "cr_plugin_section_validate"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1833,
+      "end": 1879,
+      "symbol": "cr_plugin_sections_backup"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1884,
+      "end": 1905,
+      "symbol": "cr_plugin_sections_reload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1937,
+      "end": 1956,
+      "symbol": "cr_plugin_sections_store"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1997,
+      "end": 2025,
+      "symbol": "cr_plugin_update"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2028,
+      "end": 2044,
+      "symbol": "cr_plugin_open"
+    }
+  ],
+  "files": [
+    "cr/cr.h#L530-L540",
+    "cr/cr.h#L604-L608",
+    "cr/cr.h#L1068-L1083",
+    "cr/cr.h#L1085-L1128",
+    "cr/cr.h#L1187-L1213",
+    "cr/cr.h#L1357-L1370",
+    "cr/cr.h#L1378-L1419",
+    "cr/cr.h#L1442-L1469",
+    "cr/cr.h#L1471-L1520",
+    "cr/cr.h#L1581-L1628",
+    "cr/cr.h#L1719-L1734",
+    "cr/cr.h#L1738-L1773",
+    "cr/cr.h#L1775-L1803",
+    "cr/cr.h#L1811-L1830",
+    "cr/cr.h#L1833-L1879",
+    "cr/cr.h#L1884-L1905",
+    "cr/cr.h#L1937-L1956",
+    "cr/cr.h#L1997-L2025",
+    "cr/cr.h#L2028-L2044"
+  ],
+  "blobs": {
+    "cr/cr.h": "23bae181ff6bfa02205570d97528b2576e0d2bcb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:12:35.714Z"
+  },
+  "brief": "In-engine side view: one large bouncing robot mid-leap, split down its middle by a vertical reload seam. The left half wears the old blue shell, the right half a new orange one, yet pose and arc continue unbroken. Thin white overlay: two matching rows of blank memory cells beneath, old and new, with parallel lines carrying identical filled patterns straight across into the same positions. Dark uncluttered background. No text, numbers, logos or interface."
+}

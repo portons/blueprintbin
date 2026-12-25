@@ -1,0 +1,196 @@
+{
+  "id": "culling--agargaro-instanced-mesh",
+  "technique": "culling",
+  "variant": "BVH-driven per-instance CPU frustum culling",
+  "repo": "agargaro/instanced-mesh",
+  "sha": "56786de4651bf5d45d218d720bb09e95d765db93",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Before each draw, the CPU writes visible instance ids into compact 32-bit index buffers, one per LOD level, using a linear sphere scan or a BVH traversal, with optional depth sorting; there is no occlusion test.",
+  "needs": "4×4 column-major matrices; camera view and projection matrices and world position; a geometry bounding box and bounding sphere; an instanced draw path where the vertex shader uses a per-instance integer id to fetch the transform; a dynamic integer buffer; a frame counter. The BVH library (bvh.js), the frustum maths library, the sort comparators and the LOD level lookup are not supplied, so this guide proposes replacements.",
+  "mechanism": "**Why it works.** Transforms stay where they are. Only a list of ids is compacted, so the draw processes just the listed instances. The frustum is built from P·V·M (M is the mesh world matrix), which puts the planes in mesh-local space. Instance bounds can then be tested without applying M to each one. Camera positions and the forward direction are brought into the same space with M⁻¹.\n\n**Entry and reset (observed).** A culling camera and a LOD camera are passed in; the LOD camera defaults to the culling camera. With LODs, every LOD object's count is zeroed. Without LODs, the mesh count is zeroed only if per-instance culling or sorting is enabled. With both disabled it keeps its old value. A zero instance-array length then returns early.\n\n**Non-LOD paths.** With culling and sorting both off, ids that are visible and active are rebuilt only when a dirty flag is set. With sorting only, every such instance gets depth (position − camera)·forward. With culling, a BVH is used if present, otherwise a linear scan.\n\n**Linear scan.** For geometry centred at the origin, the sphere centre is the matrix translation and the radius is r·s. Here s is the largest length of the three basis columns. Otherwise the centre is transformed by the full matrix, including the w divide, with the same radius rule.\n\n**BVH path.** It has one instance per leaf, built by the library's hybrid builder. A leaf box has centre M·c + t and half extents |M|·e, where M is the instance's 3×3 part and c, e are the geometry box centre and half extents. An option, honoured only for centred geometry, uses the cube of half size r·s instead. A reported leaf must have an id below the array length and be visible. Active state is not rechecked. Margin defaults to 0 and accurate culling to true. When margin > 0 with accurate culling, each reported leaf is rechecked with a margin-aware box test. The library's internal traversal, including any skipping of tests under fully inside nodes, cannot be verified here.\n\n**LOD path.** It culls regardless of the per-instance culling switch. Sorting is disabled when the two cameras differ (shadow rendering), and the shadow level list is used if one exists. Distance mode (the default) uses squared distance from the LOD camera. An orthographic LOD camera is rejected in this mode. Screen-size mode uses r²/(d²·tan²(fov/2)) for perspective, with d² the squared distance, and 2r/viewHeight for orthographic, with viewHeight = (top − bottom)/zoom. Here r is the scaled radius. Camera type, fov and view height come from the culling camera. Only the distance origin comes from the LOD camera. So in a shadow pass, screen-size mode mixes the shadow camera's projection with the main camera's position.\n\nThe linear path measures from the sphere centre; the BVH path measures from the translation. The BVH distance mode calls a library LOD traversal with the squared thresholds. When that returns no level, the level is looked up from the instance's distance.\n\n**Sorted LOD.** Visible items carry squared LOD distance. After sorting, a cursor starts at level 0. For each item, if depth is strictly greater than the next level's squared threshold, the cursor advances by one, at most once per item. A distant item can therefore land in too near a level when levels are skipped. This path reads level 1 unconditionally, so it needs at least two levels.\n\n**Frame cache.** Culling is skipped if frame number, camera and shadow camera all match the last run. The colour pass records no shadow camera. The shadow pass culls with the shadow camera and takes the LOD position from the main camera.",
+  "differs": "Unlike the Bevy, niagara and editor entries, which test occlusion against a depth pyramid, and the Doom entry, which tracks covered columns, this one tests only the frustum. It runs on the CPU per instance, optionally through a BVH, and also picks LOD buckets and sorts. Pick it for moderate instance counts without compute shaders, where off-screen rejection matters more than hidden-surface rejection. Its trade-offs are main-thread traversal, BVH maintenance and an id upload each time it culls.",
+  "contract": "**Inputs.** N instance-array slots. Each has a 16-float column-major local matrix (translation at elements 12–14), a visible flag and an active flag. Units are mesh-local units; LOD distances are compared squared.\n\n**Space.** Planes, sphere or box bounds, camera positions and forward are all mesh-local. Under non-uniform mesh scale, local distances are not world distances.\n\n**Output.** For each level (or the single mesh), a uint32 array sized to capacity (default 1000 in the source) and a count. Only the first count entries are valid, and only those are uploaded. Zero count skips the upload and texture binding in the render hook.\n\n**Order.** Linear unsorted output is in ascending id order. BVH output is in traversal order; treat it as unspecified.\n\n**Ownership and lifetime.** The mesh owns matrices, flags and BVH. Each LOD object owns its index buffer. The scratch sort list is shared and reset after use, so do not cull reentrantly. Setting a matrix moves the BVH leaf when auto-update is on. Deactivated instances must be removed from the BVH by the deletion code, because traversal does not check active state.\n\n**Boundary.** An optional per-instance callback can veto an otherwise visible instance.",
+  "steps": [
+    "Store matrices, visible/active flags, an array length and per-level uint32 id buffers. Write an id-indirect vertex path and verify it by drawing a hand-written id list.",
+    "Proposed: extract six planes from the rows of P·V·M as row3 ± row0, row3 ± row1 and row3 ± row2 (for −1..1 clip depth). Normalise each by its normal length. A sphere is rejected if any n·c + d < −radius.",
+    "Implement the linear scan: skip hidden or inactive ids, compute the sphere with the largest column length, test it, apply the veto, then write the id or push (depth, id). Apply the reset and early-return rules.",
+    "Proposed BVH: build top-down with a median split on the longest axis and one id per leaf, with a node lookup by id. Traverse with a 6-bit plane mask. Reject a box fully outside any plane, clear bits for planes it is fully inside, and emit a subtree without tests once the mask is zero.",
+    "Add updates: compute the box from |M|·e, refit or reinsert on matrix change, delete on deactivation. Proposed margin handling: store leaf boxes inflated by the margin, reinsert only when the tight box escapes, and retest the deflated box before emitting.",
+    "Add LOD bucketing, sorting and the frame cache, then connect the colour and shadow render hooks."
+  ],
+  "integration": "**Update order.** Apply transform and flag changes, update the BVH, update camera and mesh world matrices, cull, upload the first count ids, then draw each level with instance count equal to its count.\n\n**Observed values.** Distance LOD on, per-instance culling on, sorting off, margin 0, accurate culling on, sphere-derived boxes off. No tuned LOD thresholds are supplied.\n\n**Proposed level lookup (not observed).** For distance mode, give ascending squared thresholds T with T0 = 0 and pick the highest i with d² ≥ Ti. For screen-size mode, give descending thresholds with T0 = +∞ and pick the highest i with metric ≤ Ti.\n\n**Proposed sorting (not observed).** Sort opaque items by ascending depth and transparent items by descending depth. A custom sorter may replace this. For sorted LOD, always sort ascending and replace the single cursor step with a loop. With one level, write everything to level 0.\n\n**Proposed fallbacks.** With no BVH, use the linear scan. Compute the bounding sphere before either path, since the observed BVH LOD function reads it without computing it. Skip LOD culling until every level has its buffer, as the source does.\n\n**Cache.** Key on (frame, camera, shadow camera). If transforms can change between two draws in one frame with the same key, the cached result is stale; add a version number to the key if that matters.",
+  "cost": "**Derived, not measured.** The linear scan visits N slots, does one bound computation per live instance (three squared column lengths, one square root) and up to six plane tests. A binary BVH with one id per leaf has about 2N − 1 nodes. Traversal cost depends on the number of nodes straddling the frustum and the number of survivors, and approaches O(N) when everything is visible. Sorting adds O(V log V) for V visible instances.\n\n**Memory.** Matrices take 64N bytes and id buffers 4·capacity bytes per level. Assuming 48 bytes per node, the BVH adds about 96N bytes. For N = 100,000 with three levels at capacity N, that is 6.4 MB of matrices, 1.2 MB of ids and about 9.6 MB of BVH.\n\n**Profiling plan.** Time traversal, sort and upload separately at N = 1k, 10k and 100k, with 5%, 50% and 100% visible, static and moving. Record the linear/BVH crossover and count node tests.",
+  "risks": "**Objects vanish near edges.** The bounds are stale or too small, or shader animation exceeds them. Draw the bounds and recompute them after changes.\n\n**Linear and BVH results differ.** The linear path tests spheres and the BVH tests boxes. Compare against each path's own brute-force test.\n\n**Deleted instances still draw with BVH.** Their leaves were not removed. Check the node lookup.\n\n**Wrong level after a gap in sorted mode.** The cursor advances only once per item. Use the loop fix.\n\n**Sorted LOD crashes.** There is only one level.\n\n**Shadow LOD looks odd in screen-size mode.** Projection terms come from the shadow camera and position from the main camera. Log both.\n\n**Stale count.** Culling and sorting are both off and nothing marked the list dirty. Check the flag.\n\n**Slow moving scenes.** BVH updates dominate. Try a margin, and expect looser traversal.",
+  "fixture": "Mesh matrix is identity. Camera is at the origin looking along −z, vertical fov 90°, aspect 1, near 1, far 100. The geometry sphere is at the origin with radius 1. Six instances:\n\n- id0 at (0,0,−10), scale 1.\n- id1 at (20,0,−10), scale 1.\n- id2 at (13,0,−12), scale 1.\n- id3 at (0,0,5), scale 1.\n- id4 at (0,0,−20), hidden.\n- id5 at (0,0,−5), scale 2.\n\nThe right plane's signed distance is (−z − x)/√2.\n\n- id0: 7.07, inside.\n- id1: −7.07 < −1, rejected.\n- id2: −0.707 ≥ −1, kept.\n- id3: its near-plane distance −z − 1 = −6 < −1, rejected.\n- id4: skipped.\n- id5: radius 2, inside all planes.\n\n**Linear, unsorted:** count 3, ids [0,2,5].\n\n**With the proposed ascending sort:** depths are 10, 12 and 5, giving [5,0,2].\n\n**Screen-size metrics:** tan²45° = 1. Squared distances are 100, 313 and 25, so metrics are id0 = 0.01, id2 = 1/313 ≈ 0.003195 and id5 = 4/25 = 0.16.\n\n**Distance LOD** with squared thresholds [0,200,1000] and the proposed lookup: level 0 holds {0,5} (unsorted order [0,5]), and level 1 holds [2]. Counts are 2, 1 and 0.",
+  "test": "These are tests to write; none has been run.\n\n**Normal.** Run the fixture through the linear and BVH paths. Each must give the set {0,2,5}. Require exact order only for the linear and sorted outputs.\n\n**Boundary.** Move id2 to x = 13.40: the signed distance is −0.990, so it is kept. At x = 13.43 it is −1.011, so the sphere path rejects it. The BVH box path may still keep it; check that against a brute-force box test. Also check N = 0 with culling on (count 0), all instances hidden, and margin > 0 matching margin 0 results.\n\n**Updates.** Move id1 to (0,0,−15) and require it in both paths. Deactivate it, delete its leaf and require it gone.\n\n**Regression.** With thresholds [0,200,1000], sort one item at d² = 5000. The observed single-step rule gives level 1; your loop version must give level 2. With one level, sorted culling must not crash. Toggle culling and sorting off after a change and confirm the list rebuilds.\n\n**Shadow.** Use a light camera unlike the main camera. Membership must follow the light frustum, distance levels the main camera position, and no sorting occurs.\n\n**Randomised.** Over random scenes and cameras, require set equality between each traversal and its brute-force equivalent.",
+  "evidence": [
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 58,
+      "end": 82,
+      "symbol": "performFrustumCulling"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 91,
+      "end": 99,
+      "symbol": "frustumCullingAlreadyPerformed"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 101,
+      "end": 146,
+      "symbol": "updateRenderList"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 148,
+      "end": 174,
+      "symbol": "updateIndexArray"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 176,
+      "end": 200,
+      "symbol": "BVHCulling"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 202,
+      "end": 237,
+      "symbol": "linearCulling"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 239,
+      "end": 260,
+      "symbol": "frustumCullingLOD"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 262,
+      "end": 293,
+      "symbol": "levelDistance"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 295,
+      "end": 330,
+      "symbol": "BVHCullingLOD"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 331,
+      "end": 357,
+      "symbol": "getPerspectiveScreenPercentage"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 359,
+      "end": 409,
+      "symbol": "linearCullingLOD"
+    },
+    {
+      "path": "src/core/feature/FrustumCulling.ts",
+      "start": 411,
+      "end": 421,
+      "symbol": "getOrthographicScreenPercentage"
+    },
+    {
+      "path": "src/core/InstancedMeshBVH.ts",
+      "start": 129,
+      "end": 152,
+      "symbol": "createFromArray"
+    },
+    {
+      "path": "src/core/InstancedMeshBVH.ts",
+      "start": 184,
+      "end": 200,
+      "symbol": "move"
+    },
+    {
+      "path": "src/core/InstancedMeshBVH.ts",
+      "start": 224,
+      "end": 267,
+      "symbol": "isIntersectedMargin"
+    },
+    {
+      "path": "src/core/InstancedMeshBVH.ts",
+      "start": 299,
+      "end": 354,
+      "symbol": "getBoxFromMatrix"
+    },
+    {
+      "path": "src/core/InstancedMesh2.ts",
+      "start": 284,
+      "end": 319,
+      "symbol": "onBeforeShadow"
+    },
+    {
+      "path": "src/core/InstancedMesh2.ts",
+      "start": 373,
+      "end": 399,
+      "symbol": "initIndexAttribute"
+    },
+    {
+      "path": "src/core/InstancedMesh2.ts",
+      "start": 541,
+      "end": 554,
+      "symbol": "setMatrixAt"
+    },
+    {
+      "path": "src/core/InstancedMesh2.ts",
+      "start": 603,
+      "end": 659,
+      "symbol": "applyMatrixAtToSphere"
+    }
+  ],
+  "files": [
+    "src/core/feature/FrustumCulling.ts#L58-L82",
+    "src/core/feature/FrustumCulling.ts#L91-L99",
+    "src/core/feature/FrustumCulling.ts#L101-L146",
+    "src/core/feature/FrustumCulling.ts#L148-L174",
+    "src/core/feature/FrustumCulling.ts#L176-L200",
+    "src/core/feature/FrustumCulling.ts#L202-L237",
+    "src/core/feature/FrustumCulling.ts#L239-L260",
+    "src/core/feature/FrustumCulling.ts#L262-L293",
+    "src/core/feature/FrustumCulling.ts#L295-L330",
+    "src/core/feature/FrustumCulling.ts#L331-L357",
+    "src/core/feature/FrustumCulling.ts#L359-L409",
+    "src/core/feature/FrustumCulling.ts#L411-L421",
+    "src/core/InstancedMeshBVH.ts#L129-L152",
+    "src/core/InstancedMeshBVH.ts#L184-L200",
+    "src/core/InstancedMeshBVH.ts#L224-L267",
+    "src/core/InstancedMeshBVH.ts#L299-L354",
+    "src/core/InstancedMesh2.ts#L284-L319",
+    "src/core/InstancedMesh2.ts#L373-L399",
+    "src/core/InstancedMesh2.ts#L541-L554",
+    "src/core/InstancedMesh2.ts#L603-L659"
+  ],
+  "blobs": {
+    "src/core/feature/FrustumCulling.ts": "3532b0b3689df78576b7a7489c1a03d607d92d7c",
+    "src/core/InstancedMeshBVH.ts": "0dd275b979cbdbfe5628dc5ab464c7f6fc562e93",
+    "src/core/InstancedMesh2.ts": "bfdbb5a17528c6e5a83ee1f59e6db899536b9229"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "The linear LOD path measures distance from the sphere centre, whereas the BVH path measures from the translation.",
+        "verdict": "unsupported",
+        "note": "The BVH sorted and screen-size branches use the translation, but in unsorted distance mode the library normally picks the level by its own measure, which a source comment says is not from the centre."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:16:02.723Z"
+  },
+  "brief": "High oblique in-engine view of a forest of identical low-poly pines on dark ground. A camera frustum, drawn in thin cyan lines from the bottom edge, cuts a bold wedge through it. Pines inside are solid and brightly lit; pines outside are faint grey ghosts. Thin amber bounding boxes reveal the hierarchy: large boxes enclose whole rejected clusters, while smaller nested boxes gather along the wedge's edges. No text, numbers, logos or interface."
+}
