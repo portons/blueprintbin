@@ -1,0 +1,211 @@
+{
+  "id": "dialogue-systems--yarnspinnertool-yarnspinner",
+  "technique": "dialogue-systems",
+  "variant": "Compiled bytecode stack VM",
+  "repo": "YarnSpinnerTool/YarnSpinner",
+  "sha": "be40c83ca03812590194fde354d216a44311c0c9",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each dialogue node is a flat instruction array run by a small stack machine that waits on the host for lines, options and commands, and keeps return addresses for detours.",
+  "needs": "You need a language with tagged values, arrays, maps and a way to suspend and resume (async, coroutine or returned event). You also need a variable store, your own dialogue AST or hand-built programs, and your own text table and operator functions. The observed parser, value conversions, standard library, saliency strategies and node-level code emission are not covered here.",
+  "mechanism": "**Why it works (explanation).** The compiler turns nesting and branching into jump indices. The runtime then needs only a node, a program counter (PC), a value stack, a pending-option list and a call stack. Those are enough to pause at any host event and continue.\n\n**Observed loop.** Run the instruction at PC, then add 1. A jump therefore sets PC to destination−1. The loop checks cancellation before each instruction and awaits every host callback.\n\n**Stack instructions.** PushString, PushFloat and PushBool push constants. PushVariable reads storage, then the program's initial values, else fails. StoreVariable, JumpIfFalse and PeekAndJump only peek; Pop is explicit. CallFunc pops an argument count, then that many arguments, preserving their original order. It asks the host first, then the built-in library.\n\n**Content.** RunLine pops N substitutions, restoring source order, and sends line ID plus strings. RunCommand pops N strings, finds the last occurrence of each marker {i}, processing i downward, then applies the replacements in that order. AddOption pops substitutions, then a boolean if flagged as conditional. A failed option is still stored, marked unavailable.\n\n**Options.** ShowOptions with an empty list stops dialogue. Otherwise option IDs are list indices. A valid choice pushes the destination, then true. The value −1 means no selection and pushes false. Other out-of-range values fail. The VM does not reject an unavailable choice. The list is then cleared.\n\n**Node transfer.** A detour saves (node name, PC of the detour instruction), enters the target without clearing state, and starts at index 0. Return reports completion, pops the site, re-enters the caller (node-start fires again) and resumes after the detour. Return with no site ends dialogue. A jump reports completion for the current node and then each caller, newest first, and enters the target with state cleared. Stop does the same unwinding and ends. Completion also increments the node's tracking variable, if it has one and the token is not cancelled. Node entry sends node-start, then the node's line IDs for preparation.\n\n**Salient content.** Candidates record an ID, destination, complexity and pass/fail counts. Selection asks a pluggable strategy, notifies it of the commitment, and pushes destination and true, or just false. Node candidates evaluate named smart-variable conditions.\n\n**Smart variables.** A separate restricted evaluator allows constants, Pop, CallFunc, PushVariable, JumpIfFalse and Stop, and requires exactly one final value. A function that has not completed synchronously halts evaluation.\n\n**Observed stack residue** in the shown emitter:\n- A taken if/elseif branch jumps past its Pop, leaving true.\n- The no-selection path of options or line groups leaves false.\n- A detour to a computed name leaves the name, since no Pop follows.\n\n**Observed end-of-node hazard.** Running past the last instruction reports completion but does not change node or PC in the loop shown. Do not rely on fall-through. Node-end emission is not shown.",
+  "differs": "This one compiles dialogue into per-node linear instructions with an operand stack. Conditions, once-flags and assignments are bytecode, unlike bevy_talks, which walks a link graph and asks a gate callback. Compared with ink's container tree and stored choice threads, detours here save only a node name and instruction index, and options save only a destination. Choose it for straightforward suspend/resume and explicit subroutine-like detours. The cost is a compiler with careful stack balancing.",
+  "contract": "**Values:** tagged number (32-bit float), boolean or string. Jump destinations travel on the stack as numbers. All indices are zero-based instruction indices inside one node; there are no spatial coordinates or time units.\n\n**Ownership:** the program is immutable and shared. The VM owns PC, stacks, pending options and candidates. The host owns text lookup, presentation and persistent variables.\n\n**Lifetime:** starting at a new node, a jump, or stop resets execution state. Variables survive. A detour keeps the value stack and pending state.\n\n**Boundaries (proposed):** fail loudly on a missing node, unknown variable, type mismatch, stack underflow, bad destination or PC past the end. Allow only one active run per VM.\n\n**Output:** ordered events NodeStart(name), Prepare(ids), Line(id, strings), Options(id, line, available), Command(text), NodeComplete(name), DialogueComplete.",
+  "steps": [
+    "Define Value, the instruction union and Program {nodes: name → {instructions, lineIDs, optional trackingVariable}, initialValues}. Instructions: PushString/Float/Bool, PushVariable, StoreVariable, Pop, CallFunc(name), JumpTo(d), JumpIfFalse(d), PeekAndJump, RunLine(id,n), RunCommand(text,n), AddOption(id,n,hasCondition,d), ShowOptions, RunNode(name), Detour(name), their computed-name variants, Return, Stop. Add saliency instructions only if you need line groups.",
+    "Implement an emitter with symbolic labels patched to indices. For 'set': emit expression, Store, Pop. For a conditional line: condition, JumpIfFalse S, substitutions, RunLine, S: Pop. For once: push the flag, push 1, call NOT; optionally push the condition, push 2, call AND. On the taken path store true into the flag, then Pop it.",
+    "For an option group, emit every option's condition then substitutions, then AddOption. Follow with ShowOptions, JumpIfFalse NONE, Pop, PeekAndJump. Each body begins with Pop (discarding the destination), sets any once flag, runs, and jumps to END. Proposed fix: NONE is a single Pop that falls into END.",
+    "For if chains (proposed fix): condition, JumpIfFalse NEXT, Pop, body, JumpTo END, NEXT: Pop. For a computed detour, emit the name, then the detour; have the runtime pop the name before transferring. Append an explicit Return to every node.",
+    "Implement the interpreter, value and call stacks, variable lookup, function dispatch and content instructions.",
+    "Add node entry, unwinding, visit counting and cancellation, then the event/resume interface."
+  ],
+  "integration": "**API (proposed).** `start(node)` initialises PC=0 with empty stacks. `resume(input)` executes until the next host event or completion. Input is an acknowledgement, a choice index or −1. This replaces awaited callbacks; store what kind of input is pending and reject any other.\n\n**Update order (proposed).** On each instruction: check cancel, fetch, compute nextPC=PC+1, execute (jumps overwrite nextPC), commit PC=nextPC, then yield if there is an event. This avoids the destination−1 and PC−1 adjustments. A detour saves nextPC as its return address. Emit node events in order by queueing them, and drain the queue before executing more.\n\n**Completion rules.** Return: complete the current node, count the visit, then pop a site or finish. Jump: complete the current node and every saved caller, newest first, then reset and enter. Emit DialogueComplete exactly once.\n\n**Cancellation (proposed).** Increment a run generation on stop; ignore resumes carrying an old generation.\n\n**Initial and tuned values (proposed):** at most 10,000 instructions per resume to catch loops, call depth 64, stack depth 256. These are not observed. Raise them only if valid content hits them.\n\n**Fallbacks.** A missing variable uses its declared initial value. If no option is selected, fall through. The UI should disable unavailable options; optionally have the VM reject them too. Zero candidates selected means skip the group.\n\n**Connecting outputs.** Look up text by line ID and replace {i} with the i-th string before markup. Route command text to your command parser and acknowledge when finished. Format integral numbers without a decimal point (proposed).",
+  "cost": "**Derived, not measured.** Most instructions are O(1). Calls and lines are O(k) in argument count. Commands are about O(k·L) for length L. Unwinding is O(call depth). Saliency cost depends on your strategy and condition evaluation.\n\n**Memory (assumed sizes).** At 16 bytes per instruction or stack value, 10,000 instructions take about 160 KB, excluding strings. A 256-value stack is 4 KB. 64 return sites at 8 bytes each are 512 bytes. Managed runtimes may use considerably more.\n\n**Profiling plan.** Count instructions and time per resume, excluding host waits. Record high-water marks for value and call stacks. Track allocations per line and command. Stress a 10,000-iteration conditional loop and a node with many options.",
+  "risks": "| Symptom | Likely cause | Diagnostic or fix |\n|---|---|---|\n| Stack grows over a long conversation | Missing Pop on a taken branch, no-selection path or computed detour | Assert the depth before and after each statement |\n| Wrong instruction after jump or return | Mixing the −1/+1 convention with nextPC | Trace (node, PC, opcode) |\n| Substitutions reversed | Arguments stored in pop order | Fill the array from last index to first |\n| Index out of range at node end | No terminating Return | Validate the program on load |\n| Command text corrupted | Replacements applied in ascending order after lengths change | Test two or more markers with long values |\n| Visit count never changes | Tracking variable has no initial value, or the run was cancelled | Declare it as 0 |\n| Once content is lost after interruption | The flag is stored before the content is shown | Decide whether to store after acknowledgement |\n| Repeated enter effects | NodeStart fires again when a detour returns | Make host handlers distinguish or tolerate re-entry |",
+  "fixture": "Initial $gold=10. Node Greet: 0 RunLine(hi,0); 1 Return.\n\nNode Start:\n- 0 Detour Greet\n- 1 PushVar gold; 2 PushFloat 5; 3 PushFloat 2; 4 Call GE\n- 5 PushVar gold; 6 AddOption(buy,1,true,12)\n- 7 AddOption(leave,0,false,20)\n- 8 ShowOptions; 9 JumpIfFalse 22; 10 Pop; 11 PeekAndJump\n- 12 Pop; 13 PushVar gold; 14 PushFloat 5; 15 PushFloat 2; 16 Call Subtract; 17 Store gold; 18 Pop; 19 JumpTo 23\n- 20 Pop; 21 JumpTo 23\n- 22 Pop\n- 23 PushVar gold; 24 RunCommand(\"gold {0}\",1); 25 Return\n\nGE and Subtract are your two-argument functions.\n\n**Trace, choosing 0.** NodeStart Start; detour saves return index 1; NodeStart Greet; Line hi; NodeComplete Greet; NodeStart Start. GE(10,5)=true. Options are (0, buy, [\"10\"], available) and (1, leave, [], available). Choice 0 gives stack [12, true]. After 10 it is [12]; 11 goes to 12; 12 empties it. 10−5=5 is stored. Command is \"gold 5\". Then NodeComplete Start and DialogueComplete.\n\n**Expected:** gold=5, empty value and call stacks, 25 instructions executed (1 + 2 + 11 + 8 + 3), peak value depth 3. Prepare events also follow each NodeStart.",
+  "test": "These are specified checks and have not been run.\n\n**Normal:** run the fixture and compare the whole event list, variables and stacks exactly.\n\n**Boundary:**\n- Choice −1 gives command \"gold 10\", empty stack, 16 instructions executed.\n- Choice 2 raises a range error.\n- ShowOptions with no options ends dialogue and emits DialogueComplete once.\n- With gold=4, option 0 is listed but unavailable.\n- Two command markers with values longer than the markers substitute correctly.\n- A missing node or function fails with its name.\n\n**Transfers:** A detours to B, B to C. Returns resume in reverse order. A jump from C instead reports C, B, A complete and leaves no return sites.\n\n**Regression:** loop 1,000 times through a taken if branch, a skipped option group and a computed detour; stack depth must return to its starting value. Cancel while waiting on options, then resume with the old handle; nothing may execute.",
+  "evidence": [
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 168,
+      "end": 192,
+      "symbol": "callStack"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 383,
+      "end": 404,
+      "symbol": "PrepareForLines"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 464,
+      "end": 488,
+      "symbol": "RunInstruction"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 492,
+      "end": 523,
+      "symbol": "TrackingVariableName"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 529,
+      "end": 536,
+      "symbol": "PeekAndJump"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 537,
+      "end": 591,
+      "symbol": "RunCommand"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 592,
+      "end": 643,
+      "symbol": "lineConditionPassed"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 644,
+      "end": 697,
+      "symbol": "NoOptionSelected"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 707,
+      "end": 724,
+      "symbol": "JumpIfFalse"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 725,
+      "end": 784,
+      "symbol": "InitialValues"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 814,
+      "end": 861,
+      "symbol": "PopCallStack"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 878,
+      "end": 925,
+      "symbol": "AddSaliencyCandidateFromNode"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 926,
+      "end": 966,
+      "symbol": "QueryBestContent"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 974,
+      "end": 1010,
+      "symbol": "ExecuteJumpToNode"
+    },
+    {
+      "path": "YarnSpinner/VirtualMachine.cs",
+      "start": 1025,
+      "end": 1058,
+      "symbol": "CallFunction"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 322,
+      "end": 370,
+      "symbol": "GenerateClause"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 435,
+      "end": 494,
+      "symbol": "PeekAndJump"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 499,
+      "end": 520,
+      "symbol": "jumpToEndOfGroupInstructions"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 701,
+      "end": 728,
+      "symbol": "noContentAvailableJump"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 1143,
+      "end": 1164,
+      "symbol": "EmitJumpToExpression"
+    },
+    {
+      "path": "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs",
+      "start": 1205,
+      "end": 1260,
+      "symbol": "onceVariable"
+    },
+    {
+      "path": "YarnSpinner/SmartVariableEvaluationVirtualMachine.cs",
+      "start": 79,
+      "end": 105,
+      "symbol": "EvaluateInstruction"
+    },
+    {
+      "path": "YarnSpinner/SmartVariableEvaluationVirtualMachine.cs",
+      "start": 234,
+      "end": 283,
+      "symbol": "CallFunction"
+    }
+  ],
+  "files": [
+    "YarnSpinner/VirtualMachine.cs#L168-L192",
+    "YarnSpinner/VirtualMachine.cs#L383-L404",
+    "YarnSpinner/VirtualMachine.cs#L464-L488",
+    "YarnSpinner/VirtualMachine.cs#L492-L523",
+    "YarnSpinner/VirtualMachine.cs#L529-L536",
+    "YarnSpinner/VirtualMachine.cs#L537-L591",
+    "YarnSpinner/VirtualMachine.cs#L592-L643",
+    "YarnSpinner/VirtualMachine.cs#L644-L697",
+    "YarnSpinner/VirtualMachine.cs#L707-L724",
+    "YarnSpinner/VirtualMachine.cs#L725-L784",
+    "YarnSpinner/VirtualMachine.cs#L814-L861",
+    "YarnSpinner/VirtualMachine.cs#L878-L925",
+    "YarnSpinner/VirtualMachine.cs#L926-L966",
+    "YarnSpinner/VirtualMachine.cs#L974-L1010",
+    "YarnSpinner/VirtualMachine.cs#L1025-L1058",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L322-L370",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L435-L494",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L499-L520",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L701-L728",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L1143-L1164",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs#L1205-L1260",
+    "YarnSpinner/SmartVariableEvaluationVirtualMachine.cs#L79-L105",
+    "YarnSpinner/SmartVariableEvaluationVirtualMachine.cs#L234-L283"
+  ],
+  "blobs": {
+    "YarnSpinner/VirtualMachine.cs": "075f82327cdcde157fe305e22ba2afa3f6630f9c",
+    "YarnSpinner.Compiler/Visitors/CodeGenerationVisitor.cs": "a95a9e1b2b4270484e252cd2a467892870be0f5e",
+    "YarnSpinner/Dialogue.cs": "f84cf059a0c8bd3611146bb712880883de04b104",
+    "YarnSpinner/SmartVariableEvaluationVirtualMachine.cs": "af105f246fd21130e46d32ccb8456b6b5ad60b5b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:44:06.131Z"
+  },
+  "brief": "In-engine view of a tavern keeper, large and centred, frozen mid-gesture while awaiting a reply. Across the foreground runs a thin cyan overlay: one row of blank instruction tiles, with a bright pointer resting on one and a fine tether linking it to the character. Above the pointer floats a short stack of glowing discs. The top disc lifts off and traces one bold arc forward, landing on a distant tile. No text, numbers, logos or interface."
+}
