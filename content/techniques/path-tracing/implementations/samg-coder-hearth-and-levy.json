@@ -1,0 +1,148 @@
+{
+  "id": "path-tracing--samg-coder-hearth-and-levy",
+  "technique": "path-tracing",
+  "variant": "brick voxel ray traversal",
+  "repo": "SamG-Coder/hearth-and-levy",
+  "sha": "4f5f70ded2633501a1e14f3a0c25c142af9da87a",
+  "tech": "SLANG / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Rays walk a flat world grid, intersect each cell's heightfield ground and rotated voxel bricks, and cross empty space using precomputed per-direction safe jumps with stochastic voxel opacity.",
+  "needs": "A compute shader or CPU tracer; 32-bit integer buffers or a 3D integer texture; a uniform random generator; a heightfield sampler; a CPU voxel builder. The supplied files do not include the part and cell structure declarations, the constants for the filled flag, directory step, cell size and window, or the random, height and cell-index functions. You must provide these.",
+  "mechanism": "Observed. A brick is a box of blocks, each 8×8×8 voxels. A directory has one word per block. An empty block's word holds jump codes. A non-empty block's word has a filled flag plus a storage index.\n\nA voxel word with nonzero top byte is colour plus opacity (red in the low byte, then green, blue, opacity). With a zero top byte it holds jump codes instead. Both kinds of jump word use eight 3-bit fields, one per ray octant. The field number is x-positive + 2·y-positive + 4·z-positive, and the shift is three times that.\n\nEach code means \"a cube of this edge, growing from here in this octant, is empty.\"\n- Voxel codes: the distance is 1 plus an offset chosen by code from (0,1,2,3,5,7,11,15).\n- Empty-block codes: the distance is 8 plus twice an offset chosen from (0,1,2,3,4,8,12,15). It is measured from the block corner the ray enters first.\n\nA ray anywhere inside an empty cube can therefore advance to that cube's far faces without missing anything.\n\nBuilder. For each octant, sweep voxels from the far end toward the near end. A filled voxel has cube size 0. An empty one has 1 plus the minimum over its seven forward neighbours (three faces, three edges, one corner), capped at the longest block distance. Space outside the box counts as maximally empty. Store the largest code whose distance fits. Do this for every empty voxel, and for each block's near-corner voxel.\n\nVoxelization. Voxel size is max(longest mesh extent / 160, 0.03 m). Voxel dimensions are floor(extent/size)+1, rounded up to multiples of 8. Each triangle gets ceil(area / (size²/8)) points from an R2 low-discrepancy sequence, folded into the triangle. Points whose texture alpha is below 0.43·255 are dropped. Colour is area-weighted linear albedo (power 2.2) times vertex colour. Blocking is Σ share·k/size², with k=0.5 for leaves and 2 otherwise. Stored colour is 255·sqrt(min(1, mean)). Stored opacity is max(1, 255·(1−e^(−blocking))), truncated.\n\nOpacity. Each brick traversal draws one random number u. Transmittance starts at 1 and is multiplied by 1−a/255 per filled voxel. The ray hits when it falls below u. This gives the same hit probability as an independent test per voxel.\n\nWorld level. A 2D cell walk visits cells along x/z. Each cell holds a roof height, a ground bound and a range of brick parts. Everything in a cell is tested, clipped to the cell's exit distance, before advancing, so the first cell with a hit ends the ray. That the ground value is an upper bound of terrain height is an inference from how it is used.",
+  "differs": "Unlike the Godot entry, which walks a grid to triangle clusters, and the tinybvh entry, which builds BVH subtrees, this traces no triangles for objects. It converts meshes to sparse voxel bricks and skips space with per-octant cube distances. Choose it for dense foliage and software ray queries where voxel-resolution silhouettes and noisy stochastic opacity are acceptable. Choose triangle structures when exact geometry matters.",
+  "contract": "World units are metres and y is up. Ray distance t is in metres for a unit direction. Brick-local coordinates are in voxels.\n\nA part has a world corner, voxel size v, and stored C=cos(yaw)/v and S=sin(yaw)/v. The division by v is inferred from the transform and normal code. With o = origin − corner:\n- local start = (C·ox − S·oz, oy/v, S·ox + C·oz)\n- local direction is the same transform of the direction.\n\nDirections are not renormalized, so t stays in metres.\n\nThe part's packed low word holds three 5-bit minimum block coordinates, then the directory offset divided by the directory step from bit 15. The high word holds three 5-bit maximum block coordinates, then the directory's x and y sizes (5 bits each) at bits 15 and 20. Bounds are multiplied by 8 to get voxels, and the upper bound is exclusive. The directory index is offset + bx + sx·(by + sy·bz).\n\nStorage block n sits at block coordinates (n mod 32, floor(n/32) mod 32, floor(n/1024)).\n\nA hit returns distance (negative on miss), the voxel word, and a source. The source is the part index shifted left 6, plus three 2-bit fields each holding crossed-axis sign + 1. A reserved all-ones source means ground.\n\nShading: colour is (byte/255)². Opacity above 217 gets a normal: local n = minus the crossed signs, and world n = (c·nx + s·nz, ny, c·nz − s·nx) using unit c and s. Otherwise the normal is zero (foliage). A hit in the first voxel tested also has a zero normal. Edge or corner crossings give non-unit normals.\n\nThe builder owns its temporary grids. The GPU store owns the appended block texture and directory buffer, both of which live across bricks.",
+  "steps": [
+    "Voxelize: size the grid, sample the triangles, apply the alpha test, accumulate colour, weight and blocking, then pack one word per voxel. Weight zero means empty.",
+    "Run the eight-octant cube sweep on a one-voxel-padded byte array initialized to the maximum distance. Collect codes in separate storage so occupancy does not change during the sweeps. Write codes into empty voxels and block directory words.",
+    "Sparsify: enumerate block coordinates in Morton order (interleaved 5-bit x, y, z). Keep blocks with any nonzero opacity, assign consecutive indices, and set the filled flag. When appending a brick, rebase the indices by its first storage row. Pad each brick to 32 blocks and its directory to the directory step.",
+    "Implement brick traversal and unit-test it against a brute-force walk that visits one voxel at a time.",
+    "Implement the cell walk and ground test, then call the brick traversal for each listed part with a shrinking far limit.",
+    "Add the any-hit mode for visibility (returns 0 on any blocker, otherwise 1) and material decoding."
+  ],
+  "integration": "Brick traversal (observed):\n1. Replace local direction components with magnitude below 1e-4 by +1e-4.\n2. Slab-test against the voxel bounds. Set t = max(near, 2v, entry) and end = min(far, exit). Miss if t ≥ end. The 2v skip avoids self-hits.\n3. Set voxel = clamp(floor(start + ray·t), low, high−1) and crossed axis = 0.\n4. Loop at most 200 times while t < end. Read the directory word for voxel>>3.\n   - Empty block: reach is the block distance, anchored at the block's near corner.\n   - Stored block: read the voxel. The anchor is the voxel's near corner. If opacity is zero, reach is the decoded jump. Otherwise reach is 1, transmittance is updated, and a hit returns if it is below u.\n5. The near corner is the minimum face on axes heading positive and the maximum face otherwise. Edge = anchor ± reach along the ray's signs.\n6. Set t = max(t, min over axes of (edge − start)/ray). Mark each axis whose exit ≤ t with the ray's sign. The new voxel is floor(start + ray·t + 0.001·mark), clamped.\n\nWorld traversal (observed):\n- Replace direction components below 1e-5 in magnitude by +1e-5.\n- Upward rays stop at min(limit, (worldTop − oy)/dy). The walk also stops on leaving the cell window.\n- In each cell, leave = min(next x, next z, stop). lowest is the ray height at leave if descending, else at t. Skip the contents if lowest ≥ roof.\n- Test ground only if lowest < ground bound and dy < steepestSlope·|direction_xz|. Take four equal samples. At the first one below terrain, bisect 6 times and keep the above-ground end.\n- Then trace parts over [t, nearest], with nearest starting at leave and shrinking on each hit. Any-hit returns immediately.\n- Optional early stop, off by default: with parts sorted tallest first, stop when lowest exceeds a part's top.\n\nThe observed far-distance constant is 400 m.\n\nProposed, not observed: filled flag = 2^31, directory step = 16, u uniform in (0,1), and on reaching the iteration cap return a miss (as observed) but increment a debug counter. Without hardware limits you can replace the 3D texture with a linear buffer indexed by block·512 + x + 8y + 64z. Connect visibility to shadow rays, and nearest hits to the material decoder.",
+  "cost": "Derived, not measured.\n\nA stored block is 512 words = 2 KiB. A group of 32 is 64 KiB, so each brick wastes up to 31 blocks of padding. The directory costs 4 bytes per block, plus padding.\n\nAt the largest grid, about 168³ ≈ 4.7 million voxels, builder temporaries are about 29 bytes per voxel (colour 12, weight 4, blocking 4, words 4, found codes 4, padded cube about 1), so roughly 140 MB. The sweep does 8 × 7 = 56 neighbour reads per empty voxel.\n\nEach traversal step costs one directory read plus at most one voxel read, up to 200 steps per part per cell. A ground-testing cell costs up to 4 height samples plus 6 for bisection.\n\nProfile: record histograms of steps per brick call, parts tested per ray, block-skip fraction and cap hits. Compare GPU time with the skip codes on and forced to reach 1.",
+  "risks": "- Holes or missing thin geometry: the wrong octant shift, or a block jump anchored at the current voxel instead of the block corner. Compare against brute force for all eight direction signs.\n- Stalls on voxel faces: the crossed-axis nudge is missing. Log t and voxel per step.\n- Distant surfaces vanish: the 200-step cap. Count how often it is reached.\n- Near contact is missing: the 2-voxel self skip. Cover that range by another method.\n- Translucent parts look denser at cell borders: by derivation, a voxel straddling two cells can be tested once in each. Vary the cell size to confirm.\n- Noise in shadows: expected from one random threshold. Accumulate samples.\n- Black or odd lighting: zero normals (first-voxel hits) or non-unit corner normals. Define a fallback and normalize if your shading needs it.\n- Terrain misses: a narrow ridge between the four samples, or an underestimated steepest slope. Increase the sample count to confirm.\n- Lost occluders across cells: a part must be listed in every cell it overlaps. This is a proposed requirement, since the cell builder is not supplied.",
+  "fixture": "A 32×8×8-voxel brick (4×1×1 blocks) at corner (0,0,0), v=0.5 m, yaw 0, so C=2 and S=0. The only filled voxel is (20,0,0), with opacity 255. It is part index 0. Ray origin is (−1, 0.25, 0.25), direction (1,0,0), near 0, far 100, u=0.5.\n\n- Local start is (−2, 0.5, 0.5). Local direction is (2, 0.0001, 0.0001) after the clamp. The octant is 7.\n- x entry is 1 and exit is 17. t = max(0, 2·0.5, 1) = 1. The voxel is (0,0,0).\n- Block 0 is empty. Its corner cube size is 20, so the largest block distance that fits is 16. t = (16+2)/2 = 9, and the voxel is (16,0,0).\n- Block 2 is stored. Voxel 16 has cube size 4, so the jump is 4. t = (20+2)/2 = 11, and the voxel is (20,0,0).\n- Transmittance becomes 0 < 0.5, so it is a hit.\n\nExpected: distance 11 m; source = 1+1 shifted fields giving x=2, y=1, z=1, so 2 + 4 + 16 = 22; world normal (−1,0,0); three loop iterations. The hit point x = −1 + 11 = 10 m equals 20·0.5.",
+  "test": "These are tests to run; none has been executed.\n\nNormal: the fixture must give distance 11 within 1e-4, source 22 and three iterations.\n\nOpacity: set the voxel's opacity to 128. With u=0.6, expect a hit at 11. With u=0.4, expect a pass and then a miss.\n\nBoundaries:\n- Set far=10 and expect a miss.\n- Start inside the brick and confirm nothing closer than 2v is reported.\n- Mirror the fixture to direction −x, origin (17, 0.25, 0.25). The hit face is at x=10.5, so expect distance 6.5 and normal (+1,0,0).\n- Test yaw 90°, rays through edges and corners, and near-axis directions.\n\nBuilder: brute-force every code's cube in all octants and assert it contains no filled voxel. Also assert the next larger code would not fit under the computed cube size.\n\nRegression: with all opacities 255, compare hits from random rays against a one-voxel-step traversal. Require the same hit or miss and distances within 0.01·v, excluding grazing edge cases, which should be logged.\n\nStatistics: over 100,000 rays through two voxels of opacity 128, the pass rate should be (127/255)² ≈ 0.248 ± 0.005.",
+  "evidence": [
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 20,
+      "end": 37,
+      "symbol": "reachOf"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 40,
+      "end": 72,
+      "symbol": "traceBrick"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 73,
+      "end": 98,
+      "symbol": "transmittance"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 100,
+      "end": 109,
+      "symbol": "groundHit"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 111,
+      "end": 120,
+      "symbol": "matterAt"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 122,
+      "end": 179,
+      "symbol": "traceRay"
+    },
+    {
+      "path": "engine/shaders/voxels.slang",
+      "start": 15,
+      "end": 19,
+      "symbol": "SELF_SKIP"
+    },
+    {
+      "path": "engine/src/world/voxelize.cpp",
+      "start": 14,
+      "end": 23,
+      "symbol": "strides"
+    },
+    {
+      "path": "engine/src/world/voxelize.cpp",
+      "start": 47,
+      "end": 92,
+      "symbol": "sampleSurface"
+    },
+    {
+      "path": "engine/src/world/voxelize.cpp",
+      "start": 95,
+      "end": 146,
+      "symbol": "addEmptyReach"
+    },
+    {
+      "path": "engine/src/world/voxelize.cpp",
+      "start": 158,
+      "end": 183,
+      "symbol": "packBlocks"
+    },
+    {
+      "path": "engine/src/world/voxelize.cpp",
+      "start": 187,
+      "end": 223,
+      "symbol": "voxelize"
+    },
+    {
+      "path": "engine/src/render/bricks.cpp",
+      "start": 26,
+      "end": 46,
+      "symbol": "BrickStore"
+    },
+    {
+      "path": "engine/shaders/rays.slang",
+      "start": 46,
+      "end": 48,
+      "symbol": "visibility"
+    }
+  ],
+  "files": [
+    "engine/shaders/voxels.slang#L20-L37",
+    "engine/shaders/voxels.slang#L40-L72",
+    "engine/shaders/voxels.slang#L73-L98",
+    "engine/shaders/voxels.slang#L100-L109",
+    "engine/shaders/voxels.slang#L111-L120",
+    "engine/shaders/voxels.slang#L122-L179",
+    "engine/shaders/voxels.slang#L15-L19",
+    "engine/src/world/voxelize.cpp#L14-L23",
+    "engine/src/world/voxelize.cpp#L47-L92",
+    "engine/src/world/voxelize.cpp#L95-L146",
+    "engine/src/world/voxelize.cpp#L158-L183",
+    "engine/src/world/voxelize.cpp#L187-L223",
+    "engine/src/render/bricks.cpp#L26-L46",
+    "engine/shaders/rays.slang#L46-L48"
+  ],
+  "blobs": {
+    "engine/shaders/voxels.slang": "4c9de67dc2895ddfb82fd978fa3637bb3312c699",
+    "engine/src/world/voxelize.cpp": "4f92e91a84d0962ba71055bb961029caabf597d0",
+    "engine/src/render/bricks.cpp": "23528e56f16368d1a63ef0b41da06b33fdee0e19",
+    "engine/shaders/rays.slang": "56c992274f6556e2cba2b201bc77550e8cd2ef8b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:01:26.888Z"
+  },
+  "brief": "In-engine view of one chunky voxel tree, filling the right half against a calm, plain sky. Overlay a single bright ray travelling from the lower left into the canopy. Show its leaps as four thin wireframe cubes, each starting at the ray's current point and extending forward through empty air only. The cubes shrink sharply near the leaves, and the ray ends on one glowing voxel. High contrast, uncluttered. No text, numbers, logos or interface."
+}

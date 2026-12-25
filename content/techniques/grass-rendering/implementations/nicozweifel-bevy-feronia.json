@@ -1,0 +1,149 @@
+{
+  "id": "grass-rendering--nicozweifel-bevy-feronia",
+  "technique": "grass-rendering",
+  "variant": "Layered curve-based wind bending",
+  "repo": "NicoZweifel/bevy_feronia",
+  "sha": "49de7b618b69857b3bf22b420dd8c0797b51bb65",
+  "tech": "WESL / Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A vertex-stage deformer bends each mesh along a quadratic Bezier spine, adds a quadratic wind lean and two oscillations, then optionally billboards, rebuilds normals and widens edge-on blades.",
+  "needs": "A programmable vertex stage; a mesh growing along +Y and facing +Z, with UV x running 0 to 1 across its width; the local bounding-box minimum and maximum Y; per-instance transform and packed 32-bit seed; a horizontal wind direction and signed strength; time; camera position. Your wind source replaces the original wind field.",
+  "mechanism": "Observed operations follow.\n\n**Height.** H = max(ymax − ymin, 0.001). t = clamp((y − ymin)/H, 0, 1). Deformation is weighted by t.\n\n**Static bend.** The seed unpacks into two unorm16 values. The second interpolates between a minimum and maximum multiplier, which scales the 2D bend vector b (local XZ). In the instanced path, b starts as material direction times strength. Let L = |b|.\n- The square-root term uses S = min(L, 0.95H).\n- The compensation uses f = clamp(L/H, 0, 1).\n- Tip height is Y = sqrt(max(H² − S², 0))·(1 − 0.1f).\n\nOnly the square-root term stops changing at L = 0.95H. Compensation keeps lowering the tip until L = H: Y goes from about 0.2826H to 0.2810H. It never reaches zero. The horizontal endpoint uses unclamped b, so it keeps moving outward.\n\n**Spine.** P0 = 0, P1 = (k·bx, cH, k·bz), P2 = (bx, Y, bz), and B(t) = 2(1−t)t·P1 + t²·P2. The vertex receives B(t) − (0, tH, 0), which keeps its cross-section offset. Without the static-bend feature, b = 0, k = 0.33 and c = 0.5, so the displacement is zero. This is not an arc-length-preserving solve.\n\n**Macro wind.** The world direction (dx, 0, dz) is taken into local space with the transpose of the scale-normalized instance axes (each divisor at least 0.001). Add (1e-5, 0, 0) and normalize to get w. Add w·A·t², where A is signed strength in local length units. The spine derivative gains w·2At.\n\n**Secondary motion.** This runs when wind is on and low-quality mode is off. Let r = normalize(w × up), p and q be the seed values, and lag = t·sFreq. With x = time·sSpeed + 6.28p + lag, add (w·sin x + r·0.5·cos 0.7x)·sAmp·t. Also add to Y: sin(time·bopSpeed + 6.28q + lag)·bopAmp·t. In the instanced path, q also selects the bend multiplier.\n\n**Placement.** World position is the instance matrix times the deformed local point. Billboard mode instead uses anchor + M·point. M has Z pointing horizontally to the camera, Y world up, X = up × Z, and keeps the three instance scales.\n\n**Twist** is twistStrength·t radians, zero when billboarding. It changes only the analytical normal and tangent, not positions.\n\n**Wind sampling.** The instanced entry samples once at the instance anchor. The material-extension entry samples per vertex at the undeformed world position and derives its seed from the entity position. It passes zero static-bend parameters. The field lookup is trilinear with an ambient fallback for missing pages. The conversion from velocity to direction and strength is not in the supplied files.",
+  "differs": "Unlike folio-2025, which adds horizontal wind to a single triangle tip, this bends every vertex of an authored mesh along a Bezier spine with layered wind, optional normals, billboarding and edge widening. The lightweightvk and WeedsJS entries mainly address culling, density and scatter, which these files leave to the host. Choose it when individual blade or foliage shape and lighting matter enough to pay per-vertex cost.",
+  "contract": "**Spaces.** Bend vector, wind amplitude, secondary amplitudes and the normal-sampling offset are in mesh-local units, so instance scale enlarges them. Camera vectors and edge correction are in world space. Time is the engine's global time value (seconds is assumed). Frequencies are radians per time unit; sFreq is radians of lag from root to tip.\n\n**Ownership and lifetime.** The mesh, instance data and material parameters are read-only inputs. Every output is recomputed per vertex per frame, with no simulation state.\n\n**Output.** World position, world normal, and tangent with handedness in w.\n\n**Boundaries.**\n- Vertices below ymin get t = 0; vertices above ymax get t = 1 and keep their excess height.\n- Roots (t = 0) receive no bend, wind or secondary motion, although edge correction can still move them.\n- The billboard basis has no guard for a camera directly above the anchor.\n- The host option reader defaults strength, direction, control point and multiplier range to zero. A zero multiplier range removes static bend. How these reach the GPU uniforms is not shown.",
+  "steps": [
+    "Build the inputs: compute mesh Y bounds; store a transform and 32-bit seed per instance; expose static bend (direction, strength, k, c, min, max), wind (direction, A, twist, sAmp, sSpeed, sFreq, bopAmp, bopSpeed) and an edge factor.",
+    "Write one macro function returning deformed point, normalized spine tangent, twist, t and local wind direction. Apply the static Bezier offset, then the t² wind lean. Add (0, 1e-5, 0) before normalizing the tangent.",
+    "Write a separate secondary-motion function for the S-curve and bop, and a switch that disables it for low quality.",
+    "Transform to world space with either the instance matrix or the camera-facing basis anchored at the instance translation.",
+    "Add normals in three selectable tiers: fast (original), analytical (twisted width crossed with spine), numerical (two displaced neighbours).",
+    "Apply optional edge widening to the world position using the finished normal, then project to clip space."
+  ],
+  "integration": "**Order (observed).** Resolve wind → macro curve → secondary motion → world or billboard transform → normal and tangent → edge correction → projection.\n\n**Fast normals.** Transform the mesh normal by the instance 3×3 and normalize; without mesh normals use the instance Z axis. Tangents follow the same pattern with X. Lighting ignores the deformation.\n\n**Analytical normals.** Width is (cos τ, 0, sin τ), where τ is twist. Transform width and spine tangent by the instance or billboard basis, normalize each, and take N = width × spine. If |N|² ≤ 1e-6 use world up. Tangent is width with w = 1. This ignores secondary motion.\n\n**Numerical normals.** Defaults are n = +Z, T = +X and sign s = 1. Set bitangent = normalize(n × T · s). Displace v + eT and v + eBitangent with both motion layers, e = 0.01. Subtract the displaced v to get du and dv, then N = du × dv · s. Fall back to n if |N|² ≤ 1e-6, or if the normalized result dotted with n is below 0.1. Rotate by the basis, and orthogonalize the rotated du against N for the tangent.\n\n**Caveat derived from those constants.** For unstretched geometry |du × dv| is about 1e-4, so its square is about 1e-8. The observed threshold therefore selects the original normal. **Proposed fix:** divide du and dv by e before the cross product, and keep both thresholds.\n\n**Edge correction.** It needs UVs. Let u = 2·uv.x − 1, V = normalize(camera − P), side = normalize(V × up). Add −side·u·(1 − |N·V|)²·factor·sqrt(1 − |V·up|) to P.\n\n**Proposed starting values** (not from the source), for H = 1: b length 0.3, k 0.33, c 0.5, multiplier 0.7–1.2, A 0.2, sAmp 0.04, sSpeed 2, sFreq 2, bopAmp 0.02, bopSpeed 3, twist 0.3, edge factor 0.02. Clamp side and horizontal-camera vectors with an epsilon, falling back to the instance axes.",
+  "cost": "Derived, not measured. Fast and analytical tiers evaluate the deformation once per vertex; numerical evaluates it three times. Secondary motion costs three trigonometric calls per evaluation, and analytical normals add two for twist.\n\nAssume 100,000 instances of 15 vertices, or 1.5 million vertex invocations per pass:\n- Analytical: 1.5 million evaluations and 7.5 million trigonometric calls.\n- Numerical: 4.5 million evaluations and 13.5 million trigonometric calls.\n\nShadow or prepass rendering that reruns the deformer multiplies this. There is no added per-vertex storage.\n\n**Profiling plan.** Fix camera and instance count. Time the GPU vertex-heavy passes with each normal tier, then toggle secondary motion. Render at a tiny resolution to reduce fragment cost. Time wind sampling separately, especially if it runs per vertex.",
+  "risks": "- **Lighting does not follow bending in the numerical tier:** the 1e-6 threshold rejects small cross products. Visualize the fallback flag, then rescale the deltas.\n- **Bend or wind direction changes as the camera orbits in billboard mode:** wind is converted to local space with the instance rotation, but placed with the billboard basis. **Proposed fix:** compute local wind using the billboard basis. Static bend is local and will still turn with the card.\n- **Blades stretch under strong wind or large bend:** neither the wind lean nor the horizontal endpoint preserves length. Plot root-to-tip polyline length and clamp L and |A|.\n- **NaN or flicker viewed from above:** zero-length billboard or side vectors. Add fallbacks.\n- **Static bend absent:** check the multiplier range is nonzero.\n- **Root or mid shape wrong with bend parameters all zero:** with the feature compiled in, c = 0 makes mid-height sag even at b = 0. Disable the feature or use c = 0.5.\n- **Motion jumps when time wraps:** the 0.7 harmonic needs its own period. Choose a wrap period that completes whole cycles of every term.\n- **Shading errors under nonuniform scale:** normals use the direct matrix. An inverse-transpose is a proposed improvement.",
+  "fixture": "**Input.** ymin = 0, H = 1, identity instance, vertex (0.05, 0.5, 0). b = (0.6, 0), multiplier range 1–1, k = 0.5, c = 0.5. Wind direction +X, A = 0.2, twist 0. sAmp = 0.1, bopAmp = 0.1, p = q = 0, sFreq = 0, time = 0.\n\n**Intermediate values.**\n- t = 0.5, L = 0.6, f = 0.6.\n- Y = 0.8 × 0.94 = 0.752.\n- P1 = (0.3, 0.5, 0), P2 = (0.6, 0.752, 0).\n- B(0.5) = (0.3, 0.438, 0), so the offset is (0.3, −0.062, 0).\n- After bend: (0.35, 0.438, 0).\n- Macro wind adds 0.05 to X.\n- r = +Z. The S-curve adds 0.5 × 0.1 × 0.5 = 0.025 to Z. Bop adds zero.\n\n**Expected position:** (0.40, 0.438, 0.025).\n\n**Tangent.** The Bezier derivative is (0.6, 0.752, 0). Wind adds (0.2, 0, 0). Normalized, (0.8, 0.752, 0) is about (0.7286, 0.6849, 0). The analytical normal is (0, 0, 1).",
+  "test": "These are proposed checks; none has been run. Use an absolute tolerance of 1e-4.\n\n**Normal.**\n- The fixture gives the stated position, tangent and normal.\n- A tip vertex (0, 1, 0) with the same inputs gives (0.8, 0.752, 0.05).\n\n**Boundaries.**\n- t = 0 returns the input position for any bend or wind.\n- b = 0, c = 0.5, no wind returns the input mesh.\n- For L/H = 0.95, 0.975, 1 and 1.5, the static tip Y/H is about 0.28259, 0.28181, 0.28102 and 0.28102. Horizontal reach equals L.\n- ymin = ymax produces finite output.\n- A camera above the anchor produces finite output with your fallbacks.\n- Edge correction is zero at uv.x = 0.5, when |N·V| = 1, and when looking straight down.\n\n**Regression.**\n- On a flat, undeformed quad, the corrected numerical tier returns +Z.\n- With A = 0.5 and no other motion, a tip normal from a face whose spine tilts in the YZ plane (wind +Z) differs from +Z. This catches the threshold problem.\n- Changing twist alone leaves positions unchanged.\n- Rotating the instance 90° about Y with fixed world wind keeps the world wind lean fixed (non-billboard).",
+  "evidence": [
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 297,
+      "end": 332,
+      "symbol": "height_progress"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 334,
+      "end": 359,
+      "symbol": "max_allowed_bend"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 362,
+      "end": 397,
+      "symbol": "bezier_position"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 401,
+      "end": 420,
+      "symbol": "macro_wind_offset"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 434,
+      "end": 460,
+      "symbol": "s_curve_lag"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 96,
+      "end": 139,
+      "symbol": "rotation_matrix"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 153,
+      "end": 184,
+      "symbol": "local_width_direction"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 210,
+      "end": 268,
+      "symbol": "sample_offset"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 271,
+      "end": 281,
+      "symbol": "calc_edge_correction"
+    },
+    {
+      "path": "src/wind/displace.wesl",
+      "start": 484,
+      "end": 531,
+      "symbol": "grazing_angle_factor"
+    },
+    {
+      "path": "src/instancing/instanced.wesl",
+      "start": 66,
+      "end": 118,
+      "symbol": "static_bend"
+    },
+    {
+      "path": "src/extension/vertex.wesl",
+      "start": 39,
+      "end": 81,
+      "symbol": "wind_entity_seed"
+    },
+    {
+      "path": "src/wind/bindings.wesl",
+      "start": 101,
+      "end": 150,
+      "symbol": "sample_wind_field"
+    },
+    {
+      "path": "src/core/options/bend.rs",
+      "start": 14,
+      "end": 30,
+      "symbol": "from_data"
+    }
+  ],
+  "files": [
+    "src/wind/displace.wesl#L297-L332",
+    "src/wind/displace.wesl#L334-L359",
+    "src/wind/displace.wesl#L362-L397",
+    "src/wind/displace.wesl#L401-L420",
+    "src/wind/displace.wesl#L434-L460",
+    "src/wind/displace.wesl#L96-L139",
+    "src/wind/displace.wesl#L153-L184",
+    "src/wind/displace.wesl#L210-L268",
+    "src/wind/displace.wesl#L271-L281",
+    "src/wind/displace.wesl#L484-L531",
+    "src/instancing/instanced.wesl#L66-L118",
+    "src/extension/vertex.wesl#L39-L81",
+    "src/wind/bindings.wesl#L101-L150",
+    "src/core/options/bend.rs#L14-L30"
+  ],
+  "blobs": {
+    "src/wind/displace.wesl": "38259a23541f120d4e8ad26c41589255576404c7",
+    "src/wind/bindings.wesl": "32866964661921be761515eeeb90aeb347edbdd0",
+    "src/instancing/instanced.wesl": "3773c3ca826ea27d948c6be72a0528d18af5fba6",
+    "src/extension/vertex.wesl": "d968991448023351d5270e8ccd5f25f9c6a34cc4",
+    "src/core/options/bend.rs": "7003f15e052db699f43b063c4f176813a1a984c7"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:05:01.742Z"
+  },
+  "brief": "In-engine, low-angle side view of one oversized grass blade bending sharply, root fixed in soil, against a calm, blurred meadow. Thin cyan overlay: a faint upright ghost blade; a curved spine from root to lowered tip; three Bézier control points joined by straight guide lines; and several cross-section slices that shift sideways and downward yet stay perfectly level. Bold silhouette, strong contrast, generous margins. No text, numbers, logos or interface."
+}
