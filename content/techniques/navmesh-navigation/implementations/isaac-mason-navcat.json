@@ -1,0 +1,411 @@
+{
+  "id": "navmesh-navigation--isaac-mason-navcat",
+  "technique": "navmesh-navigation",
+  "variant": "Recast-style voxel pipeline in TypeScript",
+  "repo": "isaac-mason/navcat",
+  "sha": "94ec6fb03bf1060b11141646e7592b48dbcd6438",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a walkable polygon mesh from triangle soup by rasterizing it into solid height spans, filtering them for the agent, partitioning the floor into regions, tracing simplified contours, and merging triangles into convex polygons with a separate height-detail mesh.",
+  "needs": "World-space triangles (Y up), indices, one area id per triangle, world bounds, and agent height, climb and radius.\n\nYou also need basic 2D/3D vector math, triangle circumcircles, and point-segment, point-polygon and segment-segment tests.\n\n**Not in the supplied files:** the compact-heightfield builder, connection packing, radius erosion, slope classification, flag constants, imported geometry helpers, the pipeline driver and all runtime path queries. Replacements for the generation parts are given below, marked **Proposed**. Path queries are out of scope.",
+  "mechanism": "**Why it works.** Voxelizing removes dependence on clean topology: overlapping or cracked triangles become integer solid intervals per column. Agent limits become integer comparisons, and connected floor cells can be outlined and polygonized.\n\n**Rasterize.** Each triangle is clipped into z rows, then x cells. The clipped minimum and maximum Y, relative to the field floor and clamped to its height, become `floor(min/ch)` and `ceil(max/ch)`. Spans are at least 1 unit thick and capped at 8191.\n\nColumns are sorted linked lists. Overlapping or touching spans merge to their union. After the union, if the new top is within `flagMergeThreshold` (default 1) of the old top, the larger area id wins; otherwise the incoming area stays. Spheres, capsules, cylinders, boxes and convex solids can also be written directly as filled spans.\n\n**Filter.** f is a span's top; c is the next span's bottom, or 65535.\n- *Low obstacle:* a null span directly above an originally walkable span inherits its area if the tops differ by at most climb. Using the original state stops the promotion cascading.\n- *Ledge:* reject a walkable span if a neighbor is out of bounds, if a reachable neighbor floor is more than climb below, if the open gap beneath a neighbor's first span is at least agent height, or if the reachable neighbor floors within climb span more than climb in total.\n- *Headroom:* reject if c − f < agent height.\n\n**Distance field.** A compact span lacking four connected same-area neighbors gets 0. Forward and backward passes relax cardinal steps by 2 and diagonal steps by 3. The maximum is saved **before** blurring. Values above 2 are then replaced by `floor((sum of 9 + 5)/9)`, with the center value standing in for missing neighbors.\n\n**Watershed.** Start at `(max+1) & ~1` and drop 2 per step. Expand existing regions up to 8 iterations, then flood unassigned cells as new regions. Eight level buckets avoid rescanning the grid each step. A final expansion at level 0 runs until nothing changes.\n\n**Monotone alternative.** Scan rows and link each cell to its −x neighbor's run. A run inherits the region from the previous row only if it touches exactly one region and accounts for all of that region's contacts in the row. A layer variant groups monotone regions breadth-first while refusing vertical overlap.\n\n**Region cleanup (watershed and monotone).** Remove connected groups smaller than the minimum unless they touch a tile border. Then merge a region into its smallest compatible neighbor. Compatible means same area, at most one shared boundary run, and no vertical overlap. Regions flagged with overlap are skipped by this merge pass regardless of size or contact with region 0, and are not accepted as merge targets. A region without that flag is also skipped if it both exceeds the merge size **and** touches region 0.\n\n**Contours.** Walk boundary edges: turn clockwise after emitting an edge, step across and turn counter-clockwise otherwise. Corner height is the maximum of up to four cells. Keep vertices where the neighboring region or area-border flag changes. On walls and area borders only, insert the farthest raw point while squared deviation exceeds maxError². Optionally split long edges at the middle raw index. Negative-area loops are holes, bridged to the outline by the shortest non-crossing diagonal.\n\n**Polygons.** Among ears marked as removable, clip the one whose diagonal from i to i2 is shortest in x,z. If none is marked, accept ears that pass looser tests, but rank them by the squared x,z distance from i to next(i2), one vertex past the diagonal being clipped. Vertices with equal x,z merge when y differs by at most 2. Repeatedly merge the convex-compatible pair with the longest shared edge until the vertex limit blocks it. Flagged tile-border vertices are then removed and their holes re-triangulated when safe.\n\n**Detail.** Copy region heights into a local patch and flood-fill gaps. Sample polygon edges in a canonical direction so neighbors match. Then add the worst interior sample and rebuild a Delaunay triangulation until error is within tolerance. Limits are 127 vertices, 255 triangles and 32 as the per-edge constant.",
+  "differs": "This implementation generates the mesh itself from raw triangles. The Godot entry starts later: it links boundary edges of existing meshes using quantized keys and margin tests. The Recast entry covers runtime corridor repair after movement, not generation. Quake III is the closest in purpose, but derives convex areas from a BSP and precomputes typed moves such as jumps and ladders, with clustered routing. Here, voxel spans tolerate messy, overlapping geometry and give tunable resolution, at the cost of quantized surfaces, more memory at fine cell sizes, and no built-in jump links or path queries. Pick this for baking walkable meshes from arbitrary level triangles, especially in TypeScript. Add stitching, corridor handling or typed links separately when needed.",
+  "contract": "**Spaces.** World is in engine units. Cell x/z = (world − boundsMin)/cellSize; cell y = (world y − minY)/cellHeight. Grid size = floor(extent/cellSize + 0.5).\n\n**Observed data**\n- Solid span: min, max, area, next.\n- Compact cell: first span index and count. Compact span: y, region and four connections; areas and distances are parallel arrays.\n- Contour vertex: x, y, z, flags in cell units.\n- Polygon mesh: integer x,y,z vertices, fixed-stride index rows padded with a null index, plus region, area and flags per polygon. Flags start at 0.\n- Detail mesh: world-space vertices and four integers per triangle: three local indices and edge flags. Boundary bits are at positions 0, 2 and 4.\n- Directions: 0=(−1,0), 1=(0,+1), 2=(+1,0), 3=(0,−1).\n\n**Detail record order trap.** The code writes vertex base, vertex count, triangle base, triangle count. The type's description gives a different order. Follow the written order.\n\n**Border.** Border cells get flagged region ids and produce no contours. Contour coordinates and bounds are shifted inward by borderSize.\n\n**Lifetime (Proposed).** The build job owns all intermediates and frees each after its consumer finishes. The runtime owns only the immutable polygon and detail meshes.\n\n**Constants (Proposed; real values not visible).** Null area 0; missing connection 255; border-region bit 0x8000 with ordinary ids below it; contour region mask 0xffff; border-vertex bit 0x10000; area-border bit 0x20000; null index 0xffff; multiple-region marker 0.",
+  "steps": [
+    "Convert units and classify (Proposed): walkableHeight = ceil(agentHeight/ch), climb = floor(agentClimb/ch), radius = ceil(agentRadius/cs). Mark a triangle walkable when its unit normal's Y is at least cos(maxSlope), otherwise area 0.",
+    "Rasterize: clip each triangle by row then cell, compute the clamped floor/ceil interval, and insert it into the sorted column. Start clipping at index -1 when geometry extends before the grid, and discard that slice.",
+    "Filter in this order (Proposed): low obstacles, ledges, headroom. Base ledge decisions on span geometry, not neighbor areas, so visit order cannot change them.",
+    "Compact (Proposed): for every walkable solid span store y = max and clearance = next.min - max. In each direction connect to a neighbor when min(ceilings) - max(floors) >= walkableHeight and |y difference| <= climb. Store the neighbor's index within its column.",
+    "Erode by radius (Proposed): set distance 0 where any of four connections is missing or null, run the 2/3 transform, and null spans with distance < 2*radius. Do this before region building.",
+    "Partition: compute and blur the distance field, then run the watershed; or run the monotone sweep, which needs no distance field. Clean up regions and write ids to the compact spans.",
+    "Trace: compute a four-bit mask of edges whose neighbor region differs. Skip any span whose mask is 0 or 0xf; a 0xf span has all four edges on the boundary and is never traced. From each remaining span with unvisited edges, walk the loop, simplify, remove consecutive duplicate x,z vertices, and drop loops with fewer than three vertices. Bridge holes after all loops exist.",
+    "Polygonize: triangulate, weld vertices, merge convex pairs, then remove eligible tile-border vertices. Build detail heights from the still-live compact field.",
+    "Validate indices, winding, convexity and finite coordinates, then publish the meshes atomically."
+  ],
+  "integration": "**Order.** Triangles → solid field → filters → compact field → erosion → regions → contours → polygon mesh → detail mesh. The driver file is absent, so this order follows from data dependencies plus the proposed stages. Rebuild when geometry or agent settings change, not per frame.\n\n**Key rules**\n- Merge polygons A and B only if nA + nB − 2 ≤ maxVerts and both joined corners are strictly convex. Score = dx² + dz² of the shared edge; take the highest.\n- Remove a border vertex only if more than 2 edges remain and at most 2 edges around it are open.\n- Edge sample intervals n = 1 + floor(length/sampleDist), limited to 31 and by remaining vertex capacity.\n- Reject interior samples closer to the polygon edge than sampleDist/2. Jitter accepted ones by up to 0.1·cellSize in x and z.\n\n**Starting values (Proposed, not measured)**\n\n| Setting | Value |\n|---|---|\n| cellSize | agentRadius/2 |\n| cellHeight | cellSize/2 |\n| max slope | 45° |\n| contour error | 1.3 cells |\n| max edge | 12/cellSize cells for metre-scale worlds |\n| min / merge region | 64 / 400 spans |\n| vertices per polygon | 6 |\n| detail distance | 6·cellSize |\n| detail error | 1·cellHeight |\n\n**Tiles (Proposed).** Use borderSize = radius + 3 cells and expand the input bounds by that amount.\n\n**Fallbacks**\n- *Observed:* bad triangulations warn and keep the partial triangles; an unbridgeable hole warns and stays separate; watershed id overflow fails the build.\n- *Proposed:* on any failure or warning, keep the previous published mesh and save the inputs for debugging.\n\n**Outputs (Proposed).** Vertex world position = boundsMin + (x·cs, y·ch, z·cs). Two polygons sharing an unordered vertex pair are neighbors, which gives the portals for A* and a funnel search. Use the detail mesh only for height queries.",
+  "cost": "**Derived operations.** Let N be compact spans, D the maximum distance, T triangles in one contour and V the polygon vertex limit.\n- Distance transform: two passes, at most 4 relaxations per span each, so O(N). Blur reads at most 9 values per span.\n- Watershed: about D/2 level steps, with a full bucket scan every 8 steps, plus expansion work.\n- Monotone: a constant number of row passes, before shared cleanup.\n- Polygon merging: each round tests up to T(T−1)/2 pairs with up to V² edge comparisons, over up to T−1 rounds. Worst case O(T³V²) per contour.\n- Detail: every accepted sample triggers a full re-triangulation.\n\n**Memory example (Proposed packed layout).** For 256×256 with one span per cell, N = 65,536. Per span: y 2, region 2, connections 4, clearance 1, area 1 and distance 2 bytes = 12 bytes, or 786,432. Cell index plus count at 5 bytes adds 327,680. Two 16-bit region work arrays add 262,144. Total: 1,376,256 bytes, about 1.31 MiB, excluding solid spans, blur scratch and stacks. The source uses object spans and ordinary arrays, so do not apply this figure to it.\n\n**Profiling plan.** Time each stage separately. Record N, D, region count, largest T, detail samples and peak memory. Test flat, noisy-terrain and multi-storey scenes at two cell sizes. Halving cellSize gives about four times the columns.",
+  "risks": "- **Area changes with triangle order.** The merge compares tops after taking the union. Adding [2,5] area 0 then [1,2] area 1 gives area 1; the reverse gives area 0 at threshold 1. Log both insertion orders. Proposed fix: compare the original tops.\n- **Build hangs with detail sampling off.** From reading the code, sampleDist = 0 leaves the hull empty and its triangulation loop cannot finish. Proposed fix: fill the hull with the input vertices first.\n- **Monotone sweep fails on layered or mixed-area rows.** Run storage has only max(width,height) entries, and index 0 is unused. Log runs per row; allocate row spans + 1.\n- **Mesh missing at grid edges.** The ledge filter treats out-of-bounds as a drop. Check span areas before and after it; pad the bounds.\n- **Detail surface floats.** Rasterization rounds up, and detail vertices gain another cellHeight. Compare source, polygon and detail Y before adding any correction.\n- **Filled solids lose a minimum-side column.** Their range starts at a rounded cell index, not a floored one. Test bounds at 0.6 cells; use floor if coverage matters.\n- **Region ids have gaps.** Compression also renumbers unused ids. Never treat maxRegions as the populated count.\n- **Missing outline or multiple outlines.** Simplification may have made a loop self-overlap. Draw raw and simplified loops, then lower maxError.\n- **Tile cracks.** Suspect mismatched borders, cell origins or settings. Compare edge vertices in integer cells.",
+  "fixture": "**Input.** Bounds (0,0,0)–(2.5,2,2.5), cs = 0.5, ch = 0.2. A flat, upward-facing quad (two triangles) covers all x,z at y = 0.25, area 1. walkableHeight 5, climb 1, no erosion, **ledge filter skipped**, border 0, min region 4, merge region 10, maxError 1.3, no edge splitting, 6 vertices per polygon, sampleDist 3, detail error 0.2.\n\n1. **Grid:** floor(2.5/0.5 + 0.5) = 5, so 5×5.\n2. **Spans:** 0.25/0.2 = 1.25, giving [1,2] in all 25 columns. Compact y = 2.\n3. **Distance:** 16 perimeter cells are 0, the next 8 are 2, the center is 2 + 2 = 4. Saved maximum = 4.\n4. **Blur:** center sum = 4 + 8·2 = 20, and floor(25/9) = 2. The other cells are unchanged.\n5. **Watershed:** starting level (4+1) & ~1 = 4, first processed level 2. The flood accepts distance ≥ 0, so one region holds 25 spans.\n6. **Contour:** 20 raw vertices. Seeds are (0,0) and (5,5). Corners (0,5) and (5,0) have squared deviation 12.5 > 1.69, so both are inserted. The loop is (0,0), (0,5), (5,5), (5,0), with signed area +25.\n7. **Polygon:** two triangles share a diagonal of squared length 50. 3 + 3 − 2 = 4 ≤ 6 and both joins are convex, so they merge.\n\n**Expected:** 4 vertices and 1 quad, indices [0,1,2,3], covering 2.5×2.5 world units at polygon y = 2·0.2 = 0.4. Minimum extent 2.5 < 6, so detail has no interior samples: 4 vertices and 2 triangles at y = 0.4 + 0.2 = 0.6, within floating-point tolerance.\n\n**Ledge variant:** enabling the ledge filter nulls the 16 perimeter spans and leaves 9.",
+  "test": "These are specifications; none have been run.\n\n**Normal**\n- Reproduce every fixture value. Integers must match exactly; world coordinates within 1e−5.\n- Run the fixture with the monotone partitioner. Expect one populated region of 25 spans and the same quad.\n\n**Boundary**\n- Insert [1,2] area 1, then [2,5] area 2, threshold 1. Expect one span [1,5], area 2.\n- Headroom with walkableHeight 5: a gap of 4 is rejected and 5 is kept.\n- Low obstacle with climb 1: null tops at +1 and +2 above a walkable floor. Only the first is promoted.\n- Weld vertices at equal x,z: a y difference of 2 merges; 3 does not.\n- Empty input returns empty meshes without errors.\n\n**Regression**\n- Punch a 1×1 null hole in the center of the 5×5 fixture, with min region 0. Expect no polygon covering the hole's center and a total polygon area of 24 cells.\n- Two floors 20 cells apart must stay separate, with no connection between them.\n- sampleDist = 0 must terminate and return a valid hull triangulation (this tests the proposed fix).\n- A monotone row with alternating area ids in every cell must not overrun its storage.\n\n**Acceptance on every scene**\n- All indices are in range, polygons are convex with consistent winding, and no edge has more than two owners.\n- No detail patch exceeds 127 vertices or 255 triangles.\n- Two builds from identical ordered input are identical.",
+  "evidence": [
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 32,
+      "end": 40,
+      "symbol": "calculateGridSize"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 67,
+      "end": 123,
+      "symbol": "addHeightfieldSpan"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 291,
+      "end": 336,
+      "symbol": "dividePoly"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 380,
+      "end": 412,
+      "symbol": "SPAN_MAX_HEIGHT"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 453,
+      "end": 485,
+      "symbol": "filterLowHangingWalkableObstacles"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 504,
+      "end": 563,
+      "symbol": "lowestNeighborFloorDifference"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 569,
+      "end": 577,
+      "symbol": "highestTraversableNeighborFloor"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 585,
+      "end": 608,
+      "symbol": "filterWalkableLowHeightSpans"
+    },
+    {
+      "path": "src/generate/heightfield.ts",
+      "start": 918,
+      "end": 963,
+      "symbol": "rasterizationFilledShape"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 13,
+      "end": 44,
+      "symbol": "calculateDistanceField"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 46,
+      "end": 96,
+      "symbol": "distances"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 162,
+      "end": 211,
+      "symbol": "boxBlur"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 213,
+      "end": 228,
+      "symbol": "buildDistanceField"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 251,
+      "end": 310,
+      "symbol": "EXPAND_ITERS"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 577,
+      "end": 634,
+      "symbol": "dirtyEntries"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 695,
+      "end": 707,
+      "symbol": "addUniqueFloorRegion"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 731,
+      "end": 778,
+      "symbol": "minRegionArea"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 780,
+      "end": 827,
+      "symbol": "mergeRegionSize"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 829,
+      "end": 849,
+      "symbol": "regIdGen"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 877,
+      "end": 895,
+      "symbol": "canMergeWithRegion"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 1113,
+      "end": 1124,
+      "symbol": "nsweeps"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 1145,
+      "end": 1202,
+      "symbol": "sweeps"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 1204,
+      "end": 1223,
+      "symbol": "NULL_NEI"
+    },
+    {
+      "path": "src/generate/compact-heightfield-regions.ts",
+      "start": 1342,
+      "end": 1395,
+      "symbol": "layerId"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 56,
+      "end": 105,
+      "symbol": "getCornerHeight"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 186,
+      "end": 217,
+      "symbol": "BORDER_VERTEX"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 265,
+      "end": 319,
+      "symbol": "CONTOUR_REG_MASK"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 364,
+      "end": 397,
+      "symbol": "maxError"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 399,
+      "end": 446,
+      "symbol": "maxEdgeLen"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 757,
+      "end": 812,
+      "symbol": "intersectSegContour"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 843,
+      "end": 880,
+      "symbol": "borderSize"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 885,
+      "end": 934,
+      "symbol": "removeDegenerateSegments"
+    },
+    {
+      "path": "src/generate/contour-set.ts",
+      "start": 936,
+      "end": 985,
+      "symbol": "winding"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 45,
+      "end": 86,
+      "symbol": "VERTEX_Y_TOLERANCE"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 334,
+      "end": 379,
+      "symbol": "diagonalLoose"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 437,
+      "end": 489,
+      "symbol": "getPolyMergeValue"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 491,
+      "end": 510,
+      "symbol": "vaEdge"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 594,
+      "end": 599,
+      "symbol": "triangulate"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 633,
+      "end": 671,
+      "symbol": "bestMergeVal"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 688,
+      "end": 713,
+      "symbol": "canRemoveVertex"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 739,
+      "end": 747,
+      "symbol": "numRemainingEdges"
+    },
+    {
+      "path": "src/generate/poly-mesh.ts",
+      "start": 795,
+      "end": 804,
+      "symbol": "numOpenEdges"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 15,
+      "end": 36,
+      "symbol": "MAX_VERTS_PER_EDGE"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 476,
+      "end": 512,
+      "symbol": "nhull"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 527,
+      "end": 538,
+      "symbol": "setTriFlags"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 703,
+      "end": 743,
+      "symbol": "MULTIPLE_REGS"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 745,
+      "end": 779,
+      "symbol": "UNSET_HEIGHT"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 833,
+      "end": 880,
+      "symbol": "sampleDist"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 947,
+      "end": 990,
+      "symbol": "distToPoly"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 992,
+      "end": 1040,
+      "symbol": "delaunayHull"
+    },
+    {
+      "path": "src/generate/poly-mesh-detail.ts",
+      "start": 1186,
+      "end": 1218,
+      "symbol": "dmesh"
+    }
+  ],
+  "files": [
+    "src/generate/heightfield.ts#L32-L40",
+    "src/generate/heightfield.ts#L67-L123",
+    "src/generate/heightfield.ts#L291-L336",
+    "src/generate/heightfield.ts#L380-L412",
+    "src/generate/heightfield.ts#L453-L485",
+    "src/generate/heightfield.ts#L504-L563",
+    "src/generate/heightfield.ts#L569-L577",
+    "src/generate/heightfield.ts#L585-L608",
+    "src/generate/heightfield.ts#L918-L963",
+    "src/generate/compact-heightfield-regions.ts#L13-L44",
+    "src/generate/compact-heightfield-regions.ts#L46-L96",
+    "src/generate/compact-heightfield-regions.ts#L162-L211",
+    "src/generate/compact-heightfield-regions.ts#L213-L228",
+    "src/generate/compact-heightfield-regions.ts#L251-L310",
+    "src/generate/compact-heightfield-regions.ts#L577-L634",
+    "src/generate/compact-heightfield-regions.ts#L695-L707",
+    "src/generate/compact-heightfield-regions.ts#L731-L778",
+    "src/generate/compact-heightfield-regions.ts#L780-L827",
+    "src/generate/compact-heightfield-regions.ts#L829-L849",
+    "src/generate/compact-heightfield-regions.ts#L877-L895",
+    "src/generate/compact-heightfield-regions.ts#L1113-L1124",
+    "src/generate/compact-heightfield-regions.ts#L1145-L1202",
+    "src/generate/compact-heightfield-regions.ts#L1204-L1223",
+    "src/generate/compact-heightfield-regions.ts#L1342-L1395",
+    "src/generate/contour-set.ts#L56-L105",
+    "src/generate/contour-set.ts#L186-L217",
+    "src/generate/contour-set.ts#L265-L319",
+    "src/generate/contour-set.ts#L364-L397",
+    "src/generate/contour-set.ts#L399-L446",
+    "src/generate/contour-set.ts#L757-L812",
+    "src/generate/contour-set.ts#L843-L880",
+    "src/generate/contour-set.ts#L885-L934",
+    "src/generate/contour-set.ts#L936-L985",
+    "src/generate/poly-mesh.ts#L45-L86",
+    "src/generate/poly-mesh.ts#L334-L379",
+    "src/generate/poly-mesh.ts#L437-L489",
+    "src/generate/poly-mesh.ts#L491-L510",
+    "src/generate/poly-mesh.ts#L594-L599",
+    "src/generate/poly-mesh.ts#L633-L671",
+    "src/generate/poly-mesh.ts#L688-L713",
+    "src/generate/poly-mesh.ts#L739-L747",
+    "src/generate/poly-mesh.ts#L795-L804",
+    "src/generate/poly-mesh-detail.ts#L15-L36",
+    "src/generate/poly-mesh-detail.ts#L476-L512",
+    "src/generate/poly-mesh-detail.ts#L527-L538",
+    "src/generate/poly-mesh-detail.ts#L703-L743",
+    "src/generate/poly-mesh-detail.ts#L745-L779",
+    "src/generate/poly-mesh-detail.ts#L833-L880",
+    "src/generate/poly-mesh-detail.ts#L947-L990",
+    "src/generate/poly-mesh-detail.ts#L992-L1040",
+    "src/generate/poly-mesh-detail.ts#L1186-L1218"
+  ],
+  "blobs": {
+    "src/generate/heightfield.ts": "ed6f1b3108c69480769423595bf27bdf1888d89c",
+    "src/generate/compact-heightfield-regions.ts": "7f3f1d151e3226d9dda920d206e33618085fe69c",
+    "src/generate/contour-set.ts": "a4b174025c77857ff237a8880bcf39eeca1a556f",
+    "src/generate/poly-mesh.ts": "e0260163845487f58cfc1b97a103118c97414c8b",
+    "src/generate/poly-mesh-detail.ts": "f7657e278d5e00a6fe2a8efc98ca921b19f30a68"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:25:01.623Z"
+  },
+  "brief": "In-engine three-quarter view of a compact stone courtyard with stairs, a raised walkway and crates. One character walks toward the upper level. Thin glowing overlay: at the left, the floor breaks into small voxel columns; toward the right, these resolve into large flat convex navmesh polygons, inset from walls and ledges and climbing the stairs. A single bright path crosses polygon edges, bending tightly round a crate. No text, numbers, logos or interface."
+}

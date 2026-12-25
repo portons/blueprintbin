@@ -1,0 +1,157 @@
+{
+  "id": "terrain-lod--kenjinp-hello-terrain",
+  "technique": "terrain-lod",
+  "variant": "2:1 balanced pooled quadtree",
+  "repo": "kenjinp/hello-terrain",
+  "sha": "1d2aa65ae5f6602ffbd232fb35ba377b56dc7c1c",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Rebuild a terrain quadtree from preallocated arrays, force-split leaves that are too coarse beside fine ones, and use a hashed leaf index to list up to two neighbours per tile edge for crack-free stitching.",
+  "needs": "You need typed or fixed-size arrays, 32-bit unsigned integer arithmetic, a camera position, a tile-bounds function, a same-level neighbour function and a height function shared by all LODs. The supplied files import, but do not include, the split criterion, state construction, type definitions, topology implementations and leaf-index builder. This guide supplies proposed replacements for those. Rendering code was not supplied either, so the stitching method here is also a proposal.",
+  "mechanism": "OBSERVED\n\n**Pool.** Nodes are integer IDs into parallel arrays: space, level, x, y, firstChild, flags and a generation stamp. The empty sentinel is U32_EMPTY. Starting a frame resets the used count to zero and advances a 16-bit generation; on wrap the stamps are cleared and the generation becomes 1. Splitting a node at (l,x,y) appends four contiguous children at level l+1, ordered (2x,2y), (2x+1,2y), (2x,2y+1), (2x+1,2y+1). An already split node returns its existing child base. If four slots do not remain, nothing is allocated and the sentinel is returned.\n\n**Refinement.** Traversal uses an explicit stack seeded with the roots. Each popped node gets bounds from the topology, using the camera origin and an optional elevation range. A node with children is always descended, without consulting the criterion. Otherwise the external criterion receives bounds, level, maximum level and parameters. Children are pushed 3,2,1,0, so child 0 is visited first. If the criterion declines or the pool is full, the node becomes a leaf, and its node ID is stored at the same index. Exceeding leaf capacity throws.\n\n**Balancing.** Each round indexes the leaves. For a leaf at level l≥2 and each of four directions, it scans candidate levels c=l-2 down to 0:\n- Ancestor = (x>>(l-c), y>>(l-c)) at level c.\n- Ask the topology for that ancestor's same-level neighbour. If there is none, stop this direction.\n- If the neighbour is a leaf, queue its node once, using a generation stamp for deduplication, and stop this direction.\n\nQueued nodes below maximum level are split, then refinement runs again. Those children persist because refinement always descends into existing children. The loop ends when nothing is queued, when no split succeeds, or after maxLevel+1 rounds.\n\nWhy it works: any leaf two or more levels coarser across an edge is the side neighbour of some ancestor of the fine leaf, so the scan finds it. Splitting may expose a new violation farther out, which the next round handles.\n\n**The rule is stricter than edge adjacency.** The scan never checks that the fine leaf touches the ancestor's side. An interior fine leaf can therefore split a coarse tile it does not touch.\n\n**Hash index.** Capacity is the next power of two at or above max(2, 2·entries), so load is at most 0.5 for the declared entry count. Collisions use linear probing with full key comparison. A slot with an old 16-bit stamp counts as empty, so reset is normally constant-time.\n- mix(v): xor with v>>16; multiply by 0x7feb352d; xor with v>>15; multiply by 0x846ca68b; xor with v>>16, all in uint32.\n- hash = mix(space XOR (level<<8) XOR mix(x) XOR mix(y)); slot = hash AND (size-1).\n\n**Seams.** Each leaf has four directions with two entries each. The lookup order is same-level neighbour, then the parent's neighbour at l-1, then two children of the same-level neighbour at l+1. For neighbour (nx,ny), the finer pairs are:\n- LEFT: (2nx+1,2ny), (2nx+1,2ny+1)\n- RIGHT: (2nx,2ny), (2nx,2ny+1)\n- TOP: (2nx,2ny+1), (2nx+1,2ny+1)\n- BOTTOM: (2nx,2ny), (2nx+1,2ny)\n\nUnfound entries remain empty. The table holds connectivity only; these files do not modify vertices.",
+  "differs": "This version rebuilds square-tile topology in CPU-side pooled arrays and outputs explicit neighbour indices. large_cbt keeps persistent triangle bisectors and propagates splits through twins, with incremental merges; that gives finer adaptation but needs more intricate reservation logic. lightweightvk_ai selects quadtree nodes by doubling distance ranges and hides transitions by vertex morphing, while this one enforces a one-level edge limit but supplies no morphing. SomniumEngine's entry caches material pages at several densities, so it addresses texture detail rather than mesh adjacency. Choose this one for tiled terrain that needs deterministic leaf lists, simple integer data and per-edge stitching information. The trade-offs are full traversal after each balance round, conservative extra splits and a separate stitching step.",
+  "contract": "**Observed representation**\n- A tile key is (space, level, x, y). Space identifies an independent root domain, and x,y are dimensionless integer cells at that level.\n- The node pool stores space and level as uint8, x and y as int32, firstChild as uint32, and the stamp as uint16.\n- The leaf set holds space, level, x, y and count. A parallel array maps leaf index to node ID.\n- The seam table's neighbour storage is addressed by 8·leaf + 2·direction + slot. Values are leaf-list indices, not node IDs. Its element type is not shown in the supplied files; uint32 is the proposed choice here.\n\n**Reading a seam pair**\n- Slot 0 filled and slot 1 empty: on balanced input, a same-level or coarser neighbour. Compare levels to tell which. On an unbalanced list, slot 0 alone can also hold a finer leaf, because the two finer lookups fill their slots independently.\n- Both filled: two finer neighbours.\n- Both empty: a domain boundary, or a failed balance. The table cannot distinguish these.\n\n**Lifetime.** Node IDs last until the pool resets. Leaf indices last until the next refinement, including refinements inside balancing. Build seams only from the final leaf list.\n\n**Proposed conventions**\n- One system owns all arrays and publishes leaves and seams together as a read-only snapshot.\n- U32_EMPTY = 4294967295. LEFT=0, RIGHT=1, TOP=2, BOTTOM=3. LEFT/RIGHT change x by -1/+1; TOP/BOTTOM change y by -1/+1. The source's numeric values are not shown.\n- For a square terrain of width W metres with minimum corner O, tile width is s=W/2^level and its minimum corner is O+(x·s,y·s).\n- Neighbours outside [0,2^level) do not exist.",
+  "steps": [
+    "Allocate storage (proposed sizing). Choose N nodes, R roots and maximum level L. Let S=floor((N-R)/4); allocate R+3S leaves, a stack of R+3L entries, N split stamps and N split-queue entries. Allocate the hash index for the leaf capacity and eight seam entries per leaf. Check that N is at least R.",
+    "Implement the pool. Reset the count and advance the generation each frame, then allocate and record every root again at level 0. Implement an idempotent split that reserves all four children or none, writes them in the specified order, and links the parent only after the children are valid.",
+    "Implement bounds, the split criterion and stack traversal. Always descend into existing children. When a requested split cannot allocate, emit the parent as a leaf and increment a proposed capacity-failure counter. Record the node ID at each leaf index.",
+    "Implement the stamped hash index with insert, replace-on-equal-key and lookup. The leaf-index builder should reset the index, then insert every leaf key with its leaf-list index. Compare all four key fields at every occupied probe.",
+    "Implement balancing rounds: rebuild the index, scan ancestor neighbours from l-2 to 0, collect unique coarse nodes, split them after the scan, and refine again. Stop when there are no violations, no successful split, or L+1 rounds are done. Do not modify the leaf list during the scan.",
+    "Build seams from the final leaves: rebuild the index, clear both entries for each direction, then search same level, coarser and finer in that order. Validate the result in debug builds before publishing it.",
+    "Connect the renderer (proposed). Draw one shared even-resolution grid per leaf, and collapse odd vertices on edges whose neighbour is one level coarser. Test this with a non-flat height function."
+  ],
+  "integration": "**Proposed update order**\n1. Read the camera position in terrain space.\n2. Reset the pool and recreate the roots.\n3. Refine.\n4. Balance.\n5. Validate and build seams.\n6. Upload leaves and seams, then draw.\n\n**Proposed criterion.** The original one is not supplied. Let d be the 3D distance in metres from camera C to the tile's axis-aligned box: per axis q=max(min-C, 0, C-max), and d=length(q). Split when level<L and d<K·s. Start with K=1.5 and tune within 1–3; a larger K gives more leaves. Start with L=8 and N=8192. If height bounds are unavailable, use the global terrain minimum and maximum.\n\n**Optional exact adjacency (proposed).** To avoid the observed extra splits, let m=2^(l-c) and scan a direction at level c only if the fine leaf touches that ancestor side:\n- LEFT: x mod m=0. RIGHT: x mod m=m-1.\n- TOP: y mod m=0. BOTTOM: y mod m=m-1.\n\nSkip to the next c when the test fails. Omit the test if you want the source's broader transition zones.\n\n**Stitching (proposed).** Use n quads per side, with n even; begin with n=32. Vertex (i,j) has terrain position O+((x+i/n)s,(y+j/n)s). When an edge's slot 0 neighbour has level l-1, move each odd along-edge vertex to the preceding even index before evaluating height. The surviving edge vertices then coincide with the coarse tile's vertices. Compute them from equivalent global integer grid coordinates, so both sides get identical positions, and use the same height data at both LODs. Collapsed triangles become degenerate. The coarse tile needs no change.\n\n**Fallback (proposed).** If the pool fills, reduce K by 20% and rebuild up to three times. If that fails, reuse the previous complete snapshot, or draw a uniform coarse grid if none exists. Never render an unbalanced list as if its seams were valid.\n\nA single planar root is the simplest topology. For multiple spaces, the neighbour function must handle cross-space edges. If neighbouring spaces have rotated axes, also return the touching edge and orientation, because the observed finer-pair selection uses only the source direction.",
+  "cost": "These are derived budgets, not measurements.\n\n**Memory.** The observed node arrays use 17 bytes per node and the hash 16 bytes per slot. With the proposed uint32 entries, seams use 32 bytes per leaf. With N=8192 and R=1, S=2047 and the maximum is 6142 leaves:\n- Nodes: 139,264 B.\n- Hash with 16,384 slots: 262,144 B.\n- Seams: 196,544 B.\n- Proposed split stamps and queue at 6 B per node: 49,152 B.\n- Leaf node IDs: 24,568 B.\n- Leaf records at an assumed 10 B each: 61,420 B.\n\nThe total is 733,092 B, about 716 KiB, excluding the small stack, object overhead and GPU copies.\n\n**Operations.** One balance round performs at most 4(l-1) lookups for a leaf at level l≥2. For 2,000 leaves all at level 10, the bound is 72,000 lookups, plus 2,000 insertions. Seam construction needs at most 16 lookups per leaf, or 32,000. Each successful balance round also revisits the whole tree and recomputes bounds, even for already split nodes.\n\n**Profiling plan.** Time refinement, each balance round, seam construction and upload separately. Record nodes, leaves, forced splits, rounds, bounds calls, and mean and maximum hash probes. Test a stationary camera, a fast traverse and a tile-corner crossing. Check runtime allocations too: the observed split routine creates small temporary tile objects despite its pooled storage.",
+  "risks": "- **Cracks after heavy refinement:** the pool may have filled and balancing returned an unbalanced list. Log failed splits and run a brute-force edge-level check.\n- **A seam names a non-touching tile:** on unbalanced input, a split sibling can make the parent's outer neighbour look like a coarse match. Restore balance, and add a check that the tile touches that parent side.\n- **More leaves than expected:** the observed balance scan omits the touch test. Compare counts with the exact-adjacency option.\n- **Slow lookups along the diagonal:** mix(x) XOR mix(y) is zero whenever x=y, so all diagonal tiles in one space and level share a hash; swapped coordinates also collide. Results stay correct, but probe chains grow. Plot probe counts. A proposed fix is to salt y before mixing.\n- **Wrong neighbours after an update:** leaf indices or seams came from different snapshots. Attach a frame number to both.\n- **Cracks despite correct seams:** heights differ between LODs, or edge positions round differently. Compare the final shared vertex positions bit for bit.\n- **Failures across root spaces:** axes may be rotated. Test every edge pair for reciprocal links.\n- **Popping:** no hysteresis or morphing appears in the supplied files, and the unseen criterion cannot be assessed. Log level changes and add hysteresis or morphing if needed.",
+  "fixture": "Use one planar root, L=3, ample capacity and the proposed direction numbering. Replace the criterion with a fixed rule that splits only these tiles, written level:(x,y): 0:(0,0), 1:(0,0) and 2:(1,0).\n\n**Before balancing.** Three splits give 1+4·3=13 nodes and 1+3·3=10 leaves. The level-3 leaves are (2,0), (3,0), (2,1), (3,1). Leaf 3:(3,0) touches level-1 leaf (1,0), a two-level difference.\n\n**Balance calculation.** For a level-3 leaf, c=1 and the shift is 2, so its ancestor is 1:(0,0). RIGHT finds leaf 1:(1,0), and BOTTOM finds leaf 1:(0,1). LEFT and TOP leave the domain. Both found leaves are split once. The total is five splits, 21 nodes and 16 leaves. The next round finds no violation.\n\n**Final leaf order**\n- 0: 2:(0,0)\n- 1–4: 3:(2,0), 3:(3,0), 3:(2,1), 3:(3,1)\n- 5–6: 2:(0,1), 2:(1,1)\n- 7–10: 2:(2,0), 2:(3,0), 2:(2,1), 2:(3,1)\n- 11–14: 2:(0,2), 2:(1,2), 2:(0,3), 2:(1,3)\n- 15: 1:(1,1)\n\n**Exact seam results (E = empty)**\n- Leaf 2 RIGHT = [7,E], at array offsets 18–19.\n- Leaf 7 LEFT = [2,4], at offsets 56–57.\n- Leaf 6 TOP = [3,4].\n- Leaf 15 LEFT = [12,14].\n- Leaf 0 LEFT = [E,E].\n\nWith the proposed touch test, only 1:(1,0) is split, because no level-3 leaf touches 1:(0,1). That variant ends with 17 nodes and 13 leaves.",
+  "test": "These checks are proposed and have not been executed.\n\n**Normal**\n- Run the fixture. Accept only the exact node counts, leaf order and seam pairs above.\n- Generate 1,000 seeded random split sets with L≤6 and capacity for a full tree, 5,461 nodes. By brute force, check that leaves cover the root exactly once, edge-adjacent levels differ by at most one, and seams match geometric adjacency. Each link must have a reciprocal link.\n\n**Boundary**\n- With an unsplit root, expect one leaf and eight empty entries.\n- With N=4 and a root split request, expect one node, one leaf and one reported capacity failure, with no partial children.\n- With the fixture and N=13, expect the initial 10 leaves, failed forced splits and rejection by the validator. The result must not be published.\n- Force both pool and hash stamps from 65535 through wrap. Old hash keys must not be found, and the generation must become 1.\n\n**Regression**\n- Insert 1,024 tiles with x=y at one level. Every lookup must return its value. Record probe counts before and after any hash change.\n- Request the same split twice. The child base must match and the node count must grow by exactly four.\n- Repeat an identical frame 100 times. Leaf and seam arrays must be identical each time.\n- On a sloped, noisy height field, compare each fine edge's surviving vertices with the coarse edge. Require bit-identical positions and no uncovered pixels in a high-contrast wireframe or background test.",
+  "evidence": [
+    {
+      "path": "packages/three/src/quadtree/nodeStore.ts",
+      "start": 7,
+      "end": 42,
+      "symbol": "createNodeStore"
+    },
+    {
+      "path": "packages/three/src/quadtree/nodeStore.ts",
+      "start": 44,
+      "end": 70,
+      "symbol": "beginFrame"
+    },
+    {
+      "path": "packages/three/src/quadtree/nodeStore.ts",
+      "start": 76,
+      "end": 105,
+      "symbol": "ensureChildren"
+    },
+    {
+      "path": "packages/three/src/quadtree/refine.ts",
+      "start": 12,
+      "end": 57,
+      "symbol": "refineLeaves"
+    },
+    {
+      "path": "packages/three/src/quadtree/refine.ts",
+      "start": 59,
+      "end": 86,
+      "symbol": "shouldSplit"
+    },
+    {
+      "path": "packages/three/src/quadtree/balance2to1.ts",
+      "start": 8,
+      "end": 22,
+      "symbol": "scheduleSplit"
+    },
+    {
+      "path": "packages/three/src/quadtree/balance2to1.ts",
+      "start": 36,
+      "end": 80,
+      "symbol": "candidateLevel"
+    },
+    {
+      "path": "packages/three/src/quadtree/balance2to1.ts",
+      "start": 82,
+      "end": 100,
+      "symbol": "anySplit"
+    },
+    {
+      "path": "packages/three/src/quadtree/spatialIndex.ts",
+      "start": 3,
+      "end": 29,
+      "symbol": "mix32"
+    },
+    {
+      "path": "packages/three/src/quadtree/spatialIndex.ts",
+      "start": 31,
+      "end": 69,
+      "symbol": "createSpatialIndex"
+    },
+    {
+      "path": "packages/three/src/quadtree/spatialIndex.ts",
+      "start": 71,
+      "end": 112,
+      "symbol": "insertSpatialIndexRaw"
+    },
+    {
+      "path": "packages/three/src/quadtree/spatialIndex.ts",
+      "start": 118,
+      "end": 143,
+      "symbol": "lookupSpatialIndexRaw"
+    },
+    {
+      "path": "packages/three/src/quadtree/seams.ts",
+      "start": 27,
+      "end": 84,
+      "symbol": "scratchParentNbr"
+    },
+    {
+      "path": "packages/three/src/quadtree/seams.ts",
+      "start": 86,
+      "end": 132,
+      "symbol": "childLevel"
+    }
+  ],
+  "files": [
+    "packages/three/src/quadtree/nodeStore.ts#L7-L42",
+    "packages/three/src/quadtree/nodeStore.ts#L44-L70",
+    "packages/three/src/quadtree/nodeStore.ts#L76-L105",
+    "packages/three/src/quadtree/refine.ts#L12-L57",
+    "packages/three/src/quadtree/refine.ts#L59-L86",
+    "packages/three/src/quadtree/balance2to1.ts#L8-L22",
+    "packages/three/src/quadtree/balance2to1.ts#L36-L80",
+    "packages/three/src/quadtree/balance2to1.ts#L82-L100",
+    "packages/three/src/quadtree/spatialIndex.ts#L3-L29",
+    "packages/three/src/quadtree/spatialIndex.ts#L31-L69",
+    "packages/three/src/quadtree/spatialIndex.ts#L71-L112",
+    "packages/three/src/quadtree/spatialIndex.ts#L118-L143",
+    "packages/three/src/quadtree/seams.ts#L27-L84",
+    "packages/three/src/quadtree/seams.ts#L86-L132"
+  ],
+  "blobs": {
+    "packages/three/src/quadtree/refine.ts": "295a43aa69607ea6c71e467cbab302fa4810bccb",
+    "packages/three/src/quadtree/balance2to1.ts": "9a70d79bbfb5c9e2a0478bbab38d5444345143c1",
+    "packages/three/src/quadtree/seams.ts": "1999cd24fc3e1917e916749d2c62639665327ecd",
+    "packages/three/src/quadtree/nodeStore.ts": "c923aa9f9af7682d90564d4036eae946f007afff",
+    "packages/three/src/quadtree/spatialIndex.ts": "4de5177846b070f658feca5ecadbafc5d5b4b98a"
+  },
+  "verify": {
+    "score": 0.96,
+    "supported": 24,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "large_cbt keeps persistent triangle bisectors, propagates splits through twins and merges incrementally.",
+        "verdict": "unsupported",
+        "note": "No source for that project is among the supplied lines."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:24:49.608Z"
+  },
+  "brief": "High oblique in-engine view of one vast mountain landscape under low sunlight, a single sharp peak in the foreground. A thin glowing quadtree grid drapes over the terrain: tiny square tiles cluster around the peak, then double in size ring by ring toward huge tiles at the horizon. Every edge-sharing pair differs by at most one size step, forming clear, even bands. Bold, uncluttered composition, readable at thumbnail size. No text, numbers, logos or interface."
+}
