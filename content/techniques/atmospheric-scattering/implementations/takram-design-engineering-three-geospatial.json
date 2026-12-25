@@ -1,0 +1,311 @@
+{
+  "id": "atmospheric-scattering--takram-design-engineering-three-geospatial",
+  "technique": "atmospheric-scattering",
+  "variant": "Bruneton LUTs with aerial perspective",
+  "repo": "takram-design-engineering/three-geospatial",
+  "sha": "b012ad06d858fc035d88aacfd73f092f93c994e4",
+  "tech": "TypeScript / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build transmittance, irradiance and scattering tables order by order in resumable GPU slices, then recover sky radiance and camera-to-surface haze by table lookup, with separate higher-order scattering for shadow shafts and an altitude offset for ellipsoidal planets.",
+  "needs": "Requirements: filterable float or half-float RGBA 2D and 3D targets, rendering or compute writes to 3D slices, additive writes, a resumable job queue, scene depth, camera matrices, a linear HDR scene buffer, a unit sun direction, and a planet-fixed frame centred on the planet (ECEF).\n\nNot in the supplied files: table sizes, atmosphere constants, the length-unit scale, the shared helpers (boundary distances, forward mappings, phase functions, segment transmittance), the precompute output wrappers, the sky wrapper with sun and moon, the effect's vertex shader, and the body of the altitude-offset function. Replacements are given below and marked PROPOSED. They are not observations of this repository.",
+  "mechanism": "**Why it works.** In a spherical atmosphere, radiance along a ray depends on radius r, view-zenith cosine μ, sun-zenith cosine μs and view-sun cosine ν. Each scattering order integrates the previous one. Tables hold light from a point to the atmosphere boundary, so a finite segment is start minus transmittance times end.\n\n**Medium (observed).** With h = r − Rb, layer density is clamp(a·exp(b·h) + c·h + k, 0, 1). Layer 0 applies when h < its width, otherwise layer 1. Optical depth is the sum of coefficient × ∫density for Rayleigh scattering, Mie extinction and absorption extinction, each using 500 trapezoid intervals (501 samples).\n\n**Inverse mappings (observed).** Let U(u,N) = (u − 0.5/N)/(1 − 1/N), H = √(Rt² − Rb²), ρ = H·x_r and r = √(ρ² + Rb²).\n- Upward or missing ray: d = (Rt − r) + x_μ[(ρ + H) − (Rt − r)], μ = (H² − ρ² − d²)/(2rd), or 1 if d = 0.\n- Scattering v < 0.5 is a ground hit: x = U(1 − 2v, Nμ/2), d = (r − Rb) + x[ρ − (r − Rb)], μ = −(ρ² + d²)/(2rd), or −1 if d = 0. Otherwise use x = U(2v − 1, Nμ/2) with the upward formula.\n- Sun: A = (D − dmin)/(H − dmin), where dmin = Rt − Rb and D is the top distance from Rb at μs_min. Then a = A(1 − x)/(1 + xA), d = dmin + min(a,A)(H − dmin), μs = (H² − d²)/(2Rb·d).\n- ν = 2i/(Nν − 1) − 1 for tile i, then clamped to μμs ± √((1 − μ²)(1 − μs²)).\n- Irradiance: r is linear in height and μs = 2x − 1.\n\n**Order loop (observed).**\n1. Write transmittance. For half-float, also write a temporary optical-depth table that later passes read, avoiding underflow of tiny transmittance.\n2. Write direct irradiance to a delta table: solar irradiance × T × averaged cosine. The cosine is 0 below −α, μs above α, and (μs + α)²/(4α) between, where α is the sun's angular radius. The accumulated irradiance is initialised without direct light.\n3. Integrate single scattering with 50 trapezoid intervals. The integrand is T(view segment)·T(to sun)·density. Rayleigh and Mie stay separate, without phase functions.\n4. For n = 2, 3, 4:\n   - Build scattering density J at each table point from 16 polar × 32 azimuth directions. Incident light is order n−1, plus T(to ground)·albedo/π·delta irradiance for ground-hitting directions. Weight by Rayleigh and Mie scattering × density × phase, times sinθ·dθ·dφ.\n   - Then replace delta irradiance with the sky irradiance of order n−1, using 16 polar × 64 azimuth directions with step π/32 and cosine weighting. Add it to the accumulated table. Building J first is essential because J needs the older irradiance.\n   - Integrate J·T along the view ray with 50 trapezoid intervals. Replace delta multiple scattering and add to the combined and optional higher-order tables.\n\nDelta Rayleigh and delta multiple scattering share one texture. Order 1 is consumed before order 2 overwrites it.\n\n**Scheduling (observed).** The job yields after transmittance/direct irradiance, after single scattering, and after each order: five work slices, with a sixth resume to finish. Each slice still submits complete volumes. After the job, transmittance and irradiance are copied to CPU arrays.\n\n**Limits.** The files show calls to the altitude-offset function and sky wrapper, not their formulas. No timings are supplied.",
+  "differs": "It shares ebruneton's table mappings, sample counts and order recurrence, but adds idle-time slices, half-float optical-depth storage, a separate table for orders 2–4 so shadow shafts dim single scattering, bottom-sphere clipping, and ellipsoid altitude correction. Bevy and sebh's Unreal version instead approximate multiple scattering with 64-direction isotropic tables and march camera-dependent sky and aerial views. Here, runtime haze uses fixed table lookups without a per-ray march, and tables survive camera and sun movement. The trade-offs are large 3D textures, a heavy rebuild when atmosphere parameters change, and horizon workarounds. Pick this for globe or geospatial scenes with a mostly fixed atmosphere, especially when views run from ground to orbit. Prefer the marched designs when atmosphere settings animate or memory is tight.",
+  "contract": "**Spaces.** World positions become ECEF through worldToECEFMatrix, are multiplied by METER_TO_LENGTH_UNIT, then receive the altitude offset. Radii, distances and shadow length must share one length unit, and coefficients use its inverse. PROPOSED: kilometres, scale 0.001. Directions are unit ECEF vectors.\n\n**Tables (observed).** RGBA, linear filtering, clamped edges, no colour transform, no depth. A 3D scattering table packs ν tiles of width Nμs along x, μ along y and r along z.\n- Transmittance: dimensionless RGB.\n- Irradiance: sky only, excluding direct sun.\n- Scattering: single Rayleigh plus orders 2–4, in a form later multiplied by the Rayleigh phase.\n- Combined mode: single Mie red is in alpha. Otherwise single Mie has its own volume.\n- Higher order: orders 2–4 only, same phase convention.\n\n**Output.** Aerial lookup returns RGB inscatter and RGB transmittance. Surface colour = colour × transmittance + inscatter.\n\n**Lifetime.** The generator creates the published tables, and its dispose call releases them by default. Calling dispose with textures set to false first detaches the textures from their render targets, so they survive the generator and ownership can pass to the consumer. Delta tables live for one build. Disposal requested during an update is deferred until it finishes.\n\n**Boundaries.** A segment whose closest point to the planet centre lies above Rt returns zero inscatter and unit transmittance. So does a segment with both endpoints below Rb. If only one endpoint is below, it moves to the bottom-sphere intersection.",
+  "steps": [
+    "Define parameters and helpers. Implement the density profile, sphere distances, phase functions, and forward plus inverse mappings from the integration section. Round-trip texel centres on the CPU before writing GPU passes.",
+    "Allocate published transmittance, irradiance, scattering and higher-order tables, plus delta irradiance, delta Rayleigh, delta Mie and scattering density. Alias delta multiple scattering to delta Rayleigh. For half-float add an optical-depth table. PROPOSED: explicitly clear every accumulated table at job start.",
+    "Build slice 1: transmittance, optional optical depth, delta direct irradiance, and zeroed accumulated irradiance. Build slice 2: delta Rayleigh, delta Mie, and combined scattering with Mie red in alpha.",
+    "Build one slice per order n = 2, 3, 4, strictly in this sequence: J from order n−1 and the old delta irradiance; delta irradiance from order n−1; add that irradiance; write delta multiple scattering; add it to combined and higher-order tables. Unbind outputs and yield.",
+    "Read back transmittance and irradiance if CPU lighting needs them. Free the delta tables. PROPOSED: publish all tables together only after completion, retaining the old set until then.",
+    "Implement the sky lookup, then the segment lookup with bottom clipping, space-camera relocation, horizon bias and shadow-length handling.",
+    "Add the full-screen composite: reconstruct position from depth, convert to corrected ECEF, blend geometric error, optionally light the surface, then apply transmittance and inscatter. Route far-depth pixels to the sky lookup.",
+    "Run the fixture and tests, then profile each slice and both runtime branches."
+  ],
+  "integration": "**Helpers (PROPOSED, standard geometry).** Let q(R) = r²(μ² − 1) + R².\n- dTop = max(0, −rμ + √max(q(Rt),0)); dGround = max(0, −rμ − √max(q(Rb),0)); ground hit when μ < 0 and q(Rb) ≥ 0.\n- Forward texel mapping: u = 0.5/N + x(1 − 1/N). x_r = ρ/H; x_μ = (d − dmin)/(dmax − dmin), or 0 for a zero denominator. Ground half v = 0.5 − 0.5u; other half v = 0.5 + 0.5u, with size Nμ/2. x_μs = max(1 − a/A,0)/(1 + a), where a = (dTop(Rb,μs) − dmin)/(H − dmin). u_ν = (ν + 1)/2.\n- Segment end: rd = clamp(√(r² + 2rμd + d²), Rb, Rt), μd = (rμ + d)/rd. T = min(T(r,μ)/T(rd,μd),1) for a miss, or min(T(rd,−μd)/T(r,−μ),1) for a hit. With optical-depth storage use exp(−max(τ_numerator − τ_denominator,0)).\n- Sun transmittance = T(r,μs)·smoothstep(−sα, sα, μs − c), with s = Rb/r and c = −√max(1 − s²,0).\n- PR = 3(1 + ν²)/(16π). PM = 3(1 − g²)(1 + ν²)/[8π(2 + g²)(1 + g² − 2gν)^1.5].\n\n**Four-dimensional fetch (observed).** t = u_ν(Nν − 1), i = floor(t), f = t − i. Blend 3D samples at x = (i + u_μs)/Nν and (i + 1 + u_μs)/Nν by f.\n\n**Storage rule (PROPOSED, needed for runtime consistency).** Divide each multiple-scattering result by PR(ν) before adding it to published tables. Keep delta multiple scattering undivided, since the next order reads it as radiance.\n\n**Starting values (PROPOSED).** Rb 6360, Rt 6420 km. Rayleigh (0.005802, 0.013558, 0.0331)/km, density exp(−h/8). Mie scattering 0.003996/km, extinction 0.00444/km, density exp(−h/1.2), g 0.8. For both, set layer 0 width to 0. Absorption (0.00065, 0.001881, 0.000085)/km, with density h/15 − 2/3 below 25 km and −h/15 + 8/3 above. Solar irradiance (1.474, 1.8504, 1.91198), α 0.004675 rad, albedo 0.1, μs_min −0.2079, luminance conversion 1. Sizes: transmittance 256×64, irradiance 64×16, Nr 32, Nμ 128, Nμs 32, Nν 8.\n\n**Sky lookup (observed).** Compute s = −rμ − SafeSqrt((rμ)² − r² + Rt²). If s > 0, advance the camera by s along the ray, set r = Rt and add s to rμ. Otherwise, if r > Rt, return zero with unit transmittance. There is no separate miss test: SafeSqrt clamps a negative argument to 0, so a missing ray with negative rμ still gets s > 0 and is moved rather than returning zero. Result = S·PR + M·PM. When the ground option is off, treat every ray as missing ground. PROPOSED: test for an atmosphere miss explicitly before moving the camera.\n\n**Aerial lookup (observed).**\n1. Reject or clip the segment, relocate a space camera, and compute d and the ground flag.\n2. For a miss, μ = max(μ, −√(1 − Rb²/r²) + 0.004), which limits horizon artifacts.\n3. T is the full-segment transmittance. Let d′ = max(d − l,0) for shadow length l. Sample the end state at d′, with rd, μd as above and μsd = (rμs + d′ν)/rd. Ts is transmittance to d′, equal to T if l = 0.\n4. With a higher-order table Q: S = (S0 − Q0) − Ts(Sp − Qp) + Q0 − T·Qp. Without it: S = S0 − Ts·Sp. Mie: M = M0 − Ts·Mp.\n5. In combined mode, rebuild Mie from the subtracted result: M = S·(Mred/Sred)·(βR,red/βM,red)·(βM/βR), or 0 if Sred < 1e−5.\n6. Multiply M by smoothstep(0, 0.01, μs), then return S·PR + M·PM.\n\nFor the sky with l > 0, sample at distance l, then use (S − Q)·T(l) + Q and M·T(l).\n\n**Ellipsoid handling.** Observed: an offset is recomputed from the camera's ECEF position, bottom radius and ellipsoid, and added after unit scaling. If camera projection to the surface fails, the update returns early and keeps its previous offset. PROPOSED formula: with geodetic surface point s and normal n below the camera, offset = Rb·n − s in one unit. Add it to both camera and surface.\n\nObserved geometric correction: project (0, maximum ellipsoid radius, −max(height,0)) and take y after perspective division. Weight w = clamp((41.5 − y)/27.7, 0, 1). Build N = normalize(position/ellipsoidRadii²), then blend the normal toward N and the position toward Rb·N by w.\n\n**Frame order.** Update camera, offset and w; update input bindings; draw the scene; reconstruct positions; correct geometry; light; apply haze; composite the premultiplied overlay. An overlay with alpha 1 exits early. Optional deferred lighting is colour·albedoScale/π × (sun + sky). Sky irradiance is scaled by (1 + n·p/r)/2. Defaults are sun and sky lighting off, haze on, sky drawing off.\n\n**Fallback (PROPOSED).** Until all tables exist, pass colour through. On a build error, restore renderer state, clear the busy flag and keep the previous tables.",
+  "cost": "Derived with the PROPOSED sizes. One volume is 256×128×32 = 1,048,576 texels: 16 MiB as RGBA32F or 8 MiB as RGBA16F. The default combined mode with higher order keeps two volumes and needs three temporary ones, so the volume peak is 80 MiB or 40 MiB. Separate Mie adds one volume. Preserving an old set during a rebuild adds two more.\n\n**Build work.**\n- Transmittance: 16,384 × 3 × 501 ≈ 24.6 million density evaluations.\n- Single scattering: 51 samples × 1,048,576 × 3 passes ≈ 160 million integrands.\n- Density: 512 directions × 1,048,576 ≈ 537 million direction evaluations per order, 1.61 billion for three orders. This is the likely first target.\n- Multiple scattering: about 160 million samples per order, since three passes repeat the integral.\n- Volume draws: 96 + 3 × 128 = 480 layers.\n\nWhere multiple outputs and suitable blending are available, calculate each integral once and write all destinations (PROPOSED).\n\n**Runtime.** One aerial lookup uses 4 filtered 3D fetches in combined mode, 8 with higher order, plus transmittance reads. Work scales with covered pixels, not scene objects.\n\n**Profiling plan.** Record GPU time per pass and per layer, maximum idle-slice duration, peak memory, and full-screen cost separately for sky, aerial and shadow-length branches. If one order causes a hitch, yield every few layers while keeping the pass order.",
+  "risks": "- **Sky brightens after a second build.** The higher-order table is only written additively, and no clear appears in the supplied update path. Compare hashes after two builds; clear it first.\n- **Wrong second or third order.** Delta irradiance was replaced before J was built, or the aliased table was overwritten early. Capture pass inputs for each order.\n- **Dark or blocky long paths in half-float.** Transmittance underflowed. Check that later passes read optical depth and exponentiate the difference.\n- **Bright horizon line.** Ground and sky halves are filtered together, or the bias is missing. Display the ground flag and μ.\n- **Coloured haze close to the camera.** Mie reconstruction divided by tiny red scattering. Display Sred and check the 1e−5 cutoff.\n- **Haze jumps with latitude.** The offset is stale, in metres, or applied to only one endpoint. Print corrected radius minus Rb.\n- **Frame hitches despite idle scheduling.** Idle callbacks limit when submission happens, not GPU duration. Time each slice.\n- **One-frame stale input.** The observed update chain short-circuits: when one input changes shader configuration, later checks wait for another update. Evaluate every check, then combine results.\n- **Wrong sun-disc edge.** The effect initially stores the angular radius in a cosine-named value; only its setter applies cosine. Initialise with cos(α).\n- **Disposal never completes.** An exception can leave the busy flag set, since the supplied update has no final cleanup block. Inject a pass failure.",
+  "fixture": "Arithmetic checks, calculated by hand rather than run in the engine.\n\n**1. Mapping.** Rb = 6360, Rt = 6420, x_r = 0, so H = √766800 = 875.6712 and r = 6360.\n- x_μ = 0: d = 60, μ = (766800 − 3600)/(2·6360·60) = 1.\n- x_μ = 0.5: d = 467.8356, μ = 547929.85/5950868.8 = 0.092076.\n- x_μ = 1: d = H, μ = 0.\n\n**2. Transmittance.** Constant density 1, extinction 0.01/km, vertical 60 km path. Optical depth = 0.6, so T = 0.548812.\n\n**3. Shadowed segment.** S0 = 1.0, Q0 = 0.3, Sp = 0.6, Qp = 0.2, T = 0.5, Ts = 0.7. Single part = 0.7 − 0.7·0.4 = 0.42. Higher part = 0.3 − 0.5·0.2 = 0.20. Expected S = 0.62. Without the higher-order table, expected S = 1 − 0.7·0.6 = 0.58.\n\n**4. Mie reconstruction.** S = (0.2, 0.3, 0.5), Mred = 0.1, βR = (0.005, 0.01, 0.03), βM = 0.004 in all channels. The scalar is 0.5·1.25 = 0.625 and βM/βR = (0.8, 0.4, 0.133333). Expected M = (0.1, 0.075, 0.0416667).\n\n**5. Ellipsoid (PROPOSED offset).** Equatorial surface s = (6378.137, 0, 0) km, n = (1, 0, 0), camera 1 km above. Offset x = 6360 − 6378.137 = −18.137. Expected corrected camera x = 6361, altitude 1 km.\n\n**6. Geometric blend.** Projected y = 27.65 gives w = 13.85/27.7 = 0.5.",
+  "test": "These are proposed checks; none have been executed.\n\n**Normal**\n- Reproduce all fixture values within 1e−4 absolute in double precision.\n- Round-trip every transmittance texel and representative scattering texels in both μ halves. Accept coordinate error below 1e−4 in double precision, excluding degenerate d-range texels and clamped ν.\n- Compare 100 fixed-seed, unshadowed segments with a 2,000-step single-scattering reference, using a table built from order 1 only. Start with a 5% relative tolerance where reference radiance exceeds 1e−3, and record failures near the horizon separately.\n\n**Boundary**\n- A segment entirely above Rt, and one with both endpoints below Rb, returns exactly zero inscatter and unit transmittance.\n- One endpoint below Rb is moved to radius Rb within 1e−3 km.\n- A camera above Rt gives the same result as one started at its entry point, within 1e−4.\n- Test r = Rb and r = Rt, μ = ±1, ν = ±1, μs around 0 to 0.01, and shadow length 0, d and greater than d. Require finite output.\n- With shadow length 0, enabling the higher-order table must not change the result beyond 1e−5 in float32.\n\n**Regression**\n- Build twice with identical parameters. Every published texel must match within 1e−6 relative or 1e−7 absolute in float32.\n- Log passes and assert J precedes the irradiance replacement for n = 2, 3, 4, with five work slices.\n- Request disposal mid-build. Resources must survive until completion, then be released once.\n- Change overlay and shadow inputs in one frame. With the proposed non-short-circuit update, both must bind that frame.\n- Move the camera from equator to pole at 1 km geodetic altitude. Corrected altitude must stay within 1 m of 1 km, using double precision on the CPU.",
+  "evidence": [
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 60,
+      "end": 97,
+      "symbol": "GetProfileDensity"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 99,
+      "end": 145,
+      "symbol": "GetRMuFromTransmittanceTextureUv"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 158,
+      "end": 176,
+      "symbol": "ComputeSingleScatteringIntegrand"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 187,
+      "end": 222,
+      "symbol": "ComputeSingleScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 224,
+      "end": 277,
+      "symbol": "GetRMuMuSNuFromScatteringTextureUvwz"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 279,
+      "end": 300,
+      "symbol": "GetRMuMuSNuFromScatteringTextureFragCoord"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 316,
+      "end": 332,
+      "symbol": "GetScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 388,
+      "end": 441,
+      "symbol": "ground_irradiance"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 443,
+      "end": 461,
+      "symbol": "rayleigh_mie"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 463,
+      "end": 508,
+      "symbol": "ComputeMultipleScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 547,
+      "end": 565,
+      "symbol": "average_cosine_factor"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/precompute.glsl",
+      "start": 567,
+      "end": 612,
+      "symbol": "ComputeIndirectIrradiance"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 70,
+      "end": 128,
+      "symbol": "iterateIdle"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 162,
+      "end": 208,
+      "symbol": "deltaMultipleScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 592,
+      "end": 629,
+      "symbol": "computeOpticalDepth"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 631,
+      "end": 663,
+      "symbol": "computeSingleScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 665,
+      "end": 717,
+      "symbol": "computeScatteringDensity"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 719,
+      "end": 757,
+      "symbol": "readRenderTargetPixels"
+    },
+    {
+      "path": "packages/atmosphere/src/PrecomputedTexturesGenerator.ts",
+      "start": 759,
+      "end": 789,
+      "symbol": "disposeQueue"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 60,
+      "end": 108,
+      "symbol": "GetExtrapolatedSingleMieScattering"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 133,
+      "end": 176,
+      "symbol": "distance_to_top_atmosphere_boundary"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 177,
+      "end": 216,
+      "symbol": "shadow_transmittance"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 218,
+      "end": 251,
+      "symbol": "ClipAtBottomAtmosphere"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 253,
+      "end": 309,
+      "symbol": "mu_horizon"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 317,
+      "end": 371,
+      "symbol": "higher_order_scattering_p"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/bruneton/runtime.glsl",
+      "start": 373,
+      "end": 391,
+      "symbol": "GetSunAndSkyIrradiance"
+    },
+    {
+      "path": "packages/atmosphere/src/AerialPerspectiveEffect.ts",
+      "start": 151,
+      "end": 169,
+      "symbol": "aerialPerspectiveEffectOptionsDefaults"
+    },
+    {
+      "path": "packages/atmosphere/src/AerialPerspectiveEffect.ts",
+      "start": 250,
+      "end": 260,
+      "symbol": "cosSunAngularRadius"
+    },
+    {
+      "path": "packages/atmosphere/src/AerialPerspectiveEffect.ts",
+      "start": 330,
+      "end": 382,
+      "symbol": "getAltitudeCorrectionOffset"
+    },
+    {
+      "path": "packages/atmosphere/src/AerialPerspectiveEffect.ts",
+      "start": 487,
+      "end": 504,
+      "symbol": "needsUpdate"
+    },
+    {
+      "path": "packages/atmosphere/src/AerialPerspectiveEffect.ts",
+      "start": 594,
+      "end": 601,
+      "symbol": "sunAngularRadius"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag",
+      "start": 89,
+      "end": 127,
+      "symbol": "correctGeometricError"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag",
+      "start": 133,
+      "end": 148,
+      "symbol": "applyTransmittanceInscatter"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag",
+      "start": 278,
+      "end": 331,
+      "symbol": "vGeometryAltitudeCorrection"
+    },
+    {
+      "path": "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag",
+      "start": 350,
+      "end": 390,
+      "symbol": "applyTransmittanceInscatter"
+    }
+  ],
+  "files": [
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L60-L97",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L99-L145",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L158-L176",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L187-L222",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L224-L277",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L279-L300",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L316-L332",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L388-L441",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L443-L461",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L463-L508",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L547-L565",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl#L567-L612",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L70-L128",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L162-L208",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L592-L629",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L631-L663",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L665-L717",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L719-L757",
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts#L759-L789",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L60-L108",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L133-L176",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L177-L216",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L218-L251",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L253-L309",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L317-L371",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl#L373-L391",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts#L151-L169",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts#L250-L260",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts#L330-L382",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts#L487-L504",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts#L594-L601",
+    "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag#L89-L127",
+    "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag#L133-L148",
+    "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag#L278-L331",
+    "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag#L350-L390"
+  ],
+  "blobs": {
+    "packages/atmosphere/src/PrecomputedTexturesGenerator.ts": "fe4c875435840217c4aeb3875e11eb4260ff0215",
+    "packages/atmosphere/src/shaders/bruneton/precompute.glsl": "700c251f5008457bba4793f2f027619868b33aee",
+    "packages/atmosphere/src/shaders/bruneton/runtime.glsl": "d3f4f5e6242a0b3968b2ffa33ab5a13bf8f38b3d",
+    "packages/atmosphere/src/AerialPerspectiveEffect.ts": "f7012979391314132771e6ba7b3319ecf3acfdd8",
+    "packages/atmosphere/src/shaders/aerialPerspectiveEffect.frag": "4c2eb770df7c35d167ad03c44c2b1338b1cc5b41"
+  },
+  "verify": {
+    "score": 0.926,
+    "supported": 25,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "SafeSqrt clamps a negative argument to 0, so a sky ray that misses the atmosphere with negative rμ is moved instead of returning zero.",
+        "verdict": "unsupported",
+        "note": "The sky lookup calls SafeSqrt, but its definition is not among the supplied lines."
+      },
+      {
+        "section": "integration",
+        "claim": "The frame order is camera, offset and weight update, then input bindings, then drawing the scene, then reconstruction and shading.",
+        "verdict": "unsupported",
+        "note": "The update method shows camera then binding updates, but nothing shows the scene being drawn after them."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:58:02.189Z"
+  },
+  "brief": "A geospatial Three.js view from high altitude: Earth's curved limb, hazy blue atmosphere thickening toward the horizon, mountain ranges fading with aerial perspective under a low sun. A thin white overlay traces one view ray from camera through the atmosphere shell to a mountain, dotted with sample points, each sending a faint line toward the sun. The ray's far continuation, beyond the mountain to the atmosphere's edge, is dashed, showing the subtracted segment."
+}

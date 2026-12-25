@@ -1,0 +1,178 @@
+{
+  "id": "sprite-geometry-reconstruction--rhinoc-xprite-phase",
+  "technique": "sprite-geometry-reconstruction",
+  "variant": "2.5D G-buffer from flat pixels",
+  "repo": "rhinoc/xprite-phase",
+  "sha": "62b3927b11d116ebf3db7c1cfb7458b2dd6cf308",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Convert each flat pixel-art layer into per-pixel masks, distance, height, normals, curvature, cavity and upward-ledge fields, using role-dependent geometry, an exact distance transform and column scans.",
+  "needs": "You need:\n- Same-sized, straight-alpha RGBA8 layers, row-major with a top-left origin.\n- Typed float32, int32 and uint8 arrays, plus float64 scratch.\n- Basic vector maths and a debug view for scalar fields.\n\nMissing upstream part: segmentation, automatic light estimation, painted-light signal and non-flat height/normals come from an external package, @xprite/lighter. Its internals were not supplied. The Oklab helper is also only called. The replacements below are PROPOSED and will not match upstream pixel for pixel. The EDT, curvature, cavity, ledge, outline-average and flat-role rules are OBSERVED in full.",
+  "mechanism": "WHY IT WORKS\nA silhouette gives an inside/outside boundary. Distance from it is a plausible thickness cue, colour clusters give local feature size, and dark lines separate stacked forms. Normals then show which surfaces face up, and a downward scan of each column turns that into \"rows below the nearest ledge\".\n\nOBSERVED PIPELINE\n1. Role. An explicit role is honoured. Auto or missing becomes Prop. Backdrop, Ground, Water and Path are flat roles; Prop, WaterProp and Canopy are volumetric.\n\n2. Volumetric geometry. The external generator is called with shapeStrength 110, normalStrength 100, smoothing 2, facets 65, outline merging on, invertY off and continuous directions requested. Painted-light influence is rounded and clamped to 0..100, default 60. A Canopy, Prop or WaterProp uses the Object preset. The layer's angle takes priority over the option angle and is rounded and wrapped to 0..359 degrees. With no finite angle, the generator's estimate is used. The meaning of the strength units is not visible here. Two normal sets are normalised and kept: stylised (normalX/Y/Z) and continuous (geomNormalX/Y/Z). If continuous directions are absent, the stylised ones are used for both.\n\n3. Silhouette distance. For volumetric layers and Path, this is the Euclidean distance in pixels from each pixel centre to the nearest non-foreground pixel centre. Other flat roles store zero. The transform is separable: a lower envelope of parabolas over columns, then rows, then a square root.\n\n4. Flat roles. Normals are (0,0,1) on foreground, clusters are empty, and the encoded normal is (128,128,255, source alpha). Height is a small relief from luminance and painted signal. Only Path extracts dark outlines.\n\n5. Curvature is the divergence of the continuous normals. Cavity mixes concavity with negative painted signal.\n\n6. Ledges. Each column carries two states, run and currentCap. Air resets run to 99. A ledge sets run to 0 and captures an adaptive cap. Any other foreground pixel increments run up to 99 and keeps the cap.\n\n7. Outline colour is the mean RGB of thin-outline pixels, or (32,34,46,255) when there are none. Oklab L, a and b are stored for foreground on every role except Backdrop.\n\nOPTIONAL PREPASS, OBSERVED\nA single Auto image is treated as a sprite when fewer than 94% of its pixels have alpha above 16. Otherwise a border-connected backdrop may be split into Backdrop and Prop layers, preserving alpha.",
+  "contract": "INPUT\nOne layer: id, width W, height H, RGBA data of length 4WH, optional role, light angle and influence. Any phase mask must have length WH; otherwise raise a range error. In a multi-layer scene all layers share W and H.\n\nCOORDINATES\nIndex i = y*W + x. Image x goes right and y goes down. Normal +X is right, +Y is UP and +Z faces the viewer. Upstream's sign use in curvature and ledge tests is consistent with this. Distances and ledge rows are in source pixels, not screen pixels.\n\nOUTPUT PER PIXEL\n- fg, thinOutline, collisionLedge: uint8, 0 or 1.\n- labels: int32 cluster index. PROPOSED: -1 for background.\n- luminance, silhouetteDistance, paintedSignal, heightField, curvature (-1..1), cavity (0..1), ledgeRows (0..99), maxCapDepth, Oklab L/a/b, and six normal components: float32.\n- normalMap: RGBA8.\n\nOUTPUT PER LAYER\nforegroundArea, minLuminance, luminanceRange (at least 0.04), clusters {pixels, luminance, bounds, spanY}, outline colour, estimated angle and fit, effective angle.\n\nBOUNDARIES\n- Background values: normals, curvature and cavity 0; ledgeRows 99; maxCapDepth 3.0; collision 0.\n- The canvas edge is NOT a distance seed. If no background pixel exists, every distance is 99.\n- Curvature substitutes the centre normal for a missing or background neighbour.\n\nOWNERSHIP\nPROPOSED: the layer owns the buffers. They are immutable after the build and are rebuilt only when pixels, role or light options change. EDT scratch is freed or pooled after use.",
+  "steps": [
+    "Validate and classify. Check the buffer and optional mask lengths, resolve Auto to Prop, and set isFlat for Backdrop, Ground, Water and Path. Allocate zeroed arrays, then fill ledgeRows with 99 and maxCapDepth with 3.0.",
+    "Segment (PROPOSED replacement). Set fg where alpha > 0. Use lum = (0.2126R + 0.7152G + 0.0722B)/255. Flood-fill 4-connected foreground pixels of identical RGB into labels. Record bounds, mean luminance and spanY = maxY - minY + 1. For flat roles pass an empty cluster list to the ledge stage, as observed.",
+    "Build the distance field. Seed background with squared distance 0 and all else with 1e15. If there are no seeds, return 99 everywhere. Otherwise run the 1D parabola-envelope transform on every column, then on every row of that result, and take square roots. Use float64 scratch.",
+    "Extract outlines and painted signal using the formulas in integration. Upstream applies the dark-outline rule only to Path; applying it to volumetric roles is a PROPOSED stand-in for the external detector.",
+    "Create height and normals. Flat roles use the observed relief formula and a +Z normal. Volumetric roles use the PROPOSED dome and central differences. Normalise with a zero-length guard, and store continuous and stylised normals separately.",
+    "Compute curvature and cavity for each foreground pixel from the continuous normals and painted signal. Finish the whole curvature array before starting ledges, because the crease test reads neighbouring columns.",
+    "Scan each column from top to bottom. Measure local body size, test for a silhouette top, an internal outline or a crease, update run and currentCap, then write ledgeRows, maxCapDepth and collisionLedge.",
+    "Average the outline colour, compute Oklab values, encode the normal map, and publish the complete immutable record. Inspect every field as a debug image before connecting effects."
+  ],
+  "integration": "ORDER\nsegmentation -> distance, outline and signal -> height -> normals -> curvature -> ledges -> consumers.\n\n1D EDT (OBSERVED)\nFor samples f, the parabolas at p < q meet at s = ((f[q]+q²)-(f[p]+p²))/(2q-2p). Keep a stack of parabola positions and start boundaries. Pop while s is at or below the top's start boundary, then push q. In a second sweep, advance to the interval containing q and output (q-p)² + f[p]. An optional toroidal mode repeats the line three times and reads the middle copy; the layer builder does not enable it.\n\nPROPOSED PAINTED SIGNAL\nLet normL = (lum-minLum)/lumRange, with lumRange = max(0.04, maxLum-minLum). Use signal = clamp(normL - mean normL of foreground in the surrounding 5x5 window, -0.5, 0.5). Use all zeros for Backdrop, or as the simplest first version. With this stand-in, report estimated angle null and fit 0.\n\nDARK OUTLINE\nRun only if lumRange >= 0.12. Let darkCut = min(0.24, minLum + 0.22*lumRange). Mark a foreground pixel with lum <= darkCut if it touches the canvas edge, has a 4-neighbour in air, or has a 4-neighbour brighter by more than 0.08.\n\nFLAT HEIGHT (OBSERVED)\nh = 1.2*(0.55*normL + 0.45*clamp(0.5 + 2.2*signal, 0, 1)).\n\nVOLUMETRIC HEIGHT (PROPOSED)\nR = clamp(maximum foreground distance, 1, 8); t = min(1, distance/R); h = R*sqrt(1-(1-t)²); background h = 0. Off-canvas samples copy the centre. Let gx = (h right - h left)/2 and gy = (h below - h above)/2. The continuous normal is normalize(-k*gx, +k*gy, 1), with k = 1 initially; tune k over 0.5..2. Copy it to the stylised normal at first. Later, optionally snap azimuth to 8 directions in the stylised copy only.\nEncode each component as round(127.5 + 127.5*n), except that flat roles use the observed (128,128,255).\n\nCURVATURE AND CAVITY (OBSERVED)\ncurvature = clamp(1.35*(nxRight - nxLeft - (nyDown - nyUp)), -1, 1). Positive is convex.\ncavity = clamp(0.72*max(0,-curvature) + 0.28*max(0,-2.5*signal), 0, 1).\n\nLEDGE SCAN (OBSERVED)\nAt the start of each column, run = 99 and cap = 3. At each foreground pixel:\n- body = consecutive foreground, non-outline pixels downward including this one, limited to 28.\n- localSpan = largest cluster spanY at this pixel and up to 5 pixels below, stopping at air or outline. Use 4 if there is no cluster.\n- span = max(min(24, body), min(36, localSpan)).\n- adaptiveCap = clamp(1.35 + 0.58*sqrt(span), 1.6, 4.8).\n- fullBleed = foreground count in row 0 >= 0.85*W.\n- topBoundary = (y=0 and not fullBleed) or (y>0 and the pixel above is air).\n- half = 2 if span >= 14, else 1.\n\nInternal outline ledge: not topBoundary; y >= 1; outline directly above but not here; stylised ny > 0.22; body >= clamp(round(0.25*span), 2, 8); and every side column within half has an outline somewhere in rows y-2..y.\n\nCrease ledge: let m = clamp(round(0.22*span), 3, 6). Require y >= 3, the PREVIOUS run >= m and body >= m. The centre and every side column within half must be foreground at row y with stylised ny > 0.22. Each must also have, one or two rows above, a foreground pixel with curvature < -0.10 or ny < -0.15.\n\nOff-canvas side columns fail both tests. Suppress both internal types when fullBleed and (y <= 4, x <= 2 or x >= W-3). Round halves upward.\n\nIf any ledge test passes, set run = 0 and cap = adaptiveCap; otherwise run = min(99, run+1). Set collision on a ledge when the role is volumetric and (topBoundary or ny > 0.22). For flat roles, set it only on topBoundary for Path, or for Ground that is not fullBleed.\n\nCONSUMERS (PROPOSED)\nDiffuse light = max(0, dot(normal, L)), with L in the same +Y-up space. Multiply ambient by 1 - 0.5*cavity. Allow snow where fg = 1 and ledgeRows < maxCapDepth. Stop particles when they enter a collisionLedge pixel. For moving layers, transform world positions into layer pixels before sampling.\n\nOPTIONAL BACKDROP SPLIT (OBSERVED, first pass)\nFind the dominant opaque border RGB. Require its count >= max(8, half the border) and at least 60% coverage on three edges. Flood-fill exact matches from the border through 4-neighbours. Accept if the fill covers 14%..98% of the canvas and at least 24 visible pixels remain. PROPOSED minimal fallback: keep one Prop layer. Upstream instead tries a perceptual-gradient fill first.",
+  "cost": "DERIVED STORAGE\nThere are 17 float32 fields (68 B), one int32 label (4 B), three uint8 masks (3 B) and one RGBA8 normal map (4 B): 79 B per pixel. At 256x256 that is 65,536*79 = 5,177,344 B, about 4.94 MiB per layer. This excludes source pixels, cluster pixel lists, object overhead and scratch. The EDT adds a temporary float64 grid of 8 B per pixel (512 KiB at this size) plus line buffers.\n\nDERIVED WORK\nThe EDT is O(WH). Curvature reads at most four neighbours. The ledge scan is O(WH) with bounded constants: at most 28 body reads, 5 further cluster positions and 5 columns for each width test. The PROPOSED naive 5x5 signal reads up to 25 samples per pixel.\n\nPROFILING PLAN\nNo timings were measured. Time segmentation, EDT, normals, curvature and ledges separately at 64², 256² and 1024², using empty, solid, noisy and typical sprites. Record median, 95th percentile and peak memory. Noise stresses cluster count; solid art stresses the body scan. If the body scan dominates, precompute it bottom-up per column. Build on asset change, not every frame.",
+  "risks": "- Lighting is upside down, or ledges appear on undersides: normal Y was treated as down. Check that a dome's top has ny > 0 and its underside ny < 0.\n- Convex forms fill with cavity: the vertical divergence sign is wrong. Test the numeric fixture.\n- NaN distances: floating infinity was subtracted from infinity in the envelope. Use a finite 1e15 sentinel and float64.\n- A fully opaque sprite is flat, with distance 99: there are no background seeds. This is observed EDT behaviour. Split the backdrop, or deliberately pad with transparent pixels.\n- Snow appears at a cropped scene's top: check the row-0 occupancy and the 85% rule.\n- Snow stripes appear on small details: view body, span, outline and crease masks separately, and check that the side-column tests are applied.\n- Creases never trigger: confirm that run is read before being updated and that curvature is complete.\n- Curvature is noisy: stylised normals were used instead of continuous ones.\n- Different thresholds at half values: the language uses banker's rounding. For positive x, use floor(x+0.5).\n- Results differ from upstream on volumetric sprites: expected, because the external generator was replaced. Compare the shared field rules using identical injected inputs, not final images.",
+  "fixture": "INPUT\nA 5x5 Prop. Foreground is the 3x3 square x=1..3, y=1..3, in one colour. There is one cluster with spanY 3 and no outline pixels. To isolate the observed rules, inject these values for both normal sets: nx = -0.1, 0, 0.1 for x = 1, 2, 3, and ny = 0.1, 0, -0.1 for y = 1, 2, 3. Painted signal is 0 except -0.2 at (2,2).\n\nDISTANCE\nThe eight outer foreground pixels are 1. The centre is 2, since the nearest air is two pixels away. Background is 0.\n\nCURVATURE\n- Centre: 1.35*(0.1 - (-0.1) - (-0.1 - 0.1)) = 1.35*0.4 = 0.54.\n- (2,1): the pixel above is air, so nyUp uses 0.1. 1.35*(0.2 - (0 - 0.1)) = 0.405.\n- (1,1): 1.35*(0.1 + 0.1) = 0.27.\n\nCAVITY\nAt the centre, 0.72*0 + 0.28*(2.5*0.2) = 0.14. Other pixels are 0. If all injected normals are negated, centre curvature is -0.54 and cavity is 0.72*0.54 + 0.14 = 0.5288.\n\nLEDGES (original normals)\nRow 0 has no foreground, and 0 >= 4.25 is false, so fullBleed is false. At y=1, body = 3, localSpan = 3 and span = 3. Cap = 1.35 + 0.58*sqrt(3) = 2.354589. For each x=1..3, ledgeRows at y=1,2,3 is 0,1,2. maxCapDepth is 2.354589 on all nine pixels. collisionLedge is 1 only at y=1, even though ny is only 0.1, because a top boundary qualifies by itself. Background keeps 99, 3.0 and 0.\n\nPROPOSED DOME CHECK\nWithout injected normals, R = 2, so h(distance 1) = 2*sqrt(0.75) = 1.732051 and h(distance 2) = 2. At (2,1), gx = 0 and gy = (2-0)/2 = 1. With k = 1 the normal is (0, 0.707107, 0.707107).",
+  "test": "These checks are specified, not executed. Use absolute tolerance 1e-5 for floats and exact equality for masks and labels.\n\nNORMAL\n1. Run the fixture. Every listed value must match.\n2. Compare the EDT with brute-force nearest-background search on 200 seeded random masks of sizes 1..24. Exclude masks without seeds. Maximum error <= 1e-4.\n3. Flat Ground pixel with normL = 0.5 and signal = 0: height must be 0.6, normal (0,0,1) and encoded RGB (128,128,255).\n\nBOUNDARY\n4. Empty 5x5 layer: area 0, normals 0, ledgeRows 99, caps 3, no collision, no NaN, and the fallback outline colour.\n5. Fully opaque 5x5 Prop with flat normals and no outlines: all distances 99, ledgeRows 99, caps 3 and no collision, because the top is fullBleed.\n6. Row-0 occupancy on a 20-pixel-wide Prop: 17 foreground pixels suppress row-0 ledges; 16 permit them.\n7. Mask length WH-1 must raise a range error. Angle -10 must become 350.\n\nREGRESSION\n8. Inject a 7x10 Prop, foreground at y=1..9 across all columns, one cluster of spanY 9, outline only across row 4, ny = 0.5 and curvature 0. At (3,5), body = 5, span = 9 and minimum body = 2, so run must reset to 0, cap must be 3.09 and collision must be 1. Remove the outline at (2,4): (3,5) must no longer reset, because its left support is missing.\n9. In the same setup without any outline, set curvature = -0.2 across row 4. At (3,5) the previous run is 3 and m = 3, so it must reset. With curvature = -0.10 exactly it must not.\n10. Build identical input twice: all buffers must be byte-identical and source pixels unchanged.\n\nAccept only if all checks pass and debug views show up-facing normals at sprite tops.",
+  "evidence": [
+    {
+      "path": "src/intrinsic/layer-gbuffer.ts",
+      "start": 48,
+      "end": 82,
+      "symbol": "inferLayerRole"
+    },
+    {
+      "path": "src/intrinsic/layer-gbuffer.ts",
+      "start": 137,
+      "end": 158,
+      "symbol": "generateGeometry"
+    },
+    {
+      "path": "src/intrinsic/layer-gbuffer.ts",
+      "start": 160,
+      "end": 205,
+      "symbol": "silhouetteDistance"
+    },
+    {
+      "path": "src/intrinsic/layer-gbuffer.ts",
+      "start": 207,
+      "end": 241,
+      "symbol": "continuousDirections"
+    },
+    {
+      "path": "src/intrinsic/layer-gbuffer.ts",
+      "start": 243,
+      "end": 286,
+      "symbol": "dominantOutlineColor"
+    },
+    {
+      "path": "src/intrinsic/ledge-fields.ts",
+      "start": 13,
+      "end": 45,
+      "symbol": "computeCurvatureAndCavity"
+    },
+    {
+      "path": "src/intrinsic/ledge-fields.ts",
+      "start": 66,
+      "end": 109,
+      "symbol": "adaptiveD"
+    },
+    {
+      "path": "src/intrinsic/ledge-fields.ts",
+      "start": 111,
+      "end": 137,
+      "symbol": "internalTopOutline"
+    },
+    {
+      "path": "src/intrinsic/ledge-fields.ts",
+      "start": 139,
+      "end": 173,
+      "symbol": "hasHorizontalValleyAbove"
+    },
+    {
+      "path": "src/intrinsic/ledge-fields.ts",
+      "start": 175,
+      "end": 192,
+      "symbol": "canCatchParticle"
+    },
+    {
+      "path": "src/intrinsic/flat-geometry.ts",
+      "start": 53,
+      "end": 100,
+      "symbol": "darkCut"
+    },
+    {
+      "path": "src/intrinsic/flat-geometry.ts",
+      "start": 102,
+      "end": 122,
+      "symbol": "heightField"
+    },
+    {
+      "path": "src/base/edt.ts",
+      "start": 5,
+      "end": 35,
+      "symbol": "edt1D"
+    },
+    {
+      "path": "src/base/edt.ts",
+      "start": 42,
+      "end": 64,
+      "symbol": "DEFAULT_SEED_DISTANCE"
+    },
+    {
+      "path": "src/base/edt.ts",
+      "start": 66,
+      "end": 123,
+      "symbol": "toroidal"
+    },
+    {
+      "path": "src/intrinsic/pseudo-layering.ts",
+      "start": 106,
+      "end": 155,
+      "symbol": "opaqueCount"
+    },
+    {
+      "path": "src/intrinsic/pseudo-layering.ts",
+      "start": 157,
+      "end": 186,
+      "symbol": "solidEdges"
+    },
+    {
+      "path": "src/intrinsic/pseudo-layering.ts",
+      "start": 188,
+      "end": 239,
+      "symbol": "bgRatio"
+    }
+  ],
+  "files": [
+    "src/intrinsic/layer-gbuffer.ts#L48-L82",
+    "src/intrinsic/layer-gbuffer.ts#L137-L158",
+    "src/intrinsic/layer-gbuffer.ts#L160-L205",
+    "src/intrinsic/layer-gbuffer.ts#L207-L241",
+    "src/intrinsic/layer-gbuffer.ts#L243-L286",
+    "src/intrinsic/ledge-fields.ts#L13-L45",
+    "src/intrinsic/ledge-fields.ts#L66-L109",
+    "src/intrinsic/ledge-fields.ts#L111-L137",
+    "src/intrinsic/ledge-fields.ts#L139-L173",
+    "src/intrinsic/ledge-fields.ts#L175-L192",
+    "src/intrinsic/flat-geometry.ts#L53-L100",
+    "src/intrinsic/flat-geometry.ts#L102-L122",
+    "src/base/edt.ts#L5-L35",
+    "src/base/edt.ts#L42-L64",
+    "src/base/edt.ts#L66-L123",
+    "src/intrinsic/pseudo-layering.ts#L106-L155",
+    "src/intrinsic/pseudo-layering.ts#L157-L186",
+    "src/intrinsic/pseudo-layering.ts#L188-L239"
+  ],
+  "blobs": {
+    "src/intrinsic/layer-gbuffer.ts": "b0d0d02d6c2a5068939df3b27ee5e507c9759297",
+    "src/intrinsic/ledge-fields.ts": "b3e1dedf66a6c32d1079eebf3a6bb0be80e0ea3d",
+    "src/intrinsic/flat-geometry.ts": "49d9aa5454103a5022ce6aaa3d9eae61817bec53",
+    "src/base/edt.ts": "02ad94bd99bbf86c110d9de1520819c457b695fd",
+    "src/intrinsic/pseudo-layering.ts": "20665db80eb169e68febf41213ffd9f09c2decd5"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:45:55.243Z"
+  },
+  "brief": "A chunky pixel-art stone lantern with stacked, overhanging tiers fills the frame on a plain dark background, shown as an in-engine 2.5D view. Its left half is flat original pixels; its right half bulges into volume under warm side light, keeping the same palette. Thin cyan overlay: contour rings stepping inward from the silhouette, short surface-normal needles, and vertical scan lines restarting at each ledge. No text, numbers, logos or interface."
+}

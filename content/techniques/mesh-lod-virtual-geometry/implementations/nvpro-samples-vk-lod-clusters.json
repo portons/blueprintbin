@@ -1,0 +1,263 @@
+{
+  "id": "mesh-lod-virtual-geometry--nvpro-samples-vk-lod-clusters",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Persistent-thread GPU cluster-LOD traversal",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "GLSL / C++",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Walk a per-geometry tree of cluster groups with a GPU producer/consumer queue, then use a second kernel to compare each cluster with its generating group and emit one consistent LOD cut for rasterization or cluster BLAS builds.",
+  "needs": "- An offline cluster-LOD builder. Each group needs an object-space sphere and the error of its simplified replacement. Each cluster needs the index of the finer group it was simplified from (its generating group), or a \"none\" value.\n- Errors must not decrease, and spheres must nest, toward coarser levels. The final level must be one group with one cluster.\n- Compute shaders with storage buffers, 32-bit atomics, indirect dispatch, and subgroup ballot, shuffle, broadcast and arithmetic. Subgroups must be full and of known size S.\n- For the persistent mode: 64-bit atomic load/store with acquire/release, or an equivalent safe publication scheme, plus a scheduler that keeps other workgroups progressing while some spin. Otherwise use the multipass mode.\n- Optional: last-frame view-projection matrix and depth pyramid (HiZ), and a group streaming system.",
+  "mechanism": "**Scope.** The supplied files show the LOD storage and tree build, instance seeding, node traversal and group processing. They do not show the simplifier internals, HiZ helpers, counter setup and clearing, numeric configuration constants, or the later draw/BLAS kernels.\n\n**Why it works.** A group stores the error E of the *simplified version of itself*. If that error is too visible, the group's own clusters are needed. A cluster is drawn when its group passes this test and its generating group fails it. All consumers of a group evaluate the same sphere and error, so both sides of a switch agree. With monotonic metrics, one level wins per surface region.\n\n**Metric (observed).** For sphere centre c, radius r, error E, uniform scale s (longest of the three matrix axes), and near distance n:\n\nd = max(n, |eye(c)| − r·s)\npass = E·s/d ≥ τ·q\n\nE, r and d are lengths, so the ratio is dimensionless. τ is `errorOverDistanceThreshold`. q is an error scale, normally 1. In ray tracing, instances that are not primary visible use a configured culled scale instead of being removed.\n\n**Tree (observed).** Node 0 is the root and has one child per LOD level. The level roots follow, then the remaining nodes.\n- Leaves are groups carrying the group's own metric.\n- Interior nodes hold the maximum child error and a sphere merged from the child spheres, so an interior test is conservative.\n- Children are spatially clustered into runs of the preferred node width.\n- A level with one group stores that leaf directly in its level-root slot.\n\n**Seeding (observed).** Each instance is tested against the frustum and optionally HiZ. If the second-to-last level's node fails the metric, or only one level exists, the single coarsest cluster is used directly: rasterization appends it, ray tracing relies on a low-detail BLAS. Otherwise the root is queued.\n\n**Persistent queue (observed).**\n1. When every lane of a subgroup is without a slot, one lane advances the read counter by S. Each lane owns one slot.\n2. Lanes poll their slots. An item is ready only when both 32-bit halves differ from all-ones.\n3. If no lane is ready, the subgroup checks the in-flight task counter and exits at zero.\n4. Ready items are expanded and their children tested. Passing interior nodes go back into the node queue; passing groups go to a separate group queue.\n5. The task counter grows by the number of nodes that actually fit, before their payloads are stored. It shrinks by the number of consumed items only after their children are handled. It therefore cannot reach zero while a consumed parent may still add work.\n6. The subgroup whose subtraction reaches zero writes the group kernel's indirect dispatch.\n\nLanes still waiting keep their slots while other lanes proceed. New slots are claimed only when the whole subgroup is free.\n\n**Dense expansion (observed).** Child counts are prefix-summed across the subgroup. With total T, the subgroup runs ceil(T/S) iterations, and each lane maps its virtual index to a parent and child. This avoids idle lanes when child counts differ.\n\n**Multipass mode (observed).** A dispatch processes only slots from a supplied start to end. New nodes are consumed by a later pass. It uses neither polling nor the task counter.\n\n**Group kernel (observed).** One thread handles one group and loops over its clusters. It applies the negated metric to each generating group. A missing or non-resident generating group forces the cluster to be accepted.\n\n**Streaming (observed).** A non-resident group is not traversed. An atomic maximum on its address slot stores the current request frame, so only the first requester in a frame appends a load. The group kernel's residency rule then keeps the coarser cluster.\n\n**Visibility (observed).** In rasterization, node boxes are tested against last frame's view, with optional HiZ. A two-pass variant records items within the current frustum that failed visibility, and the second pass seeds from those lists.",
+  "differs": "The listed entries mostly cover building LODs, whole-object LOD choice, or simpler cut selection. three-nanite walks groups on the CPU, nanite-webgpu's shader tests each meshlet, and threejs-nanites trims a per-instance cluster list before testing. This one descends a tree of groups on the GPU, using self-feeding workers and a second kernel for clusters. It skips whole subtrees and handles uneven instance sizes without CPU sorting. It also integrates residency requests and feeds either rasterization or cluster BLAS builds. The price is subgroup requirements, careful memory ordering, fixed queue capacities and reliance on scheduler progress, eased by the multipass mode. Pick it for very large streamed scenes on capable desktop GPUs. For WebGL-class targets or small scenes, a flat or CPU cut is simpler.",
+  "contract": "**Metric:** five floats, namely sphere centre xyz, radius and error. All are object-space lengths.\n\n**Node:** metric plus one 32-bit packed word. It holds an is-group flag and either (first child, child count − 1) or (group index, cluster count − 1). Field widths are not in the supplied files.\n*Proposed layout:* 1 flag bit, then 26 + 5 bits for interior nodes or 23 + 8 bits for groups. Forbid the all-ones word.\n\n**Queue item (observed):** 64 bits, instance ID in the low half and packed node in the high half. Optional tags share the instance word, so strip them before indexing. The output list uses the same 64-bit shape, with a cluster ID in the high half.\n\n**Owners and lifetime:**\n- Geometry, nodes and groups are read-only during traversal and persist across frames.\n- Queues, counters and output lists belong to one view and one frame.\n- Only the streaming system changes residency, outside traversal.\n\n**Spaces:** spheres and boxes are object space. The sphere centre is transformed to eye space for distance. Radius and error are multiplied by s.\n\n**Boundaries:** equality passes the metric. A camera inside a sphere uses d = n. Lists have fixed capacity; counters may exceed it, so every consumer must clamp.\n\n**Output:** an unordered list of (instance, cluster) pairs. The ray-tracing path also increments a per-instance cluster count for later BLAS list allocation.",
+  "steps": [
+    "Prepare the data. For every group store the sphere and error of its simplified result; for every cluster store its generating group or none. Validate that each coarser group's error is at least, and its sphere contains, those of the generating groups it covers. Proposed: give the terminal group a very large finite error so it always passes.",
+    "Build the tree. Reserve node 0, then L level-root slots, then the other nodes. For each level create group leaves, spatially sort them, and combine runs of W into parents until one remains. Each parent takes the maximum child error and a sphere enclosing all child spheres. Reorder a child array before parents record offsets into it. Add the root over the L level roots, and compute a box per node for culling.",
+    "Write a scalar CPU reference: a simple stack over nodes, followed by the cluster test. Keep its sorted output as the oracle for both GPU modes.",
+    "Implement seeding and the multipass mode. Seed visible instances, then dispatch successive slot ranges, taking each new range from the clamped write counter, until a range is empty. Then dispatch the group kernel.",
+    "Implement subgroup expansion. Prefix-sum child counts, iterate over ceil(T/S) runs, and map each virtual lane to its parent and child. Mark lanes beyond T invalid, but keep their reads in bounds.",
+    "Implement the persistent mode. Clear all node slots to all-ones and set the task counter to the number of stored seeds. Reserve space, add stored nodes to the task counter, then publish payloads with release semantics. Subtract consumed items last, and let the subgroup that reaches zero write the indirect arguments.",
+    "Implement the group kernel. Fetch each cluster's generating metric, accept on failure or absence, apply cluster visibility, and append with one atomic per subgroup. Clamp writes to capacity.",
+    "Add streaming and two-pass occlusion only after the outputs match the reference. Add overflow counters and a readback path at the same time."
+  ],
+  "integration": "**Frame order (proposed where setup is not supplied):**\n1. Update the camera, instance matrices and residency.\n2. Reset counters. In persistent mode also clear node slots to all-ones. Write a zero group dispatch, so a frame with no seeds is valid.\n3. Run seeding, then a barrier.\n4. Set taskCounter = min(nodeWriteCounter, nodeCapacity). Launch a fixed number of worker groups, or none if this is zero.\n5. Run traversal, then a barrier covering storage and indirect arguments.\n6. Run the group kernel with ceil(min(groupCount, groupCapacity)/G) workgroups, where G is its workgroup size. Discard threads beyond the clamped count.\n7. Build draw or BLAS arguments from the clamped output count.\n\n**Decision rules (observed):**\n- Descend or open a group: valid AND metric passes AND, for groups, resident.\n- Accept a cluster: generating group absent, non-resident, or failing its metric.\n- Emit: accepted AND visible in rasterization. The ray-tracing cluster list has no cluster visibility cull.\n- Use the same q in both kernels for the same metric.\n\n**Stored count on append (observed).** For reservation offset o, request count k and capacity C: stored = min(k, C − min(o, C)). Add only this to the task counter.\n\n**Threshold (proposed).** For p pixels, viewport height H and vertical field of view f: τ = p·2·tan(f/2)/H. Start with p = 1 and q = 1 and tune p by looking at transitions. The source's numeric threshold and culled scale are not supplied.\n\n**Other proposed starting values:** W = 8 children; S equal to the device's enforced subgroup size; worker workgroup size equal to S; G = 64; one worker group per few hardware compute slots, then tuned by measurement.\n\n**Builder choice (observed).** The group target is lowered until p + floor(p/3) does not exceed the configured maximum, because the partitioner may exceed its target. A maximum of 32 gives 24.\n\n**Fallbacks:**\n- Observed: a non-resident finer group leaves the coarser cluster drawn. If the request list is full, the entry is dropped and can be requested again next frame.\n- Proposed: keep the terminal group of every geometry resident at all times. If polling is unreliable on a device, select multipass. If a queue overflows, raise τ or grow capacity next frame.\n\n**Connecting outputs.** Rasterization fetches (instance, cluster) by draw or task index. For cluster BLAS, use per-instance counts to allocate ranges, then scatter the unordered list into them.",
+  "cost": "**Memory (derived).** Each queue item takes 8 bytes. With node, group and output capacities N, Q and R, the base lists take 8·(N + Q + R) bytes. If all three are 2²⁰ entries, that is 24 MiB. Reject lists for two-pass culling and separate alpha or software-raster lists are extra. The tree has 1 + L + the sum over levels of (nodes in that level − 1) nodes, about groups·W/(W − 1) for large levels.\n\n**Work (derived).** Node cost is proportional to the children of visited nodes, not to all clusters. Each child needs one metric test and, for rasterization, one box test. The group kernel tests every cluster of every opened group. In each expansion run, one elected lane per subgroup advances the node offset, the group offset and, in persistent mode when nodes are stored, the task count. With two-pass reject lists, the same run can also advance the reject-node and reject-group counters. Polling adds memory traffic that depends on how long lanes wait.\n\nClearing node slots costs 8·N bytes of writes per frame in persistent mode.\n\n**Profiling plan.** Timestamp seeding, traversal and group processing separately. Record nodes consumed, groups opened, clusters accepted, runs per expansion, empty polls and peak counters. Compare persistent and multipass on the same camera path, with one huge instance and with many small ones. Sweep W, worker count and p. No timings were measured for this guide.",
+  "risks": "- **GPU hang or timeout:** the task counter was not seeded, was raised by dropped nodes, or spinning workers starve producers. Read back the read, write and task counters. After completion the task counter must be 0. Compare with multipass.\n- **Random missing instances or garbage nodes:** payloads are read before publication, or slots hold last frame's data. Check the clear, the release/acquire pair and the both-halves-valid test. The source has an atomic load/store path as a workaround for some drivers' handling of coherent and volatile memory.\n- **Early exit with lost subtrees:** a parent was subtracted before its children were counted. Assert that the counter never goes negative or returns to zero twice.\n- **Overlapping surfaces or cracks:** metrics are not monotonic, or the two kernels use different q, matrices or scale. Log E·s/d for each group and its generating groups.\n- **Holes under load:** a dropped group may already suppress its coarser replacement. Compare the raw counters with capacity and flag any excess.\n- **Holes while streaming:** the coarser group was evicted while its finer groups were absent. Check that the ancestors stay resident.\n- **Wrong children after expansion:** the subgroup is partial, or its size differs from S. Test expansion alone with uneven counts.\n- **Late appearance after a camera cut:** visibility used last frame's view. Disable HiZ, then add a second pass.\n- **Too much detail on non-uniformly scaled instances:** s uses the longest axis, which is conservative.",
+  "fixture": "One instance with identity transform, so s = 1. Near distance 0.1, q = 1, τ = 0.0015, all boxes visible. Every sphere has centre (0,0,−11) in eye space and radius 1, so d = max(0.1, 11 − 1) = 10.\n\n| Group | Level | Error | E/d | Clusters (generating group) |\n|---|---|---|---|---|\n| G0 | 0 | 0.01 | 0.001 | 0, 1 (none) |\n| G1 | 0 | 0.02 | 0.002 | 2, 3 (none) |\n| G2 | 1 | 0.05 | 0.005 | 4 (G0), 5 (G1) |\n| G3 | 2 | 1e30 | 1e29 | 6 (G2) |\n\n**Tree, W = 2:** node 0 root; node 1 level-0 parent with error 0.02; node 2 = G2; node 3 = G3; node 4 = G0; node 5 = G1. That is 1 + 3 + 2 = 6 nodes.\n\n**Seeding:** the second-to-last level is G2. 0.005 ≥ 0.0015, so the root is queued and the node write counter is 1. The proposed setup step (frame order, step 4) then sets the task counter to 1.\n\n**Traversal:**\n- Root: node 1 passes (0.002) and is queued. G2 and G3 pass and go to the group queue. The task counter goes 1 → 2 → 1.\n- Node 1: G0 fails (0.001), G1 passes (0.002). The task counter goes 1 → 0.\n\nTwo nodes are consumed, five children tested and three groups queued. With G = 64, the group dispatch is 1.\n\n**Clusters:**\n- 2 and 3 have no generating group: draw.\n- 4: G0 fails, so draw.\n- 5: G1 passes, so reject.\n- 6: G2 passes, so reject.\n\n**Expected set:** {2, 3, 4}, in any order. The G0 region uses its simplified cluster 4, and the G1 region uses its original clusters.\n\n**Variants:**\n- τ = 0.006: G2 fails during seeding, so nothing is queued and the output is {6} in the raster path.\n- G1 not resident, τ = 0.0015: one load request for G1, and the output is {4, 5}.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n1. Run the fixture in CPU, multipass and persistent modes. Accept only the sorted set {2,3,4}, node write count 2, group count 3 and, in persistent mode, a final task counter of 0.\n2. On a real asset, use at least 100 fixed-seed cameras without occlusion. Sorted outputs of all three modes must be identical, with no duplicates.\n3. For every leaf-level cluster, follow the generating links to coarser groups. Exactly one level of the chain must be selected.\n\n**Boundary**\n1. Equality: E = 0.5, centre distance 5, r = 1, τ = 0.125 gives exactly 0.125 and must pass.\n2. Camera at the sphere centre: d must equal the near distance, with no NaN.\n3. A one-level geometry must bypass the queue and give its single cluster.\n4. Zero visible instances must finish with a group dispatch of zero.\n5. Child counts 4, 2, 1 with S = 8 must take one run with seven valid lanes, each parent/child pair visited once. With S = 4 they must take two runs.\n\n**Regression**\n1. Set both queue capacities to 1 in the fixture. Traversal must finish with task counter 0, raw node count 2 and raw group count 2, no out-of-bounds write, and overflow reported.\n2. Repeat the persistent fixture 10,000 times with varied worker counts. Every result must match, with no timeout.\n3. Make G1 non-resident: exactly one request for G1 in the frame and output {4,5}. Make it resident next frame: output {2,3,4}.\n4. Scale the instance by 2 and double its eye-space centre distance and the near distance: the selected set must not change.",
+  "evidence": [
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 187,
+      "end": 192,
+      "symbol": "setupTask"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 250,
+      "end": 305,
+      "symbol": "testForTraversal"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 307,
+      "end": 356,
+      "symbol": "rejectNodeCounter"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 396,
+      "end": 437,
+      "symbol": "lastRequestFrameIndex"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 466,
+      "end": 521,
+      "symbol": "storedNodes"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 564,
+      "end": 612,
+      "symbol": "totalRuns"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 648,
+      "end": 706,
+      "symbol": "traversalNodeReadCounter"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 743,
+      "end": 761,
+      "symbol": "tasksBefore"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 772,
+      "end": 787,
+      "symbol": "indirectDispatchGroups"
+    },
+    {
+      "path": "shaders/traversal_run.comp.glsl",
+      "start": 792,
+      "end": 817,
+      "symbol": "traversalNodeStart"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 8,
+      "end": 19,
+      "symbol": "packTraversalInfo"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 314,
+      "end": 317,
+      "symbol": "computeUniformScale"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 351,
+      "end": 361,
+      "symbol": "errorOverDistanceThreshold"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 498,
+      "end": 527,
+      "symbol": "queryWasVisible"
+    },
+    {
+      "path": "shaders/traversal_run_groups.comp.glsl",
+      "start": 126,
+      "end": 145,
+      "symbol": "traversalGroupWriteCounter"
+    },
+    {
+      "path": "shaders/traversal_run_groups.comp.glsl",
+      "start": 258,
+      "end": 317,
+      "symbol": "clusterGeneratingGroup"
+    },
+    {
+      "path": "shaders/traversal_run_groups.comp.glsl",
+      "start": 352,
+      "end": 365,
+      "symbol": "lodAccept"
+    },
+    {
+      "path": "shaders/traversal_run_groups.comp.glsl",
+      "start": 394,
+      "end": 423,
+      "symbol": "clusterReferencesCount"
+    },
+    {
+      "path": "shaders/traversal_init.comp.glsl",
+      "start": 154,
+      "end": 174,
+      "symbol": "useOcclusion"
+    },
+    {
+      "path": "shaders/traversal_init.comp.glsl",
+      "start": 227,
+      "end": 271,
+      "symbol": "childCountMinusOne"
+    },
+    {
+      "path": "shaders/traversal_init.comp.glsl",
+      "start": 293,
+      "end": 300,
+      "symbol": "lowDetailClusterID"
+    },
+    {
+      "path": "shaders/traversal_init.comp.glsl",
+      "start": 311,
+      "end": 331,
+      "symbol": "traversalNodeWriteCounter"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 403,
+      "end": 404,
+      "symbol": "clusterGeneratingGroups"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 551,
+      "end": 558,
+      "symbol": "maxQuadricError"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 693,
+      "end": 697,
+      "symbol": "partition_size"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 794,
+      "end": 811,
+      "symbol": "lastLodLevel"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 845,
+      "end": 875,
+      "symbol": "lodNodeRanges"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 888,
+      "end": 907,
+      "symbol": "groupRange"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 916,
+      "end": 971,
+      "symbol": "meshopt_spatialClusterPoints"
+    },
+    {
+      "path": "src/scene_cluster_lod.cpp",
+      "start": 982,
+      "end": 1006,
+      "symbol": "LOD_LEVEL_NODE_OFFSET"
+    }
+  ],
+  "files": [
+    "shaders/traversal_run.comp.glsl#L187-L192",
+    "shaders/traversal_run.comp.glsl#L250-L305",
+    "shaders/traversal_run.comp.glsl#L307-L356",
+    "shaders/traversal_run.comp.glsl#L396-L437",
+    "shaders/traversal_run.comp.glsl#L466-L521",
+    "shaders/traversal_run.comp.glsl#L564-L612",
+    "shaders/traversal_run.comp.glsl#L648-L706",
+    "shaders/traversal_run.comp.glsl#L743-L761",
+    "shaders/traversal_run.comp.glsl#L772-L787",
+    "shaders/traversal_run.comp.glsl#L792-L817",
+    "shaders/traversal.glsl#L8-L19",
+    "shaders/traversal.glsl#L314-L317",
+    "shaders/traversal.glsl#L351-L361",
+    "shaders/traversal.glsl#L498-L527",
+    "shaders/traversal_run_groups.comp.glsl#L126-L145",
+    "shaders/traversal_run_groups.comp.glsl#L258-L317",
+    "shaders/traversal_run_groups.comp.glsl#L352-L365",
+    "shaders/traversal_run_groups.comp.glsl#L394-L423",
+    "shaders/traversal_init.comp.glsl#L154-L174",
+    "shaders/traversal_init.comp.glsl#L227-L271",
+    "shaders/traversal_init.comp.glsl#L293-L300",
+    "shaders/traversal_init.comp.glsl#L311-L331",
+    "src/scene_cluster_lod.cpp#L403-L404",
+    "src/scene_cluster_lod.cpp#L551-L558",
+    "src/scene_cluster_lod.cpp#L693-L697",
+    "src/scene_cluster_lod.cpp#L794-L811",
+    "src/scene_cluster_lod.cpp#L845-L875",
+    "src/scene_cluster_lod.cpp#L888-L907",
+    "src/scene_cluster_lod.cpp#L916-L971",
+    "src/scene_cluster_lod.cpp#L982-L1006"
+  ],
+  "blobs": {
+    "shaders/traversal_run.comp.glsl": "e7e6abe1cce79cf8ab7fd4ea732d3fc9b470d52b",
+    "shaders/traversal.glsl": "d23fe2aec3769f85c793070738e62c30e87f8046",
+    "shaders/traversal_run_groups.comp.glsl": "cbd0818434252762a569ba6f0d123a936867381b",
+    "shaders/traversal_init.comp.glsl": "649f49dad8223ba94032c445a6a6883aa94677f7",
+    "src/scene_cluster_lod.cpp": "a4cd2b017c2f849048e43186e815259a637c2a52"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:50:10.664Z"
+  },
+  "brief": "In-engine view of one colossal carved stone dragon coiling from close foreground into deep distance. Tint its surface as irregular cluster patches: tiny and finely faceted on the head, progressively broader and simpler toward the tail, joining without cracks. Overlay a thin branching hierarchy, crossed by one glowing cut line, with fine leaders linking deep branches to the head and shallow ones to the tail. Plain dusk background, bold silhouette. No text, numbers, logos or interface."
+}
