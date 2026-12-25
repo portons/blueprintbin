@@ -1,0 +1,248 @@
+{
+  "id": "map-label-placement--forgottenhistory-archon-engine",
+  "technique": "map-label-placement",
+  "variant": "territory-fitted terrain-draped names",
+  "repo": "ForgottenHistory/Archon-Engine",
+  "sha": "f326222e532182893a0765321bbd7c15d3d70553",
+  "tech": "C# / ShaderLab",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Fit each territory's name to the best straight or gently curved line through its thick interior on a worker thread, then build one SDF glyph mesh whose vertex shader rescales, fades and lifts the letters onto a heightmap.",
+  "needs": "Inputs:\n- A row-major province-ID raster (row 0 = top, 0-based pixels), and an owner lookup indexed by province ID (0 = unowned).\n- Per-owner text and an optional capital province.\n- A single-channel heightmap and the map's world rectangle.\n- An SDF font atlas with glyph rectangles, bearings, advances, cap height, point size and padding.\n\nEngine features:\n- Dynamic indexed meshes with a 2D UV, a 4D attribute and a 2D attribute per vertex.\n- Texture sampling in the vertex shader, screen derivatives and alpha blending.\n- One background worker.\n\nSkills: flood fill, least squares and basic clip-space maths. The non-obvious algorithms are described below. The style file that supplies some tuning values was not available, so those values are marked PROPOSED.",
+  "mechanism": "WHY IT WORKS\nA distance field gives the room for text around every interior cell. A label's font size is limited by thickness along its line, by line length divided by text width, and by a global maximum. Comparing the sizes reached by several candidate lines finds a readable fit without solving a general packing problem.\n\nOBSERVED PLACEMENT\n1. Coarse pieces. Sample the map every Downsample=4 px at offset 2. Flood-fill equal nonzero owners with 4-connectivity, recording area and inclusive bounds.\n2. Homeland. This is the owner's component with the most samples of the capital province. If the capital was never sampled, use the cell containing its first pixel. If there is no valid owned capital, use the largest component.\n3. Filtering. The homeland needs area >= MinArea/4 (integer division, 10 by default). Other pieces need area >= MinArea=40 and >= 0.3 of the homeland area. Areas are in coarse cells.\n4. Fine mask. step = clamp(ceil(longest piece side in px / 160), 1, Downsample). Resample ownership with 2*step padding clipped to the map, label the components, keep the one that overlaps the coarse piece most, then add a one-cell empty border.\n5. Distance. Compute the exact Euclidean distance from each inside cell to the nearest outside cell with two 1D squared-distance passes.\n6. Straight candidates. The centre is the d²-weighted mean cell index plus 0.5. If d there is < 1, use the thickest cell instead. Cast lines from -90° up to but excluding 90° in 15° steps, each reaching one mask diagonal either way.\n7. Arc candidate. Thin the mask to a skeleton and keep pixels with d >= 0.35*maxD. Choose the 8-connected component with the largest maxThickness*sqrt(pixelCount). Approximate its longest path with two breadth-first sweeps, then fit a parabola to it.\n8. Selection. Lay text along every candidate and keep the highest score.\n\nOBSERVED RENDERING\nThe renderer spaces glyphs by arc length, rotates each to the local tangent and writes flat world positions. The vertex shader scales each vertex about the label centre, then samples terrain height at the scaled position. Height is therefore correct at quad corners only and is interpolated between them. Depth testing always passes and depth writes are off, so terrain never hides a label.\n\nOBSERVED STATE FLOW\nAn ownership or text change marks the affected owners dirty. A job starts after 0.3 s without changes, or once the oldest pending change is 1.0 s old. Starting clears the dirty set and copies the owner table. Completion removes the old labels for the processed owners, inserts the results and rebuilds the whole mesh. A faulted job is logged, old labels stay, and its owners are not queued again.",
+  "contract": "PLACER INPUT\n- ids: uint16[width*height]; its length must match the dimensions.\n- owners: uint16[]; out-of-range IDs count as unowned.\n- request: {owner, text, capitalProvince, widthRatio}. widthRatio = sum of advances / point size, floored at 0.3. Requests with empty text or no territory yield nothing.\n\nPLACER OUTPUT\nZero or more labels per owner:\n- curve: 2D points in map px, x right, y down, ordered as read.\n- height: em size in map px.\n- room: length in map px of the whole usable inside run, before the central portion is taken.\n\nCOORDINATE SPACES\n- Mask to map: (p + 0.5)*step + origin, where origin = clipped crop start - step.\n- Map to world: X = minX + px*sizeX/W; Z = minZ + (H - py)*sizeZ/H.\n- Heightmap UV: u = (X-minX)/sizeX; v = 1 - (Z-minZ)/sizeZ, followed by any texture tiling and offset.\n- World Y = (heightSample - 0.5)*heightScale. This is an absolute Y and does not add the map plane's own Y.\n\nVERTEX DATA\n- Flat world position and atlas UV.\n- Anchor = (centreX, centreZ, em in map px, world units per map px).\n- Growth cap in the first component of a second UV; the other component is unused.\n\nOWNERSHIP AND LIFETIME\n- The placer holds the ID raster for the map's lifetime; keep it immutable.\n- Each job owns its copied owner table and requests.\n- The main thread owns the label dictionary, font, material and mesh, and destroys them on shutdown.\n\nBOUNDARIES\nThe empty mask border makes the map edge act as a territory edge. A piece returns no label if the mask is under 2 cells on a side, has fewer than 3 inside cells, or has no usable run.",
+  "steps": [
+    "Build the coarse grid. Sample IDs at x*ds + floor(ds/2), and the same for y, clamped to the map. Map IDs to owners and flood-fill equal nonzero owners with an explicit stack. Store component ID per cell, plus owner, area and bounds per component. Verify with a coloured component overlay.",
+    "Select pieces. Find the homeland by capital votes, then the first-pixel fallback, then largest area. Put it first, sort the rest by descending area and apply the two area rules.",
+    "Build each fine mask at the adaptive step. Flood-fill it, vote using coarse cell centres to choose the matching fine component, reject a background win, and copy the winner into a mask with a one-cell false border.",
+    "Compute the distance field. Start inside cells at a huge value and outside cells at 0. For each column and then each row, build the lower envelope of parabolas (q-p)² + f[p]. Parabolas p<q cross at ((f[q]+q²)-(f[p]+p²))/(2(q-p)); drop earlier parabolas whose interval starts at or after the new crossing. Take the square root after the second pass. Use 64-bit arithmetic for crossings.",
+    "Generate straight candidates and lay text along them: resample every 0.5 cell, find the longest run with d>=1, keep its central portion, compute size and score. Complete and test this stage before adding arcs.",
+    "Add the arc. Thin with the two-phase neighbour rule given in integration, prune by thickness, choose a component, and run breadth-first search from any member to its farthest cell and again from there, using step lengths 1 and sqrt(2). Fit the weighted, bend-limited parabola and sample it at 64 points.",
+    "Build the glyph mesh. Measure cumulative curve length, place each glyph centre by arc length, derive tangent and up vectors, and emit four vertices and two triangles per visible glyph. Set bounds tall enough to contain displaced vertices.",
+    "Write the shaders: scale about the anchor, sample height at the scaled position, project, compute fades, then composite the SDF face over its shadow.",
+    "Add the asynchronous update loop: dirty set, debounce timers, copied inputs, a single active job and main-thread result application."
+  ],
+  "integration": "UPDATE ORDER (observed)\nEach frame: apply a changed style, collect a finished job, start a job if allowed, then draw in the late update. Prepare text, glyphs and width ratios on the main thread; run only array work on the worker.\n\nLAYOUT (observed)\nFor a run of N samples:\n- cut = floor(N*(1-Fill)/2), n = N-2*cut, L = (n-1)*0.5, room = (N-1)*0.5.\n- Reject if N<4 or n<4.\n- T = linearly interpolated 25th percentile of d over the kept span.\n- height = min(T/Clear, L/widthRatio, MaxHeight/step), with Fill=0.75, Clear=0.55, MaxHeight=88 map px.\n\nMultiply curve offsets, height and room by step on export.\n\nSCORE (observed)\n- elongation = sqrt(largest/smallest eigenvalue) of the unweighted cell-position covariance.\n- pref = 0.35*clamp01((2.4-elongation)/(2.4-1.6)).\n- score = bonus*height*(1-pref*|sin(angle)|); bonus is 1.1 for the arc and 1 for lines. The first candidate wins ties.\n- Curves read left to right; vertical ones read bottom to top.\n\nTHINNING RULE (observed, Zhang-Suen)\nName neighbours P2..P9 clockwise from north. A set pixel is removable if it has 2 to 6 set neighbours and exactly one 0-to-1 transition around the circle.\n- Phase A also needs P2*P4*P6=0 and P4*P6*P8=0.\n- Phase B also needs P2*P4*P8=0 and P2*P6*P8=0.\n\nDelete each phase's pixels together. Repeat until neither phase removes any.\n\nARC FIT (observed)\nUse the path's end-to-end axis as x' and its perpendicular as y'. Fit y'=a*x'²+b*x'+c with squared-error weights (d+0.001)². A singular 3x3 system falls back to the straight chord. With chord length C, sagitta = |a|*(C/2)²; if it exceeds 0.18*C, scale a down to that limit without refitting b and c.\n\nGLYPHS (observed)\n- natural = widthRatio*size, using the unfloored ratio. If it exceeds curve length L, shrink size to fit.\n- For k characters, if k>1 and natural < SpaceBelow*L: gap = min((L-natural)/(k-1), size*MaxGap); otherwise 0.\n- total = natural + gap*(k-1). Start the pen at (L-total)/2 and advance by glyph advance + gap.\n- Tangent t gives up = (t.y, -t.x). Offset the baseline by half the cap height so capitals centre on the curve. Expand both quad and UVs by the atlas padding.\n- grow = clamp(RoomOverflow*room/total, 1, max(MaxScale,1)).\n- A missing glyph advances 0.3 em and draws nothing.\n\nPROPOSED values, because the style file was not supplied: SpaceBelow=0.9, MaxGap=0.5, RoomOverflow=1.0.\n\nVERTEX SHADER (observed; perspective camera)\n- worldPerScreenPx = 2*clipW/(|projection[1][1]|*viewportHeight), at the terrain-lifted centre.\n- z = worldPerMapPx/worldPerScreenPx.\n- need = minScreenHeight/(em*z); cap = max(min(grow, maxScale), 1); scale = clamp(need, 1, cap).\n- sizeFade = 1 - smoothstep(cap, 1.3*cap, need).\n- For a zoom range lo..hi, multiply by smoothstep(0.8*lo, 1.25*lo, z) and by 1-smoothstep(0.8*hi, 1.25*hi, z). A zero limit disables that side.\n- Shader property defaults: minimum 11 px, maximum scale 2.5, lo=0, hi=2.\n\nFRAGMENT SHADER (observed)\n- Average four rotated-grid SDF samples thresholded at 0.5 for the face, and add one offset sample for the shadow.\n- alpha = F + S*(1-F), where F and S are face and shadow coverage times colour alpha. Divide the weighted colour by alpha, then multiply alpha by the fade.\n- Night dimming of up to 35% uses an external helper; it is optional, so use zero night factor without one.\n\nCOORDINATE CAVEAT\nStraight candidates already add 0.5 to the centre, and export adds 0.5 again, so they land half a fine cell right and down. Arc points start as integer cell indices and do not get this double offset. PROPOSED: store all candidate points in cell-edge coordinates, add 0.5 to skeleton indices when creating the path, and export with p*step + origin.\n\nOTHER PROPOSED CHOICES\n- Requeue owners after a failed job.\n- Tag jobs with a map generation number and discard results from an earlier map.\n- For large letters on rough terrain, subdivide each glyph quad.",
+  "cost": "DERIVED, NOT MEASURED\n\nExample map of 5632 x 2048:\n- ID raster: 11,534,336 cells * 2 B = about 23.1 MB.\n- Coarse grid at ds=4: 1408 x 512 = 720,896 cells. Two uint16 arrays plus one int32 array use 8 B/cell, about 5.8 MB. The whole coarse grid is rebuilt for every job, even with one dirty owner.\n\nFine mask:\n- A 160 x 160 cell piece becomes at most 166 x 166 = 27,556 cells with padding and border. One float distance field is about 110 KB.\n- TargetCells is not a hard cap. Once a piece spans more than 160*ds px, step stays at ds and cell count grows with territory size.\n- The distance transform is linear in cells. Thinning costs cells times iterations, and iterations grow with thickness, so it is the likely hotspot.\n- The 12 straight lines have at most about 4*diagonal samples each: about 940 each, or 11,300 total, for a 166-cell square.\n\nMesh:\n- 44 B per vertex and six uint32 indices give 200 B per visible glyph. 200 labels of 10 letters use about 400 KB.\n- The shader makes two height fetches per vertex and six atlas fetches per surviving fragment.\n\nPROFILING PLAN\nTime coarse build, fine mask, distance transform, thinning, candidate layout, mesh build and upload separately. Test one dirty owner, all owners and one map-spanning owner. Record median and 95th-percentile times, allocations, glyph count and label overdraw. If thinning dominates, raise the step for huge pieces before changing the scoring.",
+  "risks": "- Labels mirrored or on the wrong hills: map y points down while world Z points up. Draw the four map corners and output height as colour to check both flips.\n- Label half a cell off: mixed index and edge coordinates. Run the rectangle fixture.\n- Text spills outside narrow necks: the 25th percentile lets up to about a quarter of the span be thinner than T. Plot d along the curve; raise Clear, or use a lower percentile.\n- Small round countries get steep names: elongation or level preference is wrong. Log elongation, pref and every candidate score.\n- Arc follows a side branch: pruning is too weak, or first-visit breadth-first search picked a non-longest path. Overlay skeleton, trunk and path; use Dijkstra if exact weighted distances are needed.\n- Letters cut into or float over ridges: height is sampled at quad corners only. View in wireframe and subdivide.\n- Names show through mountains: depth testing always passes. Enable testing with a small bias if occlusion is wanted.\n- Labels vanish near a screen edge: mesh bounds ignore displacement or growth. Enlarge them; the observed bounds add 1000 world units vertically.\n- Labels never refresh in constant wars: only a settle timer is used. Check that the 1.0 s maximum wait fires.\n- Stale labels after an error: failed owners were not requeued. Log the job's owner set.\n- Missing letters: the single atlas is full or the font lacks the glyph. Log failed glyph additions and atlas occupancy.\n- Data races: the worker reads live ownership. Assert that jobs receive a copied table.",
+  "fixture": "SETUP\nMap 60 x 30 px. Owner 1 holds x=10..49, y=10..19; all else is unowned. Downsample=1, AngleStep=90, arc disabled, other placement values default. Text \"ABCDE\", each advance 45 at point size 90, so widthRatio = 225/90 = 2.5.\n\nMASK\n- Area = 400; step = 1.\n- The padded crop starts at (8,8) and is 44 x 14. With its border the mask is 46 x 16 and origin is (7,7).\n- Inside cells are columns 3..42 and rows 3..12. Maximum d = 5.\n\nSHAPE\n- Variances are (40²-1)/12 = 133.25 and (10²-1)/12 = 8.25. Elongation = sqrt(16.1515) = 4.019, so pref = 0.\n- Centre = (23, 8). Reach = sqrt(46²+16²) = 48.70318.\n\nHORIZONTAL CANDIDATE\n- N = 80, cut = 10, n = 60, L = 29.5, room = 39.5, T = 5.\n- height = min(5/0.55, 29.5/2.5, 88) = min(9.0909, 11.8, 88) = 9.0909.\n\nVERTICAL CANDIDATE\nAbout 20 samples, cut 2, n=16, L=7.5, so height <= 7.5/2.5 = 3. Horizontal wins.\n\nEXPECTED OUTPUT\n- Observed convention: curve from (15.79682, 15.5) to (45.29682, 15.5), height 9.0909, room 39.5.\n- PROPOSED edge convention: subtract 0.5 from both coordinates, giving (15.29682, 15.0) to (44.79682, 15.0).\n\nGLYPHS (PROPOSED style values)\n- natural = 22.7273, which is below 0.9*29.5 = 26.55.\n- gap = min(6.7727/4, 4.5455) = 1.6932; total = 29.5; start = 0.\n- Glyph centres along the curve: 2.2727, 8.5114, 14.75, 20.9886, 27.2273.\n- grow = 39.5/29.5 = 1.33898.\n\nSHADER (minimum 11 px, maximum scale 2.5, lo=0, hi=2)\n- z=1: need = 11/9.0909 = 1.21; scale = 1.21; fade = 1.\n- z=0.8: need = 1.5125; scale = 1.33898; smoothstep input = 0.43197; fade = 1-0.3986 = 0.6014.\n- Height sample 0.75 with heightScale 10 gives world Y = 2.5.",
+  "test": "These checks are specified, not executed. Use tolerance 0.001 unless stated.\n\nNORMAL\n1. Run the fixture. Match curve endpoints, height, room, glyph centres, growth, scale and fade.\n2. Compare the distance transform with brute force on 100 seeded random 32 x 32 masks, each with at least one outside cell. Maximum error <= 0.0001.\n3. Place a label on a long crescent with arcs enabled. Every curve point is finite, reading order is left to right, and before scoring |a|*(C/2)² <= 0.18*C + 0.001.\n4. Render a height ramp. At glyph corners, vertex Y equals (sample-0.5)*heightScale evaluated at the scaled position.\n\nBOUNDARY\n5. An owner with no provinces, empty text, or a 1 x 1 homeland returns no label and throws nothing.\n6. With default settings, a non-homeland piece of 39 coarse cells is rejected. One of 40 cells is accepted for placement when the homeland has 100, and rejected when the homeland has 200.\n7. A territory filling the map has finite distances because of the empty border.\n8. A capital in the smaller of two pieces makes that piece the homeland. With capital 0, the larger piece is used.\n9. An exactly vertical curve reads from larger y to smaller y.\n10. When hi>0, zoom fade is 1 at z=0.8*hi and 0 at z=1.25*hi.\n\nREGRESSION\n11. Send a change every 0.1 s with no job active. A job must start on the first permitted frame at least 1.0 s after the oldest pending change, not wait for silence.\n12. Change ownership while a job runs. The running result uses the old copy, and a later job applies the new state.\n13. Transfer all of owner A's land to B. After completion A has no labels and unrelated owners' label data is unchanged.\n14. With the PROPOSED generation tag, reload the map during a job. The old result must not alter the new map.\n15. Run identical inputs twice. Outputs must match exactly on the same build and machine.",
+  "evidence": [
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 32,
+      "end": 60,
+      "symbol": "LevelPreference"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 98,
+      "end": 136,
+      "symbol": "FindHomeland"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 140,
+      "end": 172,
+      "symbol": "provinceFirstPixel"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 174,
+      "end": 233,
+      "symbol": "PlacePiece"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 262,
+      "end": 321,
+      "symbol": "ComponentsByOwner"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 358,
+      "end": 383,
+      "symbol": "DistanceTransform"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 386,
+      "end": 420,
+      "symbol": "Edt1D"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 430,
+      "end": 484,
+      "symbol": "BestLayout"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 486,
+      "end": 496,
+      "symbol": "bestScore"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 499,
+      "end": 540,
+      "symbol": "LayoutAlong"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 542,
+      "end": 592,
+      "symbol": "Resample"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 596,
+      "end": 648,
+      "symbol": "TrunkPath"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 651,
+      "end": 681,
+      "symbol": "Farthest"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 683,
+      "end": 727,
+      "symbol": "ZhangSuen"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/LabelPlacer.cs",
+      "start": 730,
+      "end": 778,
+      "symbol": "FitArc"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 34,
+      "end": 41,
+      "symbol": "ChangeMaxWaitSeconds"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 106,
+      "end": 152,
+      "symbol": "worldPerPixel"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 196,
+      "end": 229,
+      "symbol": "OnOwnershipChanged"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 309,
+      "end": 367,
+      "symbol": "StartJob"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 369,
+      "end": 402,
+      "symbol": "FinishJob"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 406,
+      "end": 452,
+      "symbol": "RoomOverflow"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 453,
+      "end": 504,
+      "symbol": "horizontalBearingX"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 514,
+      "end": 540,
+      "symbol": "PixelToWorld"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs",
+      "start": 542,
+      "end": 568,
+      "symbol": "DestroyFont"
+    },
+    {
+      "path": "Shaders/MapLabel.shader",
+      "start": 10,
+      "end": 39,
+      "symbol": "_LabelScreen"
+    },
+    {
+      "path": "Shaders/MapLabel.shader",
+      "start": 82,
+      "end": 125,
+      "symbol": "TerrainHeight"
+    },
+    {
+      "path": "Shaders/MapLabel.shader",
+      "start": 127,
+      "end": 155,
+      "symbol": "shadowSdf"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Labels/MapLabelSource.cs",
+      "start": 12,
+      "end": 22,
+      "symbol": "GetCapitalProvince"
+    }
+  ],
+  "files": [
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L32-L60",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L98-L136",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L140-L172",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L174-L233",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L262-L321",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L358-L383",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L386-L420",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L430-L484",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L486-L496",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L499-L540",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L542-L592",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L596-L648",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L651-L681",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L683-L727",
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs#L730-L778",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L34-L41",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L106-L152",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L196-L229",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L309-L367",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L369-L402",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L406-L452",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L453-L504",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L514-L540",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs#L542-L568",
+    "Shaders/MapLabel.shader#L10-L39",
+    "Shaders/MapLabel.shader#L82-L125",
+    "Shaders/MapLabel.shader#L127-L155",
+    "Scripts/Map/Rendering/Labels/MapLabelSource.cs#L12-L22"
+  ],
+  "blobs": {
+    "Scripts/Map/Rendering/Labels/LabelPlacer.cs": "70711c664e83e1598ce346daecec2ff2a54147cd",
+    "Scripts/Map/Rendering/Labels/MapLabelRenderer.cs": "c6089337b6e8829dbff15e05f63c2335ce928d33",
+    "Shaders/MapLabel.shader": "fec4b57ccb5eb41f70b92ea2c397b14867a4d3ac",
+    "Scripts/Map/Rendering/Labels/MapLabelSource.cs": "6d91f584e5f020dc051704f5fe7c23e8c8248fd8"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:36:03.430Z"
+  },
+  "brief": "In-engine, high-angle view of a grand strategy map: one bold crescent-shaped nation crossed by a mountain ridge, neighbours muted. A curved row of large blank cream slabs, standing in for its name, fills the crescent's widest sweep, each turned to the curve, draped over the terrain and never hidden by peaks. Thin cyan overlay: nested inset contours showing distance from the borders, and one smooth fitted arc threading the slab centres."
+}

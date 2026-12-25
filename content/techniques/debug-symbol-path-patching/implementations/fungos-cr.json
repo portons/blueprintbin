@@ -1,0 +1,139 @@
+{
+  "id": "debug-symbol-path-patching--fungos-cr",
+  "technique": "debug-symbol-path-patching",
+  "variant": "In-place PE debug directory rewrite",
+  "repo": "fungos/cr",
+  "sha": "1c3f8302320dee8206cf85d6aeb9e9a9cd78b527",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Before loading a versioned DLL copy, overwrite its embedded CodeView PDB path with a shorter versioned file name and copy the matching PDB beside it, so the debugger opens the copy instead of the compiler's output.",
+  "needs": "Required: a Windows host that loads versioned DLL copies; DLLs linked with a separate PDB and an RSDS CodeView record; byte-level file read/write; file copy and delete; a per-plugin version counter. The original DLL must never be loaded directly, or the debugger may lock the original PDB.\n\nAll PE integers are little-endian. Offsets below are standard PE/CodeView layout, supplied so no SDK headers are needed.\n\n- DOS header: u16 magic 0x5A4D at 0; u32 NT offset N at 0x3C.\n- NT header at N: u32 signature 0x00004550. COFF header at N+4: u16 section count at +2, u16 optional-header size O at +16.\n- Optional header at H=N+24: u16 magic, 0x10B (PE32) or 0x20B (PE32+). Directory count is a u32 at H+92 (PE32) or H+108 (PE32+). The debug directory is index 6: u32 RVA then u32 size, at H+144 (PE32) or H+160 (PE32+).\n- Section table at H+O, 40 bytes per entry: u32 VirtualSize +8, VirtualAddress +12, SizeOfRawData +16, PointerToRawData +20.\n- Debug entry, 28 bytes: u32 Type +12 (CodeView=2), SizeOfData +16, AddressOfRawData +20, PointerToRawData +24.\n- RSDS record: bytes 52 53 44 53, 16-byte GUID at +4, u32 age at +20, NUL-terminated path at +24.",
+  "mechanism": "**Why it works.** An MSVC-linked DLL records its PDB's path. A debugger attached to the host follows that path and can keep the file locked, blocking the next link. Changing the path in a private DLL copy redirects the debugger to a private PDB. The GUID and age are not touched, so the copied PDB still matches the image. With only a bare file name embedded, discovery relies on the debugger searching the module's own directory; that is debugger behavior, not something this source implements.\n\n**Observed sequence (non-rollback load, MSVC builds only)**\n1. Unload the current plugin. A negative unload result aborts the load.\n2. Build the new path as folder + stem + decimal version + extension. On MSVC builds, if the version's digit count exceeds the source folder's length, the stem is first trimmed from its end by (digit count - folder length - 1) characters. After that check, a non-empty temporary folder replaces the source folder.\n3. Copy the DLL there and advance the next-version counter. The DLL copy result is ignored.\n4. Open the copy for read/write with read sharing and map the whole file writable.\n5. Validate the DOS magic, NT signature and PE32/PE32+ magic, then read the debug directory RVA and size. A zero in either stops patching.\n6. Find the section where VA <= rva < VA + VirtualSize. File offset = rva - (VA - PointerToRawData).\n7. Visit floor(directorySize / 28) entries. For CodeView entries with an RSDS signature, locate the record directly through PointerToRawData, which is already a file offset.\n8. Let L be the old path's byte length and R the new name's. If L >= R, save the old path, write the R bytes and put a NUL at index R. Bytes after that NUL remain stale. Otherwise leave that entry alone.\n9. Unmap and close, then copy the saved original PDB to the DLL copy's path with a .pdb extension.\n10. Load the DLL copy. A PDB-processing failure is only logged, so loading still proceeds.\n\nThe replacement is the destination DLL's stem plus .pdb, with no directory. Dropping the directory normally frees the bytes needed for the version suffix. The file never grows and no PE offsets move.\n\nSeveral matching entries can all be patched; the last one patched supplies the PDB copy source. Rollback skips copying and patching and reloads the earlier, already processed DLL.\n\n**Observed limits.** Pointer checks test whether process memory is readable; they are not explicit file-bound checks. The patch path does not update the PE checksum. Non-RSDS records are ignored.",
+  "contract": "**Proposed interface:** prepareSymbols(dllCopyPath, pdbSearchBase, version) returns {status, originalPdbPath, privatePdbPath}. Status is one of Patched, NoDebugInfo, NameTooLong, Malformed, IoError.\n\n- **Representation:** file bytes with unsigned integers. Lengths are bytes, not characters. Do offset arithmetic in u64.\n- **Coordinate spaces:** an RVA is relative to the loaded image; PointerToRawData is relative to the start of the file. Convert the debug directory's RVA only. Never add the preferred image base.\n- **Ownership:** the compiler owns the original DLL and PDB, which are read-only here. The reload system owns the versioned pair.\n- **Lifetime:** patch after the DLL copy completes and before loading. Release every writable handle or mapping before loading. Keep the pair while that version is loaded or available for rollback.\n- **Postcondition on Patched:** the embedded name equals the private PDB's file name, that PDB is in the DLL copy's directory, DLL length is unchanged, and GUID and age are unchanged.\n- **Postcondition on other statuses (proposed):** no DLL byte was changed. The exception is an I/O error during the final write; discard that DLL copy and copy it again.\n- **Boundary:** R = L is valid because the old terminator slot holds the new NUL. R = L + 1 is rejected.",
+  "steps": [
+    "Create names. Increment a monotonic version V and form stem+V+.dll in the output directory. Form stem+V+.pdb as the embedded name, without a directory. Copy the compiler's DLL and stop if that copy fails.",
+    "Write a bounded reader. Every read of n bytes at offset p must satisfy p <= fileSize and n <= fileSize - p. Parse the DOS, NT, COFF and optional headers. Require directory count > 6 and an optional header long enough to contain directory index 6: O >= 152 for PE32 or O >= 168 for PE32+.",
+    "Locate the debug directory. If RVA and size are both zero, return NoDebugInfo; if only one is zero, or size < 28, return Malformed. Scan the sections, let delta = rva - VA, and require delta + directorySize <= min(VirtualSize, SizeOfRawData). The file offset is PointerToRawData + delta.",
+    "Collect targets without writing. For each complete 28-byte entry, select Type 2 with SizeOfData >= 25 and the RSDS signature. Check the entire record against the file size and find the path's NUL inside the record. Save the path offset, L and the old path. Return NoDebugInfo if no target exists.",
+    "Check every target before changing any of them. Require R <= L, and require all targets to name the same original PDB; treat differing paths as Malformed. If the name is too long, choose a shorter unique name such as p+V+.pdb and check again.",
+    "Resolve the original PDB path. Use it directly if absolute; otherwise resolve it against the explicit pdbSearchBase, never the process working directory. Copy the PDB to the DLL copy's directory under the exact embedded name. On failure, return IoError without touching the DLL.",
+    "Commit. At each saved path offset write the R name bytes followed by one zero byte. Flush, close all handles, reopen read-only, and verify the parsed name, GUID, age and file length.",
+    "Load the patched copy and publish its version only after loading and entry-point lookup succeed. Retain older pairs for rollback, and delete a pair only when it is unloaded and no longer a rollback candidate."
+  ],
+  "integration": "**Update order (proposed):** detect a stable new build -> copy DLL -> inspect DLL -> copy PDB -> patch DLL -> close files -> run the old plugin's unload hook and unload it -> load the new copy -> restore state -> run its load hook. Observed code instead unloads before copying, and patches before copying the PDB. The proposed order keeps the old plugin running if preparation fails, and avoids an embedded name whose PDB was never created.\n\n**Decision rules**\n- Directory offset: F = PointerToRawData + (rva - VA).\n- Entry count: E = floor(directorySize / 28).\n- Path offset: Q = entry.PointerToRawData + 24.\n- Path capacity: L = distance from Q to the first NUL.\n- Fit: R <= L. Bytes written per target: R + 1.\n\n**Values:** the observed next version starts at 1 and advances by 1 per non-rollback load attempt that reaches the copy stage. There are no floating-point or tuned parameters. Proposed for a busy PDB: 5 copy attempts, 50 ms apart, off the main thread. This is a starting choice; adjust it from your own build logs.\n\n**Name fitting:** observed MSVC naming trims the stem only when version digits V# exceed the DLL source-folder length F#, removing V# - F# - 1 characters. This is a heuristic: it examines the DLL folder, not the embedded path's capacity. Prefer testing R <= L directly. The PDB stem need not match the DLL stem if the embedded name and the copied file name match exactly.\n\n**Fallback (proposed)**\n- NoDebugInfo: load normally and report that symbols are unavailable.\n- NameTooLong or PDB IoError: development builds may load the unpatched copy with a warning that the original PDB can become locked. Offer a strict mode that keeps the old plugin instead.\n- Malformed: do not load; wait for another build.\n- Rollback: load the retained pair unchanged; do not patch again.\n\n**Connections:** pass only the DLL copy's path to the loader. Send the status, old PDB path and private PDB path to the reload log. Compile this feature out for non-Windows targets and shipping builds.",
+  "cost": "Let D and P be DLL and PDB bytes, S sections, E debug entries, C the total CodeView record bytes, and K retained versions.\n\n- **Copy volume:** D + P bytes written per reload, plus K(D + P) disk for retained pairs. For assumed D = 8 MiB, P = 80 MiB, K = 10, that is 88 MiB per reload and 880 MiB retained.\n- **Parsing:** O(S + E + C). For PE32+ with a 240-byte optional header, about 64 + 4 + 20 + 240 + 40S + 28E + C logical bytes. The fixture needs 328 + 40 + 28 + 42 = 438 bytes.\n- **Patch:** R + 1 bytes per target.\n- **Memory:** a bounded reader needs small header buffers plus path strings. Reading the whole DLL costs D bytes.\n\nThese are derived budgets, not measurements. Profile DLL copy, inspection, PDB copy, patch and load separately. Record D, P, retry count and elapsed time over at least 30 reloads, and compare median and worst case with a debugger attached and detached. If PDB copying dominates, move it off the main thread before optimizing the parser.",
+  "risks": "- **Original PDB still locked:** the original DLL was loaded earlier, or patching failed and loading continued. List loaded module paths, inspect the embedded path, and check the reload status.\n- **No symbols after reload:** the private PDB is missing, misnamed, or from another build. Compare the embedded name with the directory listing, then compare GUID and age with the PDB.\n- **Patch rejected for short paths:** the linker embedded only a file name. For example, game.pdb has 8 bytes but game1.pdb needs 9. Log L and R; use a shorter name or embed a longer path at link time.\n- **PDB copy fails despite a valid patch:** the embedded path is relative, stale, from another machine, or still being written. Log the resolved path and OS error.\n- **Crash or corruption while parsing:** an RVA was used as a file offset, or a truncated file was trusted. Log rva, VA, PointerToRawData and file size, and enforce the bounds checks.\n- **Cannot open the DLL copy for writing:** it may have inherited a read-only attribute, or another process holds it. Check attributes and open handles; clear the attribute on the copy only.\n- **Signature validation fails:** changing file bytes invalidates an existing Authenticode signature. Use unsigned development DLLs or sign after patching.\n- **Old files accumulate:** observed shutdown cleanup deletes versions 1 through the current version, so a session ending on a rolled-back version can leave higher-numbered files. Track every created pair explicitly.\n- **Non-ASCII names fail:** the embedded bytes and file API use different encodings. Start with ASCII output names, then define and test one conversion policy.",
+  "fixture": "Create a zero-filled 0x600-byte PE32+ parser fixture. It is not a loadable DLL. All values are little-endian.\n\n| Offset | Value |\n|---|---|\n| 0x000 | u16 0x5A4D |\n| 0x03C | u32 0x80 |\n| 0x080 | u32 0x4550 |\n| 0x086 | u16 1 section |\n| 0x094 | u16 0xF0 optional-header size |\n| 0x098 | u16 0x20B |\n| 0x104 | u32 16 directories |\n| 0x138 / 0x13C | u32 debug RVA 0x2010 / size 28 |\n| 0x190 / 0x194 | u32 VirtualSize 0x200 / VA 0x2000 |\n| 0x198 / 0x19C | u32 raw size 0x200 / raw pointer 0x400 |\n| 0x41C | u32 Type 2 |\n| 0x420 | u32 record size 42 |\n| 0x424 / 0x428 | u32 record RVA 0x2040 / file pointer 0x440 |\n| 0x440 | bytes 52 53 44 53 |\n| 0x444 | GUID bytes 00 through 0F |\n| 0x454 | u32 age 3 |\n| 0x458 | ASCII C:\\build\\game.pdb, then NUL |\n\nInput: DLL copy C:\\build\\game7.dll, version 7, replacement game7.pdb.\n\nCalculation:\n- H = 0x80 + 24 = 0x98; section table = 0x98 + 0xF0 = 0x188.\n- Directory offset = 0x400 + (0x2010 - 0x2000) = 0x410.\n- E = 28 / 28 = 1; Q = 0x440 + 24 = 0x458.\n- L = 17 and R = 9, so the name fits. Record size = 24 + 17 + 1 = 42.\n\nExpected result:\n- Status Patched; original path C:\\build\\game.pdb; private path C:\\build\\game7.pdb.\n- Bytes 0x458 through 0x461 become 67 61 6D 65 37 2E 70 64 62 00.\n- Ten bytes are written but nine differ: 0x45F already held 64 (the letter d).\n- Bytes 0x462 through 0x469 remain ame.pdb followed by NUL.\n- File size stays 0x600; GUID and age are unchanged.\n\nFor the full operation, supply any small file as the original PDB; its private copy must be byte-identical. A parser-only test can substitute a fake copy function that records source and destination.",
+  "test": "These are proposed checks; none has been run here.\n\n**Normal**\n1. Run the fixture. Accept only the exact ten-byte result, the nine-byte difference, unchanged size and the expected paths.\n2. Build a PE32 variant with optional-header size 0xE0, magic 0x10B, directory count at 0x0F4 and debug directory at 0x128. Its section table starts at 0x178, so move the section fields to 0x180, 0x184, 0x188 and 0x18C. Accept the same path patch at 0x458.\n\n**Boundary**\n1. With L = 17, a 17-byte name succeeds and puts its NUL at 0x469. An 18-byte name returns NameTooLong with an identical DLL hash.\n2. Embedded game.pdb with replacement game1.pdb returns NameTooLong (8 < 9).\n3. Zero debug RVA and size returns NoDebugInfo. Zeroing only one returns Malformed.\n4. Truncate the fixture at every length from 0 through 0x469. Each must return Malformed with no out-of-range access or write.\n5. Remove the path's NUL within the declared record. Expect Malformed.\n6. Make PDB copying fail. Expect IoError and an unchanged DLL.\n\n**Regression**\n1. Add a non-CodeView entry before the RSDS entry, moving the record if necessary and setting directory size to 56. Only the RSDS path may change.\n2. On Windows, attach a debugger, load version 1, rebuild and reload ten times. Every link must succeed, breakpoints must bind in the newest version, and the debugger's module list must show the matching private PDB.\n3. Force a rollback. The retained DLL and PDB hashes must stay unchanged.\n4. Close after a rollback. Every pair recorded as created must be removed once its handles are released, while the original DLL and PDB remain.",
+  "evidence": [
+    {
+      "path": "cr/cr.h",
+      "start": 652,
+      "end": 670,
+      "symbol": "cr_version_path"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 797,
+      "end": 831,
+      "symbol": "cr_rsds_hdr"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 833,
+      "end": 860,
+      "symbol": "cr_pe_debugdir_rva"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 862,
+      "end": 884,
+      "symbol": "cr_pe_fileoffset_rva"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 886,
+      "end": 919,
+      "symbol": "cr_pdb_find"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 921,
+      "end": 972,
+      "symbol": "cr_pdb_replace"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 974,
+      "end": 1028,
+      "symbol": "debugDirOffset"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1030,
+      "end": 1057,
+      "symbol": "orig_pdb"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1059,
+      "end": 1065,
+      "symbol": "cr_pdb_process"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1738,
+      "end": 1779,
+      "symbol": "cr_plugin_load_internal"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1937,
+      "end": 1956,
+      "symbol": "cr_plugin_unload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2028,
+      "end": 2044,
+      "symbol": "next_version"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2052,
+      "end": 2073,
+      "symbol": "cr_plugin_close"
+    }
+  ],
+  "files": [
+    "cr/cr.h#L652-L670",
+    "cr/cr.h#L797-L831",
+    "cr/cr.h#L833-L860",
+    "cr/cr.h#L862-L884",
+    "cr/cr.h#L886-L919",
+    "cr/cr.h#L921-L972",
+    "cr/cr.h#L974-L1028",
+    "cr/cr.h#L1030-L1057",
+    "cr/cr.h#L1059-L1065",
+    "cr/cr.h#L1738-L1779",
+    "cr/cr.h#L1937-L1956",
+    "cr/cr.h#L2028-L2044",
+    "cr/cr.h#L2052-L2073"
+  ],
+  "blobs": {
+    "cr/cr.h": "23bae181ff6bfa02205570d97528b2576e0d2bcb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 23,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:36:49.212Z"
+  },
+  "brief": "In-engine view of a small platformer character mid-jump, running while its code reloads. A thin overlay shows two translucent module slabs, original and copy, each paired with a symbol crystal. Inside the copy, one short bright strip is overwritten in place, leaving a faded tail. Its tether swings from the original crystal to the copy's crystal, where a small clamp now grips. The original crystal floats free, ready for rebuilding. No text, numbers, logos or interface."
+}

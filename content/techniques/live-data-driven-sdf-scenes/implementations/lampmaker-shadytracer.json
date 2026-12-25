@@ -1,0 +1,204 @@
+{
+  "id": "live-data-driven-sdf-scenes--lampmaker-shadytracer",
+  "technique": "live-data-driven-sdf-scenes",
+  "variant": "Codegen plus per-object data records",
+  "repo": "lampmaker/ShadyTracer",
+  "sha": "3cca824be81626aec642fc2b46fd1afdd9926d91",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compile each distinct piece of shape code once, encode the scene tree, transforms, materials, joins and parameters as depth-first records walked by one fixed evaluator, and recompile only when an edit needs shader text the current plan lacks.",
+  "needs": "Required:\n- A sphere tracer or other distance-field consumer.\n- A shader or CPU evaluator with loops, a switch, bit reinterpretation and a read-only storage buffer.\n- A scene tree with stable node ids.\n- Rigid rotation, translation and positive uniform scale per node.\n- Basic knowledge of signed distances and CSG.\n\nNot in the supplied files: the bodies of the hit-folding, join, box-distance and cull-margin helpers, and the editor code that triggers updates. Replacements below are marked PROPOSED.",
+  "mechanism": "OBSERVED\n\n**Split.** A block is one function per distinct key: code text, ordered parameter names and kinds, and the values of compile-time constants. Ordinary parameter values are not in the key. A thousand spheres with different radii share one block.\n\n**Plan.** The planner collects blocks and sorts them by key, so moving a node does not renumber them. Blocks from the scene currently shown can be carried into the next plan, so deleting the last user of a block need not change the text. Unsupported subtrees, such as some group code or relief-wearing objects, become compiled functions called through a SUB record.\n\n**Records.** The CPU walks the tree depth first and composes transforms down to the node, restarting from the identity for the children of before groups and arrays; frames below those are therefore relative to the base frame the evaluator sets at run time, not complete. OBJECT, GROUP and CSG records store the frame composed this way, a SUB record stores its parent's frame, and JOIN and end records carry no frame. Each opening record also stores the address following its subtree. That address lets the evaluator skip hidden or distant subtrees without recursion.\n\n**CSG.** A CSG record saves the current hit and starts an empty one. After each shape, a JOIN merges that shape into the group accumulator and empties the current hit. END restores the saved hit and folds the combined shape into it. The first visible shape is the base, whatever its own join says. A hidden shape is absent, not empty: its first record's next address also skips its JOIN.\n\n**Why two combine rules exist.** Independent objects fold by smallest absolute distance. That is not a union's signed distance where solids overlap. Plain groups used as operands of a CSG group are therefore combined as true unions.\n\n**Culling.** Only nodes whose ancestors are plain groups or arrays, outside CSG, are cullable. If the box distance exceeds a margin, the subtree is skipped and the smallest skipped bound is kept. At the end, that bound replaces the scene distance if it is less than the distance's absolute value. This limits a ray step without evaluating the subtree. A child's lower bound is not valid through subtraction, intersection or blending, hence the restriction.\n\n**Live edit.** The record builder checks the edited tree against the plan. It returns a new buffer, or null if new text is needed. The writer returns false if the data exceeds its allocation. The caller that chooses among these paths was not supplied.",
+  "contract": "OBSERVED LAYOUT\n\nAll addresses count vec4s, not bytes. The order is header (1 vec4), records (7 each), parameters (1 vec4 each), light table (4 per face).\n\nHeader: record end, light-table start, light-face count, 0. All are u32.\n\n| Offset | Content |\n|---|---|\n| v0 | kind, block/op, material, flags (u32) |\n| v1 | next address (u32), parameter address (u32), pick tag (u32), frame scale S or join blend (f32) |\n| v2–v4 | rotation column j in xyz, translation component j in w (zero in JOIN and end records) |\n| v5 | box low corner; w = 1 if known |\n| v6 | box high corner |\n\n- Kinds for a minimal build: OBJECT 1, GROUP 2, CSG 3, JOIN 4, END 5.\n- Full-system kinds: SUB 6, LIGHT 7, ARRAY 8, ARRAY_END 9, BEFORE 10, BEFORE_END 11, AFTER 12, AFTER_END 13.\n- Flags: visible 1, cullable 2.\n- Ops: union 0, subtract 1, intersect 2.\n- END's v1.x points back to its CSG record. It is not a skip address.\n\n**Spaces.** With no array or before group above the record, frames map local to world: p_world = t + S·M·q. Below an array or before group, the same formula gives a point in that base frame instead of the world. Hits and join blends are in world units. Parameters and boxes are in the record's local space.\n\n**Ownership.** The CPU tree is authoritative. The plan lives as long as the compiled shader. The scene owns the GPU buffer and frees it on disposal; shaders only read it.\n\n**Limits.** CSG depth is at most 8. Evaluator capacity is 0, 4 or 8, so crossing a capacity tier needs new text.\n\nPROPOSED OUTPUT: Hit = {unit world normal, signed world distance d, material}. Empty is normal (0,0,1), d = 1e7, material 0. An empty scene returns this.\n\nPROPOSED INPUT RULES: require finite values, orthonormal M and S > 0. Reject nonuniform scale, because one scalar cannot restore its distances.",
+  "steps": [
+    "Define the tree and block registry. Each object has id, code, ordered parameters, constant declarations, material, transform, visibility, and optional join and blend. Build an unambiguous key from the code, each parameter's name and kind (component count or boolean), and constant values. Deduplicate and sort by key. Emit one function per key that reads parameter i from parameter address + i, and one switch case per function.",
+    "Build the plan. Store sorted keys, key-to-index map, and CSG capacity: 0 for depth 0, 4 for depths 1–4, 8 for depths 5–8. Reject deeper scenes or send them to a separate fully compiled path. Optionally merge in the previous plan's blocks before sorting.",
+    "Pack depth first from an identity frame. For a child transform (R,p,s), compute M' = M·R, t' = t + S·M·p, S' = S·s. Append the object, or append the group and recurse. For CSG, emit CSG, then each shape followed by its JOIN, then END. Set each opening record's next index to the record count after its subtree. For a hidden CSG shape, move its first record's next past the JOIN.",
+    "Finalize addresses. With N records, set paramBase = 1 + 7N. Convert each next or back index i to 1 + 7i, and add paramBase to relative parameter offsets. Write the header, records and parameters into one contiguous array.",
+    "Implement the evaluator with current hit C, a stack of {saved hit, accumulator, first flag}, and cursor i = 1. Stop at the header's record end. Apply visibility first, then JOIN and END, then compute the local point, culling, GROUP, CSG and OBJECT. Every path must assign the cursor explicitly.",
+    "Implement edits. Repack against the existing plan. If a block is missing or the capacity tier differs, build a new plan and shader. Otherwise write the array if it fits, or allocate a larger buffer and rebind it. Publish data and matching shader together, between frames.",
+    "Add conservative local boxes only after the uncull evaluator passes its tests. Leave the known bit at 0 for unbounded or unmeasured shapes, and invalidate boxes when shape parameters change."
+  ],
+  "integration": "UPDATE ORDER (PROPOSED)\n\nApply edit → invalidate affected boxes → repack and validate → choose write, reallocate or recompile → publish → reset accumulated samples → render. During an asynchronous compile, keep the old shader and old buffer together.\n\nEVALUATOR RULES\n\n1. Start with C = empty, depth = 0, bound = 1e7.\n2. If the visible bit is clear, set i = next and continue.\n3. **JOIN.** If first is set, copy C into accumulator K and clear first. Otherwise, with a = K.d and b = C.d at zero blend:\n   - Union: min(a,b); take C's material if b < a.\n   - Subtract: max(a,−b); take C's material if −b > a, and negate C's normal.\n   - Intersect: max(a,b); take C's material if b > a.\n   \n   Reset C to empty and advance 7.\n4. **END.** Pop, restore the saved hit, fold in K, and advance 7.\n5. Otherwise compute q = transpose(M)·(p−t)/S.\n6. If cullable, compute D = localBoxDistance·S. If D > margin, set bound = min(bound,D), i = next, and continue.\n7. **GROUP.** Advance 7. **CSG.** Push C with an empty accumulator and first = true, reset C, and advance 7.\n8. **OBJECT.** Call the selected block at q, fold its result, and advance 7.\n9. At the end, if bound < |C.d|, set C.d = bound.\n\nPROPOSED HELPERS\n\n- Object result: world distance = S·local distance; world normal = M·local normal.\n- Fold: replace the current hit when |new.d| < |old.d|; keep the old one on a tie.\n- Box distance: c = (lo+hi)/2, h = (hi−lo)/2, e = |q−c|−h, distance = length(max(e,0)). Return 0 when the box is unknown.\n- Smooth union for blend k > 0: h = max(k−|a−b|,0)/k and d = min(a,b)−k·h²/4. Blend normals with weight 1−h/2 on the nearer shape and h/2 on the other, then normalize. Intersection is −smoothUnion(−a,−b); subtraction is intersection with b negated. Use the hard formula when k = 0. Keep the hard-rule material choice.\n- Start with hit tolerance 0.001 and cull margin 0.1 world units, then scale both to the scene. The margin must exceed the tolerance, or a skipped box may be shaded as a surface.\n\nFALLBACK\n\nOBSERVED: a missing block or changed capacity tier returns null from packing. Allocation starts at 4096 bytes and doubles until it is at least 1.5 times the required size; later writes that fit reuse it.\n\nPROPOSED: if compilation fails, keep the last valid shader/data pair and report the node id.\n\nCONNECTIONS\n\nMarch by |d|, or by d if rays never start inside solids. Accept a surface when |d| is below the hit tolerance. Send the normal and material to shading. Do not shade a result whose distance came from the cull bound.\n\nOPTIONAL OBSERVED PATH\n\nHeader and records may also be mirrored in a 4096-vec4 uniform buffer. It holds 585 records; later addresses fall back to storage.",
+  "cost": "DERIVED, NOT MEASURED\n\n- Bytes = 16·(1 + 7N + P + 4F), where N is records, P is parameter vec4s and F is light faces.\n- A record is 112 bytes. A CSG group with C data-object shapes uses 2 + 2C records: CSG, END, and an object plus JOIN per shape.\n- 1,000 independent one-parameter objects under the root need 16·(1+7000+1000) = 128,016 bytes.\n- Packing is linear in nodes and parameters if block lookup is hashed and record indices are retained. Searching the record list for an index can add quadratic work.\n- Evaluation is O(visited records + block work) per distance query. Skipped subtrees cost only their root test.\n\nSource-level vec4 reads, before compiler optimization: 5 for an uncullable OBJECT plus its parameters, 2 more if cullable, 2 for JOIN, and 6 for END including its CSG frame.\n\nPROFILING PLAN\n\nRecord CPU pack time, upload bytes, compile count, visited records per query, march steps and GPU pass time. Compare compiled and data versions of the same scene at 1, 10, 100 and 1,000 objects. Test culling on and off separately, with fixed camera, resolution and step limit. Report medians and tail times after warm-up. Include a cheap-shape scene, where box tests may cost more than they save.",
+  "risks": "- **Objects vanish or the walk hangs.** Likely cause: record indices mixed with vec4 or byte addresses, or END's back pointer used as next. Dump kind, start and next; opening records must point forward to a 7-vec4 boundary or the record end.\n- **Every kind reads as zero.** Small integers stored as f32 bit patterns are subnormal floats and may be flushed on some paths. PROPOSED: declare the buffer as u32 vec4s and reinterpret the float fields instead.\n- **Moved objects are correct but rotated ones are wrong.** M was transposed twice or packed by rows. Check a 90° turn against the forward formula.\n- **Scaled objects overstep or march slowly.** Distance was not multiplied by S, or was multiplied twice. Compare a radius-1 sphere at S = 2 with a radius-2 sphere.\n- **Cuts fail where children overlap.** A plain group operand used smallest-absolute-distance folding. Treat it as a CSG union.\n- **Hiding a cutter changes the base or deletes the solid.** Its JOIN still ran, or it became an empty operand. Check that its next address skips the JOIN.\n- **Geometry pops or has holes with culling.** Boxes are stale, too small, in the wrong frame, or used inside CSG. Disable culling and compare distances.\n- **A value edit recompiles.** Ordinary values leaked into the block key. Diff the old and new keys. A constant edit should recompile.\n- **The wrong shape appears after an edit.** New data was paired with an old block numbering. Version the plan and buffer, and refuse mismatches.",
+  "fixture": "WORKED INPUT\n\nOne visible CSG group has position (1,0,0), identity rotation, scale 2 and blend 0.\n\n- Shape A: sphere, local radius 1, identity transform, material 2.\n- Shape B: sphere, local radius 0.5, position (1,0,0), scale 1, subtract, material 3.\n\nBoth use block 0, whose local distance is length(q)−radius. All boxes are unknown.\n\n**Packing.** N = 6 and P = 2.\n\n| Record | Start | v1.x |\n|---|---:|---:|\n| CSG | 1 | 43 |\n| A | 8 | 15 |\n| JOIN A | 15 | 22 |\n| B | 22 | 29 |\n| JOIN B | 29 | 36 |\n| END | 36 | 1 (back pointer) |\n\nHeader = [43,45,0,0]. Radii are at vec4 addresses 43 and 44. Total = 45 vec4s = 720 bytes. CSG flags are 3; all others are 1.\n\n**Frames.** A: t = (1,0,0), S = 2. B: t = (1,0,0)+2·(1,0,0) = (3,0,0), S = 2.\n\n**Query p = (2.5,0,0).**\n- A: q.x = 0.75; local distance −0.25; world distance −0.5; normal (1,0,0).\n- B: q.x = −0.25; local distance −0.25; world distance −0.5; normal (−1,0,0).\n- Subtraction: max(−0.5,0.5) = 0.5. B wins and its normal is negated.\n\nExact outcome: d = 0.5, normal = (1,0,0), material = 3.\n\n**Live edit.** Change B's radius to 0.125. Only the float at byte 44·16 = 704 changes. B's world distance is 2·(0.25−0.125) = 0.25. The result is max(−0.5,−0.25) = −0.25, normal (1,0,0), material 3, with no shader compile.\n\n**Hide B in the original scene.** B's v1.x becomes 36, skipping its JOIN. The result is A alone: d = −0.5, normal (1,0,0), material 2.",
+  "test": "These are proposed checks; none were executed.\n\n**Normal**\n1. Pack the fixture. Integer fields must match exactly; distances and normals must agree within 1e−6.\n2. Apply the radius edit. Require unchanged block keys, zero compiles, one changed float and d = −0.25.\n3. Generate 100 seeded trees of spheres and boxes with transforms and CSG depth up to 4. Compare 1,000 points per tree with a recursive evaluator using the same helpers. Require absolute error below 1e−5·max(1,|d|). Exclude material comparisons at exact ties.\n\n**Boundary**\n1. Empty tree: header [1,1,0,0], result d = 1e7, material 0.\n2. Hide each fixture shape in turn, then both. Hiding A makes B the uninverted base, giving d = −0.5 and material 3 at the test point. Hiding both gives the empty hit.\n3. CSG depths 0, 1, 4, 5 and 8 select capacities 0, 4, 4, 8 and 8. Depth 9 takes the fallback without overrunning the stack.\n4. Smooth union with a = b = 0.5 and k = 0.4 gives 0.4 within 1e−6.\n5. Fill the allocation exactly: the write succeeds. Exceed it by one vec4: the write is refused and reallocation succeeds.\n\n**Regression**\n1. Reorder independent objects: block numbering must not change.\n2. Add another sphere: no compile while the depth tier is unchanged. Add code with a new key: exactly one replan.\n3. With blocks carried, delete the last sphere: the block list remains unchanged.\n4. Put two overlapping spheres in a plain group and subtract that group from a box. Compare with an explicit min of the spheres.\n5. Render with culling on and off. Hits, materials and depths must match within hit tolerance. At skipped points, the returned step bound must not exceed the uncull absolute distance.",
+  "evidence": [
+    {
+      "path": "builder/scenedata.js",
+      "start": 70,
+      "end": 93,
+      "symbol": "stackFor"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 95,
+      "end": 109,
+      "symbol": "RECS_UNIFORM_VEC4S"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 135,
+      "end": 143,
+      "symbol": "blockKey"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 273,
+      "end": 309,
+      "symbol": "planOf"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 313,
+      "end": 327,
+      "symbol": "descend"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 339,
+      "end": 381,
+      "symbol": "frameInto"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 404,
+      "end": 452,
+      "symbol": "plainAbove"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 476,
+      "end": 490,
+      "symbol": "BEFORE_END"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 508,
+      "end": 546,
+      "symbol": "ARRAY_END"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 556,
+      "end": 587,
+      "symbol": "joinCode"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 609,
+      "end": 648,
+      "symbol": "paramBase"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 757,
+      "end": 766,
+      "symbol": "scnRec"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 775,
+      "end": 833,
+      "symbol": "csgSubtract"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 888,
+      "end": 898,
+      "symbol": "cullDist"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 954,
+      "end": 1006,
+      "symbol": "CULL"
+    },
+    {
+      "path": "builder/scenedata.js",
+      "start": 1092,
+      "end": 1136,
+      "symbol": "writeData"
+    },
+    {
+      "path": "builder/codegen.js",
+      "start": 427,
+      "end": 453,
+      "symbol": "combinedGroups"
+    },
+    {
+      "path": "builder/codegen.js",
+      "start": 980,
+      "end": 993,
+      "symbol": "STACK_MAX"
+    },
+    {
+      "path": "builder/codegen.js",
+      "start": 2285,
+      "end": 2301,
+      "symbol": "cullMargin"
+    }
+  ],
+  "files": [
+    "builder/scenedata.js#L70-L93",
+    "builder/scenedata.js#L95-L109",
+    "builder/scenedata.js#L135-L143",
+    "builder/scenedata.js#L273-L309",
+    "builder/scenedata.js#L313-L327",
+    "builder/scenedata.js#L339-L381",
+    "builder/scenedata.js#L404-L452",
+    "builder/scenedata.js#L476-L490",
+    "builder/scenedata.js#L508-L546",
+    "builder/scenedata.js#L556-L587",
+    "builder/scenedata.js#L609-L648",
+    "builder/scenedata.js#L757-L766",
+    "builder/scenedata.js#L775-L833",
+    "builder/scenedata.js#L888-L898",
+    "builder/scenedata.js#L954-L1006",
+    "builder/scenedata.js#L1092-L1136",
+    "builder/codegen.js#L427-L453",
+    "builder/codegen.js#L980-L993",
+    "builder/codegen.js#L2285-L2301"
+  ],
+  "excerpted": [
+    "builder/codegen.js"
+  ],
+  "blobs": {
+    "builder/scenedata.js": "2ece69ab7887457be9831564af35bbe7fd3f3cd1",
+    "builder/codegen.js": "8933c10477d57e7f2807e7233df0eec99dfac254",
+    "builder/bounds.js": "317ce37e55e7aa173544c54a05193d4e3e1d1b71"
+  },
+  "verify": {
+    "score": 0.893,
+    "supported": 25,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Hits and join blends are in world units.",
+        "verdict": "unsupported",
+        "note": "The bodies of the hit-adding and join helpers that would fix the distance units are not in the supplied lines."
+      },
+      {
+        "section": "integration",
+        "claim": "Hard joins compute min(a,b), max(a,-b) and max(a,b), and subtraction negates the cutter's normal.",
+        "verdict": "unsupported",
+        "note": "The evaluator calls csgUnion, csgSubtract and csgIntersect, whose bodies are not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "The query at (2.5,0,0) yields d = 0.5, normal (1,0,0) and material 3.",
+        "verdict": "unsupported",
+        "note": "The result depends on add_new, csgSubtract and fold behaviour that the supplied lines do not define."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:46:37.322Z"
+  },
+  "brief": "A path-traced pendant luminaire in a dark studio: five frosted LED globes of clearly different sizes on one brass bar, casting soft warm pools below. Thin cyan overlay: one wireframe sphere floats above, branching to every globe, showing their shared code. Beside each globe, a short strip of plain cells holds its own data, filled to match its radius. One globe is mid-resize, ringed by a ghost outline; only its strip glows."
+}

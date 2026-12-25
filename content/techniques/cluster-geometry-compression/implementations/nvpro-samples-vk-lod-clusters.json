@@ -1,0 +1,218 @@
+{
+  "id": "cluster-geometry-compression--nvpro-samples-vk-lod-clusters",
+  "technique": "cluster-geometry-compression",
+  "variant": "Bit-packed groups with meshlet index codec",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "C++ / C",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compress each cluster group by storing per-cluster minimum-plus-delta vertex bits, codec-packed local triangle indices and palettized triangle materials, then restore a fixed GPU layout on the CPU with one sequential upload copy.",
+  "needs": "You need:\n- Clusters already grouped. Each has V vertices, T triangles, a local-to-geometry vertex index list, 8-bit local triangle indices, and optionally one material byte per triangle.\n- IEEE-754 binary32 data, little-endian 32-bit words, bit reinterpretation, count-trailing-zeros and bit-width operations.\n- A 16-byte-aligned upload allocation.\n\nThe source uses meshoptimizer's meshlet codec for indices. Its internals are not in the supplied files. This guide proposes a small replacement codec, so no external library is required.\n\nNot shown in the supplied files: the cluster builder, the struct definitions, the group-size helpers, the quantization call site and its chosen drop-bit count, and the code that schedules streaming decompression.",
+  "mechanism": "**Vertex streams (observed).** Position floats are treated as uint32 bit patterns, not converted to a fixed-point grid. For each cluster and component d:\n- lo = min(bits), hi = max(bits), mask = OR of all (bits - lo).\n- If mask = 0: shift = 31, precision = 1.\n- Otherwise: shift = ctz(mask), precision = max(1, bitWidth((hi - lo) >> shift)).\n- Stored value q = (bits - lo) >> shift. Decoded value = lo + (q << shift).\n\nEvery delta is a multiple of 2^shift, so this stage is bit-exact. Nearby floats share their high bits, giving small deltas. Values with zeroed low mantissa bits give larger shifts. UV0 and UV1 use the same method with two components.\n\n**Optional lossy pre-pass (observed helper).** With drop count b, quantizeFloat adds half of 2^b to the bit pattern and clears the low b bits. Inf and NaN are unchanged. Inputs with a zero exponent, including negative zero, become +0. This is where precision is lost. The supplied files define the helper but do not show where it is called or with what b.\n\n**Normals and tangents (observed).** These become one 32-bit word per vertex and are not bit-packed further. The low 22 bits hold an octahedral normal, 11 bits per axis. When tangents exist, the upper 10 bits hold a 9-bit angle and a handedness bit.\n\n**Triangles (observed).** Each cluster's indices are encoded separately. The encoded form is used only if encoding succeeds and is smaller than 3T bytes. The source notes that its codec may cyclically rotate triangle corners: winding survives, but the provoking vertex may change.\n\n**Materials (observed).** Distinct bytes form a palette in first-seen order. Each triangle stores an index of ceil(log2(P)) bits, or zero bits when P = 1.\n\n**State transitions (observed).** Raw group -> vertex streams packed -> triangle region packed only if the whole region shrinks -> group size recomputed. While compressed, the cluster's triangle-offset slot holds its vertex-data offset. Decompression replaces it with the real runtime offset.",
+  "contract": "**Packed vector stream (observed), least-significant bit first:**\n1. 16 bits: shifts, 5 bits per component at bit 5d.\n2. 16 bits: precision - 1, packed the same way.\n3. D uint32 minima, with D = 2 or 3.\n4. For each vertex, for each component: q in `precision` bits.\n\nSize in bytes = 4 * floor((32 + 32D + V*sum(precision) + 31) / 32). Use it only if smaller than 4DV; otherwise store raw words. A per-cluster flag for each of position, UV0 and UV1 records the choice.\n\n**Source vertex order per cluster (observed):** positions, normal words, UV0, UV1. Absent streams are omitted. Every stream occupies whole words.\n\n**Triangle region (observed), clusters in order:**\n1. Align to 4 bytes from the region start.\n2. uint32 encodedSize. Zero means 3T raw bytes follow.\n3. Index payload.\n4. If the cluster has per-triangle materials: byte P, then P palette bytes and ceil(T*b/8) index bytes. P = 0 means T raw bytes follow. This part is not aligned.\n\n**Runtime output (observed):** the uncompressed front section, raw triangle data, a zeroed alignment gap, all attributes, then all positions as three floats per vertex. Each cluster's attribute block starts on an even word. Each UV stream starts on an even word within its block.\n\n**Spaces and units.** Position and UV coordinate spaces pass through unchanged. Triangle indices are cluster-local. The packed sizes above are bytes; vertex-region cursors are 32-bit words.\n\n**Ownership and lifetime (proposed).** The asset owns the immutable compressed blob. A worker owns reusable scratch. The upload owner keeps the destination alive until the GPU copy completes.\n\n**Bounds.** 1 <= T <= 256 and 1 <= V <= 256 suit byte-sized minus-one counts and byte indices; confirm your engine's own limits. D must not exceed 3, because the shift and precision fields are 16 bits wide.",
+  "steps": [
+    "Define the records. Proposed group fields: clusterCount, packed and raw vertex word counts, packed and raw triangle byte counts, a trianglesCompressed flag, and packed and raw total sizes. Proposed cluster fields: V, T, stream-presence flags, three compression flags, material mode, packed vertex word offset, and runtime position, attribute and triangle offsets. Using separate offset fields avoids the source's slot reuse.",
+    "Build the bit writer and reader. At bit position p, use word floor(p/32) and shift p mod 32. Mask each value to n bits, with n from 1 to 32, and special-case the n = 32 mask. If shift + n > 32, put the remaining high bits in the next word. Start each fresh word by assignment or clear the output first, so stale memory cannot leak in. Check capacity before every access.",
+    "Optionally quantize positions and UVs before clustering data is packed. Apply the same drop count to every copy of a shared vertex, so clusters agree on boundary values. Keep b = 0 until round-trip tests pass.",
+    "Encode vertices. For each cluster, scan the referenced vertices for lo and hi, scan again for the delta mask, derive shifts and precisions, and compute the size. Emit the packed or raw stream and set the matching flag. Append normal words, then repeat the method for each UV set. Advance the cursor in words.",
+    "Encode indices with the proposed replacement codec: w = max(1, bitWidth(maximum local index)). Write one byte w, then all 3T indices in w bits each, least-significant bit first, zero-padded to a byte. The size is 1 + ceil(3Tw/8). Use it only if below 3T; otherwise write encodedSize = 0 and the raw bytes. This codec preserves corner order exactly, but its ratio is not that of meshoptimizer's codec.",
+    "Encode materials. Build the first-seen palette and set b = 0 for P = 1, otherwise bitWidth(P - 1). Use the palette only when P + ceil(Tb/8) < T; otherwise write a zero count byte and T raw bytes. After all clusters, adopt the packed triangle region only if its total is strictly smaller than the raw region.",
+    "Decode into cached, 16-byte-aligned scratch. Copy the unchanged front section, restore triangles and materials, zero the alignment gap, then decode each cluster's vertex streams into the separate attribute and position regions. Write the final runtime offsets.",
+    "Copy the finished scratch once, sequentially, into upload memory. Publish the group to rendering only after the engine's GPU-copy completion condition is met."
+  ],
+  "integration": "**Build order.** Quantize (optional) -> build clusters -> pack vertices -> pack triangles -> recompute sizes -> serialize.\n\n**Load order.** Read blob -> validate -> decode to scratch -> sequential copy -> GPU upload -> publish. The source decodes on the CPU in this manner, but its scheduler is not shown.\n\n**Attribute totals (proposed derivation, consistent with the observed cursors).** Start with A = 0. For each cluster:\n- start = align2(A); off = 0.\n- If normals exist: off += V.\n- For each UV set: off = align2(off); off += 2V.\n- A = start + off.\n\nHere align2(x) = 2*floor((x + 1)/2). Final A is attributeWords. Position start for a cluster = attributeWords + 3 * (vertices in earlier clusters). Vertex-region words = attributeWords + 3 * (all vertices).\n\n**Triangle offsets.** Advance by 3T, or by 4T when the cluster has per-triangle materials. Compute this from raw sizes, never from packed sizes.\n\n**Normal packing (observed).**\n- Project n by 1/(|x| + |y| + |z|). If z <= 0, replace (px, py) with ((1 - |py|)*s(px), (1 - |px|)*s(py)), where s(a) = 1 for a >= 0 and -1 otherwise.\n- With M = 1023, floor each axis to 1/M steps. Test the floor and ceiling combinations and keep the candidate whose decoded direction has the largest dot product with n.\n- Store each axis as integer(((v + 1)/2)*2047 + 0.5), x in bits 0-10 and y in bits 11-21.\n- Decode: v = 2q/2047 - 1; z = 1 - |x| - |y|. If z < 0, fold x and y with the same rule. Normalize.\n\n**Tangent packing (observed).**\n- If n.z < -0.99998796, use A = (0,-1,0) and B = (-1,0,0).\n- Otherwise a = 1/(1 + n.z), b = -n.x*n.y*a, A = (1 - n.x²a, b, -n.x), B = (b, 1 - n.y²a, -n.y).\n- angle = atan2(dot(A,t), dot(B,t))/pi. Store integer(clamp((angle + 1)/2, 0, 1)*511 + 0.5) in 9 bits, shift it left by one, and set the low bit if t.w > 0. Shift this 10-bit value left by 22 and OR it with the normal.\n- Decode with theta = (2q/511 - 1)*pi and t = cos(theta)*B + sin(theta)*A.\n\nThe source encoder builds the basis from the original normal. **Proposed improvement:** build it from the unpacked normal, so encoder and decoder use the same basis.\n\n**Initial values (proposed).** b = 0, normals at 22 bits, tangents at 10 bits. Then try b = 4, 6 and 8, accepting only settings that meet your world-space and texel error limits. No tuned drop count is visible in the source.\n\n**Fallback.** Each vertex stream, index block, palette and whole triangle region has its own raw fallback. Proposed for corrupt input: reject the group, keep its already resident coarser representation, and report the asset. The source checks decode success with assertions only, so add release-mode validation.\n\n**Outputs.** Bind triangle bytes as local indices, positions as tightly packed 12-byte vectors, and attributes through each cluster's offsets. If a CPU consumer needs only materials, walk the region using encodedSize to skip indices; do not index packed bytes directly.",
+  "cost": "**Derived size example.** Assume V = 64 and three position precisions of 14 bits. The packed size is 32 + 96 + 64*42 = 2816 bits = 352 bytes, versus 768 raw. This is arithmetic, not a measured ratio.\n\n**Work.** Encoding performs two scans and one write pass over D*V components per packed stream. Decoding performs one bit read, shift and add per component. Index and material work is linear in T.\n\n**Memory.** Decode scratch is one runtime group plus alignment slack per worker. A safe triangle-encode bound is raw triangle bytes + 8 bytes per cluster: up to 3 for alignment, 4 for the size header and 1 for the palette count. Allow codec working space separately.\n\n**Profiling plan.** On target hardware, record per group: raw and packed bytes by stream, fallback counts, and CPU time for index decode, vertex decode and final copy. Report median and 95th percentile with cold and warm caches. Compare total load latency with an uncompressed build. No performance was measured for this guide.",
+  "risks": "- **Positions explode after some vertex:** the reader and writer disagree at a word crossing, or the 32-bit mask overflowed. Compare bit cursors after each component and test widths 1, 31 and 32.\n- **Cracks between clusters:** shared vertices were quantized differently. Compare the original vertex bits across clusters before packing.\n- **Poor position compression:** component values cross zero or span many exponents, so their bit patterns are far apart. Log lo, hi, shift and precision per component.\n- **Finite values become infinity:** quantization rounding carried a near-maximum float into the infinity exponent. Reject or clamp such inputs.\n- **The first cluster works but later triangles fail:** alignment was applied to an absolute address or omitted before a header. Log region-relative cursors.\n- **Memory is overwritten after index decode:** the source notes that its library decoder writes in 4-byte units. Decode to padded aligned scratch, then copy exactly 3T bytes.\n- **Flat attributes change:** a rotating codec changed the provoking vertex. Compare triangles up to cyclic rotation, or use the order-preserving codec proposed here.\n- **Wrong UVs with an odd vertex count:** an even-word alignment was missed. Check the cluster start and each UV start.\n- **Slow uploads:** code reads from or scatters writes into write-combined memory. Confirm that only the final sequential copy touches it.\n- **Out-of-bounds reads:** corrupt sizes or palette indices were trusted. Validate every size before advancing, and require each palette index < P.",
+  "fixture": "**A. Position stream.** Four vertices: (1,2,0.5), (1.25,2,0.5), (1.5,2,0.75), (1.75,2,0.75).\n\n| Component | lo | delta mask | shift | precision |\n|---|---|---|---|---|\n| x | 0x3F800000 | 0x00600000 | 21 | 2 |\n| y | 0x40000000 | 0 | 31 | 1 |\n| z | 0x3F000000 | 0x00400000 | 22 | 1 |\n\n- Shift field = 21 + 31*32 + 22*1024 = 0x5BF5. Precision field = 1.\n- Quantized x = 0,1,2,3; y = 0,0,0,0; z = 0,0,1,1.\n- Vertex nibbles, x in the low two bits and z in bit 3: 0x0, 0x1, 0xA, 0xB.\n- Size = 32 + 96 + 16 = 144 bits, rounded up to 5 words = 20 bytes, versus 48 raw.\n- Exact words: 0x00015BF5, 0x3F800000, 0x40000000, 0x3F000000, 0x0000BA10. Decoding returns the exact input bits.\n\n**B. Triangle region, using the proposed index codec.** A 3-by-3 vertex grid has triangles (0,1,3), (1,4,3), (1,2,4), (2,5,4), (3,4,6), (4,7,6), (4,5,7), (5,8,7). Materials are 5,5,9,5,9,9,5,5.\n- Maximum index 8, so w = 4. Payload = 1 + 24*4/8 = 13 bytes, below 24.\n- Payload hex: 04 10 13 34 21 24 45 43 46 67 54 57 78.\n- Palette = [5,9], b = 1. Index bits set at positions 2, 4 and 5 give 0x34. Material hex: 02 05 09 34.\n- Region = header 0D 00 00 00 + 13 + 4 = 21 bytes, versus 32 raw, so it is adopted. A following cluster header would start at byte 24.\n\n**C. Runtime layout.** Two clusters have V = 4 and V = 3, each with normals and UV0.\n- Cluster 0: attributes start at word 0, UVs at 4, end at 12.\n- Cluster 1: attributes start at 12, normals occupy 12-14, UVs start at 16, end at 22.\n- Positions start at words 22 and 34. The vertex region is 43 words = 172 bytes.",
+  "test": "These are proposed checks; none have been executed.\n\n**Normal**\n- Reproduce fixtures A, B and C. Accept only exact words, bytes and offsets.\n- With a fixed random seed, round-trip 10,000 clusters with V and T from 1 to your limits. Positions and UVs must match bit for bit after any quantization pass. Materials must match exactly. Indices must match exactly with the proposed codec, or up to cyclic rotation with a rotating codec.\n\n**Boundary**\n- Constant component: expect shift 31, precision 1 and exact recovery.\n- Component bits 0x00000000 and 0xFFFFFFFF: expect precision 32 and exact recovery.\n- V = 1: raw position storage must be selected, since 20 packed bytes exceed 12.\n- One material across 8 triangles: expect exactly bytes P = 1 and the value.\n- Eight distinct materials across 8 triangles: expect P = 0 and 8 raw bytes.\n- Quantize 0x3F8CCCCD with b = 8: expect 0x3F8CCD00. Infinity must be unchanged; a denormal must become +0.\n\n**Regression**\n- Force fixture B's index encoder to fail. The region becomes 4 + 24 + 4 = 32 bytes, equal to raw, so the original region must be kept and marked uncompressed.\n- Fill output and scratch with 0xCD before each run. Two runs must give identical bytes, including zeroed alignment gaps.\n- Decode a large group and then a small one with the same scratch. The small result must equal a fresh-scratch decode.\n- Truncate blobs at every byte and corrupt each size header. Under a memory checker, the decoder must return without out-of-bounds access, and truncated input must be rejected.\n- Check that each cluster's consumed vertex words end at the next cluster's packed offset, or at the group's packed vertex count.",
+  "evidence": [
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 32,
+      "end": 58,
+      "symbol": "m_bitsPos"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 96,
+      "end": 118,
+      "symbol": "idxHi"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 147,
+      "end": 179,
+      "symbol": "readVertices"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 204,
+      "end": 232,
+      "symbol": "registerVertices"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 234,
+      "end": 284,
+      "symbol": "getOutputByteSize"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 296,
+      "end": 314,
+      "symbol": "computeVertexSize"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 320,
+      "end": 351,
+      "symbol": "compressedTriangleBlockAlign"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 355,
+      "end": 404,
+      "symbol": "encodeClusterMaterials"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 407,
+      "end": 444,
+      "symbol": "decodeClusterMaterials"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 446,
+      "end": 502,
+      "symbol": "useEncoded"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 503,
+      "end": 527,
+      "symbol": "uncompressedTriangleDataCount"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 529,
+      "end": 574,
+      "symbol": "vertexDataOffset"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 600,
+      "end": 628,
+      "symbol": "tangent_pack"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 630,
+      "end": 686,
+      "symbol": "attributeTexOffset"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 694,
+      "end": 742,
+      "symbol": "getGroupTriangleMaterials"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 745,
+      "end": 793,
+      "symbol": "decompressGroupTriangles"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 795,
+      "end": 838,
+      "symbol": "uncompressedInfo"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 840,
+      "end": 884,
+      "symbol": "posClusterStart"
+    },
+    {
+      "path": "src/scene_cluster_compression.cpp",
+      "start": 886,
+      "end": 937,
+      "symbol": "attrOff"
+    },
+    {
+      "path": "src/scene_quantization.hpp",
+      "start": 17,
+      "end": 42,
+      "symbol": "quantizeFloat"
+    },
+    {
+      "path": "shaders/attribute_encoding.h",
+      "start": 11,
+      "end": 16,
+      "symbol": "ATTRENC_NORMAL_BITS"
+    },
+    {
+      "path": "shaders/attribute_encoding.h",
+      "start": 46,
+      "end": 105,
+      "symbol": "vec_to_oct_precise"
+    },
+    {
+      "path": "shaders/attribute_encoding.h",
+      "start": 107,
+      "end": 128,
+      "symbol": "normal_pack"
+    },
+    {
+      "path": "shaders/attribute_encoding.h",
+      "start": 143,
+      "end": 193,
+      "symbol": "tangent_orthonormalBasis"
+    }
+  ],
+  "files": [
+    "src/scene_cluster_compression.cpp#L32-L58",
+    "src/scene_cluster_compression.cpp#L96-L118",
+    "src/scene_cluster_compression.cpp#L147-L179",
+    "src/scene_cluster_compression.cpp#L204-L232",
+    "src/scene_cluster_compression.cpp#L234-L284",
+    "src/scene_cluster_compression.cpp#L296-L314",
+    "src/scene_cluster_compression.cpp#L320-L351",
+    "src/scene_cluster_compression.cpp#L355-L404",
+    "src/scene_cluster_compression.cpp#L407-L444",
+    "src/scene_cluster_compression.cpp#L446-L502",
+    "src/scene_cluster_compression.cpp#L503-L527",
+    "src/scene_cluster_compression.cpp#L529-L574",
+    "src/scene_cluster_compression.cpp#L600-L628",
+    "src/scene_cluster_compression.cpp#L630-L686",
+    "src/scene_cluster_compression.cpp#L694-L742",
+    "src/scene_cluster_compression.cpp#L745-L793",
+    "src/scene_cluster_compression.cpp#L795-L838",
+    "src/scene_cluster_compression.cpp#L840-L884",
+    "src/scene_cluster_compression.cpp#L886-L937",
+    "src/scene_quantization.hpp#L17-L42",
+    "shaders/attribute_encoding.h#L11-L16",
+    "shaders/attribute_encoding.h#L46-L105",
+    "shaders/attribute_encoding.h#L107-L128",
+    "shaders/attribute_encoding.h#L143-L193"
+  ],
+  "blobs": {
+    "src/scene_cluster_compression.cpp": "fceedf20c4c2b4cf81edccdc406fd6ecb2c655d7",
+    "src/scene_quantization.hpp": "54ee433541e40365469b25ab7229fa4a7d93eedb",
+    "shaders/attribute_encoding.h": "b59129537989250b1f95214c01ab2224259abcbe"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:48:57.090Z"
+  },
+  "brief": "A detailed rock statue, rendered in-engine, fills the frame against a dark backdrop, its surface tinted in distinct cluster patches. One patch lifts away, enlarged, as thin glowing lines show its triangles. Beneath it, its loose, long vertex bars slide into a tightly packed, much shorter block, shared leading segments collapsing into one. A matching faint line returns to the statue, whose shape remains perfectly unchanged."
+}

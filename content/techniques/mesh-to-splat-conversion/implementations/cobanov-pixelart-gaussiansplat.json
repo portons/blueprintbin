@@ -1,0 +1,141 @@
+{
+  "id": "mesh-to-splat-conversion--cobanov-pixelart-gaussiansplat",
+  "technique": "mesh-to-splat-conversion",
+  "variant": "Textured, skinned glTF to surfels",
+  "repo": "cobanov/pixelart-gaussiansplat",
+  "sha": "67662968b0837b2180b22989be70980fc3b97321",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Scatter surface samples over triangles in proportion to area, bake normal, colour and four joint weights into each surfel, then drive the surfels at runtime from a mesh-free skeleton file using rigid bone transforms.",
+  "needs": "You need:\n- A glTF 2.0 reader that resolves accessors (including normalized integers), node world matrices, skins and clips, plus any mesh-compression decoders your assets use.\n- An image decoder with downscaling to RGBA8.\n- Vector, quaternion and 4x4 matrix maths.\n- A clip player with cross-fading.\n- A renderer for oriented discs or splats that has a per-instance vertex stage.\n\nConventions used here: matrices are column-major, m[0..15], with translation in m[12..14]. Quaternions are (x,y,z,w). The product A*B applies B first. Clip time is in seconds.\n\nScope limits: the supplied files cover the converter, the rig runtime and a manifest helper. The surfel file loader, the splat renderer and the library's GPU skinning shader were not supplied. Anything about them below is a proposal or an interface requirement.",
+  "mechanism": "**Why it works.** If the number of samples per triangle is proportional to its area, density is roughly uniform whatever the tessellation. Barycentric interpolation carries every vertex attribute to the sample, so the mesh and textures are not needed at runtime. Joint weights are interpolated the same way, so a surfel follows the skeleton as the surface point would.\n\n**Pass 1: gather (observed).**\n- Traverse the default scene, or the first scene if there is none, and visit nodes with meshes. Keep only triangle-list primitives (mode 4) that have positions.\n- Unskinned positions are multiplied by the node world matrix. Skinned positions keep their raw bind-space values (identity matrix).\n- Normals use the cofactor matrix of the upper 3x3, which handles non-uniform scale.\n- Joint indices get a per-skin offset, so all skins form one concatenated bone list.\n- Total area A is summed over all gathered triangles. Spacing is H = sqrt(A / target), with target defaulting to 110000.\n\n**Pass 2: sample (observed).** For triangle area a, let n = a / H².\n- n > 3: set k = ceil(sqrt(2n)). For i in 0..k-1 and j in 0..k-i-1, u = (i + 0.2 + 0.6r)/k and v = (j + 0.2 + 0.6r')/k. This gives k(k+1)/2 samples.\n- Otherwise: let c = 1.35n. Emit floor(c) samples, plus one more with probability frac(c), each at uniform random (u,v).\n- In both cases, if u+v > 1, replace (u,v) with (1-u, 1-v). Corner weights are (1-u-v, u, v).\n\nr and r' are successive values in [0,1) from a seeded 32-bit linear congruential generator, so output repeats for identical input order.\n\n**Shading (observed).**\n- Linear factors and vertex colours are clamped and encoded with exponent 1/2.2. Texture bytes are used as already encoded. All are multiplied in encoded space; under a pure power curve this equals multiplying in linear space and then encoding.\n- Textures are shrunk to fit 128 px by default, never enlarged. They are read nearest-texel with repeat wrapping.\n- A UV transform scales first, then computes u' = cos·x + sin·y + ox and v' = -sin·x + cos·y + oy.\n- Alpha is base alpha times texture alpha. Samples below the cutoff are dropped. The cutoff is the material's value for MASK, -1 for OPAQUE, and 0.3 for BLEND or no material.\n- Materials with transmission above 0.5 are skipped.\n- Emission is active when max(emissive factor) × strength > 0.2. The encoded emissive colour is multiplied by its texture. If its largest channel exceeds 0.25, it is combined with the base by per-channel maximum; otherwise that surfel's emissive bit is cleared.\n\n**Weights (observed).** Contributions from the three corners are summed per joint, sorted, cut to the strongest four and renormalized. They are quantized to bytes, and the last retained influence receives the remainder, so the sum is exactly 255.\n\n**Runtime (observed).** The rig file retains skeleton and clips but no meshes, materials, textures or morph-weight channels. Each frame, every bone yields a rigid delta from its bind pose. This is written as a dual quaternion for the library's GPU skinning. Bone scale is decomposed but discarded.",
+  "contract": "**Observed surfel file** (little-endian header; N = surfel count):\n\n| Offset | Content |\n|---|---|\n| 0 | ASCII PSF1 |\n| 4 | uint32 N |\n| 8 | float32 H, source units |\n| 12 | six float32: min xyz, max xyz |\n| 36 | uint32, bit 0 = skin data present |\n| 40 | N × 3 float32 positions |\n| 40+12N | N × 4 int8: normal × 127, then flags |\n| 40+16N | N × 4 uint8: encoded RGB, 255 |\n| 40+20N | if skinned, N × 4 uint8 joint indices |\n| 40+24N | if skinned, N × 4 uint8 weights / 255 |\n\nFlag bit 0 (value 1) means emissive; bit 1 (value 2) means double-sided. Total size is 40+20N bytes, or 40+28N when skinned.\n\n**Spaces.** Unskinned surfels are in world space, skinned ones in bind space. The rig runtime receives `center` and `unit` and maps bones by p_model = (p - center) × unit. Surfel positions must use the same mapping. The supplied files do not show how center and unit are chosen.\n\n**Bones.** Observed: 16 floats per bone, of which this code writes the first eight (real quaternion, then dual quaternion). Bone order is skin order, then joint order, and must match the converter's offsets.\n\n**Ownership.** Surfel arrays are immutable after load. The rig object owns the mixer, rest poses, pose buffer, current clip, last time and vertical lift. In your port, release these together with the model instance.\n\n**Boundaries.**\n- Joint indices are clamped to 255, so more than 256 total joints are unsupported.\n- If the file has any skin, a surfel with no influences gets joint 0 at weight 255.\n- A zero interpolated normal, or no normals, falls back to the triangle cross product.\n- A missing or undecodable texture is treated as absent.\n\n**Output.** Position, unit normal, encoded colour, flags and optional influences per surfel, plus named clips.",
+  "steps": [
+    "Load and flatten. Decode the glTF, traverse the scene, assign each skin a starting bone offset, and collect triangle primitives. Transform unskinned positions by the world matrix and leave skinned positions in bind space. Transform normals by the cofactor matrix. Synthesize sequential indices when none exist. Verify by drawing the flattened vertices as points.",
+    "Measure. Compute each triangle's area as half the cross-product length, sum to A, and set H = sqrt(A / target). Proposed: reject A = 0, target <= 0, non-finite positions and index counts not divisible by 3 before continuing.",
+    "Sample. Apply the two-branch rule (n > 3 lattice, otherwise 1.35n probabilistic) with a seeded generator. Fold (u,v) when the sum exceeds 1, and interpolate position, normal and UV using weights (1-u-v, u, v).",
+    "Shade and reject. Load each distinct texture once, apply the UV transform, wrap, and fetch the nearest texel. Combine factor, texture and vertex colour in encoded space, apply the alpha cutoff, then resolve emission and flags.",
+    "Bake influences. For each kept sample, accumulate weight per global joint over the three corners, keep the top four, normalize, and quantize so the bytes sum to 255. If a skinned file has a sample without influences, write joint 0 with weight 255.",
+    "Serialize. Track bounds only for kept samples, write the header, then the separate arrays in contract order. Write a second file containing only nodes, skins and clips; drop morph-weight channels. Preserve skin and joint order.",
+    "Load at runtime. Recentre and scale surfel positions with center and unit. Invert each inverse-bind matrix, decompose it, and store the inverse rest rotation and the mapped rest position. Upload influences once.",
+    "Animate and draw. Advance clips, update world matrices, compute rigid bone deltas, upload the bone buffer, skin position and normal, apply ground lift if enabled, then render the discs."
+  ],
+  "integration": "**Observed update order per frame**\n1. dt = max(0, t - lastT); store t.\n2. Advance the clip mixer by dt and update world matrices.\n3. For each bone with current world rotation Qc and position Pc, and rest rotation Q0 and mapped rest position r0:\n   - R = Qc * inverse(Q0)\n   - T = (Pc - center) × unit - rotate(R, r0)\n   - real = R; dual = 0.5 × (T, 0) * R\n4. Upload the bones.\n5. If a ground height is set, update the lift.\n\n**Clip changes (observed).** Unknown names and the already-current clip are ignored. Otherwise reset the new clip and fade it in over 0.25 s while fading the old one out over 0.25 s. No clip starts by default in this file.\n\n**Ground contact (observed).** At load, take every s-th surfel, with s = max(1, ceil(N / 6000)). Each frame, compute the weighted sum of the bone-transformed heights for these samples and sort them. With m samples, take h = the value at index floor(0.02m), then:\n- want = groundY - (h - 0.012)\n- if want > lift, lift = want\n- otherwise lift += (want - lift) × min(1, 2.5 × dt)\n\nLift starts at 0 and becomes the model's y position. The low percentile stops a thin hanging part from raising the whole body. The initial groundY is null, which disables this step; whoever places the model must set it. The value 0.012 is in the scaled model space, so retune it with unit. This CPU estimate blends transformed points linearly and may differ slightly from dual-quaternion skinning.\n\n**Proposed choices for a minimal port**\n- *Skinning without a splat library:* compute p' = Σ w_i (rotate(R_i, p) + T_i) and n' = normalize(Σ w_i rotate(R_i, n)). This matches the CPU ground estimate. For dual-quaternion blending, flip the sign of any bone whose real part has a negative dot product with the strongest bone's, sum both parts, then divide both by the real part's length. Recover the translation as the vector part of 2 × dual * conjugate(real).\n- *Disc size:* start with radius = 0.75 × H × unit, orient the disc to n', and adjust it by inspecting for holes. The renderer's real footprint is not shown in the source.\n- *Mapping:* center = the midpoint of the bounds; unit = desired height / (maxY - minY), or 1 if that extent is zero.\n- *Lighting:* decode colour with exponent 2.2 before linear lighting. Bypass diffuse lighting when the emissive bit is set. When the double-sided bit is set, flip the normal toward the viewer.\n- *Time:* set lastT to the current clock on load, so the first frame does not take a large step.\n- *Fallback:* if the rig file is missing or its bone count is smaller than the largest used index + 1, render the static bind pose and report the mismatch.",
+  "cost": "**Derived, not measured.**\n\nSample count: the small-triangle branch expects 1.35n samples. The lattice emits k(k+1)/2, which always exceeds n: just above n = 3 it emits 6 (about 2x), and the ratio approaches 1 for large n. The target is therefore a density control, not a cap. A mesh made only of small triangles at target 110000 expects about 148500 samples before rejection.\n\nFile size: at N = 148500, 40+20N is about 2.97 MB static and 40+28N is about 4.16 MB skinned.\n\nConversion time is O(vertices + triangles + samples). Each decoded texture needs at most 128 × 128 × 4 = 65536 bytes at the default size.\n\nRuntime CPU: O(bones) for transforms, plus at most 6000 × 4 = 24000 influence evaluations and one 6000-element sort per frame when grounding is on. Its sample arrays take about 36 bytes each, or 216 kB at 6000. Bone data is 64 bytes per bone, so 100 bones upload 6400 bytes per frame.\n\n**Profiling plan.** Time conversion separately for decode, gather, sample and write. At runtime, time the mixer, bone loop, upload, height evaluation and sort on the CPU, and skinning and disc raster on the GPU. Test at N = 50k, 100k and 200k, with grounding on and off. If grounding dominates, reduce the sample count or replace the full sort with selection.",
+  "risks": "- **Model explodes or limbs orbit the origin:** bone order, rest pose or center/unit mapping differs from the surfels. Set the current pose to the bind pose; every R must be identity and every T zero.\n- **Skinned model is displaced or double-transformed at rest:** the mesh node's world matrix was applied to skinned vertices. Compare raw and stored positions.\n- **Some parts follow the wrong bone:** the total joint count exceeds 256 and indices were clamped. Log the largest index before clamping; use 16-bit indices in your port.\n- **A rigid prop follows the root:** in a file with skins, unskinned surfels are bound to joint 0. Proposed fix: add an identity bone, or bind the prop to its parent node.\n- **Squash-and-stretch is missing:** the rigid delta drops bone scale. Use full matrices if clips animate scale.\n- **Facial or morph motion is missing:** morph channels are removed. Check the source clip's channel types.\n- **Mirrored objects are lit inside out:** the cofactor matrix flips authored normals when the determinant is negative. Multiply by the determinant's sign.\n- **Pinholes:** discs are too small, or random samples clustered. Draw centres only, then enlarge the radius or raise the target.\n- **Fewer surfels than expected:** transmissive or alpha-rejected areas still count toward A. Log rejection counts per material.\n- **Uneven density between skinned and static parts:** their areas are measured in bind and world space respectively. Compare the scales.\n- **Texture misaligned:** the source always reads UV set 0 with repeat wrapping, ignoring other UV sets and clamp or mirror modes. Inspect the texture settings.\n- **Model hovers or sinks:** wrong groundY, or a 0.012 offset unsuited to your scale. Plot h, want and lift.",
+  "fixture": "**A. Sampling.** Triangle a=(0,0,0), b=(2,0,0), c=(0,2,0); target 8; opaque base factor (0.5,0.5,0.5,1); one texel (128,128,128,255); no emission; single-sided; every random value forced to 0.5.\n- Area = 2, so H = sqrt(2/8) = 0.5, n = 2/0.25 = 8, k = ceil(sqrt(16)) = 4.\n- Samples = 4 × 5 / 2 = 10, with u = (i+0.5)/4 and v = (j+0.5)/4. The largest u+v is 1, so nothing folds.\n- First point (i=j=0): (0.25, 0.25, 0). Last point (i=3, j=0): (1.75, 0.25, 0). Mean of all ten: (0.75, 0.75, 0).\n- Normal bytes (0,0,127), flags 0.\n- Colour: 0.5^(1/2.2) = 0.72974; times 128/255, times 255 = 93.41, so RGB = (93,93,93).\n- Bounds: min (0.25,0.25,0), max (1.75,1.75,0). Static file size: 40 + 20 × 10 = 240 bytes.\n\n**B. Weights.** Corners a, b, c are fully bound to joints 0, 1, 2. At u=0.25, v=0.15 the blended weights are 0.60, 0.25, 0.15. Bytes: 153, then round(63.75) = 64, then the remainder 38. Expected indices (0,1,2,0), weights (153,64,38,0), sum 255.\n\n**C. Bone.** center = 0, unit = 1. Rest position (1,0,0) with identity rotation. Current position (1,0,0), rotated +90° about z.\n- R = (0,0,0.70711,0.70711); rotate(R, rest) = (0,1,0); T = (1,-1,0).\n- dual = (0,-0.70711,0,0).\n- Surfel (2,0,0) rotates to (0,2,0) and lands at (1,1,0).\n\n**D. Lift.** groundY = 0, lift = 0, h = -0.1: want = 0.112, so lift becomes 0.112 immediately. Next frame h = 0.012, dt = 0.1: want = 0, so lift = 0.112 × (1 - 0.25) = 0.084.",
+  "test": "These checks are specified but have not been run.\n\n**Normal**\n1. Run fixtures A–D. Counts, bytes and file size must match exactly; floats within 1e-4.\n2. Convert the same asset twice with the same seed: output files must be byte-identical.\n3. Pose every bone at its bind transform: maximum surfel displacement must be below 1e-4 × the model's bounding diagonal.\n\n**Boundary**\n1. n exactly 3 uses the small branch: c = 4.05, so 4 or 5 samples. n = 3.01 uses the lattice: k = 3, so 6 samples.\n2. In fixture A, force randoms to 0.99 at i=3, j=0: raw (0.9485, 0.1985) must fold to (0.0515, 0.8015). All barycentric weights must be non-negative.\n3. Remove normals: output must equal the normalized face cross product. Omit indices: result must match an equivalent indexed mesh.\n4. Alpha 0.29 with BLEND is dropped; 0.31 is kept. With OPAQUE, both are kept.\n5. An influence-free vertex set in a skinned file must give indices (0,0,0,0) and weights (255,0,0,0).\n6. Supply 257 joints: your port must either use wider indices or fail clearly, never alias silently.\n\n**Regression**\n1. Over 100 seeds, a mesh of 10000 triangles, each with n = 1, must average within 1% of 13500 samples.\n2. For every skinned surfel, assert the weight sum is 255 and every index is below the bone count.\n3. Request the current clip again: its time must not reset. Request another clip: after 0.25 s, only the new clip contributes.\n4. Feed a decreasing clock: dt must be 0 and the pose must not advance.\n5. Render bind pose and mid-clip views beside the source mesh from fixed cameras. Accept only if no holes appear at the intended viewing size and limb positions agree. Record the camera and disc radius with the reference images.",
+  "evidence": [
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 20,
+      "end": 29,
+      "symbol": "toSrgb"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 41,
+      "end": 69,
+      "symbol": "sampleTex"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 72,
+      "end": 131,
+      "symbol": "skinOffset"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 133,
+      "end": 138,
+      "symbol": "triArea"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 145,
+      "end": 164,
+      "symbol": "cutoff"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 167,
+      "end": 198,
+      "symbol": "emit"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 199,
+      "end": 219,
+      "symbol": "outJ"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 221,
+      "end": 243,
+      "symbol": "rnd"
+    },
+    {
+      "path": "tools/convert-model.mjs",
+      "start": 247,
+      "end": 266,
+      "symbol": "writeUInt32LE"
+    },
+    {
+      "path": "src/viewer/rig.js",
+      "start": 15,
+      "end": 38,
+      "symbol": "loadRig"
+    },
+    {
+      "path": "src/viewer/rig.js",
+      "start": 42,
+      "end": 61,
+      "symbol": "stride"
+    },
+    {
+      "path": "src/viewer/rig.js",
+      "start": 63,
+      "end": 85,
+      "symbol": "boneData"
+    },
+    {
+      "path": "src/viewer/rig.js",
+      "start": 92,
+      "end": 110,
+      "symbol": "standOnGround"
+    }
+  ],
+  "files": [
+    "tools/convert-model.mjs#L20-L29",
+    "tools/convert-model.mjs#L41-L69",
+    "tools/convert-model.mjs#L72-L131",
+    "tools/convert-model.mjs#L133-L138",
+    "tools/convert-model.mjs#L145-L164",
+    "tools/convert-model.mjs#L167-L198",
+    "tools/convert-model.mjs#L199-L219",
+    "tools/convert-model.mjs#L221-L243",
+    "tools/convert-model.mjs#L247-L266",
+    "src/viewer/rig.js#L15-L38",
+    "src/viewer/rig.js#L42-L61",
+    "src/viewer/rig.js#L63-L85",
+    "src/viewer/rig.js#L92-L110"
+  ],
+  "blobs": {
+    "tools/convert-model.mjs": "e3dea5850aebada203deac29ba0a422b894e890d",
+    "src/viewer/rig.js": "8a8c82791604e47e87852232076c2ccf6efc770b",
+    "tools/lib/files.mjs": "dc0208da9cd495e3dd56bf64be6fb623a8010843"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:31:45.610Z"
+  },
+  "brief": "A pixel-art fox mid-leap, three-quarter in-engine view, plain dark backdrop. Its hindquarters remain a textured low-poly mesh; its head and forequarters are crisp, flat splats carrying the same colours. Along the transition, a thin cyan overlay outlines a few enlarged triangles: big ones hold many evenly spread sample dots, small ones only one or two. A faint skeleton runs continuously through both halves. No text, numbers, logos or interface."
+}

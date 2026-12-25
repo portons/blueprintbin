@@ -1,0 +1,191 @@
+{
+  "id": "desync-detection--heatxd-gekkonet",
+  "technique": "desync-detection",
+  "variant": "confirmed-frame checksums plus stress rollback",
+  "repo": "HeatXD/GekkoNet",
+  "sha": "daee0288953fb6e55d101b68ce53d3b8c0d8e42e",
+  "tech": "C++ / C",
+  "license": "BSD-2-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Detect divergence between rollback peers by exchanging checksums only for frames that can no longer be corrected, and expose nondeterminism offline by repeatedly restoring, resimulating and comparing against each frame's first recorded checksum.",
+  "needs": "You need:\n- A fixed-step simulation callable as step(state, inputsForFrame).\n- Complete save and load of simulation state.\n- A signed 32-bit frame counter.\n- Per-player input history with prediction.\n- For network mode, a datagram transport with known peer identities.\n- A deterministic 32-bit hash.\n\nThe supplied files do not show the input buffer, state-storage internals, event construction, the null-frame value, or the numeric health-check interval. Working replacements for these are given below, marked PROPOSED.\n\nPROPOSED conventions: NULL = -1; the first simulated frame is 0; state[f] is the state after consuming input f; state[-1] is the initial state.",
+  "mechanism": "**Why it works.** Deterministic peers that apply the same inputs to the same state get the same state. Checksums of predicted frames can differ legitimately, so only settled frames are comparable. A stress run needs no network: it replays known inputs from a restored state, so any changed checksum means state was missing from the save, the step is nondeterministic, or the hash is unstable.\n\n**Observed: network, full saving.** Let C be the current, not yet simulated frame and W the configured maximum prediction window.\n- Before handling rollback, an update selects F = C - W - 1.\n- It skips F if F <= NULL or F <= the last sent frame.\n- Otherwise it reads the saved checksum, stores it in a local frame-to-checksum map and queues a health message holding frame and checksum. As C advances normally, this is one message per frame.\n- Local entries older than F - 100 are removed.\n\nF is safe provided the input layer refuses to predict more than W frames. Frame C-1 was simulated only if C-1-W had already been received, and that update performed its rollback before advancing. The input-layer guard is outside the supplied files, so your engine must enforce it.\n\n**Observed: network, limited saving.** Not every frame is saved, so one scheduled health frame H is tracked, initially 0.\n- While simulating or resimulating frame f, a dedicated state save is requested when no capture is outstanding, f = H and f <= the confirmed frame.\n- The next update sends that result and sets H to the sent frame plus the interval.\n- If H is behind C and can no longer be reached by resimulation, H moves to the first interval multiple at or after C. In a rollback session, H is still reachable while it is newer than the last persistent save.\n\n**Observed: confirmed frame.** It is the minimum of the all-player received frame and a disconnect hold frame. The hold stops confirmation while peers may still supply more inputs for a departed player.\n\n**Observed: receive and compare.** Packets with the wrong session magic are not dispatched as health messages. A valid checksum is stored on the first remote matching the sender address. Remote entries more than 128 frames older than that player's last added input are pruned on receipt. After rollback handling, each local entry is compared with every remote's entry for that frame. A mismatch raises an event containing frame, remote handle, local checksum and remote checksum. The remote entry is erased whether or not it matched; the local entry stays for other remotes. No health-message retry appears, so a lost message means a missed comparison.\n\n**Observed: stress session.** Let D be the check distance. When D > 0 and C > D:\n1. Inspect saved frames C-D through C-1. Record a checksum the first time a frame is seen; compare on later visits.\n2. Load C-D, then step and resave C-D+1 through C-1.\n3. Advance and save C normally.\n\nThe baseline is never replaced by a later result. A mismatch event uses handle 0, the new checksum as local and the first checksum as remote.\n\n**Derived limits.** In steady state a frame gets D-1 resimulations and D-1 comparisons. D = 1 therefore never compares anything; use D >= 2. Stress mode cannot find a bug that repeats identically on one machine but differs across builds, CPUs or initial configurations.",
+  "contract": "**Observed data**\n- Health payload: frame plus unsigned 32-bit checksum. It is broadcast to remotes and spectators; the shown receive handler stores it only for remotes.\n- Local map: frame to checksum, owned by the session. Full saving retains at most 101 consecutive frames, F-100 through F.\n- Remote map: one per remote player.\n- Stress history: ordered frame-to-checksum map. After a full check pass it spans at most D+1 frames, C-D-1 through C-1.\n- Desync event: frame, handle, local checksum, remote checksum. Session events are reset at the start of each update, so consume them before the next one.\n\n**Ownership and timing.** The session emits ordered load, advance and save commands. The game must execute all of them, in order, before the next update. Checksums from saves are therefore read on a later update.\n\n**PROPOSED save slot:** {frame:i32, bytes, length:u32, checksum:u32, valid:bool}. Slot index is (frame+1) mod capacity. Capacity is W+2 for full network saving and D+2 for stress. Always verify the stored frame label before use.\n\n**PROPOSED hash:** FNV-1a 32-bit over a canonical serialization. Start at 2166136261; for each byte, XOR it in, then multiply by 16777619 modulo 2^32. Use fixed field order, little-endian integers, exact float bit patterns, and entities sorted by stable ID. Exclude pointers, padding, wall-clock time and render state.\n\n**PROPOSED wire format:** little-endian type:u8, sessionId:u32, frame:i32, checksum:u32, 13 bytes total. Reject wrong lengths, unknown senders or sessions, and negative frames.\n\nCoordinate spaces do not matter to the detector; hash simulation values in their native authoritative units. Frames are ticks, not milliseconds. Zero is a valid checksum, so track presence separately.",
+  "steps": [
+    "Build canonical save, load and hash. Include RNG state, timers, allocation counters and every other value that affects future steps. Save the initial state as frame -1, and verify that load followed by save gives identical bytes.",
+    "Build the command executor. Load restores the labelled slot, advance steps with the supplied inputs, and save writes bytes, length, frame and checksum. Run the whole ordered list before the next session update.",
+    "Build the stress loop. At C > D, check frames C-D through C-1 against first-seen checksums, load C-D, then step and resave C-D+1 through C-1. Finally advance and save C, then increment C. Require D >= 2.",
+    "Pass stress mode with varied scripted inputs before enabling networking. On failure, dump the original and resimulated states for the earliest mismatching frame and compare them field by field.",
+    "Add input confirmation and rollback. For each player store received inputs, the inputs actually used, and the last contiguous received frame. Enforce the prediction bound, and correct mispredictions before each new advance.",
+    "Add health sending. With full saving, choose C-W-1 before rollback, reject duplicates, verify the slot label, store the checksum locally and send it. With sparse saving, use the scheduled capture rules in integration.",
+    "Add receiving and comparison. Validate the peer and session, store by peer and frame, prune, compare common frames after rollback, erase the consumed remote entry and emit a structured event.",
+    "Connect events to diagnostics: log the frame, both checksums, build ID, configuration hash and recent confirmed inputs, then apply the game's chosen policy."
+  ],
+  "integration": "**Observed network update order**\n1. Reset session events, then poll the network.\n2. Send the health check using results from the previous update.\n3. Fill disconnected players' inputs, rewind any run-ahead, update recording.\n4. Roll back if needed, then make a confirmed save if due.\n5. Compare health maps.\n6. Capture spectator state if needed, then advance or stall.\n7. Save when full saving is enabled, request any due health capture, increment C.\n8. Produce run-ahead frames.\n\nRun-ahead, recording and spectators are optional in a minimal build. If you include run-ahead, never hash its speculative frames as confirmed.\n\n**PROPOSED input rules.** Let R be the minimum last contiguous received frame across players. Allow simulation of C only if C - R <= W. Predict a missing input by repeating that player's last received input, or zero if there is none. M is the earliest frame whose used input differs from the received input. If M exists, load M-1, resimulate M through C-1 with received inputs where available, save each frame, replace the used-input records and clear M.\n\n**Full-saving send rule (observed)**\n- F = C - W - 1.\n- Send only if F > NULL and F > lastSent.\n- Then set lastSent = F and delete local entries with frame < F - 100.\n\n**Sparse rule (observed shape; interval I = 60 ticks is PROPOSED)**\n- Capture f only if f = H, f <= confirmed and nothing is captured already.\n- On the next update, send it, clear the captured flag and set H = f + I.\n- Then, whether or not something was sent, apply the skip test: leave H alone if H >= C, or if the session can resimulate and H > lastPersistentSave. Otherwise H = C + ((I - C mod I) mod I).\n- Trigger a persistent-save resimulation when C - (lastPersistentSave + 1) > W: load the last save, replay through C-1 and save at min(C-1, confirmed).\n\n**Compare rule.** For each local (f, a) and each remote p with entry (f, b): if a != b, emit (f, p, a, b); then erase p's entry for f. A missing entry means unknown, not equal.\n\n**PROPOSED defaults and fallbacks**\n- W = 8 ticks; D = 8 ticks.\n- If a required slot has the wrong label, skip the check and report an internal error. Never send its checksum.\n- Limit each remote map to 256 entries and reject frames above C + 256.\n- Remember the last 256 compared frames per peer, so duplicate datagrams do not repeat reports.\n- On the first network mismatch, keep diagnostics and end or mark the match invalid. Detection alone does not repair state.\n- For disconnects, either end the match, or have all remaining peers agree on the last real input frame and withhold confirmation past it until they do.",
+  "cost": "**Stress, derived.** Each steady-state update that advances performs 1 load, D steps, D saves and D hashes: D-1 resimulated plus 1 new.\n\nExample with D = 8 and S = 64 KiB of state:\n- Hash input is 512 KiB per update, or 30 MiB/s at 60 updates/s.\n- Save copies are another 512 KiB per update.\n- The proposed 10-slot ring uses 640 KiB plus metadata.\n\n**Network, derived.** Full saving hashes every simulated save, including resimulated ones, and sends one health message per newly eligible frame. The proposed 13-byte payload at 60 Hz costs 780 bytes/s per recipient before transport headers. With I = 60 it is about 13 bytes/s per recipient. Comparison visits up to 101 local entries per remote per update, so three remotes need at most 303 presence lookups.\n\n**Profiling plan.** Time step, serialization, hash, load and map comparison separately. Record median, 95th percentile and maximum for normal updates and maximum-depth rollbacks on target hardware. Record bytes hashed and allocations too. If hashing dominates, use sparse health checks before weakening state coverage. These are operation budgets, not measured timings.",
+  "risks": "- **Mismatch on almost every network frame, stress clean.** Likely causes: different initial state, configuration, build or serialization order. Compare frame -1 checksums and configuration hashes first.\n- **Mismatches only after latency spikes.** Predicted state may be getting hashed, or the W guard is off by one. Log C, R, M and F, and assert F <= R and that M is absent or M > F when sending.\n- **Stress fails at the first comparison.** State is probably missing from the save. Diff every field, then check RNG, global counters and caches.\n- **Intermittent stress failure.** Suspect uninitialized memory, unordered iteration or thread scheduling. Repeat with a single thread and sorted iteration.\n- **Stress never reports a deliberately injected bug.** Check for D < 2, commands not executed, stale slot labels, or a hash that omits the affected field.\n- **One defect produces many events.** Divergence propagates and stress revisits frames. Diagnose the earliest frame; deduplicate only in reporting.\n- **Peers diverge but no event appears.** Health packets may be lost, sent under the wrong session, or pruned before overlap. Count sent, accepted, compared and dropped frames.\n- **Several players share one address.** The observed handler attaches the checksum to the first match only, so attribute the report to the peer connection, not one player.\n- **Remote map grows.** The observed pruning removes old entries but shows no future-frame limit in the handler. Apply the proposed bounds.\n- **Signed/unsigned errors near startup.** The observed check distance is unsigned. Use signed arithmetic for all frame subtraction and comparison.\n- **Checksum collision.** Equal 32-bit values do not prove equal state. For investigation, compare full bytes or a wider hash.",
+  "fixture": "**Stress fixture (PROPOSED).** D = 3, input is always 1, initial x = 0 and h = 0, C starts at 0. The step is x = x + input + h, then h = h + 1. For readability the checksum is x. The bug: h is not saved or restored.\n\n| Update C | Work | Result |\n|---|---|---|\n| 0 | advance frame 0 | x=1, h=1 |\n| 1 | advance frame 1 | x=3, h=2 |\n| 2 | advance frame 2 | x=6, h=3 |\n| 3 | 3 > 3 is false; advance frame 3 | x=10, h=4 |\n| 4 | record frames 1,2,3 as 3,6,10; load frame 1 (x=3, h stays 4) | replay frame 2: x=8, h=5; replay frame 3: x=14, h=6; advance frame 4: x=21, h=7 |\n| 5 | check frames 2,3,4 before rollback | two events, listed below |\n\nThe exact events at C=5, as (frame, handle, new, first), are (2,0,8,6) and (3,0,14,10). Frame 4 is recorded as 21 with no event.\n\nWith h saved, loading frame 1 restores h=2. Replay gives frame 2 = 6 and frame 3 = 10, then frame 4 = 15. C=5 emits no events.\n\n**Network fixture.** W=2, C=10, lastSent=6, so F = 10-2-1 = 7. Peer A holds 0x1234ABCD for frame 7 and receives 0x1234ABCE from remote handle 1. A emits exactly (7, 1, 0x1234ABCD, 0x1234ABCE), erases handle 1's frame-7 entry and keeps its own. If C stays 10 on the next update, nothing is sent because 7 <= lastSent.\n\n**Sparse fixture.** I=60, H=60, C=130, lastPersistentSave=125: H is unreachable, so H = 130 + ((60-10) mod 60) = 180. With C=120, H=60 and lastPersistentSave=115, H = 120.",
+  "test": "These are specified checks; none has been executed here.\n\n**Normal**\n1. Run the corrected stress fixture for 10,000 updates with a fixed input sequence. Accept zero events and identical final bytes across two runs.\n2. Connect two simulations through an in-memory transport with 2-tick delay, W=8 and changing inputs. Accept actual rollbacks, a nonzero comparison count and zero desync events.\n3. Check the hash: empty input gives 0x811C9DC5 and the single ASCII byte 'a' gives 0xE40C292C.\n\n**Boundary**\n1. With W=2, C=2 sends nothing and C=3 sends frame 0.\n2. With D=3, C=3 performs no stress rollback and C=4 loads frame 1.\n3. D=1 performs no comparisons; the proposed validation must reject it with a clear error.\n4. With checksum 0 on both peers, one comparison occurs and no mismatch. With the remote entry absent, no comparison occurs.\n5. Both sparse cases must give exactly 180 and 120.\n6. With F=150, local frame 49 is removed and frame 50 is retained.\n\n**Regression**\n1. Use the broken stress fixture and require exactly its two events at C=5.\n2. Change one authoritative field on peer B after frame 20 is simulated, outside any rollback. Require the first report no earlier than the first altered saved frame, with local and remote values swapped between peers.\n3. Deliver a late input that corrects a prediction. Require no event after correction; a test variant that sends C-1 instead of C-W-1 should demonstrate the false positive.\n4. Drop one health packet. Require that frame to be uncompared and later frames still compared.\n5. Send a packet with the wrong session ID, and a duplicate valid packet. Require the first to leave the maps unchanged and the second to add no second report under the proposed deduplication.\n6. Force a stale slot label. Require an internal error and no transmitted checksum.",
+  "evidence": [
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 8,
+      "end": 24,
+      "symbol": "_health_frame"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 205,
+      "end": 260,
+      "symbol": "SendSessionHealthCheck"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 459,
+      "end": 489,
+      "symbol": "HandleSavingConfirmedFrame"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 491,
+      "end": 547,
+      "symbol": "_last_sent_healthcheck"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 549,
+      "end": 570,
+      "symbol": "SkipUnreachableHealthFrame"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 577,
+      "end": 603,
+      "symbol": "SessionIntegrityCheck"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 795,
+      "end": 842,
+      "symbol": "HandleRollback"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 990,
+      "end": 1004,
+      "symbol": "GetConfirmedFrame"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 132,
+      "end": 146,
+      "symbol": "SendDataToAll"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 489,
+      "end": 502,
+      "symbol": "SendSessionHealth"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 611,
+      "end": 646,
+      "symbol": "GetDisconnectHoldFrame"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 931,
+      "end": 976,
+      "symbol": "_session_magic"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1158,
+      "end": 1184,
+      "symbol": "OnSessionHealth"
+    },
+    {
+      "path": "GekkoLib/src/stress_session.cpp",
+      "start": 15,
+      "end": 33,
+      "symbol": "_check_distance"
+    },
+    {
+      "path": "GekkoLib/src/stress_session.cpp",
+      "start": 72,
+      "end": 104,
+      "symbol": "UpdateSession"
+    },
+    {
+      "path": "GekkoLib/src/stress_session.cpp",
+      "start": 131,
+      "end": 138,
+      "symbol": "FlushRecording"
+    },
+    {
+      "path": "GekkoLib/src/stress_session.cpp",
+      "start": 166,
+      "end": 184,
+      "symbol": "HandleRollback"
+    },
+    {
+      "path": "GekkoLib/src/stress_session.cpp",
+      "start": 186,
+      "end": 207,
+      "symbol": "CheckForDesyncs"
+    },
+    {
+      "path": "GekkoLib/include/private/session/stress_session.h",
+      "start": 52,
+      "end": 70,
+      "symbol": "_checksum_history"
+    }
+  ],
+  "files": [
+    "GekkoLib/src/game_session.cpp#L8-L24",
+    "GekkoLib/src/game_session.cpp#L205-L260",
+    "GekkoLib/src/game_session.cpp#L459-L489",
+    "GekkoLib/src/game_session.cpp#L491-L547",
+    "GekkoLib/src/game_session.cpp#L549-L570",
+    "GekkoLib/src/game_session.cpp#L577-L603",
+    "GekkoLib/src/game_session.cpp#L795-L842",
+    "GekkoLib/src/game_session.cpp#L990-L1004",
+    "GekkoLib/src/backend.cpp#L132-L146",
+    "GekkoLib/src/backend.cpp#L489-L502",
+    "GekkoLib/src/backend.cpp#L611-L646",
+    "GekkoLib/src/backend.cpp#L931-L976",
+    "GekkoLib/src/backend.cpp#L1158-L1184",
+    "GekkoLib/src/stress_session.cpp#L15-L33",
+    "GekkoLib/src/stress_session.cpp#L72-L104",
+    "GekkoLib/src/stress_session.cpp#L131-L138",
+    "GekkoLib/src/stress_session.cpp#L166-L184",
+    "GekkoLib/src/stress_session.cpp#L186-L207",
+    "GekkoLib/include/private/session/stress_session.h#L52-L70"
+  ],
+  "blobs": {
+    "GekkoLib/src/game_session.cpp": "85d6a382b8150e7cf360439c77c781f632b3c88b",
+    "GekkoLib/src/stress_session.cpp": "553ca9aa0329a2bc4c414703700916808c68a986",
+    "GekkoLib/src/backend.cpp": "4f67dc7034a30e92c21c8ba536104c39bf176a8a",
+    "GekkoLib/include/private/session/stress_session.h": "a2aaea286fc7556fcf8ce1cdaebb48f30e7c0314"
+  },
+  "verify": {
+    "score": 0.958,
+    "supported": 23,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "F is safe because the input layer refuses to predict more than W frames, so frame C-1 was simulated only after C-1-W had been received.",
+        "verdict": "unsupported",
+        "note": "The prediction guard lives in input buffer code that is not supplied, as the guide itself acknowledges."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:38:22.975Z"
+  },
+  "brief": "In-engine side view of one duelling-game fighter mid-kick, split down the middle into two peers' simulations. The halves align except the kicking leg, visibly offset: a desync. Beneath, a thin overlay shows two parallel rows of frame beads, joined by vertical links at settled frames. Links are intact cyan until one snaps red, directly under the offset. Beyond a slim vertical boundary, predicted beads are hollow and unlinked. Dark, uncluttered arena; bold silhouette."
+}

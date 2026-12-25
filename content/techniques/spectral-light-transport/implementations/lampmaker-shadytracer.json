@@ -1,0 +1,184 @@
+{
+  "id": "spectral-light-transport--lampmaker-shadytracer",
+  "technique": "spectral-light-transport",
+  "variant": "Per-light spectrum table importance sampling",
+  "repo": "lampmaker/ShadyTracer",
+  "sha": "3cca824be81626aec642fc2b46fd1afdd9926d91",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Give each spectral light a 400-cell CDF and colour table, so an RGB photon can draw a wavelength from its own light at the first dispersive refraction while keeping the light's average colour exact.",
+  "needs": "You need a path or photon tracer with linear Rec.709 RGB throughput that may go negative, a uniform random number u in [0,1), a per-ray light-table ID and wavelength field, and a read-only GPU storage buffer.\n\nYou also need CIE 1931 2-degree colour matching functions (CMFs). The source uses a 1 nm table from 360 to 830 nm, but that data file was not supplied. Use your own copy, or the offline fit below, whose constants appear in the source. Define g(l;m,a,b)=exp(-0.5((l-m)/s)^2), with s=a if l<m, else b.\n- x=1.056g(599.8,37.9,31.0)+0.362g(442.0,16.0,26.7)-0.065g(501.1,20.4,26.2)\n- y=0.821g(568.8,46.9,40.5)+0.286g(530.9,16.3,31.1)\n- z=1.217g(437.0,11.8,36.0)+0.681g(459.0,26.0,13.8)\n\nSource comments warn that this fit is off by 0.015 within 450-650 nm and misbehaves beyond 644 nm. Treat it as a bootstrap. Proposed: clamp each fitted CMF to at least 0.\n\nXYZ to linear Rec.709 matrix M (standard values; the source's matrix file was not supplied):\n- R=(3.2410,-1.5374,-0.4986)\n- G=(-0.9692,1.8760,0.0416)\n- B=(0.0556,-0.2040,1.0570)\n\nUse a higher-precision matrix in production if you have one.",
+  "mechanism": "OBSERVED. Rays carry RGB, not a wavelength. According to source comments, a wavelength is drawn only when a ray refracts into a dispersive medium. Drawing from generic RGB channel weights would let a narrow blue LED produce wavelengths it never emits. The per-light table prevents this.\n\n**Table.** The range 380-780 nm is split into 400 cells of 1 nm. For spectrum S, midpoint integration gives each cell XYZ_i, the sum of S(l)·CMF(l)·dl. Let Y be the sum of Y_i and P the sum of (X_i+Y_i+Z_i). Then:\n- q_i=(X_i+Y_i+Z_i)/P\n- col_i=M(XYZ_i/Y)/q_i, or zero when q_i=0\n- hue=sum of M(XYZ_i/Y)\n\n**Why it works.** The expected value of col is sum(q_i·col_i)=hue, so the draw is unbiased for the light's in-range colour. Substituting q_i gives col_i=(P/Y)·M·(chromaticity of cell i), so the 1/q division does not blow up in dim cells. Negative RGB represents out-of-gamut spectral colours and must be kept for the sum to hold.\n\n**Draw.** Binary search finds the first cell with CDF>u. The remainder of u places the wavelength uniformly within the cell. Colour is constant across a cell, while wavelength, and therefore refraction angle, is continuous.\n\n**Throughput.** With tau=beta/hue per channel, the new throughput is tau·col. Tau keeps whatever tint the photon gathered before the glass. This is exact for an untinted photon and an RGB approximation after a coloured filter.\n\n**Rays without a light table.** Camera paths and lights defined only by colour use a shared table. It holds clipped Rec.709 CMFs, with w_ic normalised to sum to 1 per channel, q_i=(w_iR+w_iG+w_iB)/3 and col_ic=w_ic/q_i. Each channel averages 1 and never exceeds 3. A camera path cannot know which light it will reach, so a light seen directly through a prism still uses this generic spread.\n\n**Limits of the evidence.** The photon emitter, material kernel, CIE table and matrix files were not supplied. Their behaviour is known here only through comments and imports.",
+  "contract": "**Spectrum input (observed).** Wavelengths are in nm and power per nm is relative. There are three kinds:\n- Planck: T in kelvin; S proportional to 1/(l^5(exp(c2/(l·T))-1)), with c2=0.01438776877 m·K and l in metres in the exponent.\n- Peaks: a sum of area-normalised Gaussians, weight/(s·sqrt(2pi))·exp(-0.5((l-nm)/s)^2), with s=fwhm/(2sqrt(2 ln 2)).\n- Table: strictly increasing points, linearly interpolated, zero outside.\n\n**Buffer (observed).** Values are 32-bit words.\n- Region header: 4 words, of which word 0 is the uint table count.\n- Each table: 1604 words, made of hue RGB plus one spare, 400 CDF floats, then 400 packed RGB colours.\n- Capacity: 16 light tables, then one shared channel table at word 25668. Total: 27272 words.\n- For table k, base=4+1604k, CDF=base+4, colour=base+404. All offsets are relative to the region start.\n\n**Ownership.** The host builds tables; shaders only read them. According to comments, light tables are rewritten when picture sources change, the shared table is written once at buffer creation, and an accumulation clear leaves both intact.\n\n**Ray state.** A photon carries a table index. The wavelength is a 15-bit code: 0 means none, otherwise 1+round(clamp((l-380)/400,0,1)·32766). Decode with 380+(code-1)·400/32766.\n\n**Boundaries.** u is in [0,1). A spectrum with no visible light in 380-780 nm yields no table. The draw returns wavelength in nm and an RGB multiplier. No geometric coordinate space is involved; angles belong to the refraction code.",
+  "steps": [
+    "Implement spectrum evaluation and linearly interpolated CMF lookup. Reject non-finite data, negative power, non-increasing table points and non-positive temperature or width.",
+    "Integrate into 400 XYZ cells by the midpoint rule, clipping to 380-780 nm. Observed maximum steps: 0.1 nm for Planck; min(0.1, fwhm/10) for each peak over its own +/-8 sigma; min(0.1, closest point spacing/5) for tables. Use ceil(range/step) samples, spread evenly.",
+    "Compute Y and P, returning no table if either is not positive. Compute q, colour, hue and the running CDF in double precision, capping the CDF at 1. Find the last cell where the CDF increases and set it and every later entry to exactly 1.",
+    "Build the shared channel table. Average max(0, M·CMF) at 10 midpoints per cell, normalise each channel over all cells, then form q, colour and CDF as described in mechanism. Set its hue to (1,1,1).",
+    "Deduplicate light spectra, pack up to 16 tables using the contract's offsets, write the count, and assign each spectral light its index. Send overflow lights and RGB-only lights to the shared table.",
+    "Implement one draw function that takes a CDF offset. Start with lo=0 and hi=399; while lo<hi, set m=floor((lo+hi)/2), then hi=m if CDF[m]>u, else lo=m+1. Let c0 be the previous CDF value, or 0 for cell 0, and mass=CDF[lo]-c0. Set t=clamp((u-c0)/mass,0,1), or 0.5 if mass is not positive. Return wavelength 380+lo+t and the cell's colour.",
+    "At the first refraction into dispersive glass, draw a wavelength, update throughput, store the encoded wavelength, and refract using the decoded value. Reuse that wavelength at every later interface.",
+    "Add the coating functions from integration, then run the CPU and GPU checks in test before enabling the feature in scenes."
+  ],
+  "integration": "**Update order (proposed wiring, consistent with source comments)**\n1. On a light change, rebuild and upload the tables before emitting photons, then reset accumulation.\n2. At emission, set beta to the light's normal RGB emission, the wavelength code to 0, and the table index if one exists.\n3. At a dispersive interface, choose reflection or refraction with Fresnel at the d-line index nd. Comments say the source does this to keep reflections white.\n4. If refraction is chosen and the code is 0, draw a wavelength. If the code is nonzero, reuse it.\n5. Encode, decode, evaluate n(l), refract and continue. If n(l) gives total internal reflection although nd did not, reflect without applying the spectral multiplier or storing the wavelength (proposed; the source's handling was not supplied).\n\n**Throughput rule (observed)**\n- For a light table, big=max|hue_c| and L=(0.2126,0.7152,0.0722).\n- If |hue_c|>0.001·big, tau_c=beta_c/hue_c. Otherwise tau_c=dot(beta,L)/dot(hue,L).\n- Set beta_c=tau_c·col_c.\n- For the shared table, beta_c=beta_c·col_c.\n- Do not divide by q again; col already includes it.\n\n**Dispersion (observed)**\n- B=(nd-1)/(Vd(1/486.13^2-1/656.27^2))\n- n(l)=nd+B(1/l^2-1/587.56^2)\n- If Vd<=0, use nd at every wavelength.\n\n**Coatings (observed)**\n- s=max(width,0.01)/(2 ln 9), where width is the 10-90% transition in nm.\n- The tilted edge is e=edge0·sqrt(max(0,1-(nSin/max(nEff,1e-6))^2)), where nSin=n0·sin(theta0).\n- A ray with a wavelength uses R=lo+(hi-lo)/(1+exp(-(l-e)/s)) in all channels.\n- An RGB ray uses R_c=lo+(hi-lo)(s/10)·sum_(k=0..39) W_kc[softplus((b_(k+1)-e)/s)-softplus((b_k-e)/s)], where b_k=380+10k for k=0..40, so b_(k+1)=380+10(k+1) is the bin's upper edge, 10 nm above b_k. W holds 40 ten-nm bins of clipped RGB CMFs, normalised per channel.\n- softplus(x)=max(x,0)+ln(1+exp(-|x|)).\n\n**Output.** Deposit the resulting RGB directly in the photon map or light-tracing film. Do not apply CMFs again at the detector, because col already contains them.\n\n**Proposed safeguards.** Keep signed RGB through accumulation and clip only at display. Base Russian roulette on max|beta_c|. Use an independent u for the wavelength, not the one that chose reflection or refraction.",
+  "cost": "**Memory (derived).** One table is 1604·4=6416 bytes. The full region is 27272·4=109088 bytes, about 106.5 KiB.\n\n**Per draw (derived).** At most 9 CDF search reads, up to 2 reads for interval bounds and 3 for colour, so 14. A light table adds 3 hue reads, and validating its index adds 1 count read, for about 18. This happens once per path at its first dispersive refraction; later interfaces only decode the wavelength.\n\n**Host build (derived).** A Planck table takes 4000 spectrum and CMF evaluations. A fully in-range Gaussian spans about 6.8 FWHM: about 68 samples when FWHM is at most 1 nm, or about 1359 at 20 nm. A measured table depends on its range and closest point spacing.\n\n**RGB coating.** 40 bin iterations and 41 softplus evaluations per hit, against one logistic for a ray with a wavelength.\n\n**Profiling plan.** No timings were measured here. Compare GPU timestamps for the shading pass with dispersion off, with the shared table only, and with light tables, using the same seed and photon count. Record draws per frame, host build time per spectrum kind, and variance at equal sample count. Test plain read-only storage against atomic loads if your buffer is shared; the supplied shader reads through atomic loads.",
+  "risks": "- **A narrow LED casts colours it does not emit:** the photon probably fell back to the shared table. Log its table index, the table count and the overflow status.\n- **Average colour shifts after glass:** likely causes are clipped negative RGB, a second division by q, or a second CMF. Compare sum(q·col) with hue, then inspect beta before and after the draw.\n- **Bright or NaN pixels:** a near-zero hue channel was divided directly. Log hue and check the 0.001 fallback.\n- **Wavelengths appear in empty cells:** the search uses >= instead of >, or the CDF tail was not set to 1. Test u exactly equal to CDF values.\n- **A laser line disappears:** fixed 1 nm point sampling missed it. Integrate each peak over its own support.\n- **The rainbow shifts between surfaces:** the first refraction used the unencoded wavelength, or a flag write erased the code. Compare decoded wavelengths at entry and exit.\n- **A light seen through a prism differs from its projected rainbow:** this is an expected limit of the camera-path fallback, not necessarily a table fault.\n- **Colour is wrong after a tinted filter:** the RGB tint is only an approximation. Compare with a fully spectral reference before changing the tables.\n- **Deep-red or violet errors:** check whether the analytic CMF fit is still in use, and remember that energy outside 380-780 nm is omitted.\n- **Garbage colours on the GPU only:** check packing. The colour array is tightly packed scalar triples, not 16-byte-aligned vectors.",
+  "fixture": "Proposed toy case with four 1 nm cells starting at 380 nm and the rounded M from needs. Bypass the integrator and supply unnormalised XYZ: cell 0=(1,1,2), cell 1=(0,0,0), cell 2=(3,3,0), cell 3=(0,0,0).\n\n**Build**\n- Y=4 and P=4+6=10.\n- q=(0.4,0,0.6,0); CDF=(0.4,0.4,1,1).\n- Cell 0: XYZ/(Y·q)=(0.625,0.625,1.25), so col=(0.44150,0.61875,1.22850).\n- Cell 2: XYZ/(Y·q)=(1.25,1.25,0), so col=(2.12950,1.13350,-0.18550).\n- hue=0.4·col0+0.6·col2=(1.4543,0.9276,0.3801). Its luminance is 1.00005 (1.000047 before rounding); the excess over 1 comes from the rounded matrix.\n\n**Draws**\n- u=0.2: cell 0, t=0.5, wavelength 380.5 nm.\n- u=0.4: cell 2, t=0, wavelength 382.0 nm. Empty cell 1 is skipped.\n- u=0.7: cell 2, t=(0.7-0.4)/0.6=0.5, wavelength 382.5 nm.\n\n**Throughput**\n- Input beta=(1.4543,1.8552,0.7602), so tau=(1,2,2).\n- At u=0.7, output beta=(2.1295,2.2670,-0.3710).\n- For cell 0, output beta=(0.4415,1.2375,2.4570).\n- Weighted mean: 0.4·cell0+0.6·cell2=(1.4543,1.8552,0.7602), exactly the input.\n\n**Dispersion**\n- nd=1.5168 and Vd=64.17 give B≈4217.3 nm^2, n(486.13)≈1.52243 and n(656.27)≈1.51438.\n- Their difference is ≈0.0080536=(nd-1)/Vd.\n\n**Wavelength code**\n- 550 nm encodes as 13927 and decodes to ≈550.0055 nm.",
+  "test": "These are proposed checks; none were run for this guide.\n\n**Normal**\n1. Reproduce the fixture within 1e-5 for RGB, 1e-4 for refractive indices and 1e-3 nm for wavelengths.\n2. For Planck 2700 K and 6500 K, and a 450 nm peak with 10 nm FWHM, require a non-decreasing CDF ending at 1. In double precision, sum(q·col) must match hue within 1e-10 times max(1,max|hue|).\n3. Draw at u=(j+0.5)/1000000 for every j. For each channel, the mean of col must match hue within 0.001·max|hue|.\n4. Check that each shared-table channel sums to 1 within 1e-12, colours are in [0,3+1e-9], and q-weighted colours equal 1 within 1e-10.\n\n**Boundary**\n1. Test u=0, the largest float below 1, and values equal to interior CDF entries. The chosen cell must have positive mass, and wavelength must stay in [380,780].\n2. A spectrum confined to 900-1000 nm must return no table.\n3. A peak of 0.001 nm FWHM at 550.5 nm must put all its probability in cell 170, within 1e-10.\n4. With Vd=0, all wavelengths must return nd. Codes for 380 and 780 nm must be 1 and 32767, and in-range round-trip error must be at most 0.0062 nm.\n5. A coating with lo=hi=0.5 must return 0.5 in every channel within 1e-6.\n6. Submit 17 distinct spectra. The seventeenth must use the shared table without an out-of-range read.\n\n**Regression**\n1. Compare CPU and GPU draws for 10000 fixed u values. Build the CPU reference from the same float32 table. Allow 0.001 nm away from cell boundaries; at boundaries, allow only adjacent positive-mass cells.\n2. Trace a 450 nm, 10 nm FWHM light through a prism with a fixed seed. Every recorded wavelength must lie within +/-8 sigma, about 416.0-484.0 nm, plus 0.0062 nm coding tolerance.\n3. Repeat with camera-path fallback and confirm that it selects the shared table.",
+  "evidence": [
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 14,
+      "end": 54,
+      "symbol": "LS_BASE"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 65,
+      "end": 73,
+      "symbol": "LS_STRIDE"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 78,
+      "end": 108,
+      "symbol": "cellsXYZ"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 114,
+      "end": 134,
+      "symbol": "lightSpectrumTable"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 137,
+      "end": 144,
+      "symbol": "lsDraw"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 147,
+      "end": 152,
+      "symbol": "lsBeta"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 156,
+      "end": 167,
+      "symbol": "lightSpectraWords"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra.js",
+      "start": 171,
+      "end": 203,
+      "symbol": "CAMERA_TABLE"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra_wgsl.js",
+      "start": 26,
+      "end": 56,
+      "symbol": "lsDrawAt"
+    },
+    {
+      "path": "lib/pathtracer/core/lightspectra_wgsl.js",
+      "start": 58,
+      "end": 66,
+      "symbol": "lsBeta"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 33,
+      "end": 46,
+      "symbol": "specDraw"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 54,
+      "end": 90,
+      "symbol": "SPEC_WEIGHTS"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 92,
+      "end": 118,
+      "symbol": "edgeRGB"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 121,
+      "end": 135,
+      "symbol": "cauchyN"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 150,
+      "end": 174,
+      "symbol": "coatEdgeRGB"
+    },
+    {
+      "path": "lib/pathtracer/core/spectral.js",
+      "start": 190,
+      "end": 204,
+      "symbol": "withLambda"
+    },
+    {
+      "path": "lib/pathtracer/core/spd.js",
+      "start": 10,
+      "end": 12,
+      "symbol": "cie1931.js"
+    },
+    {
+      "path": "lib/pathtracer/core/spd.js",
+      "start": 35,
+      "end": 73,
+      "symbol": "spdAt"
+    },
+    {
+      "path": "lib/pathtracer/core/spd.js",
+      "start": 148,
+      "end": 176,
+      "symbol": "spdProblems"
+    }
+  ],
+  "files": [
+    "lib/pathtracer/core/lightspectra.js#L14-L54",
+    "lib/pathtracer/core/lightspectra.js#L65-L73",
+    "lib/pathtracer/core/lightspectra.js#L78-L108",
+    "lib/pathtracer/core/lightspectra.js#L114-L134",
+    "lib/pathtracer/core/lightspectra.js#L137-L144",
+    "lib/pathtracer/core/lightspectra.js#L147-L152",
+    "lib/pathtracer/core/lightspectra.js#L156-L167",
+    "lib/pathtracer/core/lightspectra.js#L171-L203",
+    "lib/pathtracer/core/lightspectra_wgsl.js#L26-L56",
+    "lib/pathtracer/core/lightspectra_wgsl.js#L58-L66",
+    "lib/pathtracer/core/spectral.js#L33-L46",
+    "lib/pathtracer/core/spectral.js#L54-L90",
+    "lib/pathtracer/core/spectral.js#L92-L118",
+    "lib/pathtracer/core/spectral.js#L121-L135",
+    "lib/pathtracer/core/spectral.js#L150-L174",
+    "lib/pathtracer/core/spectral.js#L190-L204",
+    "lib/pathtracer/core/spd.js#L10-L12",
+    "lib/pathtracer/core/spd.js#L35-L73",
+    "lib/pathtracer/core/spd.js#L148-L176"
+  ],
+  "blobs": {
+    "lib/pathtracer/core/lightspectra.js": "b19b24990fc3393e4625c4a645a09c45e6c57283",
+    "lib/pathtracer/core/lightspectra_wgsl.js": "2eb41f98d86862b44d68d0e76316ba4204092473",
+    "lib/pathtracer/core/spectral.js": "2311abca45b78ce38d4190c53f3cb72072588814",
+    "lib/pathtracer/core/spd.js": "ac04f092285efb8d3b9ace382c9ef54dd6d9391f"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 16,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:46:40.980Z"
+  },
+  "brief": "In-engine view of a white LED on a dark optics bench, firing one tight beam into a glass prism that throws a spectrum onto a matte screen. Thin overlay: inside the prism, discrete rays fan out from the entry face, crowded where the LED emits strongly and sparse where it's weak. Above the LED, a fine unlabelled curve, blue spike and broad yellow hump, links by hairlines to those ray clusters. Large shapes, black background, readable at thumbnail size."
+}

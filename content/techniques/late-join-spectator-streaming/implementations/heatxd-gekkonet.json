@@ -1,0 +1,247 @@
+{
+  "id": "late-join-spectator-streaming--heatxd-gekkonet",
+  "technique": "late-join-spectator-streaming",
+  "variant": "confirmed state then input stream",
+  "repo": "HeatXD/GekkoNet",
+  "sha": "daee0288953fb6e55d101b68ce53d3b8c0d8e42e",
+  "tech": "C++ / C",
+  "license": "BSD-2-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bring a spectator into a running deterministic match by reliably sending one confirmed state, withholding inputs until it is acknowledged, then streaming confirmed inputs through a hysteretic delay buffer that reports its backlog.",
+  "needs": "Required from the target engine:\n- A deterministic fixed-step simulation: state(f) = step(state(f-1), inputs(f)).\n- Save and load of the complete simulation state as bytes, including RNG and timers.\n- Identical simulation build, player count P, input size I bytes and maximum state size M on both ends.\n- A datagram transport with peer addresses, a monotonic millisecond clock, and an existing connect handshake that gives each peer a nonzero session token.\n- On the host, a per-player record of the last contiguous input received. If the host predicts inputs, it also needs rollback saves and the earliest mispredicted frame.\n\nNot visible in the supplied files: the numeric values of the chunk size, resend interval, base input-buffer size, spectator queue cap and handshake count, plus the internals of the playback, sync and storage classes. Numbers given for these below are proposals, not upstream values.",
+  "mechanism": "OBSERVED\n\nWhy it works: in a deterministic game, the state after frame S plus every input from S+1 onward reproduces the match. Both halves must be confirmed, meaning no prediction can still change them, and they must join without a gap.\n\nHost input history. On every poll the host appends confirmed frames, each holding all players' inputs, to one shared spectator queue. This happens even with no spectators. The queue is trimmed to the lowest acknowledgement among connected spectators and always limited by a cap. With none connected, only the cap applies, so recent history is available to a new joiner.\n\nJoin gate. A spectator added after the session starts is flagged as requiring a state and not acknowledged. One added before the start skips the gate. Late joining is refused if the configured state size is zero.\n\nSnapshot choice. The confirmed frame is the lowest received input frame across players, further limited while a disconnected player's final frame is being agreed. Existing rollback saves are usable only up to min(confirmed, earliest incorrect - 1). With limited saving, the last persistent save is the candidate. If no usable save exists, the host captures min(current - 1, confirmed). It saves directly if already at that frame; otherwise it loads an older save, resimulates, captures on the way and returns to the current frame. Capture runs after rollback correction, and a later poll picks up the result.\n\nState transfer. The state is cut into fixed-size chunks carrying frame, total size and offset. All chunks are resent each retry interval until acknowledged. The receiver validates sizes and alignment, ignores older frames, restarts assembly for a newer frame, and counts each chunk once. On first completion it clears its input queues and sets their last frame to S. It acknowledges S on completion and again for duplicate chunks, which repairs a lost acknowledgement.\n\nGate release. The host accepts an acknowledgement only if its frame matches the current snapshot and S + 1 is not older than the oldest retained input. Otherwise the peer stays gated and a strictly newer snapshot is prepared. Acceptance sets the peer's input acknowledgement to S, so sending starts at S + 1.\n\nPlayback. The spectator rebuilds its input store at next frame S + 1, resets playback, re-arms the delay and emits a load event. The load is emitted even while playback is paused. Only then may confirmed inputs advance the simulation.\n\nDelay. With C the next frame to play and R the last frame received from every player, the source reports max(0, R - C + 1) buffered frames, or 0 if nothing was received. Its pause test uses a different quantity, abs(R - C). It starts at abs(R - C) >= D and pauses again at 0. That zero means one unplayed frame remains, not an empty buffer. An empty buffer gives 1, so D = 1 can unpause without data; the advance then fails for lack of input.\n\nCatch-up. The API exposes the buffered count and a playback speed setter. The supplied files show no automatic link between them.",
+  "contract": "Units and coordinates: frames are signed 32-bit simulation ticks. A snapshot labelled S is the state after S has run. Sizes are bytes; retry times are milliseconds. There is no spatial coordinate system.\n\nProposed little-endian messages, each prefixed by u32 receiver token and u8 type:\n- STATE: i32 S, u32 total, u32 offset, u16 length, bytes.\n- STATE_ACK: i32 S.\n- INPUTS: i32 first, u16 count, then count records of P x I bytes, ordered by frame and then player index.\n- INPUT_ACK: i32 last contiguous frame.\n\nHost-owned state:\n- A shared contiguous input queue with lastQueued. Oldest frame = lastQueued - queueLength + 1.\n- Per spectator: address, token, needsState, stateAcked, optional S, a private copy of the snapshot bytes, lastStateSend, ackedInput and lastInputSend. Snapshot bytes are freed once the acknowledgement is accepted.\n\nSpectator-owned state:\n- Assembly: S, total, bytes, one received flag per chunk, chunk count, and a taken flag.\n- A frame-indexed input ring, C, R, paused flag, D, and loaded snapshot bytes. Those bytes must remain valid until the game handles the load event.\n\nOutput per update is an ordered list: optional Load(S, bytes), then zero or more Advance(frame, P x I input bytes), plus Paused/Unpaused notifications and buffered count B.\n\nBoundaries:\n- Reject empty states, total > M, misaligned or out-of-range offsets, and any chunk whose length is not min(chunkSize, total - offset).\n- Reject a different total for the same S.\n- Accept input only when its frame equals R + 1. Older frames are duplicates; later frames wait for retransmission.\n- Require 0 < P x I <= 1024 if using the observed 1024-byte uncompressed input budget. Larger records would produce zero frames per packet.",
+  "steps": [
+    "Build the host's confirmed history. Each poll, compute confirmed = the lowest contiguous received frame over all players, limited by any unresolved disconnect frame. Append every frame from lastQueued + 1 through confirmed as one P x I record. Trim records acknowledged by all connected spectators, then enforce the cap.",
+    "Admit late spectators. Finish the handshake, then set needsState = true and stateAcked = false. Send neither gameplay nor input data before a snapshot is ready.",
+    "Select or capture the snapshot. Take the newest valid save at or before min(confirmed, earliestIncorrect - 1). If there is none, request a save at min(current - 1, confirmed), resimulating from an older save when the host is ahead. Require S + 1 >= oldest queued frame. Copy the bytes into the peer record only after the game has filled the save.",
+    "Send the snapshot. For offsets 0, K, 2K and so on, send min(K, total - offset) bytes. Repeat after the retry interval until acknowledged. If S + 1 falls behind the retained history, replace it with a strictly newer snapshot.",
+    "Assemble on the spectator. Validate before allocating, replace an incomplete or completed older snapshot when a larger S arrives, and copy each chunk once. When complete and not yet taken, clear inputs and set R = S. Send STATE_ACK(S) on completion and for every later duplicate chunk.",
+    "Release inputs on the host. Match the acknowledgement to peer, token and S, and recheck S + 1 >= oldest. On success set stateAcked = true and ackedInput = S, and free the snapshot. Send records from max(ackedInput + 1, oldest), retrying unacknowledged data at the retry interval.",
+    "Install and play. Take the completed state once, reset the ring, set C = S + 1 and R = S, set paused = (D > 0), and queue Load. Store contiguous inputs, acknowledge R, evaluate the delay rule, then emit Advance events in order, incrementing C after each.",
+    "Expose B, the pause state and the playback rate. Connect the catch-up rule given in integration, then run the fixture with injected loss before using real game state."
+  ],
+  "integration": "OBSERVED host poll order: receive; update handshakes; process player inputs; queue local inputs; queue confirmed spectator inputs; prepare snapshots; queue health data; send. The send phase handles snapshots before inputs. On-demand capture occurs later in the gameplay update.\n\nOBSERVED spectator order: receive; update handshake; install a completed state; move inputs to the sync buffer; store them for playback; send acknowledgements. The gameplay update then emits Load before playback.\n\nPROPOSED initial values, to be tuned:\n- Chunk K = 1024 bytes; retry = 100 ms; D = 60 frames at 60 Hz.\n- Host history Q = 3600 frames. Spectator ring = 3600 + D + 128 frames. (3600 is an observed catch-up allowance in the spectator buffer; its use for host history is a proposal.)\n- Keep Q > tickRate x (snapshot delivery time + RTT + one retry), all in seconds.\n\nPROPOSED signed delay rule. Let B = max(0, R - C + 1):\n- D = 0: play whenever B > 0.\n- Paused: resume when B >= D + 1.\n- Running with D > 0: pause when B <= 1.\nFor B >= 1 this matches the observed thresholds. It also corrects the empty-buffer case. One frame stays in reserve.\n\nPROPOSED catch-up rule, evaluated once per tick after the pause check. Let excess = B - (D + 1):\n- excess > 30: n = 4.\n- excess > 3: n = 2.\n- otherwise n = 1.\nLimit n to B - 1 when D > 0, or to B when D = 0. Emit n simulation steps and render only the final one. Reduce n if simulation exceeds the frame budget. The source leaves this policy to the caller.\n\nFallbacks (PROPOSED):\n- Missing next input: stop at C, never predict, and wait for resend.\n- Host needs an input already dropped from history (ackedInput + 1 < oldest): gate the peer again and send a new snapshot, rather than skipping frames.\n- Spectator ring full: do not store or acknowledge new frames until space opens.\n- Confirmed end of match: enter drain mode, bypassing the pause rule, and play until B = 0. Otherwise the reserved frame is never shown.\n- No snapshot within 10 s: report a join failure and let the user retry.\n\nConnect Load to the engine's full-state restore, Advance to exactly one fixed tick, B to a buffering indicator, and Paused/Unpaused to UI only. Clear interpolation history, transient audio and effects after Load.",
+  "cost": "Derived, not measured.\n\nLet N be state bytes, K chunk bytes and V gated spectators.\n- Snapshot memory: V x N on the host if every peer has a private copy; about 2N on the spectator while assembled and installed copies coexist, plus one flag per chunk.\n- Snapshot traffic: ceil(N / K) packets per peer per retry, since every chunk is resent. For N = 262144 and K = 1024, that is 256 packets. At a 100 ms retry, payload is up to 2.62 MB/s per gated peer before headers.\n- Input history: Q x P x I bytes. With Q = 3600, P = 4 and I = 8 this is 115200 bytes, excluding container overhead.\n- Input packets: floor(1024 / 32) = 32 uncompressed frames per packet for that layout.\n- Catch-up CPU: n simulation steps per tick. On-demand capture additionally costs one load and current - oldSave - 1 resimulated steps.\n\nObserved input packets also try delta plus run-length coding and keep the result only if smaller. This is optional for a minimal build.\n\nProfile separately: save, load, chunk copying, resimulation, input encoding and spectator steps. Record median, 95th percentile and maximum, along with bytes sent, retries, time from join to Load, minimum B and queue depth. Test the largest real state with 0%, 5% and 20% packet loss and with the maximum number of simultaneous joiners.",
+  "risks": "- Drift immediately after joining: the snapshot contained predicted input, omitted hidden state, or was labelled before instead of after its tick. Compare host and spectator hashes at S, then S + 1.\n- Off by one: S was replayed or S + 1 skipped. Log S, C and the first Advance; C must equal S + 1.\n- Join never completes: the state is too large, the token is wrong, or history expires before acknowledgement. Log chunk count, accepted S, oldest queued frame and transfer time. Increase Q or reduce N.\n- Network bursts: all chunks are sent together and repeated. Count packets per retry. Pace chunks, or add a missing-chunk bitmap as an extension.\n- Completed state but no inputs: STATE_ACK was lost. Confirm that a duplicate chunk generates another acknowledgement.\n- Playback starts empty with D = 1: absolute distance was used. Log signed B alongside R and C.\n- Final frame never appears: the reserve rule remains active after the match. Check the drain flag.\n- Acknowledged but unusable state: network completion happens before the game restores the state. Report load failure separately and request a new snapshot or leave.\n- Repeated input stalls: an input gap fell outside history. Compare ackedInput + 1 with oldest and force a new snapshot.\n- Excess acknowledgement traffic: the source attempts one per player per frame, although its single host record resolves only handle 0. Send one cumulative acknowledgement per poll instead.\n- Memory abuse: validate the total against M and all chunk bounds before allocating; restrict data to the authenticated host address and token.",
+  "fixture": "Toy parameters: P = 2, I = 1 byte, N = 10 bytes, K = 4, D = 3, retry = 100 ms, normal playback at one step per tick. State byte 0 is x and the other nine bytes are zero. Each tick adds both inputs to x.\n\nHost: x = 50 after S = 100. Queue covers frames 80 through 104. Relevant inputs: 101 = (1,2), 102 = (0,1), 103 = (3,0), 104 = (1,1).\n\n1. At t = 0 the host sends offsets 0, 4 and 8 with lengths 4, 4 and 2. Offset 4 is lost. The spectator has 2 of 3 chunks: no Load, no acknowledgement, no inputs.\n2. At t = 100 all three are resent. Offset 4 completes the state. The spectator acknowledges 100, sets R = 100 and C = 101, emits Load(100), and has B = 0. It stays paused.\n3. The host checks 101 >= 80, accepts, and sends four records: (1,2), (0,1), (3,0), (1,1), totalling 8 input bytes.\n4. After receipt R = 104 and B = 104 - 101 + 1 = 4. Since 4 >= D + 1, playback resumes.\n5. With no further arrivals, three ticks play 101, 102 and 103. x becomes 53, 54 and 57; B becomes 3, 2 and 1.\n6. On the next tick B = 1, so playback pauses with C = 104 and x = 57.\n7. Frames 105 and 106 arrive: B = 3, still paused. Frame 107 arrives: B = 4, so playback resumes and runs 104. Exact result: x = 59, C = 105, B = 3.\n\nA duplicate state chunk arriving after step 2 must produce another STATE_ACK(100), no second Load and no input reset.",
+  "test": "These are specified checks; none has been executed here.\n\nNormal:\n- Run the fixture with a fake clock and scripted transport. Require exactly one Load, then Advance frames 101, 102, 103, 104 in order and x = 53, 54, 57, 59.\n- Run a seeded 1800-tick match, join at tick 600, and compare state hashes on every spectator tick. All must match the host's confirmed hashes.\n\nBoundary:\n- Use N = 1, K - 1, K, K + 1 and M. Require ceil(N / K) chunks and byte-identical assembly. Reject N = 0 and N = M + 1 without allocation.\n- Reject misaligned offsets, a wrong final length and a conflicting total for the same S.\n- With oldest = 102, STATE_ACK(100) must leave the peer gated because 101 < 102. With oldest = 101 it must be accepted.\n- With D = 1 and B = 0, no Advance or Unpaused may occur. With B = 2, playback resumes. With D = 0 and B = 1, it plays immediately.\n- For P x I = 1024, one record fits per packet; 1025 must fail configuration.\n\nRegression:\n- Drop the first STATE_ACK. A resent chunk must trigger another acknowledgement, and inputs must begin at S + 1.\n- Reverse, duplicate and drop 20% of datagrams using a fixed random seed. Require no duplicated or skipped Advance, and convergence once loss stops.\n- Deliver a newer snapshot during assembly. Only the newer frame may load; late chunks from the older one must have no effect.\n- Keep a predicted input wrong on the host. Selected S must precede the earliest incorrect frame, or be captured after correction.\n- Catch-up with no arrivals: C = 101, R = 160, D = 3 gives B = 60. The proposed rule takes 7 four-step ticks to reach B = 32, then 13 two-step ticks to reach B = 6. Require C = 155 after exactly 20 ticks.\n- End the match with B = 1. Drain mode must play that last frame and finish with B = 0.",
+  "evidence": [
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 108,
+      "end": 145,
+      "symbol": "requires_spectator_state"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 650,
+      "end": 662,
+      "symbol": "SendSpectatorInputs"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 664,
+      "end": 705,
+      "symbol": "PrepareSpectatorStates"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 707,
+      "end": 729,
+      "symbol": "SetSpectatorState"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 731,
+      "end": 790,
+      "symbol": "CaptureSpectatorState"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 204,
+      "end": 256,
+      "symbol": "UpdateSession"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 844,
+      "end": 878,
+      "symbol": "PrepareSpectatorStates"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 1000,
+      "end": 1004,
+      "symbol": "GetConfirmedFrame"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 51,
+      "end": 97,
+      "symbol": "TrimToAck"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 99,
+      "end": 146,
+      "symbol": "SendPendingSpectatorStates"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 296,
+      "end": 346,
+      "symbol": "SendInputAck"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 348,
+      "end": 357,
+      "symbol": "GetMinLastAckedFrame"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 561,
+      "end": 604,
+      "symbol": "GetOldestSpectatorInput"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1067,
+      "end": 1106,
+      "symbol": "SpectatorInputs"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1250,
+      "end": 1304,
+      "symbol": "OnSpectatorState"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1306,
+      "end": 1336,
+      "symbol": "SpectatorStateAck"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1338,
+      "end": 1364,
+      "symbol": "OnSpectatorStateAck"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1458,
+      "end": 1497,
+      "symbol": "SPECTATOR_STATE_CHUNK_SIZE"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1499,
+      "end": 1558,
+      "symbol": "MAX_INPUT_SIZE"
+    },
+    {
+      "path": "GekkoLib/src/backend.cpp",
+      "start": 1583,
+      "end": 1613,
+      "symbol": "RLEEncode"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 100,
+      "end": 157,
+      "symbol": "SpectatorBufferedFrames"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 242,
+      "end": 246,
+      "symbol": "SetPlaybackSpeed"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 281,
+      "end": 326,
+      "symbol": "PlayFrame"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 353,
+      "end": 395,
+      "symbol": "TakeSpectatorState"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 418,
+      "end": 446,
+      "symbol": "HandleReceivedInputs"
+    },
+    {
+      "path": "GekkoLib/src/spectator_session.cpp",
+      "start": 448,
+      "end": 476,
+      "symbol": "ShouldDelaySpectator"
+    },
+    {
+      "path": "GekkoLib/include/private/session/spectator_session.h",
+      "start": 58,
+      "end": 62,
+      "symbol": "CATCH_UP_FRAMES"
+    }
+  ],
+  "files": [
+    "GekkoLib/src/game_session.cpp#L108-L145",
+    "GekkoLib/src/game_session.cpp#L650-L662",
+    "GekkoLib/src/game_session.cpp#L664-L705",
+    "GekkoLib/src/game_session.cpp#L707-L729",
+    "GekkoLib/src/game_session.cpp#L731-L790",
+    "GekkoLib/src/game_session.cpp#L204-L256",
+    "GekkoLib/src/game_session.cpp#L844-L878",
+    "GekkoLib/src/game_session.cpp#L1000-L1004",
+    "GekkoLib/src/backend.cpp#L51-L97",
+    "GekkoLib/src/backend.cpp#L99-L146",
+    "GekkoLib/src/backend.cpp#L296-L346",
+    "GekkoLib/src/backend.cpp#L348-L357",
+    "GekkoLib/src/backend.cpp#L561-L604",
+    "GekkoLib/src/backend.cpp#L1067-L1106",
+    "GekkoLib/src/backend.cpp#L1250-L1304",
+    "GekkoLib/src/backend.cpp#L1306-L1336",
+    "GekkoLib/src/backend.cpp#L1338-L1364",
+    "GekkoLib/src/backend.cpp#L1458-L1497",
+    "GekkoLib/src/backend.cpp#L1499-L1558",
+    "GekkoLib/src/backend.cpp#L1583-L1613",
+    "GekkoLib/src/spectator_session.cpp#L100-L157",
+    "GekkoLib/src/spectator_session.cpp#L242-L246",
+    "GekkoLib/src/spectator_session.cpp#L281-L326",
+    "GekkoLib/src/spectator_session.cpp#L353-L395",
+    "GekkoLib/src/spectator_session.cpp#L418-L446",
+    "GekkoLib/src/spectator_session.cpp#L448-L476",
+    "GekkoLib/include/private/session/spectator_session.h#L58-L62"
+  ],
+  "blobs": {
+    "GekkoLib/src/spectator_session.cpp": "4e96a8cadb5bbedb1fdb620c8dce012e2aa1d2b2",
+    "GekkoLib/src/backend.cpp": "4f67dc7034a30e92c21c8ba536104c39bf176a8a",
+    "GekkoLib/src/game_session.cpp": "85d6a382b8150e7cf360439c77c781f632b3c88b",
+    "GekkoLib/include/private/session/spectator_session.h": "a8394140f6139f93184eb252fd37079c43ba509e"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "When D = 1 lets playback unpause on an empty buffer, the advance then fails for lack of input.",
+        "verdict": "unsupported",
+        "note": "The advance can return false, but the sync and event internals that would show why are not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:39:11.586Z"
+  },
+  "brief": "In-engine side view of two chunky fighters mid-leap on a floating arena, large and bright against a dark backdrop. A thin cyan overlay links them to a smaller copy of the arena at lower right. Along this path travels a frozen earlier pose, cut into square tiles that reassemble in the copy, followed without a gap by an orderly chain of two-tone beads, one colour per fighter. The copy trails the live action by one pose. No text, numbers, logos or interface."
+}

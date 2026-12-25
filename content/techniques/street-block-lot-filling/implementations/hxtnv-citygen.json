@@ -1,0 +1,190 @@
+{
+  "id": "street-block-lot-filling--hxtnv-citygen",
+  "technique": "street-block-lot-filling",
+  "variant": "Planar faces with street-facing lots",
+  "repo": "hxtnv/citygen",
+  "sha": "4a3391de7ff913b75f506447eef221a54e24ac49",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Trace planar road faces into inset blocks, zone them, pack oriented building footprints along each side with overlap and road-clearance checks, then add frontage lots along streets that enclose no block.",
+  "needs": "Inputs you must supply:\n- A planar road graph: nodes (id, x, z, optional y, optional joint flag) and roads (from, to, centreline polyline, half width, left and right sidewalk widths, class). Roads must meet only at nodes; split crossings beforehand.\n- For each node, its outgoing road ends sorted by increasing atan2(dz, dx).\n- For each laid road, centreline samples with position, unit tangent (dx, dz) and arc length s, plus a version trimmed back from the junctions. For each junction, an outline polygon.\n- A building catalogue: id, kind, footprint [width across the front, depth], height, optional district list.\n- A seeded generator returning values in [0,1), and a ground-height query.\n\nNot in the supplied files: the bodies of the road layout, polygon, PRNG and height helpers. Their behaviour here is inferred from call sites. Any correct equivalent works, but another PRNG gives a different city.",
+  "mechanism": "OBSERVED\n\n**Faces.** Road r gives half-edges 2r (forward) and 2r+1 (backward); XOR 1 gives the twin. On reaching a node, find the twin in the angle-sorted list and take the previous entry cyclically. That is the sharpest left turn, so each walk keeps one face on its left. A visited set ensures each half-edge is walked once. If both a half-edge and its twin occur in one cycle, it is a dead-end spur and both are dropped. At least 3 sides must remain.\n\n**Inset.** Each side is offset left by d = roadWidth/2 + facingWalk - 0.05 m. For travel tangent (tx,tz), left is (-tz,tx). Point tangents use the neighbouring points. Consecutive offset runs are cut at a segment crossing, searched within about 40 segments of the corner. Points within 0.5 m of the previous one are skipped. Signed area must lie in [120, 90000] m²; this also rejects the clockwise exterior and inverted insets.\n\n**Zoning.** The normalised radius is r = hypot((x cosA + z sinA)/(W/2), (-x sinA + z cosA)/(D/2)). Zone depends on r, on whether the block touches a main street, on area and on a random roll.\n\n**Side packing.** The outline is simplified (Douglas-Peucker, 0.6 m). For a counter-clockwise side with tangent (tx,tz), the street is on the right, so the front direction is f = (tz,-tx). A cursor s advances along the side. Success moves it by width + gap; failure moves it 2 m.\n\n**Why it works.** Facing comes from the block edge itself, so buildings follow any street angle. The block polygon keeps lots behind the kerb. The separate road test catches spurs, which are absent from the outline.\n\n**Frontage.** Every non-lane street is walked on both sides. Points inside blocks are refused, so only unenclosed street sides receive lots.\n\n**Consequences derived from the code**\n- Growing a footprint moves corners radially by 1.414*gap. That equals a uniform offset only for squares; a rectangle gets too much along its long axis and too little along its short one.\n- Inset is 0.05 m short of the sidewalk edge, while block lots need 0.4 m road clearance. Next to a disc sample, a setback below 0.45 m is therefore rejected, even though downtown setbacks start at 0.2 m.",
+  "contract": "**Units and space.** Metres and radians in world X-Z, Y up. Positive polygon area means counter-clockwise when plotting x right and z up.\n\n**Block:** key (sorted non-joint node ids joined by hyphens), node ids, sides (road index, 0 = left of travel or 1 = right), outline, area, centre, height (mean of node heights). Blocks are derived: rebuild them when roads change. Only the user's choices, such as district and seed, need persisting by key.\n\n**Placement:** building id, block key (empty for frontage in the city output), position of the footprint centre, yaw = atan2(fx,fz), district. Local +Z is the front at yaw 0.\n\n**Footprint:** four corners c ± f*(depth/2) ± q*(width/2), with q = (fz,-fx).\n\n**Ownership and lifetime.** The clearance hash and placed-quad list are temporary. fillBlock builds a clearance hash per call; frontage builds one for its whole pass. Output lists belong to the caller.\n\n**Boundaries.** Touching quads do not overlap (separation uses <=). A point exactly at the clearance distance is clear (the hit test uses <). An empty building pool yields no buildings.\n\n**Limits.** Block filling tests footprint corners inside the outline and outline vertices inside the footprint. It does not test edge crossings, so it is not complete containment for concave blocks.",
+  "steps": [
+    "Build half-edges. For each node store outgoing half-edges sorted by angle. Define next(h) as the entry cyclically before twin(h) at the destination node. Skip roads with missing endpoints or fewer than two points.",
+    "Trace faces. From each unvisited half-edge follow next until the start recurs, marking visits. Discard broken walks. Remove every half-edge whose twin is in the same cycle, then require at least 3 sides.",
+    "Inset and validate. Reverse backward polylines, offset each point left by d, and cut adjacent runs at their crossing. Drop near-duplicate points, including a closing duplicate (proposed). Compute shoelace area and keep only 120 to 90000 square metres. Store key, sides, centre and height.",
+    "Build the road-clearance hash with 12 m cells. Insert one disc per road sample with radius half + walk; without a walk, use half + max(1, shoulder/2). Insert each junction outline with pad equal to its widest arm sidewalk. Pad the insertion bounds by the largest query margin (proposed).",
+    "Implement the footprint tests: corner generation, separating-axis overlap over both quads' edge normals, radial growth, point in polygon, and road clearance sampled along each edge at no more than 2.5 m spacing plus the centre.",
+    "Assign a district to each block with the integration rules, then filter the catalogue to that district's pool.",
+    "Pack each simplified side at least 5 m long. Pick a random building no wider than the remaining length, draw its setback and gap, compute its centre, run all tests, then commit or advance 2 m. Stop at side length minus 4 m, 60 tries, or no fitting building.",
+    "For downtown and industrial blocks, visit a 9 m grid starting 6 m inside the outline's bounding box. At each interior point pick a building up to 40 m wide, face the nearest outline edge, and apply the same tests. Then scatter trees.",
+    "After all blocks, walk both sides of each unenclosed street and place frontage lots using the integration equations. Merge both placement lists and convert them to engine instances."
+  ],
+  "integration": "**Order (observed):** roads → network layout → blocks → per block: district, optional parking, fill → frontage → instances.\n\n**District rules (observed).** Defaults: core C = 0.42, park share 0.1, parking chance 0.15, W = 520, D = 420.\n- On a main street: downtown if the character is city and r < C; else shops if r < 0.8 and area < 4800; else suburb.\n- Off it: in a city, downtown if r < 0.7C, shops if r < 1.1C; otherwise suburb.\n- A suburb becomes a park if roll < park share; otherwise industrial if r > 0.8 and roll > 0.88.\n- A shops or industrial block under 6000 m² may become parking and is then not built on.\n- \"On a main street\" means an outline vertex lies within half + walk + 3 m of a main-street sample.\n\n**Catalogue rules (observed),** first match wins: explicit tags; house → suburb; tower at least 15 m high → downtown; height ≤ 10 m and footprint ≥ 250 m² → industrial and shops; otherwise shops and downtown.\n\n**Block spacing (observed), setback / gap in metres**\n- downtown 0.2–0.6 / 0–0.6, interior on\n- shops 0.3–1.5 / 0.3–2\n- suburb 4–7 / 3–6\n- industrial 3–6 / 4–8, interior on\n\n**Side equations.** Start s = 0.5*randomGap. For corner a, width w, depth e and setback b: centre = a + t*(s+w/2) - f*(b+e/2).\n\n**Acceptance.** All must hold: footprint corners inside the outline; road margin 0.4 m; no outline vertex inside the footprint; and, for every placed lot, neither its grown quad overlaps the candidate nor the candidate's grown quad overlaps it. Reserved quads are grown by 1.5 m.\n\n**Trees (observed).** Target count = round(area*density), with density 0.012 for parks, 0.006 suburb and 0.002 shops. Allow 4 attempts per target tree. Require 3 m from the outline and a free 3 m square.\n\n**Frontage (observed).** Setback / gap: suburb 3.5–6.5 / 3–7; shops 0.4–1.5 / 0.5–2.5; downtown 0.2–0.8 / 0–1; industrial 4–8 / 5–10.\n- edge = half + max(walk,1); side is +1 (left) or -1.\n- Start 4–10 m after the trimmed start; stop 4 m before the end or after 400 tries.\n- Probe at edge + 4 m. If refused, or if random > fill (0.9), advance 8 m. An empty pool also advances 8 m.\n- Take the tangent at min(end, s+w/2). Front f = side*(dz,-dx). Centre = road point - f*(edge+b+e/2).\n- Require every corner accepted, 0.5 m road margin and no overlap. Success advances w+gap; failure advances 2.5 m.\n- The city accepts points with r < 1.02 outside all block outlines.\n- District: shops on a main street when r < max(0.35, 1.3C); rare industrial when r > 0.85 and a position hash exceeds 0.9; otherwise suburb.\n- Suburban lots try up to two back-yard trees.\n\n**Height.** Block lots sit at the lowest ground among the four corners and centre; frontage lots use the centre only.\n\n**PROPOSED choices**\n- Remove a closing duplicate vertex before computing the centre.\n- Reject any trace that hits its iteration guard before returning to the start.\n- Add edge-intersection tests for concave outlines.\n- Build one clearance hash and share it across all fills.\n- If an inset corner has no crossing, reject the block or apply a mitre/bevel, and log it.\n- Use separate random streams per block and for frontage, so one edit does not reshuffle others.\n\n**Connecting outputs.** Instance the model at the footprint centre, rotate by yaw about Y, and give collision the same width and depth.",
+  "cost": "Derived counts, not measurements.\n\n- **Tracing:** each half-edge is visited once; the linear twin search adds the node degree. An index map makes it constant time.\n- **Road test:** a 12×10 m footprint uses 2*(ceil(12/2.5)+ceil(10/2.5)) = 18 edge samples plus the centre, so 19 hash queries at most.\n- **Overlap:** one quad pair needs at most 8 axes × 8 projections = 64 dot products. The two grown tests need 128 per placed lot, so 40 placed lots cost at most 5,120 per candidate. Early exits reduce this.\n- **Interior grid:** an 88.1 m square block has 9×9 = 81 candidates.\n- **Memory:** assuming three 8-byte numbers, one disc holds 24 bytes of payload. 10,000 samples hold 240 kB before object overhead and hash references. A 6 m disc touches at most 4 cells of 12 m.\n\nProfiling plan: time tracing, hash construction, side packing, interior packing and frontage separately. Record candidates, rejection reason, hash entries per query and overlap pairs. If hash construction dominates, share it; if overlap dominates, put placed quads in a grid.",
+  "risks": "- **No blocks, or one huge face:** wrong angle order, wrong handedness or unsplit crossings. Draw numbered half-edges and signed areas; a simple square must give one positive and one negative face.\n- **Buildings turn their backs to the street:** reversed outline winding or a different model front axis. Draw f from each centre; it must point to the road.\n- **Zoning is skewed near thresholds:** the observed inset compares points only with their predecessor, so the first corner can repeat at the end and bias the vertex-mean centre. Assert first and last vertices differ.\n- **Lots occasionally sit too close to a road:** the observed hash inserts shapes without the query margin, so a near shape in an adjacent cell can be missed. Compare with brute-force distances; pad insertion bounds.\n- **Fewer downtown lots than expected:** setbacks below about 0.45 m fail the road margin. Count road rejections by setback; raise the minimum or reduce the margin.\n- **Uneven gaps between rectangular lots:** radial growth is not a uniform offset. For exact spacing, add the gap to both half extents, and update the fixture expectations.\n- **Building crosses a concave notch:** only vertices are tested. Overlay edges and add segment-intersection checks.\n- **Spikes at block corners:** adjacent offset runs did not cross. Log the missing cut and use the proposed fallback.\n- **Small edits reshuffle everything:** shared random consumption or iteration-order changes. Log each block's key, seed and draw count.",
+  "fixture": "**Input.** Nodes 1(0,0), 2(100,0), 3(100,100), 4(0,100). Straight roads 1→2, 2→3, 3→4, 4→1, each with half width 4 and walks of 2. Use dense centreline samples and junction squares extending ±4 m from each node, pad 2.\n\n**Block.** d = 4+2-0.05 = 5.95. After removing the closing duplicate the corners are (5.95,5.95), (94.05,5.95), (94.05,94.05), (5.95,94.05). Side = 88.1; area = 7761.61 m²; centre = (50,50); key = 1-2-3-4. The opposite face has negative area and is rejected.\n\n**Zone.** With the default 520×420 city, A = 0 and no main street: r = hypot(50/260, 50/210) ≈ 0.306. Since 0.7C = 0.294 and 1.1C = 0.462, the result is shops. Area exceeds 6000, so parking is not considered. Keeping the duplicate first corner would move the centre to (41.19,41.19), giving r ≈ 0.252 and downtown instead.\n\n**First side only.** For a controlled test, force one 12×10 building, setback 1 and gap 2, bypassing random ranges.\n- t = (1,0), f = (0,-1), yaw = π, starting s = 1.\n- First centre: x = 5.95+1+6 = 12.95; z = 5.95+1+5 = 11.95. Footprint: x 6.95–18.95, z 6.95–16.95. Its 6.95 m road distance exceeds 6+0.4. Accepted.\n- Next s = 15 gives x 20.95–32.95. Radial growth in x is 2.828*6/hypot(6,5) ≈ 2.173, so the first lot grows to 21.123. That overlaps, so reject and set s = 17.\n- At s = 17 the centre is x = 28.95. Accepted.\n- The pattern repeats. Final centres: x = 12.95, 28.95, 44.95, 60.95, 76.95, all at z = 11.95.\n- At s = 79 only 9.1 m remain, less than 12, so stop.\n\nExpected: 5 accepted and 4 rejected candidates on this side.\n\n**Frontage.** A straight street along +X at z = 0, half 4, walk 2, left side, s = 5, same building, setback 4, gap 3: edge = 6 and centre = (11, 6+4+5) = (11,15). Footprint is x 5–17, z 10–20; f = (0,-1); next s = 20.",
+  "test": "Proposed checks; none have been executed. Use tolerance 1e-6 unless stated.\n\n**Normal**\n1. Run the square fixture. Require one block, the stated corners and area, the shops zone, and the exact five first-side centres and 5/4 accept/reject counts.\n2. Rotate the network and building fronts by 30°. Block area and local placement coordinates must match; every f must point toward its source side.\n3. Run the frontage fixture and require centre (11,15) and next s = 20.\n\n**Boundary**\n1. Two 10×10 axis-aligned quads whose centres are 10 m apart do not overlap; at 9.99 m they do.\n2. Block areas 119.99 and 90000.01 are rejected; 120 and 90000 are accepted.\n3. Empty pool, park and empty districts produce zero buildings without errors.\n\n**Regression**\n1. Add node 5(50,50) and a spur from node 1 to it. The outline and key stay unchanged, but the first fixture lot is rejected because the spur crosses it.\n2. Put a radius-6 disc at (5.9,6) in 12 m cells and query (12.1,6) with margin 0.4. Distance is 6.2, below 6.4, so it must report blocked. Unpadded insertion misses it.\n3. Generate twice with the same seed and require identical ordered output.\n4. For 100 seeds, compare every accepted lot with brute-force checks: no overlapping footprints, no sampled footprint point inside its road margin, and all block-lot corners inside their block. Acceptance is zero violations.",
+  "evidence": [
+    {
+      "path": "src/core/blocks.ts",
+      "start": 144,
+      "end": 192,
+      "symbol": "halfOf"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 193,
+      "end": 238,
+      "symbol": "usable"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 241,
+      "end": 287,
+      "symbol": "insetFace"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 289,
+      "end": 309,
+      "symbol": "centroid"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 312,
+      "end": 351,
+      "symbol": "LAYOUT"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 354,
+      "end": 390,
+      "symbol": "overlaps"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 403,
+      "end": 448,
+      "symbol": "fits"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 450,
+      "end": 495,
+      "symbol": "facingNearest"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 498,
+      "end": 522,
+      "symbol": "distanceToOutline"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 525,
+      "end": 559,
+      "symbol": "simplify"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 561,
+      "end": 579,
+      "symbol": "facingNearest"
+    },
+    {
+      "path": "src/core/blocks.ts",
+      "start": 584,
+      "end": 635,
+      "symbol": "clearOfRoads"
+    },
+    {
+      "path": "src/core/frontage.ts",
+      "start": 28,
+      "end": 62,
+      "symbol": "SPACING"
+    },
+    {
+      "path": "src/core/frontage.ts",
+      "start": 63,
+      "end": 101,
+      "symbol": "setback"
+    },
+    {
+      "path": "src/core/city.ts",
+      "start": 55,
+      "end": 71,
+      "symbol": "DEFAULT_CITY"
+    },
+    {
+      "path": "src/core/city.ts",
+      "start": 152,
+      "end": 187,
+      "symbol": "radius"
+    },
+    {
+      "path": "src/core/city.ts",
+      "start": 194,
+      "end": 236,
+      "symbol": "layFrontage"
+    },
+    {
+      "path": "src/core/city.ts",
+      "start": 243,
+      "end": 262,
+      "symbol": "blockDistrict"
+    }
+  ],
+  "files": [
+    "src/core/blocks.ts#L144-L192",
+    "src/core/blocks.ts#L193-L238",
+    "src/core/blocks.ts#L241-L287",
+    "src/core/blocks.ts#L289-L309",
+    "src/core/blocks.ts#L312-L351",
+    "src/core/blocks.ts#L354-L390",
+    "src/core/blocks.ts#L403-L448",
+    "src/core/blocks.ts#L450-L495",
+    "src/core/blocks.ts#L498-L522",
+    "src/core/blocks.ts#L525-L559",
+    "src/core/blocks.ts#L561-L579",
+    "src/core/blocks.ts#L584-L635",
+    "src/core/frontage.ts#L28-L62",
+    "src/core/frontage.ts#L63-L101",
+    "src/core/city.ts#L55-L71",
+    "src/core/city.ts#L152-L187",
+    "src/core/city.ts#L194-L236",
+    "src/core/city.ts#L243-L262"
+  ],
+  "blobs": {
+    "src/core/blocks.ts": "38bc494b20633525ee2502971e02b76c3fa25c98",
+    "src/core/frontage.ts": "6ed7645e41cf9f748cdc06bf424f6afe7904238a",
+    "src/core/city.ts": "999c4080db2a0f191c232a8c5a34fb5dc6893a4f"
+  },
+  "verify": {
+    "score": 0.929,
+    "supported": 26,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The frontage lot centre equals the road point minus f times (edge + setback + depth/2).",
+        "verdict": "unsupported",
+        "note": "The centre comes from acrossRoad, whose sign convention is not in the supplied lines."
+      },
+      {
+        "section": "fixture",
+        "claim": "Keeping the duplicate first corner would move the centre to (41.19,41.19).",
+        "verdict": "unsupported",
+        "note": "The value holds only for a five-point outline, and the point density returned by roadLine, which builds the outline, is not shown."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:39:28.217Z"
+  },
+  "brief": "Elevated three-quarter in-engine view of one irregular, wedge-shaped city block in a procedurally generated three.js town. Houses and shopfronts ring its angled streets, every front door square to its own kerb, sidewalks and lane markings crisp. A thin glowing overlay traces the block outline inset just behind the sidewalk, rectangular lot footprints packed side by side along it, and short outward arrows showing each lot facing its street. Soft daylight, muted surroundings."
+}
