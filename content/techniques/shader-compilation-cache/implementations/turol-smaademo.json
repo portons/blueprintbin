@@ -1,0 +1,166 @@
+{
+  "id": "shader-compilation-cache--turol-smaademo",
+  "technique": "shader-compilation-cache",
+  "variant": "HLSL to SPIR-V disk cache",
+  "repo": "turol/smaaDemo",
+  "sha": "feb7075c5da59636ec60d2b43f9d6c4cd54c7c4c",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compile HLSL with glslang, legalize and optimize it with SPIRV-Tools, check resource bindings with SPIRV-Cross, and reuse content-named SPIR-V files through a versioned JSON index that tracks source and include changes.",
+  "needs": "Have these available offline:\n- glslang with its HLSL front end, default resource limits and include callback interface.\n- SPIRV-Tools optimizer and validator.\n- SPIRV-Cross reflection.\n- A JSON library.\n- A stable 64-bit byte hash. The observed code uses XXH64 with seed 0.\n- File read, write, existence and modification-time functions.\n\nInitialize glslang once per process and finalize it at shutdown.",
+  "mechanism": "**Lookup identity (observed).** The cache key holds:\n- source filename (logical name plus \".hlsl\" for HLSL);\n- the requested entry-point string;\n- stage (vertex, fragment or compute);\n- source language;\n- SPIR-V target environment (default universal 1.0);\n- the macro set.\n\nEquality compares all six. Source text is not in the key, so freshness is checked separately when the index loads. An empty entry point and an explicitly spelled default are different keys.\n\n**Output identity.** The hash of the final SPIR-V bytes names the .spv file. Keys that produce identical binaries for the same stage share a file.\n\n**Index.** A JSON file holds:\n- a format version (observed value 171, bumped when compiler options or the format change);\n- per-source timestamp and byte size;\n- the key-to-result map.\n\nEach result stores the hash as hexadecimal text and the set of included names.\n\n**Macro serialization.** With at least one macro, the key stores them as a JSON object of string keys and string values. With none, the JSON value stays default-constructed and serializes as null, not as an empty object. Loading reads the items and then sorts them.\n\n**Includes.** Local and system includes use the same handler. It records the requested header name, serves the text from an in-memory source table or reads it by that name, and never resolves it against the including file. All includes of one compile accumulate in one set.\n\n**Invalidation on load.** A recorded file counts as changed if it is missing, its current timestamp is greater than the stored one, or its size differs. An entry is erased if its main source or any recorded include changed. A version mismatch or any load exception discards the loaded cache.\n\n**Observed defect.** If an entry's .spv file is missing, the code breaks out of the loop over all entries. That entry is not erased and later entries are not checked. The invalidation counter is also never incremented.\n\n**Why legalization.** HLSL-derived SPIR-V is treated as possibly invalid. It skips validation right after generation and goes through legalization passes. GLSL compute is treated the same way.\n\n**Limits.** The hashing and comparison of the macro container, its sort order and duplicate rules, the file helpers, and the map container type are not in the supplied files. The on-disk shape of the key-to-result map therefore depends on things not shown.",
+  "contract": "**Inputs.** Logical shader name, entry point (may be empty), stage, language, and macros as string pairs. An empty macro value means a define with no value.\n\n**Output.** A vector of 32-bit SPIR-V words. The file holds those words in host byte order, so its size is 4 × word count bytes. Do not share the cache across byte orders.\n\n**Units.** File sizes are bytes; the observed stored size field is 32-bit. Timestamps are signed 64-bit values whose unit comes from the file helper.\n\n**Ownership and lifetime.** The renderer owns:\n- the source table (name to contents and timestamp);\n- the key-to-result map;\n- a dirty flag.\n\nInclude results point into the source table without copying, so those buffers must stay in place for the whole parse. A source read once is not reread during the process, so this is not hot reload. SPIR-V words are not kept in the index; they are read from disk on each hit.\n\n**Coordinate spaces.** None. Resource addresses are (descriptor set, binding) pairs.\n\n**Boundary.** The observed binding record stores set and binding as 8-bit values, so values above 255 truncate. In your version, use 32-bit values.\n\n**Concurrency.** No locking is shown. Assume single-threaded use.",
+  "steps": [
+    "**Key and index.** Define the six-field key with equality and a matching hash. Keep macros sorted by key; reject duplicate keys (proposed). Serialize the version, the source metadata, and an array of [key, result] pairs (proposed explicit shape). Write the hash as lowercase hex, padded to at least 8 digits, and require the parser to consume the whole string.",
+    "**Source table and includer.** Read each file once, store contents and timestamp, and give glslang pointers into that storage. Add every requested header name to the current compile's include set, including nested ones. Releasing an include result frees only the wrapper.",
+    "**Front end.** Build a null-terminated preamble. First enable GL_GOOGLE_include_directive, then GL_EXT_control_flow_attributes. Then add one define line per macro, appending the value only if non-empty. For HLSL, set the source entry point to the given name, or to vertexShader, fragmentShader or computeShader by stage, and set the output entry point to main. Use input client Vulkan with version 450, client Vulkan 1.0, target SPIR-V 1.0, core profile, default limits and default messages. Parse, link, and fail with the info log on error. Generate SPIR-V with debug info on, glslang's optimizer disabled and size optimization off.",
+    "**Post-process.** Run legalization and optimization as described under integration, canonicalize IDs, then validate if enabled.",
+    "**Binding check.** Reflect uniform buffers, storage buffers, sampled images, separate images, separate samplers and storage images. Insert every (set, binding) into one shared set and raise an error on the first duplicate, even across categories.",
+    "**Persist and load.** Hash the final bytes and write <hash>.<vert|frag|comp>.spv, then update the map and set the dirty flag. At shutdown, write the index (indent 2) only if dirty. At startup, apply the version and freshness checks."
+  ],
+  "integration": "**Startup (observed).** Caching is skipped, for both load and save, if the caller asks to skip it or optimization is disabled. Otherwise load the index from the per-user preference directory.\n\n**Per request.**\n1. Build the key.\n2. If caching and the key is present, read the .spv file. If its size is not a multiple of 4, recompile. Otherwise copy it into words and run the binding check, which always runs on hits.\n3. Any exception during the hit path is logged and falls through to compilation.\n\n**Compile rules.**\n- initiallyValid is false for HLSL and for GLSL compute, and true otherwise.\n- Ask glslang to validate only if validation is enabled and initiallyValid.\n- If initiallyValid, also run the SPIRV-Tools validator on the generated module when validation is enabled.\n- On fresh compiles, the binding check runs only in debug mode, before optimization.\n- Run the optimizer if optimization is enabled or initiallyValid is false.\n- If not initiallyValid, turn off the optimizer's input validator and register legalization passes.\n- If optimization is enabled, then register performance passes.\n- The observed code passes false to both registration calls. Check what that argument means in your library version.\n- Add the canonicalize-IDs pass, run, and validate the result when validation is enabled. Any failure is an error.\n\n**Proposed changes (not observed).**\n- On a missing .spv file, erase that entry and continue with the next one.\n- Replace (upsert) a map entry after recompiling. The observed code only inserts, so after a bad hit the old entry remains, and a debug assert fires.\n- Treat a zero-length file as corrupt, and re-hash loaded bytes against the stored hash.\n- Write to a temporary file and rename, .spv before index.\n- Treat any timestamp difference as a change, or store a source content hash.\n- Add the compiler library versions to the index version.\n\n**Connecting output.** Pass the words to your API's shader-module creation with entry point main for HLSL.",
+  "cost": "**Derived budget.** Assume F = 40 source files of 8 KiB each, V = 100 variants, 4 includes per variant, and 20 KiB of SPIR-V per variant.\n- Index load reads every recorded source: 40 × 8 KiB = 320 KiB, kept in memory.\n- It performs at most 100 × (1 main + 4 include) = 500 changed-set lookups and 100 file-existence checks.\n- Disk use for SPIR-V is at most 100 × 20 KiB, about 2 MB, less if binaries are identical.\n- A hit holds the byte buffer and the word vector together, about 40 KiB transient, plus reflection memory, which is library-dependent.\n\nStale .spv files are not deleted by the observed code, so disk use grows across edits.\n\n**Profiling plan.** Time these separately: index parse, source reads, hit file read, reflection, parse and link, SPIR-V generation, optimizer, validator, and writes. Run one cold-cache start and one warm start on the same shader set, and count hits and misses. No timings are claimed here.",
+  "risks": "- **Edit not picked up after restoring an older file of equal size.** The timestamp test only detects newer values. Log stored and current metadata; use inequality or a content hash.\n- **Edit not picked up while running.** The source table and map are never refreshed. Restart or add an explicit reload.\n- **Some entries stay stale after deleting one .spv.** This is the loop break described above. Count checked entries against the map size.\n- **Repeated recompile of one shader.** A missing or bad file whose entry is not replaced, or a new hash that the old entry does not point to. Log stored and new hashes.\n- **Crash on an empty .spv.** Zero passes the multiple-of-4 test, and the code then indexes an empty vector. Reject size 0.\n- **Include not found, or the wrong header used.** Names are not resolved relative to the includer. Log the requested name and the includer.\n- **Error appears only on the second run.** The binding check always runs on cache hits but on fresh compiles only in debug mode, and it sees optimized code on hits. Run the check on both paths.\n- **Old output after a toolchain upgrade.** The version number was not bumped.",
+  "fixture": "**Serialization.** The macros are QUALITY = \"2\" and FAST = \"\", sorted as FAST, QUALITY (assumed order: by key).\n- The preamble is the two extension lines, then \"#define FAST\", then \"#define QUALITY 2\".\n- The key's macros field is {\"FAST\":\"\",\"QUALITY\":\"2\"}.\n- With no macros, the field is null.\n\n**Naming.** Use stub hashes in place of real hashing.\n- Hash 0x1a2b for a fragment shader gives 00001a2b.frag.spv.\n- Hash 0xffeeddccbbaa9988 for a vertex shader gives ffeeddccbbaa9988.vert.spv. The padding is a minimum width, not a truncation.\n- A 1200-byte module is 1200 / 4 = 300 words.\n\n**Invalidation.** Stored metadata as (timestamp, size): a.hlsl (100, 500), b.hlsl (80, 300), common.h (90, 200). Entry A uses a.hlsl and includes common.h. Entry B uses b.hlsl with no includes. Both .spv files exist.\n- Case 1: common.h is now (95, 200). Since 95 > 90, it is changed. A is erased, B remains, and the dirty flag is set.\n- Case 2: common.h is now (85, 200). Since 85 is not greater than 90 and the size is equal, both remain. This is the observed limitation.\n- Case 3: common.h is now (90, 201). The size differs, so A is erased.",
+  "test": "These are tests to write and run; none has been executed.\n\n**Normal.** Compile an HLSL fragment shader with a nested include, with validation on. Accept if the result passes validation and the include set holds both headers. Restart, request it again, and accept if the words are identical and the front end is not invoked.\n\n**Key sensitivity.** Change each of the six key fields one at a time. Accept if each misses. Check that macro insertion order does not cause a miss.\n\n**Freshness.** Run the three fixture cases. Also remove common.h and expect A to be erased.\n\n**Boundary.**\n- Round-trip an empty macro set through null.\n- Truncate a .spv to 1199 bytes and to 0 bytes; expect a recompile with no crash and a repaired entry.\n- Change the version number; expect an empty cache.\n- Corrupt the JSON; expect a logged discard and normal compilation.\n- Declare two different resource types at one (set, binding) in a debug build; expect an error.\n\n**Regression.** With at least three entries, delete the .spv of the first one iterated. Also change another entry's source. Accept only if both are erased. This applies to the proposed loop behavior.\n\n**Disabled cache.** With optimization off, HLSL must still be legalized, and no index or .spv file may be written.",
+  "evidence": [
+    {
+      "path": "renderer/RendererInternal.h",
+      "start": 197,
+      "end": 233,
+      "symbol": "ShaderCacheKey"
+    },
+    {
+      "path": "renderer/RendererInternal.h",
+      "start": 457,
+      "end": 469,
+      "symbol": "DSIndex"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 339,
+      "end": 372,
+      "symbol": "skipShaderCache"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 375,
+      "end": 396,
+      "symbol": "shaderVersion"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 444,
+      "end": 461,
+      "symbol": "makeSPVCacheName"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 470,
+      "end": 526,
+      "symbol": "spirvHash"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 561,
+      "end": 601,
+      "symbol": "checkSPVBindings"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 603,
+      "end": 654,
+      "symbol": "separate_samplers"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 683,
+      "end": 733,
+      "symbol": "compilationNeeded"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 751,
+      "end": 804,
+      "symbol": "preamble"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 824,
+      "end": 854,
+      "symbol": "setSourceEntryPoint"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 879,
+      "end": 938,
+      "symbol": "RegisterLegalizationPasses"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 943,
+      "end": 956,
+      "symbol": "XXH64"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 1062,
+      "end": 1084,
+      "symbol": "handleInclude"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 1095,
+      "end": 1135,
+      "symbol": "changedFiles"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 1140,
+      "end": 1183,
+      "symbol": "numInvalidated"
+    },
+    {
+      "path": "renderer/RendererCommon.cpp",
+      "start": 1187,
+      "end": 1215,
+      "symbol": "saveShaderCache"
+    }
+  ],
+  "files": [
+    "renderer/RendererInternal.h#L197-L233",
+    "renderer/RendererInternal.h#L457-L469",
+    "renderer/RendererCommon.cpp#L339-L372",
+    "renderer/RendererCommon.cpp#L375-L396",
+    "renderer/RendererCommon.cpp#L444-L461",
+    "renderer/RendererCommon.cpp#L470-L526",
+    "renderer/RendererCommon.cpp#L561-L601",
+    "renderer/RendererCommon.cpp#L603-L654",
+    "renderer/RendererCommon.cpp#L683-L733",
+    "renderer/RendererCommon.cpp#L751-L804",
+    "renderer/RendererCommon.cpp#L824-L854",
+    "renderer/RendererCommon.cpp#L879-L938",
+    "renderer/RendererCommon.cpp#L943-L956",
+    "renderer/RendererCommon.cpp#L1062-L1084",
+    "renderer/RendererCommon.cpp#L1095-L1135",
+    "renderer/RendererCommon.cpp#L1140-L1183",
+    "renderer/RendererCommon.cpp#L1187-L1215"
+  ],
+  "blobs": {
+    "renderer/RendererCommon.cpp": "b6e45cfb7fc7c6b60c3160517f2e301d0f62cedc",
+    "renderer/RendererInternal.h": "889b90d7e2f50c9dc85f013293d3f936dfad5ba1"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:27:48.634Z"
+  },
+  "brief": "In-engine view of three large, identically glossy teal spheres on a dark studio floor, filling the frame as one tight group. Thin white overlay: a line leaves each sphere through its own small, differently shaped key glyph, representing distinct shader requests. All three lines converge on one bright, solid crystalline block below, representing the single cached binary their identical compiled output shares. Bold silhouettes, strong contrast, generous negative space. No text, numbers, logos or interface."
+}

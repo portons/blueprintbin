@@ -1,0 +1,152 @@
+{
+  "id": "terrain-generation-erosion--madmanbros-godot-pixel-beach-water",
+  "technique": "terrain-generation-erosion",
+  "variant": "live shallow-water sand transport",
+  "repo": "madmanbros/godot-pixel-beach-water",
+  "sha": "91b0d837064668bcf92aeef60eb42fb257dea6c4",
+  "tech": "GDScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each water substep carries suspended sand along the pipe fluxes, exchanges it with the bed against a speed-based capacity, wears exposed rock slowly and slumps steep neighbours, with bed change multiplied by a morphological factor.",
+  "needs": "A square grid solver with depth and four non-negative outflows per cell; double-buffered floating-point targets (compute or fragment shaders); static base heights, bedrock heights and a per-cell grain multiplier. Metres and seconds throughout. No other code is needed.",
+  "mechanism": "Observed setup: N=192 cells per side, cell size L=0.2 m, DT=1/240 s, four substeps per 1/60 s tick, g=9.81. The z axis wraps through repeat sampling; the two x edges are closed.\n\nWater. Bed b = base + stored change; surface h = b + d. For each neighbour, pipe depth a = max(0, max(h, hn) − max(b, bn)). The old flux is multiplied by max(0, 1 − DT·(0.15 + 2/(1+25d))), gains DT·g·a·(h − hn), and is clamped to zero or above. The outward x flux is zeroed on each closed edge. A sponge value is sp = s_u·clamp((i − (N−16))/16, 0, 1), where s_u is the sponge uniform (default 1) and i the x index. Both x fluxes are multiplied by 1 − 0.10·sp². All four are then scaled so outflow volume in DT does not exceed d·L². Depth changes by DT·(inflow − outflow)/L², followed by sea and river forcing and a clamp at zero.\n\nSand. s is suspended sand as equivalent height over a cell, in metres. It moves with the same per-pipe fraction as the water, so what one cell sends, its neighbour receives. Faster flow raises capacity: below it sand is picked up, above it sand settles. Bed changes are multiplied by mf while s is not, so b + mf·s is unchanged by exchange. Slumping computes equal and opposite transfers from the same old state.\n\nLimits of that balance: across the whole grid it holds only where mf is uniform. The sponge varies mf by column and s moving between columns is not rescaled. River input, changing the factor, clamps and finite precision also break exactness.\n\nThe default factor is 12. This file defines no 1–256 range or control for it.",
+  "differs": "This is live, grid-based hydraulic transport coupled to a running water solver: sand stays suspended between steps, rock wears separately and a morphological factor sets bed speed. SebLague's method instead moves independent droplets carrying their own sediment. The blender-skills entry offers offline thermal erosion at a single 33° slope; here slumping is one stage, with different wet and dry thresholds. Pick this for beaches or channels that respond to waves during play, accepting continuous GPU cost.",
+  "contract": "Per cell: depth d (m); four flux values (m³/s) ordered −x, +x, −z, +z; bed change b − base (m); suspended sand stored as millimetres (s·1000); absolute bedrock height r (m). The observed targets are half floats, so flux, depth, bed change, sand and rock are each split into a half-rounded part plus a remainder, summed on read. If no rock is supplied, r = base − 50 m.\n\nHeights share one vertical datum. x index 0 is inland and N−1 is the sea; j indexes z. The grain multiplier g is uniform random in 0.85–1.15 per cell, seeded, and regenerated only when requested. Buffers persist across ticks. Before sand first moves, the bed change and s are zero. With erosion disabled, the sand passes stop, so bed, rock and suspended sand freeze while water still reads the frozen bed. Outputs are the new bed change, s and r.",
+  "steps": [
+    "Allocate ping-pong state for flux, depth, sand (bed change and s) and rock. Initialise sand to zero, rock from input or base − 50, and grains from a seed.",
+    "Implement the water substep: flux from the previous depth and bed, then depth from the new flux.",
+    "Compute transport fractions from the new flux and the pre-step depth, and advect s from the previous sand state.",
+    "Compute velocity, downhill slope and capacity, then exchange sand with the bed and rock using the limits below.",
+    "Add the four-neighbour slump using only pre-step bed, rock and depth. Clamp the bed to the new rock height and write the outputs together.",
+    "Swap buffers. The next substep's water reads the new bed. Then run the conservation and slump tests before adding river input or raising the factor."
+  ],
+  "integration": "Observed order per substep: flux, depth, sand. Old quantities are d0, b0, r0 and s0; d1 is the final new depth including forcing.\n\n1. Carry. q_k = F_k·DT/(max(d0,1e-6)·L²) using new fluxes F. If Σq>1, divide all q by Σq. s = s0·(1−Σq) + each neighbour's old s times its q toward this cell. Nothing comes through closed x edges. In river cells (i<3 and |j − row| < half-width), add DT·inflow·0.0025; inflow is depth per second and is also added to water.\n\n2. Velocity. dm = max((d0+d1)/2, 0.002). vx = (inflow from left through its +x − own −x + own +x − inflow from right through its −x)/(2·L·dm). vz is the same with −z and +z. u = |v|. The water pass caps its own speed at 6 m/s; the sand pass does not.\n\n3. Slope. Take central differences of the old bed over 2L. At a closed x edge, substitute b0 for the missing neighbour but keep 2L. down = −(v/u)·∇b if u>1e-4, else 0.\n\n4. Capacity. uc = 0.30·g. c = min(0.020·max(u−uc,0)²·clamp(1+3·down, 0.25, 3), 0.08). cap = 0 if d1<0.002, else c·min(dm,0.5).\n\n5. Exchange. mf = M·(1−sp), with M=12 and the sp defined above. avail = max(b0−r0,0). Set es, er, dep to 0.\nIf cap>s: want = 1.6·DT·(cap−s); es = min(want, 0.2·avail/max(mf,1e-3)); if avail<0.002, er = (want−es)·0.0005. If mf≤0, es=er=0.\nOtherwise: dep = s if d1<0.002, else 1.1·DT·(s−cap).\nCap es, er and dep each at 0.0015/max(mf,1e-3).\nb = b0 + mf·(dep−es−er); r = r0 − mf·er; s_new = max(s−dep+es+er, 0).\n\n6. Slump, only if mf>0. For each neighbour, diff = bn−b0. The pair is wet if either old depth ≥0.003 m. Threshold T = L·0.52 wet or L·0.72 dry. over = |diff|−T. If over>0, m = min(0.8·DT·M·over, 0.24·over, 0.2·sand on the higher cell). Add m if the neighbour is higher, subtract it otherwise. This uses M, not the sponge-reduced mf. Finally b = max(b, r).\n\nScheduling: every substep reads the previous substep's buffers; the first reads last tick's. The reference runs at most one tick per rendered frame, so slow machines slow the simulation.\n\nProposed choices, not observed: use 32-bit floats to drop the hi/lo split; write sand and rock in one compute pass; validate M≥0 and sponge in 0–1. If M=0, also force dep=0, because the observed rule would remove settling s without raising the bed. If global conservation matters in the sponge, multiply incoming sand by mf_source/mf_receiver (positive mf only) and retune the edge.",
+  "cost": "Derived: 36,864 cells. The reference draws five targets per substep (two flux halves, depth, sand, rock), so 20 full-grid passes per tick, 737,280 fragments per tick and about 44.2 million per second at 60 ticks/s. The sand and rock targets each run the whole sand shader. With 8-byte half-float texels and five targets for each of four substeps, colour storage is about 5.9 MB, excluding inputs and driver overhead. Profiling plan: time each pass with GPU timestamps, compare erosion off and on, then compare one combined sand pass against two. Watch texture fetches in the sand pass, which resamples neighbour depths and fluxes repeatedly. No performance was measured.",
+  "risks": "Sand total drifts: check for river input, sponge columns, changes to M, or rounding; test a uniform-factor interior with no sources. Surface ringing at large M: bed jumps feed the water; log the largest mf·exchange and keep the 0.0015 m exchange cap. That cap does not include slumping, which can add more. Checkerboard or one-sided slumps: check that both cells use the same old state and the same wet flag. Rock pierces or sand goes negative: check the 0.2 limits; one erosion draw plus four slump draws can together use all available sand. No pickup: check that u exceeds 0.30·g and d1≥0.002. Changes vanish in precision: verify hi/lo summation or the millimetre scaling. Sand moves in the sea strip despite the sponge: expected, since mf only tapers (at the last column sp=15/16 by default) and slumping is not tapered.",
+  "fixture": "Interior cell i=100 (sp=0), M=12, flat bed, g=1, u=1.30 m/s, d0=d1=0.2 m, s after carry = 0, avail=1 m, no slumping.\nc = min(0.020·1.0², 0.08) = 0.020. cap = 0.020·0.2 = 0.004 m.\nwant = 1.6/240·0.004 = 2.6667e-5 m. Supply limit 0.2/12 = 0.016667 and step cap 0.0015/12 = 1.25e-4 do not bind.\nExpected: bed change = −12·2.6667e-5 = −3.2e-4 m; s = 2.6667e-5 m (stored 0.026667 mm); rock unchanged; bed change + 12·s = 0.",
+  "test": "These are proposed checks and have not been run.\nNormal: the fixture, within 1e-7 m in 32-bit floats.\nSettling: u=0, s=0.001, d1=0.2 gives dep=4.5833e-6, bed +5.5e-5 m, s=0.000995417.\nSlump: dry step of 0.2 m, M=12, ample sand: transfer 0.00224 m from high to low cell. Wet: 0.00384 m. A step below T transfers nothing.\nBoundaries: M=256 slump uses the 0.24·over limit; sand wraps in z but not x; on bare rock, er = 0.0005·want when avail=0; d1<0.002 drops all s, subject to the step cap.\nRegression: still water on a gentle bed for 1,000 steps leaves sand unchanged. In a closed interior with uniform mf and no sources, Σ(b + mf·s) stays within a stated floating tolerance, and b≥r always.",
+  "evidence": [
+    {
+      "path": "sim.gd",
+      "start": 18,
+      "end": 22,
+      "symbol": "DT"
+    },
+    {
+      "path": "sim.gd",
+      "start": 46,
+      "end": 55,
+      "symbol": "hf"
+    },
+    {
+      "path": "sim.gd",
+      "start": 56,
+      "end": 63,
+      "symbol": "sponge"
+    },
+    {
+      "path": "sim.gd",
+      "start": 89,
+      "end": 105,
+      "symbol": "fout"
+    },
+    {
+      "path": "sim.gd",
+      "start": 149,
+      "end": 157,
+      "symbol": "KROCK"
+    },
+    {
+      "path": "sim.gd",
+      "start": 160,
+      "end": 163,
+      "symbol": "share"
+    },
+    {
+      "path": "sim.gd",
+      "start": 164,
+      "end": 172,
+      "symbol": "slump"
+    },
+    {
+      "path": "sim.gd",
+      "start": 179,
+      "end": 185,
+      "symbol": "sedm"
+    },
+    {
+      "path": "sim.gd",
+      "start": 187,
+      "end": 195,
+      "symbol": "cap"
+    },
+    {
+      "path": "sim.gd",
+      "start": 196,
+      "end": 215,
+      "symbol": "BMAX"
+    },
+    {
+      "path": "sim.gd",
+      "start": 217,
+      "end": 226,
+      "symbol": "out_rock"
+    },
+    {
+      "path": "sim.gd",
+      "start": 275,
+      "end": 280,
+      "symbol": "make_grains"
+    },
+    {
+      "path": "sim.gd",
+      "start": 282,
+      "end": 289,
+      "symbol": "r_init"
+    },
+    {
+      "path": "sim.gd",
+      "start": 305,
+      "end": 332,
+      "symbol": "esrc"
+    },
+    {
+      "path": "sim.gd",
+      "start": 341,
+      "end": 353,
+      "symbol": "morph_live"
+    }
+  ],
+  "files": [
+    "sim.gd#L18-L22",
+    "sim.gd#L46-L55",
+    "sim.gd#L56-L63",
+    "sim.gd#L89-L105",
+    "sim.gd#L149-L157",
+    "sim.gd#L160-L163",
+    "sim.gd#L164-L172",
+    "sim.gd#L179-L185",
+    "sim.gd#L187-L195",
+    "sim.gd#L196-L215",
+    "sim.gd#L217-L226",
+    "sim.gd#L275-L280",
+    "sim.gd#L282-L289",
+    "sim.gd#L305-L332",
+    "sim.gd#L341-L353"
+  ],
+  "blobs": {
+    "sim.gd": "c6f9fda66fd4f68f708256c0e830e4fe78836eef"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 14,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:24:47.093Z"
+  },
+  "brief": "In-engine close view of a terrain channel: clear shallow water rushes from a high sandy slope into a calm basin, carving a fresh gully and building a fan-shaped sand deposit. A thin cutaway overlay slices the bed into square columns, with fine arrows between neighbouring cells showing water flux, and suspended grains lifting where arrows are long, settling where short. Warm sand, teal water, low sun. No text, numbers, logos or interface."
+}

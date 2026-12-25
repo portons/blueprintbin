@@ -1,0 +1,142 @@
+{
+  "id": "dialogue-systems--giusdp-bevy-talks",
+  "technique": "dialogue-systems",
+  "variant": "Gated entry graph, event-driven runner",
+  "repo": "giusdp/bevy_talks",
+  "sha": "fdd4f0fb80393f05a429f19d1f233520245c7f30",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A side-effect-free step function flattens and condition-filters an entry's links into a line, a menu or an end, and a phase-based runner applies each result, records visits and emits events.",
+  "needs": "You need:\n- Hash maps and sets, and tagged unions (or equivalents).\n- A per-frame update and an event or callback mechanism.\n- A condition evaluator (entry id to boolean) and an optional script executor, both supplied by your engine.\n\nThe source uses Bevy ECS and Rhai, but neither is essential. The condition, script, variable-seeding, compilation and line-sequencing internals are only called in the supplied files, so this guide does not reconstruct them.",
+  "mechanism": "**Why it works.** Traversal is separated from effects. The stepper reads the graph and asks a gate callback whether a destination is allowed. Only the runner mutates state.\n\n**Data (observed).** A database holds actors (id, is_player) and conversations (id, title, entries). An entry has an id unique within its conversation, actor, conversant, menu text, dialogue text, root flag, group flag, ordered links (destination conversation, destination entry), condition, script and sequence. Links may cross conversations.\n\n**Flattening (observed).** Starting at a source entry, links are processed depth-first in link order. For each destination:\n1. Insert the (conversation, entry) pair into one visited set shared by the whole query. If already present, contribute nothing.\n2. Call the gate. If false, contribute nothing, which also prunes a group's subtree through that node.\n3. If the entry is missing, contribute nothing.\n4. If it is a group, splice in its own flattened links at depth+1.\n5. Otherwise emit one response. Its label is the menu text, or the dialogue text if the menu text is empty. is_player comes from the actor; an unknown actor counts as non-player.\n\nDepth counts group hops, starting at 0. Expansion returns nothing when depth exceeds 128. The source is not pre-inserted into the visited set, so a cycle back to it can offer it once. The set both stops group cycles and removes duplicates.\n\n**Step decision (observed).** If any response is non-player, the first such one becomes a Line carrying its dialogue text, even if player responses come before it. Otherwise, a non-empty list becomes a Menu. Otherwise the result is End.\n\n**Start (observed).** A conversation is found by id, or as the first title match. Its root is the first entry flagged root, else the first entry. The runner steps *from* the root, so the root is not presented, counted, scripted or gated.\n\n**Runner transitions (observed).**\n- Starting → Presenting, AwaitingChoice or Ended.\n- Presenting + advance → Advancing; the next update steps from that entry.\n- AwaitingChoice + valid index → Choosing; the next update presents the chosen entry without re-checking its gate.\n- Resuming → re-presents the saved entry as a line.\n- Commands in the wrong phase, or with an out-of-range index, are ignored with a warning.\n\nWhile the database asset is unloaded, the runner stays unchanged and is retried later.",
+  "differs": "The ink entry describes nested containers with path lookup, flagged choice points and copied call-stack threads restored on selection. This design is a flat graph of id-linked entries whose runner holds a single position, with no stack or temporaries. Conditions sit on destination entries, group nodes flatten with a visited set and depth cap, and the first passing NPC link is followed automatically. Pick it for editor-authored conversation trees with simple saves; pick ink's model when you need reusable subflows or local state.",
+  "contract": "**Units and space.** The data is non-spatial. Depth is measured in group hops and visits are integer counts. The observed counters are unsigned 32-bit.\n\n**Identity.** Every position is the pair (conversation id, entry id).\n\n**Ownership.** The database is immutable during a query. Each runner owns its conversation reference and phase. Visit counts and variables are world-global, so runners share them. An optional per-runner map binds actor ids to world objects; an unbound speaker or listener is reported as absent.\n\n**Phases.** Starting; Resuming(at); Presenting(at); Advancing(from); AwaitingChoice(at = source entry, responses); Choosing(to); Ended. An ended runner stays alive until the game removes it.\n\n**Outputs.**\n- SubtitleStarted: runner, conversation, entry, actor, conversant, text, optional speaker and listener.\n- ResponseMenuOpened: runner and ordered responses (position, label, is_player).\n- ConversationEnded: runner.\n\n**Save point.** The current position in Presenting, AwaitingChoice (the source), Resuming, Advancing or Choosing (the target). There is none in Starting or Ended. It does not include visits or variables.",
+  "steps": [
+    "Define ids, actors, entries, links and conversations. PROPOSED: build hash indices from (conversation, entry) to entry and from actor id to actor at load time; the source searches linearly.",
+    "Write the flattener with a fresh visited set per query. For each link: mark visited, gate, look up, then recurse for groups or emit a response. Cap group depth at 128.",
+    "Write step(position, gate): take the first non-player response as a Line, else a non-empty Menu, else End. Keep it free of writes so tests can pass an always-true gate.",
+    "Define the phases and the two commands. Commands only check the phase and index, then set Advancing or Choosing.",
+    "Write the driver: snapshot all runners in Starting, Resuming, Advancing or Choosing, then process each once per update.",
+    "Write apply(step, source, fresh): update the phase, record visits, run scripts and emit events in the order given under integration.",
+    "Add save_point and resume, and keep visit counts in a sparse map."
+  ],
+  "integration": "**Observed order for one driven runner.**\n1. Wait for the database.\n2. On Starting or Resuming only, seed variables and ensure scripts are compiled; both are idempotent.\n3. Compute the step.\n4. Stop the runner's previous line sequence.\n5. Apply the result:\n   - **Line:** set Presenting. If fresh, do displayed[at] += 1 and then run the entry's script. Start the line sequence, resolve participants and emit.\n   - **Menu:** if fresh, do offered[r] += 1 for every response. Set AwaitingChoice with the source entry and emit.\n   - **End:** set Ended and emit.\n\nGates for the next step therefore see the effects of the current line's script. Only returned menus count as offered; player responses hidden by an NPC line are not counted.\n\n**Fresh and fallbacks.** Resume uses fresh = false, so there is no count and no script, but the sequence replays. A missing resume entry ends the conversation with a warning. A missing conversation also ends it, using default ids. A missing chosen entry ends it.\n\n**Resume consequences.** A save taken at a menu resumes by showing the source line. Advancing then rebuilds the menu and counts its offers again. A save taken in Choosing resumes on the target without ever counting it or running its script.\n\n**PROPOSED changes.**\n- To avoid losing that script, save a fresh flag with a Choosing position.\n- Keep one command per runner per update.\n- Borrow the immutable database instead of cloning it. The source clones it for each driven runner so that conditions, scripts and observers can freely access the world.\n- Initial values: all counters 0, phase Starting, depth limit 128. Tune the limit only if real content nests groups that deeply.\n\n**Connecting output.** UI listens to the three events. A click or end of voice line sends advance; a menu button sends choose(index).",
+  "cost": "**Derived from the observed structure.** Let C = conversations, E = entries in the target conversation, A = actors, V = distinct destinations and L = links examined.\n\n- An entry lookup costs O(C+E). A response also costs O(A) for the player check. A query is O(L + V·(C+E+A)) in the worst case, plus gate evaluation, which runs at most V times.\n- Example bound: C = 50, E = 200, A = 10, V = 10 non-group destinations gives at most about 10·(250+250+10) = 5,100 comparisons. This allows for two lookups per response (flattening and, for the chosen NPC, the subtitle) as a loose upper bound.\n- Recursion uses at most 129 expansion levels.\n- A visit record with 32-bit ids and counters is about 16 bytes before hash-table overhead, so 10,000 reached entries need about 160 KB plus overhead.\n- Cloning the database per driven step costs time and memory proportional to the whole database.\n\n**Profiling plan.** Time queries, gate calls and database copying separately. Vary E, group fan-out and the number of runners stepping in one frame. Add indices or shared immutable data only if measurements justify it. No performance has been measured here.",
+  "risks": "- **A player menu never appears:** a non-player destination exists among the flattened links and wins. Log the response list and check actor flags.\n- **An NPC line is treated as a choice, or the reverse:** the actor's player flag is wrong or the actor id is unknown (treated as NPC). Validate ids at load.\n- **Only one NPC branch plays:** this is first-passing-in-link-order. Put conditional lines first and the unconditional fallback last.\n- **A conversation ends unexpectedly:** all gates failed, a link dangles, a group was gated or group depth exceeded 128. Log the rejection reason per destination; the source returns these cases silently.\n- **Duplicate options vanish:** the shared visited set removes them.\n- **A visit-based condition is off after loading:** visits were not persisted, or a menu rebuild counted offers again.\n- **A command does nothing:** it arrived in the wrong phase, commonly a second advance before the next update.\n- **Endless auto-chatter:** an NPC cycle presents lines forever as long as the host keeps advancing. The visited set only protects a single query.",
+  "fixture": "Actor 0 is the player and actor 1 an NPC. All entries are in conversation 1:\n\n| Entry | Actor | Menu / text | Links |\n|---|---|---|---|\n| 1 (root) | 1 | — | 2 |\n| 2 | 1 | \"Hello\" | 3, 4 |\n| 3 | 0 | \"Ask\" / \"What is this?\" | 5 |\n| 4 | 0 | \"Leave\" / \"Bye\" | none |\n| 5 (group) | 1 | — | 6 |\n| 6 | 1 | \"Answer\" | 2 |\n\nAll gates pass and counters start at 0.\n1. Start: step from 1. The visited set is {2}, giving Line 2 \"Hello\"; displayed[2] = 1.\n2. Advance: the responses are 3 and 4, both player, giving Menu [\"Ask\", \"Leave\"]; offered[3] = offered[4] = 1. The save point is entry 2.\n3. Choose 0: Line 3 \"What is this?\"; displayed[3] = 1.\n4. Advance: 5 is a group, expanded at depth 1 to 6, giving Line 6 \"Answer\"; displayed[6] = 1.\n5. Advance: Line 2 again; displayed[2] = 2.\n\nVariant: if the gate rejects 3 and 4 at step 2, the result is End and no offers are counted.",
+  "test": "These are tests to write; none were run for this guide.\n\n**Normal**\n- The fixture yields exactly the sequence and counts above, with one event per step.\n\n**Boundary**\n- An empty menu text falls back to the dialogue text.\n- Gating 5 makes the step from 3 return End.\n- Two groups linking to each other and to nothing else return End.\n- A chain of 128 groups followed by an NPC entry returns that line; 129 groups return End.\n- A player link listed before an NPC link still returns the NPC line.\n- Two links to the same player entry produce one response.\n- A dangling link is skipped.\n\n**Regression**\n- Choosing index 7 of a two-item menu leaves the phase unchanged.\n- Advance while AwaitingChoice is ignored.\n- Resume at 6 emits its line, leaves displayed[6] unchanged and runs no script.\n- With the database unloaded, updates emit nothing; after loading, the first line appears.\n- A script on a presented line that flips a variable changes the next step's gating.\n\nAccept only exact matches of event order, labels, positions and counts.",
+  "evidence": [
+    {
+      "path": "src/runtime/step.rs",
+      "start": 9,
+      "end": 10,
+      "symbol": "MAX_EVALUATE_DEPTH"
+    },
+    {
+      "path": "src/runtime/step.rs",
+      "start": 61,
+      "end": 78,
+      "symbol": "root_entry"
+    },
+    {
+      "path": "src/runtime/step.rs",
+      "start": 119,
+      "end": 155,
+      "symbol": "destination_responses"
+    },
+    {
+      "path": "src/runtime/step.rs",
+      "start": 158,
+      "end": 182,
+      "symbol": "actor_is_player"
+    },
+    {
+      "path": "src/runtime/step.rs",
+      "start": 184,
+      "end": 200,
+      "symbol": "step_from"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 54,
+      "end": 66,
+      "symbol": "save_point"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 156,
+      "end": 184,
+      "symbol": "on_choose"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 190,
+      "end": 215,
+      "symbol": "drive_runners"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 225,
+      "end": 274,
+      "symbol": "ensure_compiled"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 277,
+      "end": 285,
+      "symbol": "advance_from"
+    },
+    {
+      "path": "src/runtime/runner.rs",
+      "start": 291,
+      "end": 348,
+      "symbol": "apply_step"
+    },
+    {
+      "path": "src/runtime/visits.rs",
+      "start": 24,
+      "end": 52,
+      "symbol": "record_offered"
+    },
+    {
+      "path": "src/data/entry.rs",
+      "start": 11,
+      "end": 41,
+      "symbol": "is_group"
+    }
+  ],
+  "files": [
+    "src/runtime/step.rs#L9-L10",
+    "src/runtime/step.rs#L61-L78",
+    "src/runtime/step.rs#L119-L155",
+    "src/runtime/step.rs#L158-L182",
+    "src/runtime/step.rs#L184-L200",
+    "src/runtime/runner.rs#L54-L66",
+    "src/runtime/runner.rs#L156-L184",
+    "src/runtime/runner.rs#L190-L215",
+    "src/runtime/runner.rs#L225-L274",
+    "src/runtime/runner.rs#L277-L285",
+    "src/runtime/runner.rs#L291-L348",
+    "src/runtime/visits.rs#L24-L52",
+    "src/data/entry.rs#L11-L41"
+  ],
+  "blobs": {
+    "src/runtime/step.rs": "c0eb9d30cac61a171bbf39d707a3e8538eddb518",
+    "src/runtime/runner.rs": "ad5f6583631d10e430b6dcbd45552ff7ee603c1d",
+    "src/runtime/visits.rs": "78c5cb23c54f6184e4848ba1f9e9f8cf206c3fe1",
+    "src/data/entry.rs": "242a6753e07e4174b3254118d4e53de898e4ed02"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:30:38.226Z"
+  },
+  "brief": "In-engine third-person view: a traveler faces a gatekeeper in a torchlit courtyard, both large in frame. A thin glowing node graph rises from the gatekeeper and branches toward the traveler. One branch hits a bold red barred gate and stops; everything beyond it fades to grey. Another passes through a hollow ring and splits in two. Three bright cyan endpoints hover before the traveler as offered choices. Crisp silhouettes, dark background, no text or interface."
+}

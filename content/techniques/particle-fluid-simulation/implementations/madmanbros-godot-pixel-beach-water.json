@@ -1,0 +1,131 @@
+{
+  "id": "particle-fluid-simulation--madmanbros-godot-pixel-beach-water",
+  "technique": "particle-fluid-simulation",
+  "variant": "virtual-pipes shallow water in shaders",
+  "repo": "madmanbros/godot-pixel-beach-water",
+  "sha": "91b0d837064668bcf92aeef60eb42fb257dea6c4",
+  "tech": "GDScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A 192×192 column grid moves water through four outflow pipes per cell in GPU fragment passes, with sea-edge swell forcing, river and pour sources, rule-based foam and drying wet sand.",
+  "needs": "You need:\n- A GPU with fragment or compute passes over 2D float textures.\n- A bed height array b (metres, y up, still sea level at 0).\n- An initial depth array.\n- A renderer that draws surface b+d, plus optional foam and wetness.\n\nThe observed code is Godot with offscreen viewports, but nothing in the method depends on Godot.",
+  "mechanism": "**Observed constants.** N=192 cells per side, cell size L=0.2 m, substep DT=1/240 s, 4 substeps per 1/60 s tick, g=9.81, sea band width S=16 cells. Axis x runs from inland (i=0) to sea (i=N−1). Axis z runs along the shore.\n\n**Why it works.** Each cell is a water column. Each of its four pipes stores a non-negative outflow (m³/s) toward −x, +x, −z or +z. The surface difference accelerates that flow, so it persists as momentum. Linearised, the flux and continuity updates form a wave equation with speed about sqrt(g·depth). Swell therefore slows in shallow water.\n\n**Flux update, per direction n.** Let η=b+d. The pipe depth is hf = max(0, max(η0,ηn) − max(b0,bn)). In order:\n1. Multiply the old flux by max(0, 1 − DT·(0.15 + 2/(1+25·d0))). Thin water gets more friction.\n2. Add DT·g·hf·(η0−ηn).\n3. Clamp to at least 0.\n4. Zero the −x flux at i=0 and the +x flux at i=N−1.\n5. Let s = clamp((i−(N−S))/S, 0, 1)·sponge. Multiply only the two x fluxes by 1−0.10·s².\n6. With T the sum of the four fluxes, if T>0, scale all four by min(1, d0·L²/(T·DT)).\n\n**Depth.** d1 = d0 + DT·(inflow − outflow)/L². Inflow is the four neighbour pipes that point at this cell, using the new fluxes.\n\n**Diagnostics, computed before any forcing.**\n- rise = (d1−d0)/DT.\n- dm = max((d0+d1)/2, 0.002).\n- vx = (west's +x − own −x + own +x − east's −x) / (2·L·dm).\n- vz is the same along z.\n- The speed |v| is capped at 6 m/s.\n\n**Forcing, in order.**\n- Sea: where s>0, d1 moves toward max(0, swell(t,z)−b) by the fraction 0.06·s², with z = j·L.\n- River: cells with i<2.5 and |j−row|<halfWidth gain DT·rate.\n- Pour: if its rate is positive and the UV distance r is below radius R, add DT·rate·(1−r/R).\n- Finally clamp d1 to at least 0.\n\n**Swell.** With Z=N·L:\n- E = 0.78 + 0.32·sin(0.19t) + 0.10·sin(0.71t+1).\n- η = waves·E·[0.30·sin(2π(t/4.2 + z/Z)) + 0.12·sin(2π(t/2.9 − 2z/Z) + 1.3)].\n\n**Foam when d1>0.003.**\n- Bilinearly sample the old foam at position − v·DT, then multiply by exp(−DT/2.6).\n- Breaker source: add DT·18·clamp(1.8·(rise−0.25−0.9·d1), 0, 1)·(1−s). It applies only if d1≤0.7, d0≥0.05, b≤0.1 and vx≤0.\n- Run-up source: if d1<0.08, vx<−0.45 and rise>0.04, add DT·6·clamp(−vx−0.45, 0, 1).\n\n**Foam otherwise.** Keep the cell's own old foam times exp(−DT/4.5). In both cases clamp foam to [0,1].\n\n**Wetness.** It is 1 if d1>0.004, else max(0, old−DT/12).\n\n**Out of this guide.** The same file has a sand erosion pass. It writes a bed offset that the water reads from the preceding substep. A fixed bed needs none of it.",
+  "differs": "This version stores four non-negative outflows per cell and limits them by the cell's volume, with no momentum advection. sandcove keeps relaxed signed face rates and adds bore forcing. WateryJS advects face velocities and adds a roller term, which costs more complexity. The other listed entries are particle or 3D solvers. Pick this for a compact shader-only beach with rule-based foam, where sharp bore dynamics matter less.",
+  "contract": "**State per cell.**\n- d: depth in m, at least 0.\n- foam: 0 to 1.\n- wet: 0 to 1.\n- f: four outflows in m³/s.\n\nb is static and in metres. Cell (i,j) has texture UV ((i+0.5)/N, (j+0.5)/N). The river row and half width are in cells. Its rate and the pour rate are depth per second. The pour centre and radius are in UV.\n\n**Boundaries.** x ends are closed to flux. z wraps through repeat sampling. The river and pour distance tests are not wrapped.\n\n**Observed storage and ownership.** Half-float targets are used. Flux is split into a high and a low texture, written by two passes. Depth is a high and low pair in red and green, with foam in blue and wet in alpha. The simulation node creates a separate set of targets for each of the 4 substeps. These are chained from one substep to the next. Water uses the high-flux, low-flux and depth targets of each set.\n\n**Lifetime.** State persists across ticks in those targets. Reset restarts time and reads the caller's initial depth with zero flux. Initial wet is 1 where depth>0.004, and initial foam is 0.\n\n**Output.** The last substep's depth texture holds depth, foam and wetness. Surface height is b + high + low.",
+  "steps": [
+    "Allocate the bed, depth/foam/wet and four-component flux textures with nearest sampling and repeat addressing. Upload b and the initial depth, and clear flux and foam.",
+    "Write the flux pass. Read this cell and four neighbours from the previous state, compute hf, then apply friction, gravity, the non-negative clamp, closed edges, sea damping and the outflow limiter in that order.",
+    "Write the depth pass. Read previous depth and the newly computed fluxes of this cell and its neighbours. Compute d1, rise and velocity. Only then apply sea relaxation, river, pour and the final clamp.",
+    "In the same pass add foam transport by hand-written bilinear sampling, the two foam sources, dry decay and wetness.",
+    "Schedule four substeps per tick. Each flux pass reads the previous substep, and each depth pass must run after its flux pass. Pass time t+k·DT to substep k.",
+    "Connect the output to the renderer and expose waves, sponge, river and pour as uniforms."
+  ],
+  "integration": "**Observed update order.** For substep k, the flux passes read depth and flux from substep k−1. The depth pass reads that previous depth and substep k's new flux. Substep 0 reads substep 3 of the previous tick, relying on the viewports rendering in tree order. After reset it reads the initial state.\n\n**Observed scheduling.** Frame time accumulates. A tick runs when the accumulator reaches 1/60 s, and the first tick runs at once. At most one tick runs per frame, so a slow machine runs in slow motion without a larger DT. After a tick, t advances by 4·DT.\n\n**Observed defaults.** waves=1, sponge=1, and river and pour are zero.\n\n**Proposed choices (not observed).**\n- Initialise d=max(0,−b) for a sea at rest.\n- Use 32-bit float textures, which removes the high/low split and one flux pass.\n- You may use two ping-pong buffer sets in place of one set per substep. Make the read and write targets distinct, order the passes explicitly, and publish the buffer written last.\n- If the float formats are unavailable, keep the half-float split.\n- Guard against non-finite input by rejecting it at upload.\n\n**Rendering (proposed).** Draw vertices at b+d, hide water where d<0.004, blend white by foam and darken sand by wet.\n\n**Tuning (proposed).** Start at the observed values. Change waves first. Then change sea relaxation 0.06 if reflections or weak swell appear, and foam gain 18 for breaker coverage.",
+  "cost": "**Derived, not measured.** The grid has 36,864 cells.\n\n**Passes.** Observed water uses 3 passes × 4 substeps = 12 passes per tick. That is 442,368 fragment invocations per tick, or about 26.5 million per second at 60 ticks.\n\n**Fetches.** Each flux pass makes 17 texture fetches, and the wet-cell depth pass also makes 17. That is up to 51 per cell per substep, about 7.5 million per tick. The count includes the two-texture bed read used for movable sand.\n\n**Memory.** Assume one 8-byte RGBA half-float buffer per target. Each target is then 288 KiB. The 12 water targets total about 3.4 MiB. The source also creates two sand targets per substep, for 20 targets and about 5.6 MiB. Engine overhead is excluded.\n\n**Profiling plan.** Capture GPU time per pass for a calm state and a breaking state. Compare 1 and 4 substeps to separate pass overhead from fill cost. Time any CPU readback separately, since it can stall the pipeline.\n\n**CFL estimate (derived).** For c=sqrt(g·d), c·DT/L is about 0.09 at d=2 m, well inside an explicit-wave limit near 0.7.",
+  "risks": "- **Checkerboarding or lost mass:** the depth pass may be reading old flux, or inflow components may be swapped. Sum d·L² with all sources off.\n- **Negative depth:** the limiter is missing or uses d1 instead of d0.\n- **A lake creeps over dry banks:** hf was built from average depth instead of the surface and bed maxima.\n- **Small waves vanish or water stair-steps:** half-float precision. View the low part or switch to 32-bit.\n- **Mass changes near the sea:** this is expected, because relaxation, river and pour add or remove water. Disable them before testing conservation.\n- **Waves reflect from the sea edge:** check sponge and the band index.\n- **Foam smears:** repeated bilinear transport diffuses it. Visualise foam and rise separately.\n- **Foam on rivers:** check the sign of vx, since inland is negative.\n- **Stale or one-tick-late state:** pass ordering is wrong. Label each target with its substep and inspect a frame capture.\n- **A seam at the z edge under a pour:** the distance test does not wrap.",
+  "fixture": "**Setup.** Flat bed b=−1 everywhere. All depths are 1.0 except cell A=(100,50) at 1.1. All flux is zero, with no river or pour. Run one substep. The cell is outside the sea band.\n\n**Flux from A.** hf = 0.1−(−1) = 1.1 m. Each of the four fluxes is (1/240)·9.81·1.1·0.1 = 0.00449625 m³/s. The sum is 0.017985. The limiter factor exceeds 500, so no scaling occurs. Neighbour fluxes toward A clamp to 0.\n\n**Depth.** A loses 0.017985·DT/0.04, giving d = 1.098127. Each of the four neighbours becomes 1.000468.\n\n**Velocity.** A has v=0 by symmetry. For cell (101,50), dm=1.000234 and vx = 0.00449625/(2·0.2·1.000234) ≈ 0.011238 m/s.\n\n**Foam and wetness.** Foam is 0, because rise is −0.45 m/s at A and about 0.112 m/s at the neighbours. Wet is 1.\n\n**Expected tolerance.** 1e-5 with 32-bit floats.",
+  "test": "These are tests to run; none has been executed.\n\n1. **Normal:** run the fixture. Depths and vx must match within 1e-5, and total depth must be unchanged.\n2. **Lake at rest:** use a sloped bed with d=max(0,−b), sponge=0 and no sources. After 1,000 substeps flux stays below 1e-6 and depth is unchanged.\n3. **Limiter:** take a cell with d=0.001, +x flux 0.01, and neighbours with equal bed and surface. Friction gives about 0.009912, and the limiter must give 0.0096 m³/s. With no inflow, the new depth is 0 within 1e-6.\n4. **Conservation:** slosh a bump with sources and sponge off. Volume drift must stay below 0.1% over 10 s in 32-bit.\n5. **Boundaries:** no flux crosses the x ends. A bump at j=0 must appear at j=191.\n6. **Swell value:** at t=0, z=0, waves=1, η ≈ 0.0999 m.\n7. **Drying:** a wet cell left empty reaches wet=0 after about 12 s, within one tick plus float error.\n8. **Regression:** store depth and foam after 600 fixed substeps with swell on. Compare on the same hardware within 1e-4.",
+  "evidence": [
+    {
+      "path": "sim.gd",
+      "start": 18,
+      "end": 22,
+      "symbol": "SUB"
+    },
+    {
+      "path": "sim.gd",
+      "start": 31,
+      "end": 35,
+      "symbol": "flx"
+    },
+    {
+      "path": "sim.gd",
+      "start": 43,
+      "end": 51,
+      "symbol": "hf"
+    },
+    {
+      "path": "sim.gd",
+      "start": 52,
+      "end": 63,
+      "symbol": "sponge"
+    },
+    {
+      "path": "sim.gd",
+      "start": 75,
+      "end": 85,
+      "symbol": "swell"
+    },
+    {
+      "path": "sim.gd",
+      "start": 89,
+      "end": 98,
+      "symbol": "rise"
+    },
+    {
+      "path": "sim.gd",
+      "start": 99,
+      "end": 105,
+      "symbol": "river"
+    },
+    {
+      "path": "sim.gd",
+      "start": 108,
+      "end": 123,
+      "symbol": "foam_at"
+    },
+    {
+      "path": "sim.gd",
+      "start": 260,
+      "end": 270,
+      "symbol": "SubViewport"
+    },
+    {
+      "path": "sim.gd",
+      "start": 291,
+      "end": 294,
+      "symbol": "set_initial"
+    },
+    {
+      "path": "sim.gd",
+      "start": 305,
+      "end": 322,
+      "symbol": "_wire"
+    },
+    {
+      "path": "sim.gd",
+      "start": 334,
+      "end": 353,
+      "symbol": "UPDATE_ONCE"
+    }
+  ],
+  "files": [
+    "sim.gd#L18-L22",
+    "sim.gd#L31-L35",
+    "sim.gd#L43-L51",
+    "sim.gd#L52-L63",
+    "sim.gd#L75-L85",
+    "sim.gd#L89-L98",
+    "sim.gd#L99-L105",
+    "sim.gd#L108-L123",
+    "sim.gd#L260-L270",
+    "sim.gd#L291-L294",
+    "sim.gd#L305-L322",
+    "sim.gd#L334-L353"
+  ],
+  "blobs": {
+    "sim.gd": "c6f9fda66fd4f68f708256c0e830e4fe78836eef"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:24:36.442Z"
+  },
+  "brief": "In-engine three-quarter view of one foaming swell breaking onto a sloping sandy beach, leaving darkened wet sand. Slice open the near edge to reveal the water as square columns of differing heights above the seabed. Over one small patch, add thin glowing cell outlines. From a tall central column, four slender pipes reach its neighbours, with arrowheads pointing outward; the boldest points to the lowest surface. Soft daylight, plain horizon, strong silhouette."
+}

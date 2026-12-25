@@ -1,0 +1,201 @@
+{
+  "id": "frame-graph--turol-smaademo",
+  "technique": "frame-graph",
+  "variant": "header-only graph with layout transitions",
+  "repo": "turol/smaaDemo",
+  "sha": "feb7075c5da59636ec60d2b43f9d6c4cd54c7c4c",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A declaration-ordered frame graph walks its operations backward to choose attachment final layouts, drops unconsumed color attachments, merges compatible adjacent render passes, then executes everything in order.",
+  "needs": "You need an explicit-layout graphics backend (Vulkan-like) that can:\n- create images, views, render passes and framebuffers\n- transition layouts, blit and resolve\n- begin and end passes and frames, present, and wait for idle\n\nYou also need hashable, comparable resource and pass IDs with a reserved \"none\" value, and hashable render-pass descriptions. The observed code is a header-only graph. Its backend, barrier stages and access masks, present implementation and maximum color attachment count are not supplied.",
+  "mechanism": "**Why it works.** A producer's final layout depends on its next consumer. Walking backward, a map stores for each target the layout and usage required by what comes later.\n\n**Seeds (Specific mode).** The presented target starts as TransferSrc with usage BlitSource. Each external target starts with its declared final layout and next usage.\n\n**Render pass, color.**\n- The initial layout is RenderAttachment for load=Keep, otherwise Undefined.\n- With no map entry, the attachment is removed from the pass.\n- Otherwise the entry supplies the final layout and next usage. The entry then becomes the initial layout, with usage RenderTarget.\n\n**Render pass, depth.**\n- The final layout is the entry's layout if there is one, otherwise RenderAttachment. Depth is never removed.\n- With an entry, the entry becomes RenderAttachment.\n- Load is Clear only if a depth clear was requested, otherwise DontCare. The load argument of the depth declaration is ignored.\n\n**Render pass, sampled inputs.** After the attachments, each input's entry becomes ShaderRead with usage Sampling, so the producer ends in that layout.\n\n**Compute, sampled images.** If the later layout is General, TransferSrc, TransferDst or RenderAttachment, record a post-pass ShaderRead→later transition. The entry becomes ShaderRead.\n\n**Compute, written images.** If the later layout is ShaderRead, TransferSrc, TransferDst or RenderAttachment, record General→later. The entry becomes General. A write with no later requirement is an assertion failure. Before the callback, every written image goes Undefined→General, discarding old contents.\n\n**Resolve.** The resolve takes its destination's later layout, and its source entry becomes TransferSrc (usage ResolveSource). Execution does Undefined→TransferDst, resolves, then transitions to the final layout if it differs. A blit operation behaves similarly (source usage BlitSource), but the file offers no public call that declares one.\n\n**General mode.** Seeds, input layouts, compute layouts, color Keep initial layouts and resolve source layouts use General. External final layouts are ignored. Resolve and blit execution still transition the destination; resolve uses General as its intermediate layout.\n\n**Merging.** Adjacent render passes merge when all of these hold:\n- every color slot has the same ID\n- every used slot in the second pass loads Keep and is not one of its inputs\n- sample counts match\n- the second pass does not clear depth\n- the second pass has the same depth target or none\n\nThe first pass absorbs the second's name and callbacks, and the second is erased. After any merge, the whole layout walk repeats with a fresh map.",
+  "differs": "Unlike the Filament entry, this graph does not cull whole passes by reference count or compute first and last resource users. It removes only unconsumed color attachments, derives image layouts backward, and merges adjacent render passes. Unlike Magpie's ordered compute-only table, it mixes raster, compute and resolve work. Choose it for a small explicit-API renderer that needs automatic layouts without scheduling or memory aliasing.",
+  "contract": "**Lifecycle.** States are Invalid, Building, Ready and Rendering. Reset (from Invalid or Ready) enters Building. Declare targets and operations, then build once to reach Ready. Render may repeat, returning to Ready.\n\n**Targets.**\n- Internal targets have a description with format, usage flags and an optional extra view format. The graph creates and deletes them. They must include RenderTarget usage, plus Sampling, StorageWrite, ResolveSource, ResolveDestination or BlitSource as used.\n- External targets have a format, initial and final layouts and next usage. The handle is not owned. Bind it before every render; the binding is cleared after a normal pass through render. The stored initial layout is never read by the graph.\n- The presented target must be internal.\n\n**Defaults.** Color load DontCare, clear (0,0,0,0), depth clear 1.0, samples 1.\n\n**Callbacks.** A callback receives the pass ID and a map of (target, format) to texture view. Format Invalid aliases the primary view. Render passes expose sampled inputs; compute exposes sampled and written images. Compute writes require a non-sRGB color format. Resolve requires equal source and destination formats.\n\n**Caches and lifetime.** Render passes (keyed by full description) and pipelines survive reset, until an explicit cache clear. Reset deletes internal images and framebuffers, then waits for device idle. Image sizes are in pixels, inside the backend description. The graph applies no coordinate transforms.\n\n**Output.** An ordered list of operations with derived layouts, followed by presentation of the chosen target.",
+  "steps": [
+    "Define IDs, internal and external target records, and render, compute and resolve declarations. Keep operations in one list in declaration order. Validate usage flags when each operation is declared.",
+    "Write the backward walk: seed the map, visit operations from last to first, and apply the render, compute and resolve rules. Store attachment layouts and compute post-transitions on each operation. Clear the old post-transitions at the start of each visit.",
+    "Scan adjacent pairs with the merge predicate. On success, append callbacks, erase the second pass and compare the survivor with its new neighbor. If anything merged, rerun the walk.",
+    "After the loop, create all internal images. Look up or create each render pass by description. Create its framebuffer now, unless a color attachment is external; in that case record the pass ID.",
+    "On render, check bindings, build the deferred framebuffers, begin the frame, execute operations in order and present.",
+    "After present, return to Ready, clear external bindings, delete the deferred framebuffers and rethrow any stored error."
+  ],
+  "integration": "**Update order.** For each graph configuration: reset, declare, choose the presented target, build, then create pipelines. Per frame: bind externals, then render. Rebuild when sizes, formats or topology change. Layout mode defaults to Specific.\n\n**Connecting outputs.** Read producer results through declared inputs. A graphics pipeline is created against the render pass found by pass ID, then cached by its description.\n\n**Observed error behavior.** Only exceptions derived from std::exception are caught around callbacks.\n- The first such exception is stored.\n- A render pass is still ended. The remaining callbacks of that merged pass are skipped.\n- A compute pass still performs its post-transitions.\n- Later operations and presentation run, and the stored exception is rethrown after cleanup.\n- Any other thrown type propagates immediately. It skips the pass end or compute transitions, later operations, presentation and cleanup, leaving the graph in Rendering with external handles still bound.\n\nThe stored exception is never cleared in this file, not even by reset. Later normal renders therefore rethrow it, and the destructor asserts that none is stored.\n\n**Proposed changes, not observed.**\n- Catch every exception type and close scopes with guards.\n- Move the stored exception out before rethrowing.\n- Refuse a merge when the second pass has inputs the first lacks, or union them and verify there is no feedback loop. The observed merge drops the second pass's input set and ID, so its callback cannot look up those inputs or create pipelines by its old ID.\n- Skip the merge scan when the operation list is empty.\n- Choose a color attachment limit, for example 4.\n- Represent \"later overwrites, discard\" separately from \"no layout\". As observed, an earlier color write to a target that a later pass clears or discards, with no intervening read, hits the Undefined assertion.",
+  "cost": "**Derived, not measured.** Let N be operations, R targets, a the uses per operation and M the successful merges. There are at most M+1 walks, each about O(R + N·a) on average with hash maps. Each walk is followed by a pair scan. That scan copies both pass descriptions per comparison, and each erase may move O(N) items. The worst case is quadratic in N.\n\nExample: N=40, M=10 and a=4 gives at most 11·40·4 = 1760 target-use visits.\n\n**Memory.** Every declared internal target is allocated, even if its attachment was removed. There is no aliasing. One 1920×1080, 4-byte, single-sample image is 8,294,400 bytes of texels before driver padding.\n\n**Profiling plan.** Time build separately from render. Count walks, merges, render-pass cache misses, images and transitions. Time CPU callbacks and use GPU timestamps per operation. Compare merging on and off on the target hardware.",
+  "risks": "- **Assertion on build (Undefined layout):** a compute output is never consumed, or a target is written and then cleared without a read. Log the map entry at each backward step.\n- **Missing input lookup after a merge:** the second pass's inputs were dropped. Disable merging to confirm.\n- **Lost depth between unmerged passes:** depth load is never Keep. Inspect the depth load operation.\n- **Lost compute contents:** the Undefined→General pre-transition discards them. Do not use this path for accumulation.\n- **External depth problems:** the deferral test checks only color attachments, so an unbound external depth handle can reach framebuffer creation.\n- **Old exception reappearing:** the stored pointer was not cleared.\n- **Duplicate-ID failure:** deferred external passes must have unique pass IDs.\n- **Bad resolve layout:** a destination with no later consumer and no seed yields an Undefined final layout. Give every destination a consumer.",
+  "fixture": "**Setup.** Specific mode, all targets internal and single-sample. D is depth. C, S, F and U are color; S has a non-sRGB format. All have the needed usage flags. F is presented.\n\n**Operations.**\n- P1: color0 C Clear; depth D with clear 1.0.\n- P2: color0 C Keep; depth D, no clear.\n- X (compute): sample C, write S.\n- P3: color0 F DontCare; color1 U Clear; input S.\n\n**First walk, starting with F=TransferSrc.**\n- P3: F goes Undefined→TransferSrc and its entry becomes Undefined. U has no entry and is removed. S becomes ShaderRead.\n- X: C has no requirement, so its entry becomes ShaderRead. S records General→ShaderRead and becomes General.\n- P2: C goes RenderAttachment→ShaderRead and its entry becomes RenderAttachment. D ends in RenderAttachment.\n- P1: C goes Undefined→RenderAttachment.\n\n**Merge.** P1 and P2 qualify.\n\n**Second walk.** The merged pass takes C from Undefined to ShaderRead, clears D to 1.0 and ends D in RenderAttachment. No further merge is possible.\n\n**Expected result.**\n- Two render passes and two framebuffers.\n- Five images, including U.\n- Order: merged pass (P1 callback then P2 callback, both receiving P1's ID), X, P3, present F.\n- Exactly two explicit transitions, both on S: Undefined→General before X, and General→ShaderRead after it.",
+  "test": "These checks are proposed and have not been run. Use a mock backend that records calls.\n- **Normal:** run the fixture. Require the exact order, counts, layouts and transitions above.\n- **Merge boundaries:** separately make P2 clear depth, sample C, or use another sample count. Require no merge. If P2 samples C, inspect descriptions only, since sampling an active attachment is not a valid GPU case.\n- **Cache:** reset and rebuild the same graph. Require no new render-pass creations.\n- **External:** bind a new handle for each of two frames. Require a framebuffer to be created and deleted each frame for passes with external color.\n- **Error, observed behavior:** make P1's callback throw a std::exception. Require P2's callback to be skipped, the pass ended, X and P3 executed, and a rethrow after present.\n- **Error, other type:** throw an integer. Require immediate propagation with no pass end.\n- **Regression for proposed fixes:** a second render with non-throwing callbacks must succeed. A merge candidate with a new input must still resolve that input.\n- **GPU:** run with API validation enabled and require no layout errors.",
+  "evidence": [
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 71,
+      "end": 91,
+      "symbol": "depthStencil"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 370,
+      "end": 419,
+      "symbol": "canMergeRenderPasses"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 422,
+      "end": 449,
+      "symbol": "buildRenderPassFramebuffer"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 495,
+      "end": 551,
+      "symbol": "finalLayoutTransitions"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 553,
+      "end": 592,
+      "symbol": "depthStencil"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 594,
+      "end": 642,
+      "symbol": "inputRendertargets"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 657,
+      "end": 715,
+      "symbol": "StorageWrite"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 717,
+      "end": 773,
+      "symbol": "RenderPassDesc"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 795,
+      "end": 805,
+      "symbol": "ResolveSource"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 879,
+      "end": 915,
+      "symbol": "waitForDeviceIdle"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 918,
+      "end": 945,
+      "symbol": "externalRenderTarget"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1059,
+      "end": 1118,
+      "symbol": "finalTarget"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1122,
+      "end": 1162,
+      "symbol": "keepGoing"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1239,
+      "end": 1248,
+      "symbol": "createRenderTarget"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1250,
+      "end": 1301,
+      "symbol": "renderPassCache"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1328,
+      "end": 1357,
+      "symbol": "hasExternalRTs"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1393,
+      "end": 1450,
+      "symbol": "getRenderTargetView"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1452,
+      "end": 1472,
+      "symbol": "storedException"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1475,
+      "end": 1532,
+      "symbol": "currentRP"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1534,
+      "end": 1560,
+      "symbol": "resolveMSAA"
+    },
+    {
+      "path": "renderer/RenderGraph.h",
+      "start": 1564,
+      "end": 1612,
+      "symbol": "presentFrame"
+    }
+  ],
+  "files": [
+    "renderer/RenderGraph.h#L71-L91",
+    "renderer/RenderGraph.h#L370-L419",
+    "renderer/RenderGraph.h#L422-L449",
+    "renderer/RenderGraph.h#L495-L551",
+    "renderer/RenderGraph.h#L553-L592",
+    "renderer/RenderGraph.h#L594-L642",
+    "renderer/RenderGraph.h#L657-L715",
+    "renderer/RenderGraph.h#L717-L773",
+    "renderer/RenderGraph.h#L795-L805",
+    "renderer/RenderGraph.h#L879-L915",
+    "renderer/RenderGraph.h#L918-L945",
+    "renderer/RenderGraph.h#L1059-L1118",
+    "renderer/RenderGraph.h#L1122-L1162",
+    "renderer/RenderGraph.h#L1239-L1248",
+    "renderer/RenderGraph.h#L1250-L1301",
+    "renderer/RenderGraph.h#L1328-L1357",
+    "renderer/RenderGraph.h#L1393-L1450",
+    "renderer/RenderGraph.h#L1452-L1472",
+    "renderer/RenderGraph.h#L1475-L1532",
+    "renderer/RenderGraph.h#L1534-L1560",
+    "renderer/RenderGraph.h#L1564-L1612"
+  ],
+  "blobs": {
+    "renderer/RenderGraph.h": "cc0f8ce7f51688af737b53fe6a940592feb3b16e"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Image sizes in the backend description are in pixels.",
+        "verdict": "unsupported",
+        "note": "The render target description's size fields and units are not among the supplied lines."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:28:35.772Z"
+  },
+  "brief": "In-engine view of a sunlit bronze statue against a dark backdrop. Three large translucent render-target panes step across it: shadow depth, lit colour, finished image. A thin bright line travels backward from the last pane to the first. At each handoff, the earlier pane's outgoing edge takes the colour and notched shape of the next pane's incoming socket, showing that later use dictates how each pass finishes. Bold silhouettes, no text, numbers, logos or interface."
+}
