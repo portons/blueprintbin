@@ -1,0 +1,235 @@
+{
+  "id": "ocean-waves--software-mansion-typegpu-kit",
+  "technique": "ocean-waves",
+  "variant": "Cascaded FFT on clipmap mesh",
+  "repo": "software-mansion/typegpu-kit",
+  "sha": "9b93630bb871d5a82ae16047c3bafc47757b8185",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Synthesize four rotated wave bands with a compute inverse FFT that skips empty spectrum cells, store displacement, slopes, slope moments and foam in mipmapped maps, then displace a snapped clipmap and turn filtered-out slope into roughness.",
+  "needs": "You need compute shaders with shared workgroup memory (16 KiB and 256 threads per group at the observed size), barriers, storage buffers, writable half-float RGBA texture arrays with mips, explicit-gradient sampling, instanced indexed drawing and a depth buffer. You also need basic knowledge of complex arithmetic and FFTs.\n\nHost inputs:\n- wind speed U in m/s and wind direction in radians\n- time and dt in seconds\n- camera position in metres and a view-projection matrix\n- sun direction and colour, and a sky radiance or irradiance lookup\n\n**Not supplied in the source files:** the shading helpers (rough Fresnel, masking, sun glint), sky, clouds, camera, the normal-random generator, and the caller that writes the time step. The replacements below are proposals.",
+  "mechanism": "**Observed unless marked derived.** N = 512, g = 9.81, y is up and the sea plane is xz.\n\n**Bands**\n\n| c | Patch L (m) | Rotation (deg) | Wavelengths (m) | Height gain | Chop |\n|---|---|---|---|---|---|\n| 0 swell | 2048 | 13 | 640–35 | 1.2 | 1 |\n| 1 wind | 613 | 47 | 35–5 | 1.15 | 1 |\n| 2 chop | 101 | 101 | 5–0.9 | 1 | 1 |\n| 3 ripples | 12 | 71 | 0.9–0.06 | 1 | 0.3 |\n\nLattice k = (cell − N/2)·Δk, with Δk = 2π/L. Edge function e(k, K) = smoothstep(0.85K, 1.15K, k). Band weight B = e(k, kLow)·(1 − e(k, kHigh)). Derived: neighbours share an edge in rad/m, so their variance weights sum to one there before gains.\n\n**Sea state**\n- Total height H = 0.25 + 0.012·U²·√(U/18) m. Peak period T = 2 + 0.27U s.\n- Swell has height 0.25H, period 1.7T and heading +0.35 rad. The wind sea has height √(1 − 0.25²)·H.\n- J(ω) = g²ω⁻⁵·exp(−1.25(ωp/ω)⁴)·γ^r, with r = exp(−(ω−ωp)²/(2σ²ωp²)). σ = 0.07 at or below ωp, otherwise 0.09. γ = 3.3 for wind and 7 for swell.\n- Each spectrum is scaled by (height²/16)/m0. m0 is a 4000-step midpoint integral of J from 0.3ωp to 12ωp.\n\n**Direction.** Let q = ω/ωp and θ = heading difference wrapped to ±π.\n- β = 2.61q^1.3 for q < 0.95; 2.28q^−1.3 for 0.95 ≤ q < 1.6; otherwise 10^(−0.4 + 0.8393·exp(−0.567·ln q²)).\n- Multiply β by narrowing·(1 − 0.45·exp(−(ln q)²/(2·0.3²))).\n- D = β·sech²(βθ)/(2·tanh(βπ)).\n- Narrowing is 1.6 for swell. For wind it is mix(0.35, 1.1, 0.6) = 0.8, and D is then blended 14% toward 1/(2π).\n\n**Seed.** ω = √(gk) and ω′ = g/(2ω). V = ½·(S_wind·D_wind + S_swell·D_swell)·ω′·Δk²/k·B·gain². h0 = (n₁, n₂)·√(V/2), with standard normals reproducible from cell and cascade. Evaluate k in world orientation for D. Store h0(k) and conj(h0(−k)); the mirror cell is (N − cell) mod N. Row 0 and column 0 are zero. Frequency snaps down to a multiple of 2π/200 rad/s, so waves repeat after 200 s.\n\n**Time.** h = h0(k)·e^(iωt) + conj(h0(−k))·e^(−iωt). Derived: with an e^(+ik·x) inverse, energy placed at k travels toward **−k**, opposite the stated wind heading. Check the direction in your engine.\n\n**Packing.** Eight real fields use four complex signals P + iQ:\n- S0: Dx + i·height\n- S1: Dz + i·∂h/∂x\n- S2: ∂h/∂z + i·∂Dx/∂x\n- S3: ∂Dz/∂z + i·∂Dx/∂z\n\nHere D = −i·(k/|k|)·h, slopes are i·k·h, and D's derivatives are h·kₐk_b/|k|.\n\n**Pruning.** Reach R = min(255, floor(1.15·kHigh·L/2π) + 1), about 68, 141, 130 and 230–231 (float rounding decides the last). Only the centred (2R+1)² square is evolved, and only its rows are transformed. The column pass treats data beyond R as zero, so stale buffer contents are never read.\n\n**After the FFT.** Multiply by (−1)^(x+y) to undo centring. λ = −1.3·chop scales D and its derivatives, pulling points toward crests. The Jacobian is J = (1+xx)(1+zz) − xz². Only cascade 1 has nonzero foam growth.\n\n**Slope filtering.** Maps hold slopes s and products s·sᵀ. After filtering, covariance = mean(ssᵀ) − mean(s)·mean(s)ᵀ, which is exactly the slope detail lost to filtering. It becomes roughness.",
+  "differs": "Most catalogued entries centre on wave synthesis; this one also covers the clipmap and slope-filtered shading. It uses four rotated bands, where directed-ocean and open-water-webgpu use three. It skips FFT rows and cells outside each band. Twiddles are computed in-shader, unlike the stored tables in poseidon and WateryJS. Slopes and Jacobian terms come from spectra, not open-water-webgpu's finite differences. Sea state comes from wind-speed fits for height and period plus Donelan–Banner-style spreading, not GodotOceanWaves' fetch and depth inputs. Waves loop every 200 s. The trade-offs are deep water only, about 88 MiB of wave data and 16 KiB of workgroup memory. Pick it for a complete large-scale sea with stable distant glints; pick a TMA-based entry for finite-depth water.",
+  "contract": "**Buffers (GPU-owned by the wave module)**\n- amplitudes: vec4 per cell per cascade, holding h0(k) and conj(h0(−k)), in metres\n- omegas: float, rad/s\n- lattice: vec2, 4 signals × 4 cascades × N², rewritten each frame\n- foam: float in 0–1, persistent across frames\n\n**Maps:** three RGBA16F arrays, N × N × 4 layers, 10 mips, repeat addressing, trilinear with up to 8× anisotropy.\n- displacement = (λDx, height, λDz, xz); the first three in metres\n- derivatives = (∂h/∂x, ∂h/∂z, xx, zz); dimensionless\n- moments = (sx², sz², sx·sz, foam)\n\n**Spaces.** Maps are in patch space. For angle a, world→patch is (cos a·x + sin a·z, cos a·z − sin a·x); divide by L for UV. Rotate sampled vectors back to world. Rotate symmetric tensors as R·T·Rᵀ. All lookups use the **undisplaced** rest xz, never the displaced position.\n\n**Boundaries.** Patches wrap. DC (k < 1e-4) and the index-0 row and column are zero.\n\n**Lifetime.** Rebuild amplitudes only when sea parameters change. Evolve, FFT and mips run each frame. The caller owns time, the camera and the parameter uniforms.\n\n**Output.** World position, rest xz, mean slope, slope covariance, deformation, height and foam share.",
+  "steps": [
+    "**Seed on the CPU first.** Implement the band, sea-state, spreading and variance formulas for one cascade. Draw noise keyed by integer cell plus cascade, so a cell and its mirror regenerate identical numbers. Confirm that the sum of 2V over all cells approximates the band's height variance, then port it to compute.",
+    "**Evolve.** List only cells within reach R, using per-cascade start offsets. Compute h from the snapped ω and write the four packed signals. Set |k| to at least 1e-6 before dividing.",
+    "**Transform rows, then columns.** Use one group of N/2 threads per line. Thread t loads samples t and t+N/2 into slots rev(t) and rev(t)+1, where rev reverses log2 N bits. For stride s = 1, 2, …, N/2: j = t mod s, first = 2(t−j)+j, twiddle = e^(+iπj/s). Replace the pair (first, first+s) with a ± twiddle·b, then issue a barrier. Do not normalize. Write zero for inputs outside R. The column pass holds all four signals in shared memory at once.",
+    "**Resolve texels.** Apply the checkerboard sign, unpack, apply λ, compute J, update foam and store the three maps.",
+    "**Build mips.** Box-average 2×2 texels. The source produces three levels per dispatch by keeping its 16×16 group's averages in shared memory. Three dispatches per map cover 512 down to 1. A simple one-level-per-dispatch loop is an acceptable first version.",
+    "**Build the clipmap.** Make a 129×129 vertex grid with coordinates −64…64. Make one full index list and one ring list that omits the central 62×62 quads. Draw the full plate as level 0 and the ring as instances 1–10, with cell size 0.25·2^level m.",
+    "**Displace vertices.** Snap, morph, sum cascades 0–2 at a footprint-derived mip, and output both world and rest positions.",
+    "**Shade.** Accumulate slope, deformation and covariance over all four cascades, correct them for horizontal deformation, then evaluate reflection, glint, body colour and foam."
+  ],
+  "integration": "**Order.** On a parameter change: write the spectrum, then rebuild. Each frame: write time and dt → evolve → rows → columns → mips → place clipmap → draw sea → draw sky where depth is still clear. Place barriers between compute passes.\n\n**Foam history (observed)**\nF ← saturate(F·e^(−1.15·dt) + max(w − J, 0)·67.5·dt), with w = mix(0.45, 0.9, saturate((U − 6)/16)). Other cascades use zeros.\n\n**Clipmap (observed)**\n- origin = floor(eye/(2·cell) + 0.5)·2·cell, per axis\n- m = smoothstep(48, 60, max(|gx|, |gz|))\n- g′ = g − 2·fract(g/2)·m, with fract(x) = x − floor(x)\n- rest = origin + g′·cell\n- footprint f = cell·(1 + m)\n- mip = max(log2(f·N/L), 0)\n- cascade weight = 1 − smoothstep(0.5·λmax, 2·λmax, f), where λmax is the band's longest wavelength\n\n**Fragment filtering (observed)**\n1. Take rest-position derivatives dx, dy. Multiply by max(1, distance/250). Rotate and divide by L for gradient sampling.\n2. For ripples, multiply the slope and moment gradients by max(2, carried/width). carried = ωp·H·0.5·(2/60) m, and width is the scaled pixel footprint in metres.\n3. For cascades 2 and 3, when the footprint is under one texel, sample slopes **and** moments with the same cubic B-spline. Otherwise use gradient sampling.\n4. For ripples, keep 0.7 of the slope and deformation as visible. Subtract the visible slope's products from the moments.\n5. Sum rotated slopes G = (gx, gz), deformation and covariance C across cascades.\n6. Let d = max(J, 0.05) and M⁻¹ = [[1+zz, −xz], [−xz, 1+xx]]/d. Slope = M⁻¹G, limited to length 8. Covariance = M⁻¹·C·M⁻ᵀ.\n7. Clamp each variance to at least 0 and add α²/2, with α = mix(0.03, 0.1, smoothstep(0, 400, distance)). Clamp the cross term to ±0.99·√(cx·cz).\n8. Normal = normalize(−sx, 1, −sz). If facing = normal·view is below 0.02, the source replaces the normal with normalize(normal − ray·(facing − 0.02)), where ray is the unit eye-to-surface direction. This adds a positive multiple of ray, so it pushes the normal away from the viewer and lowers normal·view further.\n\n**Foam coverage (observed)**\n- b = the maximum of the foam history here and at 4 taps, 2 m apart along +wind, each multiplied by 0.7^tap.\n- Jt is the Jacobian of the summed deformation.\n- fresh = saturate(4·(0.65 − Jt)); gathered = saturate(3·(1 − Jt)).\n- share = 0.8·saturate(b·(0.45 + 0.4·gathered) + fresh).\n- Cut a tiling noise field at the level 1 − share. With margin = noise − (1 − share) and p = max(fwidth(margin), 1e-4), crisp = smoothstep(−p, p, margin). With blurred = smoothstep(0.03, 0.25, unscaled pixel footprint in metres), coverage = mix(crisp, share, blurred)·smoothstep(0, 0.2, share)·body. Here body = mix(0.45, 1, dense)·(1 − 0.35·(1 − fine)), dense = mix(smoothstep(0, 0.25, margin), 1, blurred), and fine is a finer sample of the noise tile. Even fully blurred, the result is therefore share·smoothstep(0, 0.2, share)·(1 − 0.35·(1 − fine)), not the plain share.\n- Fade by e^(−0.0075·distance).\n\n**Proposed choices (not observed)**\n- Glint: half vector h = normalize(v + l); slope z = (−hx/hy, −hz/hy); p = exp(−½(z−s)ᵀC⁻¹(z−s))/(2π√det C). Radiance = sunIrradiance·F·p/(4·max(n·v, 0.02)·hy⁴). F = 0.02 + 0.98(1 − v·h)⁵. Skip it if the sun is below the horizon. The source caps its own glint at 4× sun colour; reuse that cap.\n- Colour = mix(waterBody, foamLit, foam) + (F·sky + glint)·(1 − foam). Start with waterBody = (0.010, 0.020, 0.027)·irradiance/π.\n- Wrap time modulo 200 s before upload and clamp dt to 0.05 s.\n- If waves must move toward the wind heading, conjugate both time rotations and leave everything else alone.\n- Fallback: with limited shared memory, transform one signal per column group. With limited GPU time, use N = 256 and recompute every reach. Raise the finest wavelength edge so that 1.15·L/edge stays below N/2 − 1.",
+  "cost": "**Derived memory at N = 512**\n\n| Resource | Size |\n|---|---|\n| lattice | 32 MiB |\n| amplitudes | 16 MiB |\n| omegas | 4 MiB |\n| foam | 4 MiB |\n| three maps with mips | about 32 MiB |\n| **Total** | **about 88 MiB** |\n\nColumn shared memory is 4·512·8 = 16,384 bytes.\n\n**Derived work per frame (last reach = 231)**\n- Evolved cells: 137² + 283² + 261² + 463² = 381,348, against 1,048,576 unpruned (36%).\n- Row lines: 1144·4 = 4576, against 8192.\n- Column lines: 512·4·4 = 8192.\n- At 2304 butterflies per line, that is about 29.4 million butterflies, against 37.7 million unpruned. At 10 real operations each it is about 294 million, excluding twiddle sine and cosine.\n- Mips: 9 dispatches.\n- Mesh: 32,768 + 10·25,080 = 283,568 triangles before clipping, with up to 3 displacement samples per vertex invocation.\n\n**Profiling plan.** No timings were measured. Put GPU timestamps around evolve, rows, columns, mips, sea draw and sky. Compare pruned with full reach, N = 256 with 512, and near-water with high-altitude cameras. Fragment cost is a likely hotspot: each pixel takes three map lookups per cascade (four taps each when smoothed), plus five foam-history lookups.",
+  "risks": "- **Checkerboard spikes:** the centring sign is missing or applied twice. Test a single mode.\n- **Fields leak into each other (height looks like Dx):** a packed spectrum is not Hermitian. Check the mirror cell, index-0 zeroing and identical mirror noise.\n- **Rounded crests and sharp troughs:** the sign of λ is wrong. J must fall below 1 at crests.\n- **Waves run against the wind, or foam streaks lead crests:** this is the e^(+iωt) convention noted above. Track one crest over time.\n- **Garbage bands after changing patch sizes:** reach was not recomputed, or the column pass read rows that were never written. Fill the lattice with NaN and look for leaks.\n- **Swimming texture:** maps were sampled with displaced xz. Use rest xz.\n- **Cracks between rings:** snapping is not twice the cell, or the morph ends beyond the outer edge. Draw levels in flat colours.\n- **Negative variance or black sparkles:** slopes and moments used different filters, or half-float rounding differed. The source also rounds its in-memory mip averages toward zero to match the stores it describes for Apple GPUs. Visualize negative covariance before clamping.\n- **Sparkling ripples:** gradient bias or covariance is not reaching the glint. Display √(cx + cz) against distance.\n- **Foam jumps after a pause:** dt is too large. Clamp it.\n- **Pop at 200 s:** ω was not snapped. The foam history itself is stateful, so it is not guaranteed to repeat exactly on the first loop.",
+  "fixture": "**Single-mode input.** N = 8, L = 16 m, no rotation, chop 1 (λ = −1.3). Set h0 = 0.25 + 0i at cell (5,4) and zero elsewhere. Bypass the random spectrum.\n\n**Intermediate values**\n- Δk = 0.392699 rad/m, so k = (+0.392699, 0).\n- ω = √(9.81·0.392699) = 1.962747 rad/s. Divided by 2π/200 this is 62.476, which snaps to 62. Snapped ω = 1.947787 rad/s, period 3.225806 s.\n- At t = 0, h = 0.25 at cells (5,4) and (3,4).\n- Packed S0 is 0 at (5,4) and 0 + 0.5i at (3,4).\n\n**Expected at t = 0, for every z texel**\n\n| x texel | height | λDx | ∂h/∂x | xx | J |\n|---|---|---|---|---|---|\n| 0 | 0.5 | 0 | 0 | −0.255254 | 0.744746 |\n| 2 | 0 | −0.65 | −0.196350 | 0 | 1 |\n| 4 | −0.5 | 0 | 0 | +0.255254 | 1.255254 |\n\n**Quarter period**, t = 50/62 = 0.806452 s: height is −0.5 at x = 2 and +0.5 at x = 6. The crest moved toward −x, confirming the derived travel direction.\n\n**Foam.** With w = 0.9, dt = 1/60 s, J = 0.744746 and F = 0: F = 0.155254·67.5/60 = 0.174661. One more frame with no growth gives 0.174661·e^(−1.15/60) = 0.171345.\n\n**Roughness.** Averaging equal areas with slopes 0 and 0.4 gives mean 0.2, mean square 0.08 and variance 0.04.",
+  "test": "These are proposed checks; none has been run.\n\n**Normal**\n1. Run the fixture. Accept absolute error ≤ 1e-5 in float buffers and ≤ 1e-3 after half-float storage.\n2. Compare the GPU inverse FFT with a direct double-precision sum on random Hermitian input at N = 8 and 64. Accept relative RMS error ≤ 1e-4.\n3. For U = 10 m/s, confirm H ≈ 1.1444 m and T = 4.7 s. Sum 2V over all cascades with height gains forced to 1. Expect it near H²/16 ≈ 0.0819 m². Allow 10% for band truncation and lattice sampling, and investigate larger gaps.\n\n**Boundary**\n1. Index-0 rows and columns and the DC cell give exactly zero amplitude.\n2. With NaN written outside reach, all output texels stay finite.\n3. Pruned and full-reach transforms agree within 1e-5 relative RMS.\n4. Sample a map at UV 0 and 1; results must match to sampler precision.\n5. For 1000 random eye positions, every fully morphed outer-edge vertex of a level lies on the next level's lattice. No ground point inside the outermost level is uncovered.\n\n**Regression**\n1. Capture height at t = 3 s and t = 203 s. Accept ≤ 1e-3 m difference.\n2. Assert that mean(s²) − mean(s)² ≥ −1e-4 at every mip.\n3. With waves frozen, move the camera slowly for 300 frames. Rest-space height at fixed near points must not jump when a level snaps; store reference images and review differences.",
+  "evidence": [
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 3,
+      "end": 33,
+      "symbol": "BAND_EDGES"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 65,
+      "end": 109,
+      "symbol": "REACH"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 111,
+      "end": 150,
+      "symbol": "surfaceCovariance"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 152,
+      "end": 195,
+      "symbol": "spectrumAt"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 197,
+      "end": 238,
+      "symbol": "donelanBanner"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/spectrum.ts",
+      "start": 240,
+      "end": 272,
+      "symbol": "waveVariance"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 87,
+      "end": 142,
+      "symbol": "butterfliesOf"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 150,
+      "end": 181,
+      "symbol": "createWaves"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 183,
+      "end": 237,
+      "symbol": "initialSpectrum"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 239,
+      "end": 274,
+      "symbol": "packTexel"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 276,
+      "end": 304,
+      "symbol": "transformColumns"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 319,
+      "end": 363,
+      "symbol": "smoothField"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/waves.ts",
+      "start": 410,
+      "end": 419,
+      "symbol": "rebuild"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/wave-mips.ts",
+      "start": 22,
+      "end": 50,
+      "symbol": "towardZero"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/wave-mips.ts",
+      "start": 52,
+      "end": 85,
+      "symbol": "fillThree"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/wave-mips.ts",
+      "start": 101,
+      "end": 125,
+      "symbol": "createWaveMips"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 20,
+      "end": 77,
+      "symbol": "SURFACE_DETAIL"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 79,
+      "end": 130,
+      "symbol": "clipmapMesh"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 170,
+      "end": 196,
+      "symbol": "morphFactor"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 219,
+      "end": 271,
+      "symbol": "slopesAt"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 278,
+      "end": 293,
+      "symbol": "foamAt"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 298,
+      "end": 324,
+      "symbol": "facing"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 348,
+      "end": 358,
+      "symbol": "GLINT_CAP"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/surface.ts",
+      "start": 409,
+      "end": 428,
+      "symbol": "place"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/foam.ts",
+      "start": 5,
+      "end": 46,
+      "symbol": "above"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/ocean/foam.ts",
+      "start": 91,
+      "end": 114,
+      "symbol": "layer"
+    }
+  ],
+  "files": [
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L3-L33",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L65-L109",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L111-L150",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L152-L195",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L197-L238",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts#L240-L272",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L87-L142",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L150-L181",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L183-L237",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L239-L274",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L276-L304",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L319-L363",
+    "packages/typegpu-kit-examples/src/ocean/waves.ts#L410-L419",
+    "packages/typegpu-kit-examples/src/ocean/wave-mips.ts#L22-L50",
+    "packages/typegpu-kit-examples/src/ocean/wave-mips.ts#L52-L85",
+    "packages/typegpu-kit-examples/src/ocean/wave-mips.ts#L101-L125",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L20-L77",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L79-L130",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L170-L196",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L219-L271",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L278-L293",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L298-L324",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L348-L358",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts#L409-L428",
+    "packages/typegpu-kit-examples/src/ocean/foam.ts#L5-L46",
+    "packages/typegpu-kit-examples/src/ocean/foam.ts#L91-L114"
+  ],
+  "blobs": {
+    "packages/typegpu-kit-examples/src/ocean/waves.ts": "66077788184899a650226b0a258f1131e2581863",
+    "packages/typegpu-kit-examples/src/ocean/spectrum.ts": "b99b93b5a1e3050e594593b3b37c24decfa3af64",
+    "packages/typegpu-kit-examples/src/ocean/surface.ts": "940214eae7776504a14c875c0840a7e8e0087525",
+    "packages/typegpu-kit-examples/src/ocean/wave-mips.ts": "fa89b7ba2ac66e632c9659a4a0bf63fb83076767",
+    "packages/typegpu-kit-examples/src/ocean/foam.ts": "f72d60f94e2cdf4e52a04435ea248e17a93efa31"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:41:40.539Z"
+  },
+  "brief": "A lit 3D ocean at dusk, seen in-engine from a low angle: long swells roll toward the viewer, crested with foam and fine ripples. Across the left half, the water peels away into a thin glowing wireframe clipmap mesh, dense nearby and coarser in nested rings. Below it float four stacked translucent wave tiles, from broad swell to tiny ripples, joined upward by fine lines. No text, numbers, logos or interface."
+}

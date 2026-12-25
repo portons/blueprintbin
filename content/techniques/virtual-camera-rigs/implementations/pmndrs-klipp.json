@@ -1,0 +1,199 @@
+{
+  "id": "virtual-camera-rigs--pmndrs-klipp",
+  "technique": "virtual-camera-rigs",
+  "variant": "Target-aware priority camera blending",
+  "repo": "pmndrs/klipp",
+  "sha": "c8d663bcab3543d92bfc3db42905f35ee98d226b",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Blend virtual cameras by arcing position around a target, rebuilding rotation from the blended look-at point, remembering turn direction between frames, and carrying interrupted blends forward as a weighted mix of live cameras.",
+  "needs": "You need vector and unit-quaternion math: multiply, conjugate, axis-angle, vector rotation and slerp. You also need a look rotation built from eye, target, up and a fallback orientation, plus per-frame delta time in seconds. Each virtual camera must publish a complete state before blending.\n\nThe supplied files call but do not define several helpers: the look-rotation helper, basis vectors, up-frame builder, named easing curves, damper, state copy, and the priority arbitration inside klippState. Replacements below are marked PROPOSED.",
+  "mechanism": "**OBSERVED: position**\n- With a spherical or cylindrical hint, the position arcs if at least one side has a target at least 1e-4 units from its camera. A side without a usable target borrows the other side's pivot. Otherwise position is linear.\n- Offsets from each pivot are rotated into a frame aligned with the scene up. Bearing is θ = atan2(x, z). Polar angle is φ = atan2(sqrt(x²+z²), y).\n- Spherical mode interpolates radius, θ and φ. Cylindrical mode interpolates horizontal radius, θ and height. If both bits are set, spherical wins.\n- The result is rotated back and added to the interpolated pivot.\n- This avoids the chord shortcut, where a linear blend passes closer to the subject than either endpoint.\n\n**OBSERVED: bearing continuity**\n- The first valid frame uses the shortest signed difference. Later frames use delta = last + shortestDifference(last, currentShortest), so a moving camera that crosses 180° does not reverse the arc.\n- A horizontal radius below 1e-4 has no bearing. The other side's angle is used and the remembered delta is cleared.\n- φ uses the same function without history.\n\n**OBSERVED: rotation has three paths**\n1. **Both sides have look-at targets, and ignoreTarget is off.** Compute look rotations LA and LB, then residuals DA = inverse(LA)·QA and DB = inverse(LB)·QB. Build a look rotation from the already blended position to the blended look-at point, then multiply by the interpolated residual. Framing offsets survive while the camera tracks the point.\n2. **Position arced, but path 1 does not apply, and ignoreTarget is off.** Use the same residual idea relative to the arc frame at the start, end and current angles.\n3. **Otherwise.** Interpolate the two quaternions directly.\n\nTurn continuity stores the relative quaternion inverse(A)·B. If its four-component dot product with the stored turn is negative, both the turn and B are negated. The following slerp must not choose the shortest path itself, or it would undo that choice. The initial identity turn yields the shortest route.\n\n**OBSERVED: near the poles**\n- alongUp = |dot(lookAtTarget − position, referenceUp)| / |lookAtTarget − position|, using the blended state's lookAtTarget, position and referenceUp. A level horizon spins rapidly as alongUp approaches 1.\n- A second look rotation uses the up vector of the blended orientation. It is mixed in by smoothstep(edge, 1, alongUp).\n- The edge moves from cos 20° to cos 45° as the two look-at points become more separated.\n\n**OBSERVED: separated subjects**\n- apart = smoothstep(1, 2, separation / min(distanceA, distanceB)).\n- If the interpolated look-at point comes close to the camera, it is pulled toward a point ahead along the blended look direction. The weight is apart × smoothstep(0.8, 0.3, currentDistance / interpolatedDistance). The reversed edges are intentional input to the formula: weight rises as distance falls.\n\n**OBSERVED: interruption**\n- A transition holds an ordered list of source cameras with weights and weight velocities. Retargeting scales old shares by (1 − t), adds the previous destination with share t, and keeps the hints and turn history that brought it in.\n- Sources continue to follow their live cameras. Weight velocities decay exponentially, so an interrupted blend eases off instead of stopping.\n\n**LIMIT:** the mixer consumes an active camera name and exposes priority updates, but the actual priority comparison and tie-breaking are not in the supplied files. The group class uses manual selection, with a subclass choosing the child.",
+  "differs": "Phantom Camera's summary centers on rig selection and handoff: it captures the real camera transform as a fixed origin, delegates curve math to the engine, and lets the last matching directional rule win. This implementation centers on the blend itself. It arcs around targets, reconstructs aim, remembers turn direction and corrects pole roll. Interruptions keep up to four live or frozen sources moving with decaying weight velocity, and rules resolve by specificity. The cost is more state, more quaternion work and continued updates of outgoing cameras. Choose it for moving subjects, orbit cameras or frequent retargeting; choose the snapshot approach for simpler handoffs. Its priority comparison is outside the supplied files, so selection policies cannot be fully compared.",
+  "contract": "**State.** All vectors share one world space.\n- position, target, lookAtTarget: three-component points in world units.\n- hasTarget, hasLookAtTarget: booleans.\n- referenceUp: a nonzero direction. quaternion: unit camera-to-world rotation.\n- fov, orthographicSize, near, far, viewOffset, shotQuality: interpolated linearly. Use one consistent fov unit; its unit is not established by these files.\n- rotationDampingBypass: a quaternion that is reset to identity in blended output.\n\n**Pure blend.** Inputs are out, A, B, t, hint bits, optional continuity and scene up. t is clamped to [0,1]. Do not alias out with A or B, because position and look-at are written before rotation reads the inputs.\n\n**Continuity.** One record per transition and one per source: a bearing delta in radians (NaN means no history) and a relative-turn quaternion (initially identity). It lives for one transition or for as long as that source remains.\n\n**Target flags.** Output has a target if either side does; a lone target is copied. Output has a look-at target only if both sides do.\n\n**Up vectors.** They rotate at an even angular rate. Opposite vectors use a perpendicular axis derived from A's view.\n\n**Mixer ownership.** It owns the reusable output, a fallback snapshot, source slots and the damper. Cameras own their live states. Consumers must copy output if they retain it.\n\n**PROPOSED conventions.** Right-handed coordinates, +Y up, camera-local forward −Z, right +X, radians internally. The spherical inverse is x = r sinφ sinθ, y = r cosφ, z = r sinφ cosθ.",
+  "steps": [
+    "Build the math base. Implement smoothstep as u=clamp((x-e0)/(e1-e0),0,1), then u*u*(3-2u), allowing e0>e1. Implement signed angle difference wrapped to a half-turn. Add a slerp that never flips its second input; observed behavior switches to normalized linear interpolation when |dot| is at least 0.9995 and returns identity if the sum is zero. PROPOSED look rotation: forward=normalize(target-eye), right=normalize(cross(forward,up)), cameraUp=cross(right,forward); return the supplied fallback if either normalization is degenerate.",
+    "Implement position blending. Choose pivots, convert offsets into the up-aligned frame, calculate bearing and polar angle, unwrap bearing with history, interpolate, convert back, and add the interpolated pivot. Save the start, end and current angles for arc rotation. Fall back to linear position when neither side has a usable pivot.",
+    "Implement rotation blending after position, target and look-at values are written. Select look-at, arc or direct rotation. Compute residuals by left-multiplying with the inverse base orientation, resolve the B sign from stored turn history, interpolate, then compose current base times residual. Add the look-ahead correction before the final look rotation and the pole correction immediately after it.",
+    "Implement up-vector and lens interpolation. Rotate normalized up vectors around their cross product. For nearly parallel vectors interpolate and normalize; for opposite vectors build an axis from A's right vector crossed with up, then try A's forward if that is degenerate. Interpolate the remaining scalar fields.",
+    "Implement a single transition: fallback snapshot, destination identity, duration or damping, elapsed time, share t, share speed and continuity. The first destination is copied immediately. Later destinations reset transition continuity and start with zero share. On completion mark the destination live and clear sources.",
+    "Add interruption. Convert the current mix into ordered sources with shares and velocities, append the old destination, and copy its hints and continuity. Each tick, ease source shares, normalize them, fold them in join order using cumulative shares, then blend the result toward the new destination.",
+    "Bound and maintain the source list. Freeze the two oldest sources into one state when more than four exist, or when more than two exist and the oldest pair is negligible and not growing. On camera removal, replace its live reference with a supplied last state. Keep contributing cameras updating until they leave the mix.",
+    "Connect arbitration, blend-definition lookup and the engine camera, then run the numeric fixture and the boundary checks."
+  ],
+  "integration": "**Frame order**\n1. Resolve the active camera name.\n2. Update the active camera and every camera contributing to the current mix. OBSERVED standby cameras may otherwise skip updates or take round-robin turns.\n3. If the active name differs from the blend destination, resolve a definition and start a transition.\n4. Tick the blend.\n5. Write pose and lens to the engine camera.\n6. Release departing cameras that no longer contribute.\n\n**PROPOSED arbitration.** Choose the enabled camera with the greatest priority; break ties by most recent activation, then by stable ID. Changing priority without changing the winner must not restart the blend. If no camera is enabled, hold the last output.\n\n**OBSERVED definition lookup.** Skip rules whose specified endpoints do not match. Specificity is 2 for a specified destination plus 1 for a specified origin. The greatest wins, the first wins a tie, and no match uses the default. A definition is a cut if damping is undefined and time is not positive.\n\n**OBSERVED retargeting.** Let W be the sum of old source weights, t the current destination share and s its latest speed per second. For each source:\n- share = weight / W\n- velocityNew = velocity / W × (1−t) − s × share\n- weightNew = share × (1−t)\n\nThen append the old destination with weight t and velocity s. From a settled camera, use one source with weight 1 and velocity 0.\n\n**OBSERVED per-tick source easing.**\n- τ = damping/2 for a damped blend, or duration/4 for a timed blend. k = exp(−dt/τ), or 0 when τ is not positive.\n- weight += velocity × τ × (1−k); velocity *= k.\n- If a weight is negative, set both weight and velocity to 0. Normalize weights when their sum is positive.\n\nFold sources in order. For source i, use share weight[i] / sum(weight[0..i]) with its own hints and history. Then blend that result toward the live destination by t, and record speed = (t − previousT)/dt only when dt > 0.\n\n**OBSERVED timing.** Duration mode clamps elapsed/duration to [0,1] and forces t = 1 at completion. If a custom curve is no longer recognizable, with weight w at normalized time p, the continuation at q is 1 − (1−w) × ((1−q)/(1−p))² × (1+2q)/(1+2p). Damping mode drives progress toward 1 with an optional speed limit and completes at progress ≥ 1.\n\n**PROPOSED initial values.** Duration 0.6 s with smoothstep easing, spherical hint for orbit-like cameras, and no hint for unrelated shots. Start with duration mode. If adding a damper, use a critically damped spring and snap to 1 with zero velocity when the remaining error is below 1e-4; otherwise completion may never fire.\n\n**Fallback.** OBSERVED: if the active destination state is unavailable, output is held. If no source state is available, the transition snapshot is used. When a camera is removed, pass its last state so its contribution can finish. PROPOSED: a teleport should call an explicit cut and reset continuity.",
+  "cost": "**DERIVED operation budget.** Folding N usable sources takes N−1 state blends, plus one toward the destination. With the observed limit of four, a normal tick needs at most four state blends. Each freeze adds one. Starting from at most four sources, one retarget adds one source, so it normally needs one limit-driven freeze. A look-at state blend builds up to four look rotations: A, B, current, and the pole-adjusted version.\n\n**DERIVED memory estimate.** The listed state has about 27 numeric components and three flags. With 32-bit floats and padding, assume 112 bytes. A source holds two states plus about 36 bytes of weights, history and handles, or roughly 260 bytes. Five slots plus output and snapshot take about 1.5 KB per mixer. Boxed or 64-bit script values cost more.\n\n**Profiling plan.** Time camera updates, source folding and the final blend separately. Record source count, freezes and allocations. Compare settled, one-source and four-source cases, then retarget every frame. Preallocate slots and scratch storage. Profile live camera updates first when they perform collision queries, since those costs are outside this blend. No performance was measured for this guide.",
+  "risks": "- **Arc suddenly goes the other way:** bearing or turn history was reset or shared between transitions. Log wrapped difference, stored delta and quaternion-turn dot product each frame.\n- **Rotation takes the short route despite history:** the slerp flips signs internally. Test it with a negated destination quaternion.\n- **Subject drifts off its framing:** rotation used the old position, or residual multiplication is reversed. Verify that base × residual reproduces each endpoint.\n- **Horizon spins overhead:** pole correction is missing or uses a non-normalized alongUp. Plot alongUp and correction weight.\n- **Camera whips between two subjects:** the blended look-at point passes close to the camera. Plot apart, the distance ratio and look-ahead weight.\n- **Interrupted blend jumps:** source order, hints or continuity were lost. Compare output immediately before retargeting with a zero-dt tick afterward, holding camera states fixed.\n- **Outgoing shot freezes:** a contributing camera stopped updating. Check its share before disabling it.\n- **Transition never ends:** the damper approaches 1 without reaching it. Inspect progress and add the proposed snap.\n- **NaN pose:** camera and look-at point coincide, or up is zero. Validate inputs and exercise the look-rotation fallback.\n- **Small pop with repeated interruptions:** older sources became static when frozen. Correlate the visible change with freeze events and source weights. The limit trades live motion for bounded work.",
+  "fixture": "Use the proposed right-handed convention, scene up (0,1,0), spherical hint and fresh continuity.\n\n**A. Orbit.** Both targets and look-at points are (0,0,0).\n- A: position (0,0,10), quaternion (0,0,0,1).\n- B: position (10,0,0), quaternion (0,0.707107,0,0.707107).\n- t = 0.5.\n\nBearings are 0° and 90°; both polar angles are 90° and both radii are 10. Midpoint bearing is 45°. Expected position is (7.071068, 0, 7.071068), at distance 10. The residuals depend on the look-rotation helper, whose upstream implementation is not supplied. With the PROPOSED look rotation from the first build step and referenceUp (0,1,0) on both sides, both residuals are identity and alongUp is 0, so your build should give (0,0.382683,0,0.923880); this is not a claim about upstream output. Linear position would be (5,0,5), at distance only 7.071068.\n\n**B. Crossing a half-turn.** Keep A's bearing at 0°. B moves from 170° to 190°. The first delta is 170°. The next wrapped difference is −170°, and its nearest continuation is 170° + 20° = 190°. At t = 0.5 the bearing is 95°, not −85°.\n\n**C. Interruption.** A→B has share 0.4 and speed 0.8/s when C becomes active. Sources become A: weight 0.6, velocity −0.8; B: weight 0.4, velocity +0.8. C uses a 1 s smoothstep blend and dt = 0.1 s.\n- τ = 0.25 and k = exp(−0.4) = 0.670320.\n- Weight change = 0.8 × 0.25 × 0.329680 = 0.065936.\n- Source weights become A 0.534064 and B 0.465936.\n- C's share is 3(0.1²) − 2(0.1³) = 0.028.\n- Final shares are A 0.519110, B 0.452890 and C 0.028000, totaling 1.\n\n**D. Pole weight.** With apart = 0 and a view 10° from up, alongUp = 0.984808. The correction weight is smoothstep(0.939693, 1, 0.984808), approximately 0.842.",
+  "test": "These are proposed checks; none were executed for this guide.\n\n**Normal**\n- Run fixtures A–D. Accept absolute error up to 1e-5 for fixtures A–C and 1e-3 for D. Compare quaternions using |dot| ≥ 1−1e-6, because q and −q represent the same rotation.\n- At t = 0 and t = 1, with valid targets away from the pole and separation below the nearer viewing distance, output pose must match A and B within 1e-5.\n- Give both endpoints a 5° yaw residual. Every sampled output must keep that residual relative to its current look rotation within 0.01°.\n\n**Boundary**\n- Put one camera directly above its pivot. Bearing must come from the other side, with no NaN.\n- Give only one side a target. Position must arc around the shared pivot.\n- Test identical, opposite and nearly parallel up vectors; output up must have length 1 ± 1e-5.\n- Test t outside [0,1], zero duration and dt = 0. Values must be finite, a cut must finish on its first tick, and zero dt must not divide by zero.\n- Make the destination state unavailable for one tick. Output must remain unchanged.\n\n**Regression**\n- Sweep B's bearing from 170° to 190° in 1° steps at fixed t = 0.5. Output bearing must change by 0.5° per step.\n- With camera states held fixed, retarget mid-blend and tick with dt = 0 under a duration curve satisfying curve(0)=0. Position must match the prior output within 1e-5 and rotation within 0.01°.\n- Retarget repeatedly among six cameras. After each tick, source count must not exceed four and normalized source weights must sum to 1 ± 1e-5.\n- Remove an outgoing camera while supplying its last state. The immediate zero-dt output must remain within the same pose tolerances.\n- Check that rule specificity orders exact pair, destination-only, origin-only, wildcard, with the first entry winning equal specificity.",
+  "evidence": [
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 50,
+      "end": 66,
+      "symbol": "apartPoleZoneCos"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 72,
+      "end": 82,
+      "symbol": "lookAtNearPole"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 88,
+      "end": 94,
+      "symbol": "keepLookAtAhead"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 100,
+      "end": 120,
+      "symbol": "lerpLookAtRotation"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 130,
+      "end": 161,
+      "symbol": "continueTurn"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 164,
+      "end": 210,
+      "symbol": "blendAngle"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 213,
+      "end": 268,
+      "symbol": "lerpPositionAroundTarget"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 271,
+      "end": 301,
+      "symbol": "lerpPosition"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 304,
+      "end": 348,
+      "symbol": "slerpWithContinuity"
+    },
+    {
+      "path": "src/core/blend/lerpCameraState.ts",
+      "start": 354,
+      "end": 391,
+      "symbol": "lerpCameraState"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 114,
+      "end": 146,
+      "symbol": "setTarget"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 149,
+      "end": 201,
+      "symbol": "mixSources"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 239,
+      "end": 266,
+      "symbol": "forget"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 274,
+      "end": 330,
+      "symbol": "easedShare"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 336,
+      "end": 380,
+      "symbol": "easeSources"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 383,
+      "end": 419,
+      "symbol": "freezeOldest"
+    },
+    {
+      "path": "src/core/blend/blend.ts",
+      "start": 422,
+      "end": 447,
+      "symbol": "resolveDefinition"
+    },
+    {
+      "path": "src/core/CameraMixer.ts",
+      "start": 208,
+      "end": 249,
+      "symbol": "roundRobinCount"
+    },
+    {
+      "path": "src/core/CameraMixer.ts",
+      "start": 251,
+      "end": 276,
+      "symbol": "runsEveryFrame"
+    },
+    {
+      "path": "src/core/groups/CameraManager.ts",
+      "start": 30,
+      "end": 40,
+      "symbol": "manual"
+    },
+    {
+      "path": "src/core/groups/CameraManager.ts",
+      "start": 88,
+      "end": 130,
+      "symbol": "chooseCamera"
+    }
+  ],
+  "files": [
+    "src/core/blend/lerpCameraState.ts#L50-L66",
+    "src/core/blend/lerpCameraState.ts#L72-L82",
+    "src/core/blend/lerpCameraState.ts#L88-L94",
+    "src/core/blend/lerpCameraState.ts#L100-L120",
+    "src/core/blend/lerpCameraState.ts#L130-L161",
+    "src/core/blend/lerpCameraState.ts#L164-L210",
+    "src/core/blend/lerpCameraState.ts#L213-L268",
+    "src/core/blend/lerpCameraState.ts#L271-L301",
+    "src/core/blend/lerpCameraState.ts#L304-L348",
+    "src/core/blend/lerpCameraState.ts#L354-L391",
+    "src/core/blend/blend.ts#L114-L146",
+    "src/core/blend/blend.ts#L149-L201",
+    "src/core/blend/blend.ts#L239-L266",
+    "src/core/blend/blend.ts#L274-L330",
+    "src/core/blend/blend.ts#L336-L380",
+    "src/core/blend/blend.ts#L383-L419",
+    "src/core/blend/blend.ts#L422-L447",
+    "src/core/CameraMixer.ts#L208-L249",
+    "src/core/CameraMixer.ts#L251-L276",
+    "src/core/groups/CameraManager.ts#L30-L40",
+    "src/core/groups/CameraManager.ts#L88-L130"
+  ],
+  "blobs": {
+    "src/core/blend/lerpCameraState.ts": "2b04fb0f3a209c1c48789755cff1297d67169450",
+    "src/core/blend/blend.ts": "384624b9e2dacb1267afd32de64aaabaef64f56d",
+    "src/core/CameraMixer.ts": "9750367101e521977e0325e30cd3d59a45df3c18",
+    "src/core/groups/CameraManager.ts": "32707f8ab7cdfb0f3da9195001f1b630791484c9"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:53:55.652Z"
+  },
+  "brief": "In-engine three-quarter view of one bright, stylised explorer standing on a plain circular plaza, large and centred. Thin overlay: two small wireframe camera frustums at the start and end of a blend, joined by a bold curved arc swinging around the figure, with three faint in-between frustums all aiming at its chest. A dim dashed straight chord cuts dangerously close to the explorer, contrasting with the safe arc. Muted background, no text or interface."
+}

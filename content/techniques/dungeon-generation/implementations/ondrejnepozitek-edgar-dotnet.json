@@ -1,0 +1,177 @@
+{
+  "id": "dungeon-generation--ondrejnepozitek-edgar-dotnet",
+  "technique": "dungeon-generation",
+  "variant": "Chain-wise simulated annealing on graphs",
+  "repo": "OndrejNepozitek/Edgar-DotNet",
+  "sha": "258c83a88656bd6095255a1b749232ade2b87589",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Lay out a designer-authored room graph one chain at a time, annealing room positions and template shapes until all placed rooms are valid, then greedily inserting corridors and passing several partial layouts to the next chain.",
+  "needs": "You need:\n- An undirected connected graph with rooms and corridor nodes. In this guide each corridor joins exactly two rooms.\n- Room templates as integer-grid footprints with door positions.\n- An ordered chain decomposition covering every node once. Each chain has a number and a flag for whether it came from a graph face (a cycle).\n- One seeded random generator, cheap cloning or undo for layouts, and set operations on integer positions.\n\nThe supplied files call, but do not contain, the chain decomposer, planner, configuration-space geometry, constraint formulas, energy formula, difference test and annealing defaults. Replacements below are labelled Proposed.",
+  "mechanism": "OBSERVED\n\n**Why it works.** The search is split by chain, so each run perturbs only the current chain's non-corridor rooms while earlier rooms stay fixed. Position moves sample a configuration space, the positions where two shapes can legally connect; shape moves instead pick a random possible shape and keep the old position. Position moves therefore favour keeping connections, shape moves may break them, and annealing resolves the resulting overlaps and conflicting constraints. Several valid results per chain can give an outer planner alternatives.\n\n**Greedy start.** The grid generator enables greedy insertion before annealing. A room with no placed neighbour gets a random shape at (0,0). Otherwise every allowed shape is tried in shuffled order. The code finds the position set compatible with the maximum number of placed neighbours, samples up to 20 positions and keeps the strictly lowest node energy. Reaching energy <= 0 ends only the current shape's sampling; later shapes still get one evaluation each. Neighbours come from the graph with corridors removed.\n\n**Perturbation.** With probability 0.4, change the shape of one random perturbable room and keep its position. Otherwise pick a random non-corridor room and sample a position from its maximum intersection. If no neighbour can be satisfied, change its shape instead. If no room can change shape, the move is a no-op with delta 0.\n\n**Energy.** Layout energy is the sum of node energies. A layout is valid when every placed node is valid. After a move, all other placed nodes are updated, then the moved one. Basic and corridor constraints are always installed; a minimum-distance constraint is added when that distance is above 0. The energy updater receives 10 * averageSize, where averageSize is the truncated mean of integer (width + height)/2 over distinct shapes.\n\n**Schedule.** With p0 = 0.2 and p1 = 0.01:\n- t0 = -1/ln(p0) = 0.621335\n- t1 = -1/ln(p1) = 0.217147\n- ratio = (t1/t0)^(1/(Cycles-1)), applied once per cycle\n\nFor a worsening delta, P = exp(-|delta| / (avg * t)). A worsening equal to the running average is thus accepted 20% of the time at the start and 1% in the last cycle. Non-worsening moves are always accepted. avg starts at 0 and the accepted counter at 1. If the very first trial worsens energy, avg becomes 15*|delta| before the test. On acceptance, increment the counter n and set avg = (avg*(n-1) + |delta|)/n.\n\n**Success is separate from acceptance.** Every proposal is checked for validity before the acceptance test. If valid and sufficiently different from earlier results, a clone receives corridors. Success emits it; failure increments a stage-two counter. Annealing then continues from the original proposal, without those corridors, if accepted.\n\n**Corridors.** They are inserted sequentially in a clone and copied back only if all succeed. Each shape must satisfy exactly two neighbours; up to 20 positions are tested for validity. A valid hit ends that shape's sampling, but later shapes are still examined and can replace the choice.\n\n**Tree shortcut.** If a chain is not from a face and HandleTreesGreedily is set, annealing is skipped. Two independent greedy attempts run, each of which may emit a layout; the requested count is not consulted.\n\n**Restarts.** By default a cycle that emits nothing increments a cumulative failure count, and successes do not reset it. Before each cycle, thresholds >8, >6, >4 and >2 are tested in order with chances 1/2, 1/3, 1/5 and 1/7. Failed draws fall through, so combined probabilities are 0.771429 for 9 or more failures, 0.542857 for 7-8, 0.314286 for 5-6 and 0.142857 for 3-4. A restart ends this evolver call; it does not reset state internally.",
+  "differs": "Brogue analyses an existing tile map for chokepoints and fits features behind scored gates. Hauberk runs architectural styles, then deletes surplus passage tiles while preserving reachability. In both, connectivity is found in or carved from tiles. Here the designer's graph fixes connectivity first, and the search looks for template shapes and integer positions that realise it. It relies on energy-guided random moves, cooling, restarts and multiple partial layouts rather than flood fills. The trade-off is variable search effort, possible failure and a need for compatible door templates, in exchange for authored room relationships, including cycles. Pick it when quest flow, lock order or room adjacency must be specified in advance; pick the others for organic maps whose topology may emerge.",
+  "contract": "**Observed representation.** A configuration holds a room id, shape, integer 2D position and energy data. A layout maps graph nodes to optional configurations. The evolver is a lazy sequence of cloned layouts. One random generator is injected into the operations, evolver, converter, configuration spaces and shape handler.\n\n**Proposed representation.**\n- Node: id, isCorridor, allowed shape ids.\n- Shape: occupied cells relative to its minimum corner, door edges, width and height in cells.\n- Configuration: shape id, integer x and y, overlap O (cells), distance D (cells), energy e (dimensionless).\n- Coordinates: x right, y up, in one shared level grid. Cells are half-open unit squares, so touching edges do not overlap. There is no map boundary; translate the finished level to fit your world.\n\n**Ownership.** Graph, shapes and offset tables are immutable for a generation. Each search branch owns its layout. Emitted layouts must not alias the annealer's mutable state.\n\n**Output.** Either a complete layout with every room and corridor placed and valid, or an explicit failure giving the chain number and reason. Unplaced nodes are absent, never defaulted to (0,0).",
+  "steps": [
+    "Validate inputs: every node has a shape, each corridor has two room neighbours, and each node appears in exactly one chain. Proposed decomposition: emit cycles first, then breadth-first tree paths adjacent to placed nodes. Put each corridor in the first chain by whose end both of its rooms are placed.",
+    "Precompute direct offsets S(a|b): integer offsets of a relative to b where door edges coincide and cells do not overlap. For corridor-linked rooms, compute Svia(a|b) as the union, over corridor shapes k and offsets s in S(k|b), of s + S(a|k), dropping offsets where a overlaps b. Store sets in stable sorted order.",
+    "Implement maximum intersection. Translate each placed neighbour's offset set by that neighbour's position. Proposed: test neighbour subsets from largest to smallest and return the first nonempty intersection plus its subset size, or empty and 0. Use Svia for corridor-linked rooms and S for direct links and corridors.",
+    "Implement node energy, full recomputation, and incremental updating after one room moves. Keep full recomputation as a debug oracle.",
+    "Implement greedy room insertion, then the two perturbations, always changing a clone or recording an undo entry.",
+    "Implement the annealing loop: check stop conditions, propose, test validity, optionally complete corridors and emit, then apply the acceptance rule. Cool after each cycle.",
+    "Implement transactional corridor insertion. Require two satisfied neighbours, validate against all placed nodes including earlier corridors, and commit only when the whole chain succeeds.",
+    "Add a depth-first planner over lazy evolver sequences: request a layout for chain c, descend to c+1, and on exhaustion return to the previous chain's next alternative. Finish after the last chain."
+  ],
+  "integration": "**Observed trial order**\n1. At cycle start, test random restart, then the iterations-since-success limit, then the stage-two stop flag.\n2. Per trial, test cancellation, then whether stage-two failures exceed their limit.\n3. Clone, perturb, recompute energy and send the perturbation event.\n4. Test validity and difference, then attempt corridors and emit. Stop once the requested count is reached.\n5. Apply acceptance. After all trials, count a failed cycle if nothing was emitted and multiply t by ratio.\n\nThe no-success limit is checked only between cycles. Success resets both the no-success interval and the stage-two failures.\n\n**Proposed energy.** For node v:\n- O_v = sum of overlapping cells with every other placed node.\n- D_v = sum over placed connected neighbours of the minimum Manhattan distance from v's current offset to the allowed offset set (S or Svia). Do not apply a direct-contact term between rooms linked through a corridor.\n- w = 10 * max(1, averageSize)\n- e_v = (O_v + D_v)/w; valid when O_v = 0 and D_v = 0.\n- Layout energy = sum of e_v, so each pair conflict counts twice.\n\nFor minimum spacing m > 0, add the missing cells max(0, m - gap) for unconnected room pairs and require that term to be zero.\n\n**Proposed starting values** (upstream defaults are not in the supplied files): Cycles 50, TrialsPerCycle 100, MaxIterationsWithoutSuccess 1000, MaxStageTwoFailures 10, results per chain 5, whole-generation attempts 10. With 50 cycles, ratio = 0.978774. Require Cycles >= 2.\n\n**Proposed difference rule.** Two layouts differ if any current-chain room has another shape, or if mean Manhattan displacement of the chain's rooms is at least averageSize.\n\n**Proposed corrections.** Clone the parent before greedy insertion, because the observed code inserts into the supplied layout directly. If avg*t is 0, reject worsening moves explicitly. Stop examining corridor shapes after the first valid one. Recheck full validity after corridors are committed.\n\n**Fallback.** On chain exhaustion, backtrack. When the root is exhausted, restart with a seed derived from the attempt index. After the attempt limit, return failure or a prebuilt level; never publish an invalid layout.\n\n**Connecting outputs.** Translate positions to nonnegative tile coordinates, stamp room cells, stamp corridor cells, then open one shared door edge per corridor-room contact. Spawn gameplay content by graph node id. Run generation off the main thread and publish only the finished layout. Observed early stopping counts perturbation events, cancelling past an iteration limit and checking elapsed time every 100 events.",
+  "cost": "Derived from the proposed values, not measured.\n\n**Assumptions:** 30 placed nodes, and 24 bytes per configuration (two int32 coordinates, int32 shape id, float32 energy, int32 O, int32 D).\n\n- One layout is 720 bytes. The observed incremental path clones once per proposal and again in the energy update, about 1,440 bytes per trial before container overhead.\n- An unsuccessful run ends after at most 1,100 trials: 1,000 is not greater than the limit, so one more 100-trial cycle runs. That is about 1.58 MB of cumulative copying, not live memory.\n- Updating 29 other nodes and then rebuilding the moved node takes about 58 pair evaluations per trial, or 63,800 per such run.\n- The hard cap is 50 * 100 = 5,000 trials per evolver call. Backtracking multiplies this by the calls made.\n- Subset search costs up to 2^d intersections for d placed neighbours. This is fine for small d; cap graph degree or use a better search for hubs.\n\n**Profiling plan:** record trials, valid proposals, corridor failures, restarts, backtracks and allocation per chain across at least 100 fixed seeds. Time intersections, pair energy and cloning separately. Replace clones with an undo record if copying dominates; cache offset sets by shape pair and link type.",
+  "risks": "- **Every worsening move is rejected:** the first trial had delta 0, so avg stayed 0 and the 15x seed was skipped. Log avg; it recovers only after an accepted nonzero improvement. Proposed alternative: seed avg from the first nonzero worsening move.\n- **Rooms valid but corridors keep failing:** Svia disagrees with the corridor templates, or a corridor has fewer than two placed neighbours. Log satisfied-neighbour counts and candidate counts per shape.\n- **Later branches start with leftover rooms:** greedy insertion mutated a shared parent. Hash the parent before and after evolving.\n- **Energy drifts or validity is wrong:** incremental update used the wrong old configuration. Compare with full recomputation after each debug move.\n- **Shape changes often break connections:** expected, since position is retained. Plot energy change by move type before altering the 0.4 probability.\n- **Immediate restarts after tuning:** scaling the denominators 2, 3, 5, 7 truncates to integers. A scale below 0.5 turns the first into 0, which makes that draw always succeed. Clamp to at least 1.\n- **Same seed gives different levels:** a debug listener consumed shared randomness, or a set was iterated in unstable order. The source notes that layout conversion uses the shared generator. Give diagnostics their own stream and sort candidates.\n- **Generation exhausts on one chain:** templates are incompatible or the cycle is too tight. Report the chain, the rooms with nonzero D or O, and template pairs with empty offset sets.",
+  "fixture": "Uses the proposed energy and geometry.\n\n**Input.** Rooms A and B are linked by corridor K, all in one annealed chain. A is 4x4. B may be 4x4 or 5x4. All room perimeter edges are doors. K is 2x1 with doors only on its left and right ends. averageSize = trunc((4 + 4 + 1)/3) = 3, so w = 30.\n\n**Offsets.** For 4x4 B relative to A, Svia is x = 6 or -6 with y from -3 to 3: 14 offsets.\n\n**Start.** A at (0,0), B 4x4 at (-6,0): energy 0.\n\n**Trial 1, cycle 0:** force a shape move making B 5x4 at the same position. B now covers x = -6 to -2, leaving a gap of 1 where K needs 2. The nearest legal offset is (-7,0), so D = 1 for both rooms.\n- Energy = 2/30 = 0.0666667; delta = +0.0666667.\n- avg = 15 * 0.0666667 = 1.0.\n- P = exp(-0.0666667/0.621335) = 0.898260.\n- With forced draw 0.5, accept: n = 2, avg = (1.0 + 0.0666667)/2 = 0.533333.\n\n**Trial 2:** force B to position (-7,1). B covers x = -7 to -3. Energy 0, delta = -0.0666667, valid.\n- Corridor x = -2; y must lie in [0,3] and [1,4], giving 1, 2 or 3. Force y = 2.\n- Accept: n = 3, avg = (0.533333*2 + 0.0666667)/3 = 0.377778.\n\n**Exact emitted result:** A (0,0) 4x4; B (-7,1) 5x4; K (-2,2) 2x1. No overlaps, two satisfied corridor neighbours, total energy 0. The annealer's current layout has the same A and B but no K.",
+  "test": "These checks are specified, not executed.\n\n**Normal**\n- Replay the fixture with scripted random choices. Positions must match exactly and floating values within 1e-5.\n- Generate a four-room cycle plus one tree branch with 100 fixed seeds. Every returned level must have zero overlaps, all required door contacts and every node placed. Failures must be explicit.\n\n**Boundary**\n- First room with no neighbours: placed at (0,0), one iteration counted.\n- Only one shape per room: a shape move leaves the layout unchanged with delta 0.\n- Zero compatible neighbours: position perturbation falls back to a shape move.\n- avg = 0 with a worsening move: rejected without NaN.\n- Two corridors, the second impossible: the input layout contains neither afterwards.\n- Failure counts 2, 3, 5, 7 and 9: over 100,000 draws each, restart frequencies are within 0.01 of 0, 0.142857, 0.314286, 0.542857 and 0.771429.\n- Limit 1000 with 100 trials per cycle, restarts disabled and no success: stop at exactly 1,100 trials.\n\n**Regression**\n- After 10,000 random moves, incremental and full energy agree within 1e-5 and validity is identical.\n- The parent layout hash is unchanged after evolving, including when enumeration stops early.\n- Same seed and inputs give identical results with diagnostics on and off.\n- With 50 cycles, t in the final cycle equals 0.217147 within 1e-5.",
+  "evidence": [
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 63,
+      "end": 116,
+      "symbol": "HandleTreesGreedily"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 134,
+      "end": 151,
+      "symbol": "addNodesGreedilyBeforeEvolve"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 170,
+      "end": 221,
+      "symbol": "MaxIterationsWithoutSuccess"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 236,
+      "end": 295,
+      "symbol": "TryCompleteChain"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 371,
+      "end": 417,
+      "symbol": "randomRestartProbabilities"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs",
+      "start": 419,
+      "end": 442,
+      "symbol": "ShouldRestart"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 51,
+      "end": 100,
+      "symbol": "IsLayoutValid"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 108,
+      "end": 134,
+      "symbol": "AddNodeGreedily"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 148,
+      "end": 188,
+      "symbol": "ShuffleAndSamplePositions"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 190,
+      "end": 216,
+      "symbol": "UpdateNodeEnergy"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 251,
+      "end": 309,
+      "symbol": "AddCorridors"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 322,
+      "end": 380,
+      "symbol": "configurationsSatisfied"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 389,
+      "end": 446,
+      "symbol": "PerturbPosition"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs",
+      "start": 449,
+      "end": 492,
+      "symbol": "PerturbShape"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs",
+      "start": 149,
+      "end": 203,
+      "symbol": "averageSize"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs",
+      "start": 222,
+      "end": 252,
+      "symbol": "layoutEvolver"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs",
+      "start": 269,
+      "end": 299,
+      "symbol": "EarlyStopIfTimeExceeded"
+    },
+    {
+      "path": "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs",
+      "start": 36,
+      "end": 42,
+      "symbol": "OnPerturbedInternal"
+    }
+  ],
+  "files": [
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L63-L116",
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L134-L151",
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L170-L221",
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L236-L295",
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L371-L417",
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs#L419-L442",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L51-L100",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L108-L134",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L148-L188",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L190-L216",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L251-L309",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L322-L380",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L389-L446",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs#L449-L492",
+    "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs#L149-L203",
+    "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs#L222-L252",
+    "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs#L269-L299",
+    "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs#L36-L42"
+  ],
+  "blobs": {
+    "src/Edgar/GraphBasedGenerator/Common/SimulatedAnnealingEvolver.cs": "f04e12650cdc577637490dc5d7a715433614a453",
+    "src/Edgar/GraphBasedGenerator/Common/LayoutController.cs": "ba1bba026e897495e138f5f4f12963d61a6693d6",
+    "src/Edgar/GraphBasedGenerator/Grid2D/GraphBasedGeneratorGrid2D.cs": "331b441a33cadce90365a302fe73791e8e5d1937"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:31:41.294Z"
+  },
+  "brief": "In-engine angled top-down view of a generated dungeon floor: stone rooms of varied shapes joined by short corridors, filling the frame. One room is caught mid-adjustment, lifted and glowing, overlapping its neighbour in a hot red patch. Thin overlay: the room-connection graph as fine lines between room centres, faint ghost outlines of alternative positions for the lifted room, and bright segments along walls where it could legally dock. No text or interface."
+}

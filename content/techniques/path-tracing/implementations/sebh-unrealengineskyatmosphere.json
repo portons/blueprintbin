@@ -1,0 +1,239 @@
+{
+  "id": "path-tracing--sebh-unrealengineskyatmosphere",
+  "technique": "path-tracing",
+  "variant": "Volumetric atmosphere reference tracer",
+  "repo": "sebh/UnrealEngineSkyAtmosphere",
+  "sha": "183ead5bdacc701b3b626347a680a2f3cd3d4fbd",
+  "tech": "HLSL / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A progressive full-screen volumetric path tracer picks one colour channel per pixel per frame, delta-tracks through Rayleigh, Mie and absorbing media around an analytic planet, adds sunlight at each collision and accumulates luminance and transmittance, with several source shortcuts to correct before treating it as ground truth.",
+  "needs": "- A full-screen pixel or compute pass, or a CPU loop.\n- Two floating-point accumulation targets and a frame counter.\n- Camera position, inverse view-projection and optional scene depth.\n- A normalised direction toward the sun and per-channel solar illuminance.\n- Per-channel coefficients: Rayleigh scattering; Mie scattering, absorption and extinction; absorber extinction. Also Mie asymmetry g, density profiles, ground albedo, and bottom and top radii.\n- A good integer random generator. Blue noise is optional.\n- A ray/sphere routine.\n\nThe files do not include the sphere routine, atmosphere presets, transmittance and multiple-scattering LUT generation, the forward LUT mapping, blend-state definitions, the final resolve shader, or the path-depth value. Replacements given here are proposals.",
+  "mechanism": "**Why it works.** Let M be a majorant: a constant at least as large as the local extinction σt everywhere. Tentative flights are drawn as if the medium had constant extinction M. Each candidate becomes a real scatter with probability σs/M, an absorption with σa/M, or a null event otherwise. Null events continue straight on, so real collisions follow the varying medium without ray-march step bias.\n\n**Medium (observed).** With altitude h = |P| − Rb:\n- Rayleigh and Mie densities are exp(scale·h).\n- Absorber density is a two-segment linear function of h, clamped to 0–1.\n- Rayleigh has no absorption and the absorber has no scattering.\n- M per channel = Rayleigh scattering + Mie extinction + absorber extinction. This bounds σt while every density is at most 1.\n\n**Channel choice.** z = blueNoise + (frame mod 3)/3, wrapped, selects red, green or blue by thirds. The path is scalar. Output is multiplied by the channel mask × 3, so each pixel cycles through all channels in three frames.\n\n**Segment.** The planet is two origin-centred spheres, with no acceleration structure. The nearest hit is labelled ground or null (atmosphere top). On the primary segment, scene depth may shorten the range. Then:\n- t accumulates −ln(1−ζ)/M.\n- Reaching tMax means escape.\n- Otherwise ξ ≤ σs/M scatters, and ξ < σt/M absorbs.\n- A second draw picks Mie with probability σs,Mie/σs, else Rayleigh.\n\nNull collisions do not consume path depth.\n\n**Lighting.** Every scatter evaluates the sun as a delta light: illuminance × phase × transmittance. Transmittance has three compile-time methods: 0 is delta tracking (binary result), 1 is ratio tracking (product of 1−σt/M), and 2 is a LUT lookup, the shader default. A planet hit returns zero. Optional shadow-map visibility is tested first.\n\n**Phase convention.** cosθ = dot(sampleDirection, V), with V = −ray direction, so forward scattering is cosθ = −1. Rayleigh is 3(1+cos²θ)/(16π). Default Mie is Cornette–Shanks.\n\n**Observed departures from an unbiased reference:**\n- Mie importance sampling is compiled off, and its branch is labelled untested and probably faulty. The active path picks a uniform sphere direction but does not multiply throughput by 4π·phase. Later bounce directions are therefore effectively isotropic, although sun lighting uses the real phase.\n- The disabled basis builder crosses with the Y axis whenever |dot| > 0.01. It therefore degenerates when the ray is parallel to Y. Its inverse CDF also divides by g.\n- Albedo divides by max(0.001, σt). The scatter weight is therefore 1 normally, but σt/0.001 in thin air, which dims high-altitude lighting.\n- Ground continuation uses albedo/π with pdf 1 and uniform hemisphere directions. The source itself calls this incorrect.\n- Ground sunlight transmittance reads ptc.P, which is not refreshed to the ground position in that branch.\n- The transmittance wrapper takes its context by value, so random-state advances made inside it are lost to the caller. Methods 0 and 1 can then reuse numbers.\n- Random state advances by frame × 1280, so it does not advance on frame 0.\n- When the multiple-scattering factor is positive, the host selects a permutation that adds a LUT term and stops after the first collision. That is not a full path trace.",
+  "differs": "The listed entries accelerate or bake surface visibility: Godot's lightmap grid, tinybvh's builders, and two voxel-brick tracers with jump codes or opacity micromaps. This one traces a continuous medium bounded by two analytic spheres and needs no acceleration structure. The voxel tracers compare one random number with accumulated opacity per brick; here every flight and collision gets its own draws, and events split into scattering, absorption and null. It also carries one colour channel per path and accumulates over frames. The trade-off is noise and long horizon paths instead of build time and geometry memory. Pick it to validate a fast sky model, after correcting its bounce-phase and ground shortcuts; pick the others for triangle or voxel scenes.",
+  "contract": "**Space.** The planet centre is the origin and Z is up at the camera's reference point. Camera world position gains +Rb on Z. Subtract Rb on Z to compare with scene depth or shadow maps.\n\n**Units.** The files do not name a unit. *Proposed:* kilometres, with coefficients in km⁻¹ and altitude in km. The product of coefficient and distance must be dimensionless. If you change units, also rescale the observed literals: 0.00001 ray offset, 0.01 shell tolerance, 0.025 ground lift and 0.001 albedo floor.\n\n**Per-path state (stack lifetime).** Position, direction, view vector V, scalar throughput β, scalar luminance L, channel mask, M, random state, last boundary type, first-segment flag and hasScattered.\n\n**Persistent state (renderer-owned).**\n- Luminance sum: RGB, with alpha written as 1 per frame.\n- Transmittance sum: RGB.\n- Sample count.\n\n*Proposed:* clear all three when the camera, sun, atmosphere, depth, shadows, resolution or estimator changes.\n\n**Boundaries.**\n- A camera above the top radius moves to the entry point, plus a 0.01 inward offset.\n- A ray missing the atmosphere returns zero luminance and transmittance 1.\n- Tracing stops below 0.01 above the ground or more than 0.01 beyond the top.\n- Directly visible ground contributes no ground luminance.\n\n**Output.** Expected in-scattered luminance and primary-ray transmittance. The per-path transmittance is normally 1 on escape and 0 after a collision.",
+  "steps": [
+    "Build the analytic primitives. Implement sphereNearest(o,d,R), returning the smallest positive root of t² + 2(o·d)t + (|o|²−R²) = 0, or −1. For unit d, inside the shell the top sphere yields its exit. Classify the segment end as GROUND if the bottom root is positive and nearer, else TOP, or MISS if neither exists.",
+    "Build the medium sampler. Compute h, the three densities, then σs, σa and σt for the selected channel. Compute M from the zero-altitude coefficients. In debug builds, assert 0 ≤ σt ≤ M(1+1e-5) at every candidate.",
+    "Build the generator and channel selection. Use an integer stream seeded from pixel, frame and a run seed, and advance it exactly once per draw. Pass it by reference through every helper. Clamp draws to [0, 1−2^-24]. Rotate the channel over three frames and multiply final results by 3.",
+    "Build delta-tracked segments. Shorten only the primary range with scene depth. Repeat flights and event classification until scatter, absorption or escape. Return the event type, position and boundary label. Treat M = 0 as immediate escape.",
+    "Build direct lighting. At each scatter, test planet and opaque shadow, estimate transmittance to the top sphere, evaluate the chosen phase, and add β·E·phase·T. Start with ratio tracking, because it needs no LUT.",
+    "Build continuation. Sample a new direction and multiply β by phase/pdf. For reflecting ground reached after a scatter, move to the lifted ground point first, add direct diffuse light, then choose a cosine-weighted hemisphere direction and multiply β by albedo.",
+    "Accumulate and resolve. Add masked luminance and primary transmittance each frame, divide by the frame count, and composite in linear HDR. Compare against analytic transmittance before enabling multiple scattering."
+  ],
+  "integration": "**Observed host order.** Update constants with the luminance-buffer resolution. Bind the luminance and transmittance targets with an additive blend state and depth testing disabled. Bind blue noise, transmittance LUT, depth, shadow map and multiple-scattering LUT, then draw one full-screen triangle. A separate pass combines both accumulated buffers with the HDR back buffer. Ground GI is enabled when any ground-albedo component is non-zero.\n\n**Proposed corrected path rule.**\n1. Set β = 1, L = 0, hasScattered = false. Move an exterior camera to the shell; on a miss return (0, 1).\n2. Track a segment. On absorption, set primary transmittance to 0 if this is the first segment, then stop.\n3. On scatter, update every position field, then L += β·E·p(ω_sun)·T_sun. Set hasScattered = true. Omit the observed albedo-floor weight: event selection already accounts for σs/σt.\n4. Sample the next direction:\n   - Rayleigh: uniform sphere, β *= 4π·p_R.\n   - Mie: with f the propagation direction, sample μ = (1+g²−q²)/(2g), where q = (1−g²)/(1−g+2gζ). For |g| < 0.001 use μ = 2ζ−1. Then β *= p_CS/p_HG, with p_HG = (1−g²)/(4π(1+g²−2gμ)^1.5) and p_CS = 3(1−g²)(1+μ²)/(8π(2+g²)(1+g²−2gμ)^1.5). Here μ = dot(newDirection, f), the opposite sign to the source cosine.\n   - Build the tangent frame from the world axis least aligned with f.\n5. On ground after scattering, with normal n and channel albedo a: L += β·(a/π)·max(0, n·sun)·E·T_sun. Choose a cosine-distributed direction and set β *= a.\n6. On ground before scattering, or at the top, stop. Leave primary transmittance at 1.\n\n**Ratio estimator.** Start T = 1. Repeat t += −ln(1−ζ)/M. While t < distance, T *= 1−σt/M. Return 1 when M = 0.\n\n**Depth.** The observed limit is gScatteringMaxPathDepth, whose value is not supplied. *Proposed:* start at 64 real events or ground hits, then double it until the mean stops changing beyond the confidence interval. A finite cap loses energy. Russian roulette after 8 events is an alternative: survive with q = clamp(β, 0.05, 1) and divide β by q.\n\n**Sun disk.** The source adds an arbitrary luminance of 1,000,000 inside a 0.505° angular diameter, only for an unscattered, non-opaque first step, and suppresses it during screenshot capture. *Proposed:* disable it for comparisons.\n\n**Resolve (proposed).** colour = luminanceSum/N + background·transmittanceSum/N, before exposure and tone mapping. Use N divisible by 3 for balanced channel counts. Show the previous completed image, or a flagged noisy one, while N is small.\n\n**Precision fallback.** At a radius near 6360, float32 spacing is about 0.000488, so the 0.00001 offset is lost along a large radial component. Prefer event labels to tiny offsets, use double precision, or compute altitude in a camera-relative form.",
+  "cost": "**Candidates.** Without early termination, the expected number of tentative collisions in a segment is M·distance. For M = 0.017 km⁻¹, a 99 km vertical segment averages 1.68. A ground-tangent path between radii 6360 and 6460 km is about 1132 km and averages 19.2. Each candidate costs one logarithm, two density exponentials and usually two random draws. Ratio-tracked sun rays add a similar loop for every scatter; a LUT replaces that loop with one filtered fetch.\n\n**Memory.** Target formats are not shown in the source. Assuming two RGBA32F targets at 1920×1080, storage is 1920·1080·16·2 = 66,355,200 bytes, about 63.3 MiB.\n\n**Convergence.** Error falls as 1/√N, and each channel gets only one sample per three frames.\n\n**Profiling plan.**\n- Record GPU time, candidates per segment, real events per path and shadow-ray candidates.\n- Test zenith, horizon and twilight views separately.\n- Compare estimators by variance × time, not time alone.\n- Split long work into tiles or bounded dispatches. If a safety iteration cap fires, flag the sample as invalid instead of silently accepting it.\n\nNo timings were measured for this guide.",
+  "risks": "- **Multiple scattering looks too isotropic:** β omitted phase/pdf after uniform sampling. Log the mean of 4π·phase; it should approach 1.\n- **NaNs for particular view directions:** degenerate tangent frame or g near zero. Test all six axis directions and g = 0.\n- **Upper sky too dark:** the 0.001 albedo floor is acting as a scatter weight. Plot weight against altitude; the corrected value is always 1.\n- **Image too bright or transmittance biased:** M is below σt. Count majorant violations, especially for negative altitude or custom density layers.\n- **Fixed patterns, or frame 0 looks wrong:** stalled or low-quality random state. Dump the first 16 draws for neighbouring pixels.\n- **Noise correlated between sun rays and bounces:** random state was copied rather than returned. Check that the draw counter grows after a shadow estimate.\n- **Wrong ground lighting:** transmittance starts at the last null-collision position. Draw the shadow-ray origin.\n- **Reflected ground light too weak:** albedo/π was used as the whole continuation weight. Use cosine sampling with weight albedo.\n- **Colour tint in early frames:** unequal channel counts. Compare at multiples of three.\n- **GPU hang:** M = 0 combined with ζ = 0 gives an undefined distance in the transmittance loops. The source guards this only in the main integrator.\n- **Black atmosphere near sea level:** the camera is within the 0.01 lower tolerance. Print h.\n- **Result matches a LUT renderer suspiciously well:** the LUT multiple-scattering permutation or LUT transmittance is active. Disable the former, and cross-check the latter with ratio tracking.",
+  "fixture": "These are proposed test values, not source presets.\n\n**Input.** Rb = 6360 km, Rt = 6460 km. Camera (0,0,6361), ray and sun both (0,0,1). E = 1, one channel, no depth or shadow. Coefficients in km⁻¹: Rayleigh 0.010, Mie scattering 0.004, Mie extinction 0.005, absorber 0.002. Scale heights are 8 and 1.2 km. Absorber density is clamp(h/15 − 2/3) below 25 km and clamp(8/3 − h/15) above. Stop after one scatter.\n\n**Draws.** Flight ζ = 0.1, event ξ = 0.2, type draw = 0.5.\n\n**Calculation.**\n1. M = 0.010 + 0.005 + 0.002 = 0.017; tMax = 99.\n2. t = −ln(0.9)/0.017 = 6.197677, so h = 7.197677.\n3. Densities: Rayleigh 0.406688, Mie 0.00248355, absorber 0.\n4. σs = 0.00407681 and σt = 0.00407930. Then σs/M = 0.239812 and σt/M = 0.239959.\n5. ξ = 0.2 gives a scatter. The Mie fraction is 0.002437, so the type is Rayleigh.\n6. V = (0,0,−1), so cosθ = −1 and phase = 6/(16π) = 0.119366.\n7. Optical depth to the top: Rayleigh 0.0325347 + Mie 0.0000149 + absorber 0.03 = 0.0625496. T = 0.939366.\n8. L = 0.119366 × 0.939366 = 0.112129.\n\n**Expected.** Using analytic sun transmittance, scalar L = 0.112129 (±0.000002), the selected channel stores 0.336386 after the ×3 weight, and primary transmittance is 0.\n\n**Variants.** ξ = 0.2399 absorbs: L = 0, transmittance 0. ξ = 0.5 is a null event: keep t = 6.197677 and draw another flight.",
+  "test": "These checks are proposed; none has been executed.\n\n**Normal**\n- Run the fixture with injected draws. Accept within the stated tolerance.\n- Estimate primary transmittance for the fixture ray with 100,000 seeded paths. Total optical depth is 0.103207, so the expected value is 0.901940. The binary standard error is about 0.00094; accept ±0.0038.\n- Repeat with ratio tracking. Accept within four measured standard errors of the same value.\n- Integrate both phase functions over the sphere by quadrature for g = 0, 0.5 and 0.8. Accept 1 ± 0.001.\n- Sample HG for g = 0.8. The mean cosine with the propagation direction must be 0.8 within four standard errors.\n\n**Boundary**\n- Exterior ray missing the shell: exactly L = 0 and T = 1.\n- Sun ray crossing the planet: exactly T = 0.\n- M = 0, including ζ = 0: finite, no candidate loop, T = 1.\n- Primary depth at 5 km with the fixture's flight of 6.197677 km: no scatter, T = 1.\n- Axis-aligned directions and g = 0: finite unit vectors.\n\n**Regression**\n- White furnace: use a homogeneous, purely scattering sphere with no planet, constant environment radiance 1, no sun and no practical depth limit. The mean must be 1 within four standard errors. This catches missing phase weights only in part, so also compare second-scatter directional histograms with the phase function.\n- With absorption zero, the scatter weight must equal 1 even at σt = 0.0001.\n- The same seed must reproduce identical CPU event sequences.\n- Averages from two disjoint seed sets must agree within four combined standard errors.",
+  "evidence": [
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 39,
+      "end": 59,
+      "symbol": "randomState"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 73,
+      "end": 106,
+      "symbol": "getNearestIntersection"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 116,
+      "end": 124,
+      "symbol": "insideAnyVolume"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 189,
+      "end": 209,
+      "symbol": "TransmittanceEstimation"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 230,
+      "end": 265,
+      "symbol": "calcHgPhaseInvertcdf"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 267,
+      "end": 313,
+      "symbol": "phaseGenerateSample"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 316,
+      "end": 325,
+      "symbol": "lightGenerateSample"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 335,
+      "end": 387,
+      "symbol": "terminated"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 389,
+      "end": 433,
+      "symbol": "extinctionMajorant"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 435,
+      "end": 465,
+      "symbol": "LutTransmittanceParamsToUv"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 485,
+      "end": 531,
+      "symbol": "singleScatteringRay"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 533,
+      "end": 592,
+      "symbol": "eventAbsorb"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 593,
+      "end": 611,
+      "symbol": "tMax"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 628,
+      "end": 677,
+      "symbol": "MoveToTopAtmosphere"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 679,
+      "end": 727,
+      "symbol": "DiffusePdf"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 787,
+      "end": 844,
+      "symbol": "MULTISCATAPPROX_ENABLED"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 846,
+      "end": 882,
+      "symbol": "GetSunLuminance"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 899,
+      "end": 922,
+      "symbol": "ExtinctionMajorant"
+    },
+    {
+      "path": "Resources/RenderSkyPathTracing.hlsl",
+      "start": 930,
+      "end": 979,
+      "symbol": "wavelengthWeight"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 25,
+      "end": 71,
+      "symbol": "MIE_PHASE_IMPORTANCE_SAMPLING"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 200,
+      "end": 207,
+      "symbol": "getAlbedo"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 231,
+      "end": 261,
+      "symbol": "sampleMediumRGB"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 274,
+      "end": 326,
+      "symbol": "infiniteTransmittanceIS"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 361,
+      "end": 408,
+      "symbol": "whangHashNoise"
+    },
+    {
+      "path": "Resources/RenderSkyCommon.hlsl",
+      "start": 410,
+      "end": 431,
+      "symbol": "getShadow"
+    },
+    {
+      "path": "Application/RenderSky.cpp",
+      "start": 127,
+      "end": 186,
+      "symbol": "renderPathTracing"
+    },
+    {
+      "path": "Application/RenderSky.cpp",
+      "start": 270,
+      "end": 318,
+      "symbol": "mPathTracingTransmittanceBuffer"
+    }
+  ],
+  "files": [
+    "Resources/RenderSkyPathTracing.hlsl#L39-L59",
+    "Resources/RenderSkyPathTracing.hlsl#L73-L106",
+    "Resources/RenderSkyPathTracing.hlsl#L116-L124",
+    "Resources/RenderSkyPathTracing.hlsl#L189-L209",
+    "Resources/RenderSkyPathTracing.hlsl#L230-L265",
+    "Resources/RenderSkyPathTracing.hlsl#L267-L313",
+    "Resources/RenderSkyPathTracing.hlsl#L316-L325",
+    "Resources/RenderSkyPathTracing.hlsl#L335-L387",
+    "Resources/RenderSkyPathTracing.hlsl#L389-L433",
+    "Resources/RenderSkyPathTracing.hlsl#L435-L465",
+    "Resources/RenderSkyPathTracing.hlsl#L485-L531",
+    "Resources/RenderSkyPathTracing.hlsl#L533-L592",
+    "Resources/RenderSkyPathTracing.hlsl#L593-L611",
+    "Resources/RenderSkyPathTracing.hlsl#L628-L677",
+    "Resources/RenderSkyPathTracing.hlsl#L679-L727",
+    "Resources/RenderSkyPathTracing.hlsl#L787-L844",
+    "Resources/RenderSkyPathTracing.hlsl#L846-L882",
+    "Resources/RenderSkyPathTracing.hlsl#L899-L922",
+    "Resources/RenderSkyPathTracing.hlsl#L930-L979",
+    "Resources/RenderSkyCommon.hlsl#L25-L71",
+    "Resources/RenderSkyCommon.hlsl#L200-L207",
+    "Resources/RenderSkyCommon.hlsl#L231-L261",
+    "Resources/RenderSkyCommon.hlsl#L274-L326",
+    "Resources/RenderSkyCommon.hlsl#L361-L408",
+    "Resources/RenderSkyCommon.hlsl#L410-L431",
+    "Application/RenderSky.cpp#L127-L186",
+    "Application/RenderSky.cpp#L270-L318"
+  ],
+  "blobs": {
+    "Resources/RenderSkyPathTracing.hlsl": "ca8ab566019dc17e7ce291317edbe434b95b7dbc",
+    "Resources/RenderSkyCommon.hlsl": "e32b8fbd5ed893628ed1a59c7dfa7575d70c2cc6",
+    "Application/RenderSky.cpp": "6a53475b3575e635c5d92770db34528926e810b9"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:47:15.273Z"
+  },
+  "brief": "In-engine view of a sunset sky arcing over a planet's curved horizon, seen from high altitude, with a low sun and a blue-to-orange gradient. Overlay one thin, bright ray entering the atmosphere in straight hops: small hollow rings mark null collisions it passes through unchanged; a solid dot marks a real scatter where it sharply turns. From that dot, a fine dashed line reaches the sun. Rings cluster evenly, even in thin air. Generous negative space."
+}

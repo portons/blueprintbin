@@ -1,0 +1,230 @@
+{
+  "id": "hot-reload--fungos-cr",
+  "technique": "hot-reload",
+  "variant": "Versioned shared-library copy swapping",
+  "repo": "fungos/cr",
+  "sha": "1c3f8302320dee8206cf85d6aeb9e9a9cd78b527",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A thin host polls a plugin binary's modification time, loads a numbered copy so the original stays writable, drives it through one load/step/unload/close entry point, carries tagged static memory across the swap, and returns to an older copy after a fault.",
+  "needs": "You need:\n- A native host process that outlives the plugin.\n- A plugin built as a shared library with one unmangled C export.\n- OS calls for file metadata, file copy, library open/symbol/close, and optionally fault interception (POSIX signals with a saved jump context, or Windows structured exceptions).\n- A writable directory for copies.\n- One thread that owns the plugin, with a safe point where no plugin code is on any stack.\n- The same C runtime allocator on both sides if heap memory crosses the boundary.\n\nThe host must not link the plugin directly. Automatic static-state transfer also needs ELF, PE or Mach-O section inspection; the proposed minimal build avoids it with a host-owned state block.",
+  "mechanism": "**Why it works.** The OS maps the numbered copy, never the compiler's output path, so the compiler can overwrite the original. Each successful attempt uses a new filename, so the loader sees a different file. Older copies stay on disk as rollback targets.\n\n**Observed: opening.** Open checks that the file exists, allocates internal state and calls `cr_plat_init`, which on Linux and macOS installs process-wide signal handlers. It sets `version=0`, `next_version=1`, `last_working_version=0`, failure none. The stored timestamp starts at 0, so the first update performs the first load.\n\n**Observed: change test.** Reload when `mtime(original) > timestamp`. Times are whole seconds. A missing or zero-byte file reports -1, so it never triggers.\n\n**Observed: normal reload.**\n1. Call UNLOAD in the old plugin. If the result is nonnegative, snapshot its static sections. Close the library either way; a negative result aborts the load.\n2. Set `last_working_version=version`, copy the original to `folder + stem + next_version + extension`, then increment `next_version`. The copy result is ignored.\n3. Open the copy (immediate symbol binding on POSIX), validate and restore sections, then resolve `cr_main`.\n4. Record the original's mtime, commit `version`, and call LOAD. If no failure is recorded, call STEP in the same update.\n\n**Observed: static state.** Tagged variables live in a `.state` section. Both it and `.bss` are tracked with two buffers, current and backup. A normal reload restores current; a rollback restores backup. Modes:\n- SAFEST: equal base and size.\n- SAFE: equal size.\n- UNSAFE (default): old size <= new size.\n- DISABLE: no transfer.\n\nLinux finds the first writable loadable segment. It takes `.state` to end at that segment's file-backed end and `.bss` to begin there. It skips `.bss` validation if the backup is all zero.\n\n**Observed: faults.** On POSIX, handlers for SIGILL, SIGBUS, SIGSEGV and SIGABRT jump back to the call wrapper. It sets `version=last_working_version`, records the failure and returns -1. The next update closes the faulty library without calling UNLOAD, opens the older copy, sets `last_working_version=max(version-1,0)`, restores backup and calls LOAD. It also records the current original's mtime, so the faulty build is not retried until the file changes again. Version 0 during rollback gives `CR_INITIAL_FAILURE`. On the Windows structured-exception path, a fault in version 1 is not intercepted.\n\n**Observed: bad image.** If opening fails, `version` is unchanged. When that version is nonzero, the next update restores it but deliberately leaves the timestamp alone, so a later update retries the original under a new number. When it is 0, as on a failed first load, rollback sets `CR_INITIAL_FAILURE` instead; the failure persists, so later updates never reach the reload check and the original is not retried.\n\n**Observed limits.**\n- A negative user return sets `CR_USER` but does not lower `version`. The following rollback therefore reloads the *same* version, although the documentation describes a rollback. A LOAD that always returns a negative value repeats indefinitely.\n- A missing entry symbol sets no failure itself. The following STEP finds no function, returns -1 and becomes `CR_USER`.\n- On MSVC builds the copy's embedded PDB name is also patched and the PDB copied.\n- The file does not handle assets or shaders.",
+  "differs": "Fyrox reacts to file events, copies to one fixed sibling module path, and serializes engine objects, handles and plugin state around the swap. This implementation polls whole-second mtimes, keeps numbered copies, and transfers raw `.state` and `.bss` bytes through a C entry point. It has no knowledge of scenes, constructors or resources. Its retained versions also support fault rollback, which the Fyrox summary does not describe. The trade-off is weaker state safety: byte copies do not migrate changed layouts or repair pointers, whereas Fyrox does more integration work to rebuild typed objects. Pick this one for a small C-style host with mostly plain or host-owned state and quick recovery during development; pick Fyrox's approach when live scene objects contain plugin-defined types.",
+  "contract": "**Observed interface.** The entry receives a context pointer and an integer operation: LOAD=0, STEP=1, UNLOAD=2, CLOSE=3. It returns a signed integer.\n\n**Context fields.** Opaque host data, `userdata` pointer, `version`, failure code, `next_version`, `last_working_version`. The three version fields are unsigned counters.\n\n**Update output.**\n- -2: a failure remains after the load or rollback phase; STEP was not called.\n- -1: a fault during STEP, or no callable entry.\n- Otherwise: the plugin's own STEP result. A plugin can also return -1 or -2, so inspect the failure code to tell them apart.\n\n**Units.** Observed mtimes are seconds; section sizes are bytes; section pointers are process virtual addresses. No spatial coordinate system is involved.\n\n**Ownership and lifetime.** The host owns the context, library handle, copies and snapshot buffers. Plugin code owns whatever `userdata` points to unless the host defines otherwise. Function pointers, vtables, string literals and static addresses from a plugin expire when it closes. Raw section snapshots copy pointer values without repairing them.\n\n**Path boundary.** The temporary directory is concatenated directly, so it must end in a separator. Copies need the same dependency lookup rules as the original; relative dependency paths can break when the directory changes.\n\n**Proposed state contract.** The host owns a block with header `{magic:u32, schema:u32, byteSize:u32}` and plain payload data containing no plugin addresses. LOAD accepts a known schema or migrates it; otherwise it returns a negative value.",
+  "steps": [
+    "Define the ABI: one unmangled export, four fixed operation numbers, a context struct with an ABI version and size (proposed additions), and signed results. Build a plugin whose STEP increments a counter in host-owned state. Verify with a symbol-listing tool that the export exists.",
+    "Implement metadata and copying. Split the original path into directory, stem and extension; form directory + stem + decimal version + extension. Proposed: copy to a unique temporary name with truncation, loop until every byte is written, check errors, close, then rename to the numbered name. Reject a copy if source size or mtime changed while copying.",
+    "Implement the loader state machine with fields version, nextVersion, fallbackVersion, observedStamp, handle, entry and failure. Open leaves version 0 and nextVersion 1. Load at the first update. On each reload call UNLOAD, snapshot state, close, copy, open, resolve, restore, commit, LOAD, then STEP.",
+    "Add failure transitions. Close every newly opened library that fails validation or symbol lookup. For a bad image, reopen the current version and leave the source eligible for retry. For a faulting build, reopen the previous good version and mark the source stamp as rejected.",
+    "Add state preservation. Snapshot the host block after a successful UNLOAD, before the replacement can modify it. On rollback restore those exact bytes before LOAD. Add native section capture only if tagged statics are required, with a separate implementation and tests per executable format.",
+    "Add optional development-only fault interception around every entry call: save a jump context, map the platform fault to a failure code, and return to the host. Do not continue executing the faulty library; the next update performs rollback.",
+    "Implement shutdown: call CLOSE once if a library is loaded, close it, free snapshots, and delete every attempted copy from 1 through nextVersion-1. Finally connect version, failure and source stamp to a log line or developer overlay."
+  ],
+  "integration": "**Observed update order.** If a failure is recorded, attempt rollback; otherwise, if the caller enabled the disk check, attempt reload. If a failure remains, return -2. Otherwise call STEP. A successful rollback therefore clears the failure and steps in the same update.\n\n**Proposed host frame order.**\n1. Pump OS events.\n2. Join or quiesce jobs that may execute plugin code.\n3. Call plugin update.\n4. If the result is nonnegative, consume its output; otherwise reuse the last valid output and display the failure.\n5. Render and present.\n\n**Proposed stamp and stability rule.** Let `s=(mtimeNanoseconds,sizeBytes)`. Poll every 0.25 s. Reload only if `size>0`, `s != observedStamp`, `s != rejectedStamp`, and `s` is identical in two consecutive polls. Inequality also catches a restored older binary, which the observed greater-than test misses. Tune the interval upward for slow storage and add polls if linking pauses for longer than the interval.\n\n**Proposed version equations.**\n- On an attempt: `candidate=nextVersion; nextVersion=nextVersion+1`. Never reuse a number.\n- On success: `fallbackVersion=version; version=candidate; observedStamp=s`.\n- On a fault or negative LOAD: `version=fallbackVersion; rejectedStamp=s`, restore the pre-reload snapshot, reopen that copy and call LOAD. This intentionally differs from the observed handling of negative LOAD.\n- Then choose the next fallback as the greatest retained version below `version` that completed LOAD and one STEP, or 0 if none exists.\n- On open failure: reopen `version`, leave `observedStamp` unchanged, and retry after 0.5 s. After five failures for one stamp, reject it until the stamp changes.\n- For negative STEP: treat it as a reported application error by default. Roll back only if the project defines that meaning.\n\n**Fallback at version 0.** Proposed: keep the host alive without a plugin and wait for a new stamp. In the observed implementation the host has to intervene, for example by closing and opening a context again.\n\n**Connections.** In LOAD, rebuild callbacks, dispatch tables and other plugin-derived pointers. In UNLOAD, unregister them, stop plugin threads and serialize anything outside the state block. Use a separate handler for assets and shaders; it may share the stamp poller, but not library loading.",
+  "cost": "**Derived from the observed flow.** A healthy update with checking enabled does one metadata query, one protected-call setup and one plugin call. With checking disabled the metadata query disappears.\n\nLet `B` be binary bytes, `S` total tracked section bytes and `R` the number of copy attempts.\n- Reload I/O: copy `B` bytes, plus loader and section inspection work.\n- State copying: up to `3S` per normal reload (live to current, current to backup, current to new image); `S` on rollback.\n- Retained snapshot memory: about `2S`.\n- Disk: about `R*B`, plus debug symbols where copied.\n\nExample assumptions: B=8 MiB, S=64 KiB, R=20. This gives 192 KiB of state copies per reload, 128 KiB of snapshots and 160 MiB of library copies. Checking at 60 updates/s makes 60 metadata queries/s; the proposed 0.25 s poll makes 4/s.\n\n**Profiling plan.** Time metadata query, UNLOAD, snapshot, copy, library open, restore and LOAD separately. Record median, 95th percentile and maximum over 100 reloads, with cold and warm file caches. Track process mappings, resident memory and copy-directory size. No timings were measured for this guide.",
+  "risks": "- **Edit is not picked up:** the observed whole-second, greater-than comparison misses two builds in one second or an older restored file. Log old and new stamps; use nanoseconds plus size.\n- **Open fails intermittently, or stale bytes appear:** the linker is still writing, or the copy was short. The observed Linux copy issues one transfer, does not truncate the destination and has its result ignored. Compare sizes and hashes of source and copy.\n- **Old code keeps running:** the host or another library linked the original, or a handle was leaked. Inspect loaded-module paths and close counts. The observed section-validation and missing-symbol exits do not close the new handle.\n- **Crash after a successful reload:** a callback, vtable, thread or static pointer still targets the closed image. Compare the fault address with the old mapping range, and audit UNLOAD.\n- **State is garbage despite matching size:** fields were reordered. Size and address checks cannot detect layout changes; use a schema number.\n- **Tagged state is wrong on Linux:** the binary's segment layout violates the observed section-placement assumption. Compare computed addresses with the executable's section table and load bias.\n- **Host hangs or corrupts after a caught fault:** jumping out skips cleanup and can leave locks or heap data broken. Restart the process after unexplained faults; do not ship this as production recovery.\n- **Wrong plugin catches a fault:** POSIX uses one process-global jump context and process-wide handlers. Restrict protected calls to one thread, without nesting.\n- **Temporary copies accumulate:** observed close deletes only 1 through current `version`, so numbers above it survive after rollback. Delete through `nextVersion-1`.\n- **Repeated -2 at startup:** the initial version failed and has no fallback. Check the failure code; in the observed implementation a new build alone does not clear it, so close and reopen the context.",
+  "fixture": "**Observed-flow trace on Linux, calculated by hand.** The original is `/build/game.so`; the temporary directory is `/tmp/r/`. The plugin has one tagged 4-byte integer `counter=0`. LOAD, UNLOAD and CLOSE return 0. STEP adds an amount and returns `counter`. Mode is UNSAFE.\n\n| Update | Source | Transition | Result |\n|---|---|---|---|\n| U1 | A, mtime 100, adds 1 | 100>0; copy `game1.so`; version 1, next 2; 0+1 | 1 |\n| U2 | unchanged | 100>100 is false; 1+1 | 2 |\n| U3 | B, mtime 107, adds 10 | save 2; load `game2.so`; version 2, next 3, last-working 1; restore 2; 2+10 | 12 |\n| U4 | C, mtime 115, faults in STEP | save 12; load `game3.so`; version 3, next 4, last-working 2; fault sets version 2 and SEGFAULT | -1 |\n| U5 | unchanged | close C without UNLOAD; load `game2.so`; restore backup 12; last-working 1; timestamp 115; clear failure; 12+10 | 22 |\n| U6 | unchanged | 115>115 is false; 22+10 | 32 |\n\nExpected final state: `version=2`, `next_version=4`, failure none, `counter=32`. The state buffers for this variable occupy 2*4=8 bytes, excluding `.bss`.\n\nOn close, observed cleanup removes `game1.so` and `game2.so` and leaves `game3.so`. Proposed cleanup iterates 1 through 3 and leaves none.\n\nWith the proposed host-owned block, stability polling adds waiting updates before U3 and U4. Keep STEP paused during those waits to obtain the same counter values.",
+  "test": "These are proposed checks; none has been executed.\n\n1. **Normal:** run the fixture with an operation recorder. Require returns `1,2,12,-1,22,32`, the listed versions, and U3 operation order UNLOAD, LOAD, STEP. Require that no UNLOAD is sent to faulty build C.\n2. **Writable original:** while version 1 is mapped, replace the original 100 times. Every replacement must succeed, and the mapped module path must always be a numbered copy.\n3. **Incomplete image:** with version 1 active, publish a nonempty truncated library, then a valid one. Require version 1 to be reopened, the source to stay retryable, and the valid library to load under a number greater than the failed attempt. A zero-byte file must cause no attempt.\n4. **Initial fault:** make version 1 fault. With the proposed policy the host must survive on supported interception paths, report no fallback, and load a corrected stamp.\n5. **State boundary:** test equal, larger and smaller payloads plus an unknown schema. Accept or migrate only the declared cases; after rejection the restored block must match the snapshot byte for byte. If native sections are implemented, confirm that UNSAFE accepts growth and rejects shrinkage of nonzero state.\n6. **Timestamp regression:** publish two builds within one second, then restore an older file. The proposed stamp rule must detect both.\n7. **Negative LOAD regression:** make a new build return -5 from LOAD. The proposed policy must return to the previous version once and reject that stamp, with no endless retry of the same copy.\n8. **Cleanup:** after 100 mixed successful and failed reloads, close the host context. Require zero numbered copies, balanced library open/close counts and no remaining plugin mappings.",
+  "evidence": [
+    {
+      "path": "cr/cr.h",
+      "start": 2028,
+      "end": 2044,
+      "symbol": "cr_plugin_open"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1674,
+      "end": 1701,
+      "symbol": "cr_plat_init"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1923,
+      "end": 1928,
+      "symbol": "cr_plugin_changed"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1271,
+      "end": 1286,
+      "symbol": "cr_last_write_time"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 695,
+      "end": 705,
+      "symbol": "cr_internal"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1738,
+      "end": 1797,
+      "symbol": "cr_plugin_load_internal"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1799,
+      "end": 1809,
+      "symbol": "CR_BAD_IMAGE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1937,
+      "end": 1956,
+      "symbol": "cr_plugin_unload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1962,
+      "end": 1972,
+      "symbol": "cr_plugin_rollback"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1979,
+      "end": 1991,
+      "symbol": "cr_plugin_reload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1997,
+      "end": 2025,
+      "symbol": "cr_plugin_update"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1719,
+      "end": 1734,
+      "symbol": "cr_plugin_main"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1665,
+      "end": 1672,
+      "symbol": "cr_signal_handler"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1187,
+      "end": 1213,
+      "symbol": "cr_seh_filter"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1811,
+      "end": 1830,
+      "symbol": "cr_plugin_section_validate"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 604,
+      "end": 608,
+      "symbol": "CR_OP_MODE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1833,
+      "end": 1854,
+      "symbol": "cr_plugin_sections_backup"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1862,
+      "end": 1905,
+      "symbol": "cr_plugin_sections_store"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1379,
+      "end": 1419,
+      "symbol": "cr_elf_validate_sections"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1442,
+      "end": 1469,
+      "symbol": "cr_dl_header_handler"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1293,
+      "end": 1315,
+      "symbol": "cr_copy"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 652,
+      "end": 670,
+      "symbol": "cr_version_path"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1646,
+      "end": 1653,
+      "symbol": "cr_so_load"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1059,
+      "end": 1065,
+      "symbol": "cr_pdb_process"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 482,
+      "end": 524,
+      "symbol": "last_working_version"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2052,
+      "end": 2073,
+      "symbol": "cr_plugin_close"
+    }
+  ],
+  "files": [
+    "cr/cr.h#L2028-L2044",
+    "cr/cr.h#L1674-L1701",
+    "cr/cr.h#L1923-L1928",
+    "cr/cr.h#L1271-L1286",
+    "cr/cr.h#L695-L705",
+    "cr/cr.h#L1738-L1797",
+    "cr/cr.h#L1799-L1809",
+    "cr/cr.h#L1937-L1956",
+    "cr/cr.h#L1962-L1972",
+    "cr/cr.h#L1979-L1991",
+    "cr/cr.h#L1997-L2025",
+    "cr/cr.h#L1719-L1734",
+    "cr/cr.h#L1665-L1672",
+    "cr/cr.h#L1187-L1213",
+    "cr/cr.h#L1811-L1830",
+    "cr/cr.h#L604-L608",
+    "cr/cr.h#L1833-L1854",
+    "cr/cr.h#L1862-L1905",
+    "cr/cr.h#L1379-L1419",
+    "cr/cr.h#L1442-L1469",
+    "cr/cr.h#L1293-L1315",
+    "cr/cr.h#L652-L670",
+    "cr/cr.h#L1646-L1653",
+    "cr/cr.h#L1059-L1065",
+    "cr/cr.h#L482-L524",
+    "cr/cr.h#L2052-L2073"
+  ],
+  "blobs": {
+    "cr/cr.h": "23bae181ff6bfa02205570d97528b2576e0d2bcb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:51:17.232Z"
+  },
+  "brief": "In-engine side view of one chunky game robot mid-leap over a simple platform, its glowing trail switching abruptly from a low blue arc to a high orange arc, with no restart or jump in position. Thin overlay: three offset wireframe module slabs, copies of one another. A single cable unplugs from the blue slab and snaps into the newest orange one. A small solid memory cube stays tethered to the robot throughout. No text, numbers, logos or interface."
+}
