@@ -1,0 +1,207 @@
+{
+  "id": "procedural-scatter--nicozweifel-bevy-feronia",
+  "technique": "procedural-scatter",
+  "variant": "Layered jitter with occupancy avoidance",
+  "repo": "NicoZweifel/bevy_feronia",
+  "sha": "49de7b618b69857b3bf22b420dd8c0797b51bb65",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Scatter layers run in sequence as background CPU jobs; each job gets a seed, a grid density, maps and a snapshot of a sparse 2D grid of obstacle heights, so later layers can reject points at or below earlier obstacles.",
+  "needs": "You need:\n- a worker pool, or a synchronous stand-in\n- a hash map keyed by two signed integers\n- a stable 64-bit hash and a seedable random generator\n- affine transforms and a ground-height query\n- optionally, a CPU-readable density image\n- an instance list or spawner to receive output\n\nConventions: Y is up, the ground plane is XZ, angles are radians and lengths are world units (metres assumed here). Prefer a uniformly scaled root, because occupancy radii are measured in root-local units.\n\nSource limit: the supplied files show job assembly, seeds, parameter ranges, density sampling, the occupancy grid and completion handling. They do not show the per-instance loop, the height sampler, the code that stamps results into the grid, or the code that advances layers. Those parts below are marked PROPOSED.",
+  "mechanism": "**Why it works.** Dividing a region into cells and jittering one candidate per cell gives even coverage without a global search. Conflicts between layers become one hash lookup per candidate, because earlier obstacles are already rasterised. Storing a height per cell, not a flag, lets a point above a buried obstacle survive.\n\n**Job assembly (observed).** One request is taken per system run. Density D defaults to 1.\n- Chunk job: size = base chunk size × chunk size factor; corner = −size/2 in chunk space; instances_dim = D·max(2·level, 1). Levels 0, 1, 2, 3 therefore multiply D by 1, 2, 4, 6.\n- Whole-root job: corner = bounds centre − half extents; size = full bounds; instances_dim = D.\n- If density scaling is enabled, a chunk job also carries the root's LOD density entry for that level, or that type's default when absent. Root jobs carry none.\n\nThe name instances_dim suggests a per-axis count, but the consuming loop is not supplied.\n\n**Seeds (observed).** A chunk seed hashes the chunk coordinate, then hashes those little-endian bytes with XXH3 seeded by the world seed. Root jobs use the world seed directly. Layer identity is not mixed in at this stage. A helper also derives an instance seed from a base seed and a position truncated to integers; its caller is not shown.\n\n**Parameters (observed).** Component defaults are:\n- jitter strength 1\n- uniform scale range [1, 2)\n- yaw range [0, 2π)\n- avoidance 1, documented as minimum centre distance, scaled by instance scale\n\nEqual minimum and maximum return the fixed value without a random draw. Absent components are passed as absent.\n\n**Density sampling (observed).** For map extent S and position p, u = clamp((p.x + S.x/2)/S.x, 0, 1), and v is the same using z. The pixel is round(u·(width−1)), round(v·(height−1)): nearest sampling, not bilinear. The red channel is returned. Integer formats are divided by their maximum, floats are returned unclamped, and unreadable or unsupported pixels return 0.\n\n**Occupancy (observed).** Cell size c defaults to 0.5. Cell = (floor(x/c), floor(z/c)) in root-local space. A point is occupied when its cell exists and point.y ≤ stored height. Overlapping stamps keep the maximum height. There are two stamps, and both ignore radius ≤ 0:\n- Cylinder: marks a cell when its **centre** lies within radius r, and stores the supplied centre Y.\n- Sphere: marks a cell when the **closest point** of its square lies within r at distance d, and stores centre.y + sqrt(r² − d²).\n\n**State (observed).** The request is removed, a job is spawned with copies of the grid and images, and pending_tasks rises by 1. Completion removes the job marker and triggers one result copy each for the root, the layer and, if present, the chunk. The state records ordered layers, a current index and a pending count.",
+  "differs": "HungryProton/scatter grows Poisson samples from active centres and offers relaxation; this one prepares grid-density jobs per chunk and does not show a blue-noise search. GeoloJS retries each stone up to 28 times against exact centre distances and settles meshes by contact; here clearance is quantised to 0.5-unit cells by default, with no settling shown. SmartImposter simulates succession, dispersal and mortality; this has no ecology, only density maps and ordered layers. Its distinguishing feature is a root-wide grid storing obstacle height, letting later layers sit above buried rocks while avoiding exposed ones. Pick it for streamed terrain where rocks must block grass cheaply across chunk borders. Choose another for guaranteed spacing, resting contact or believable forest structure. Its placement loop is not in the supplied files.",
+  "contract": "**Job input:**\n- target, layer, root and optional chunk identifiers\n- corner and size (3D lengths), instances_dim (float), 64-bit seed\n- region-to-world transform, root extent\n- optional scale, yaw, jitter, avoidance and LOD density\n- optional height and density images\n- an occupancy snapshot\n\n**Occupancy grid:** c > 0 and a sparse map from (int, int) to a float height, in root-local coordinates. The root owns the mutable grid. A job owns an immutable snapshot taken at dispatch, so later stamps are invisible to it.\n\n**Spaces:** chunk-local for candidate generation, root-local for occupancy, world for rendering. The density sampler assumes its map is centred on zero. PROPOSED: pass it root-local position minus the root bounds centre.\n\n**Boundaries:** a point exactly at the stored height is occupied. A missing cell is free. Negative coordinates use floor, not truncation. Density lookups outside the map use its edge pixel.\n\n**Output (PROPOSED):** an array of root-local position, yaw, uniform scale and layer ID, plus job generation and rejection counts. Only the main thread commits it.",
+  "steps": [
+    "Build the grid: implement cell addressing with floor, the point query with y <= height, and both stamps. For each stamp, visit every integer cell between the addresses of centre-r and centre+r inclusive, apply its own distance test, and merge by maximum height. Check this stage alone against the fixture.",
+    "Build the density sampler: compute clamped UVs, round to the nearest pixel, read normalised red, and return 0 for unsupported data. PROPOSED: clamp float maps to [0,1] before using them as a probability.",
+    "Assemble jobs: compute size, corner and instances_dim using the chunk or root rule, derive a stable region seed, and copy the parameters. Capture the occupancy snapshot at dispatch, not at request creation.",
+    "PROPOSED generation: set n = max(1, ceil(instances_dim)) and use an n by n grid, or emit nothing if density is zero or less. Seed each cell from region seed, layer ID, i and k. Always draw jitterX, jitterZ, keep, scale and yaw in that order, so one rejection never shifts another cell's values.",
+    "PROPOSED filtering: place the candidate, test density, sample ground height, transform to root-local space, query occupancy, then test spacing against accepted instances in the same layer. Append only survivors and count each rejection reason.",
+    "PROPOSED commit: on the main thread, discard results with an old generation number, otherwise publish instances and stamp obstacles. Decrement pending on every terminal path, including cancellation.",
+    "PROPOSED layer barrier: enqueue layer L+1 only when layer L has no queued requests, no pending jobs and all stamps committed. Order large blockers such as rocks before foliage.",
+    "Add a debug view drawing each occupied cell as a flat square at its stored height, transformed by the root. Use it to check alignment before tuning density."
+  ],
+  "integration": "**Update order (PROPOSED):** collect finished jobs → validate generation → publish instances → stamp the grid → decrement pending → advance the layer if the barrier is clear → dispatch new requests. Collecting before dispatch gives new snapshots every committed stamp.\n\n**Candidate equations (PROPOSED).** For cell (i, k), J = jitter strength and draws u in [0, 1):\n- x = corner.x + (i + 0.5 + J(ux − 0.5))·size.x/n\n- z = corner.z + (k + 0.5 + J(uz − 0.5))·size.z/n\n- q = root-from-region transform applied to (x, 0, z), then q.y = ground height in root space\n- keep if uk < clamp(density·lodFactor, 0, 1), with each factor 1 if absent\n- scale = lo + us(hi − lo); yaw = a + uy(b − a)\n- reject if occupied(q)\n- reject if XZ distance to an accepted neighbour is below avoidance·max(scale, neighbourScale)\n\nJ = 0 gives a regular grid, J = 1 covers the whole cell, and J > 1 crosses cell borders. For the spacing test, use a hash grid with cells of avoidance·maxScale and search 3×3 cells. Skip it when avoidance is absent. Resolve cross-chunk spacing at commit in sorted chunk order, or accept seam violations.\n\n**Stamp rule (PROPOSED).** Use radius = avoidance·scale. For cylinders, set centre.y to the obstacle's **top**, for example ground + mesh height·scale. The function does not add height itself. For boulders, use the sphere with its true centre and radius. The query tests a point, so add the later layer's footprint radius to the stamp if whole objects must not overlap.\n\n**Starting values.** Observed: c = 0.5, jitter 1, avoidance 1, scale 1–2, yaw 0–2π. PROPOSED tuning: keep c at or below half the smallest blocker radius, and start foliage jitter at 0.8–1.\n\n**Fallbacks.**\n- Observed: disabled layers, disabled chunk roots, and missing root state, grid or chunk data drop the request. A missing layer skips it without removal.\n- PROPOSED: remove that request too. Wait for configured images to load before dispatching; a map that was never configured means density 1.\n\n**Connecting output:** convert root-local transforms to world once, then feed instance buffers or a spawner. Keep results grouped by chunk for unloading.\n\n**Rebuilds (PROPOSED):** the grid has no visible removal operation. Store stamps per layer and chunk. To regenerate layer L, rebuild the grid from layers before L, then rerun L and everything after it.",
+  "cost": "These are derived budgets, not measurements.\n\n- **Generation:** O(n²) candidates per region, each with one density read, one height read, one hash lookup and up to 9 spacing buckets.\n- **Stamping:** at most (floor(2r/c) + 2)² cells visited. For r = 2 and c = 0.5 that is up to 100 visited, with about πr²/c² ≈ 50 marked by a cylinder.\n- **Grid memory:** 12 payload bytes per cell (two 32-bit integers and a float), plus hash-table overhead. A fully occupied 100 × 100 area at c = 0.5 has 40,000 cells, or 480 kB of payload.\n- **Snapshots:** the source copies the grid and both optional images per job. A 1024² R32F height map plus a 1024² RGBA8 density map is 8 MiB per job, so 16 outstanding jobs hold 128 MiB. PROPOSED: share immutable references instead.\n- **Dispatch latency:** one request per frame means 256 chunks × 3 layers needs at least 768 frames, or 12.8 s at 60 fps. PROPOSED: dispatch several per frame under a pending-job cap.\n- **Results:** the source makes 2 or 3 copies per completion.\n\nProfile dispatch copying, worker generation, commit, stamping and peak outstanding memory separately. Record candidates and rejections by reason. Sweep n, c and occupied-cell count on target hardware.",
+  "risks": "- **Foliage inside rocks on slopes:** the cylinder stored ground height, so uphill points exceed it. Compare stored height with the mesh top.\n- **Small blockers leave no mark:** the cylinder tests cell centres, so r < c/√2 (0.354 at c = 0.5) can miss every cell. Reduce c or use a closest-point test.\n- **Ragged clearance:** cylinder edges err by up to c/√2; sphere stamps can over-block by up to c√2. Overlay the grid.\n- **Shifted avoidance:** the source fills the field named root_global_transform with the *layer* transform. If a layer is offset from its root, check which space reaches the grid.\n- **Shifted density:** the sampler assumes a zero-centred map. Test a root whose bounds centre is not zero.\n- **Unfiltered first scatter:** an unloaded density image becomes absent without an error. Log image readiness at dispatch.\n- **Queue stalls:** a request whose layer is missing is not removed and may be selected again every frame. Log repeated request IDs.\n- **Layer never advances:** the completion code polls before checking the target. If the target is missing or merging, it skips both marker removal and result delivery. Track pending against terminal outcomes.\n- **Correlated layers:** region seeds omit the layer. Compare candidate positions and mix in the layer ID.\n- **Duplicate instance values:** positions in the same truncated integer cell share a derived seed. Seed from cell indices instead.\n- **Regeneration thins out:** old stamps block their own layer. Rebuild the grid first.\n- **Streaming seams:** a late rock chunk can stamp over existing neighbouring grass. Delay later layers until neighbouring chunks finish blockers.",
+  "fixture": "**Grid input:** c = 0.5; obstacle centre (1, 0.8, 1), r = 0.6. Visited addresses run from floor(0.4/0.5) = 0 to floor(1.6/0.5) = 3 on both axes.\n- Cylinder: cell-centre offsets are ±0.25 and ±0.75. 0.25² + 0.25² = 0.125 ≤ 0.36 passes; 0.75² + 0.25² = 0.625 fails. Exactly 4 cells, (1..2, 1..2), store 0.8.\n- Sphere, in a separate empty grid: closest distances per axis are 0.5, 0, 0, 0.5. Corners give 0.5 > 0.36 and fail, leaving 12 cells. The inner 4 store 1.4; the outer 8 store 0.8 + sqrt(0.11) = 1.13166.\n\n**Scatter input (PROPOSED loop, cylinder grid):** flat ground y = 0; root extent 8 × 8 centred at zero; chunk size 4 × 4 centred at root-local (2, 0, 2); D = 1; level 1. So instances_dim = 2, n = 2 and spacing = 2. J = 1, avoidance = 0.5, no LOD factor. The density image is 3 × 3 R8 with columns 0, 128, 255 in every row. Force the scale draw to 0.5, so scale = 1.5, and fix yaw at 0.\n\nForced (ux, uz, uk) and results, in processing order:\n- A, cell (0,0), (0.5, 0.5, 0.2): position (1, 0, 1). Pixel column round(0.625·2) = 1, density 0.50196, passes. Grid cell (2,2) stores 0.8 ≥ 0, so **reject: occupied**.\n- B, cell (1,0), (0.25, 0.75, 0.9): position (2.5, 0, 1.5). Column 2, density 1, grid cell (5,3) free: **accept**.\n- C, cell (0,1), (0.6, 0.1, 0.7): position (1.2, 0, 2.2). Column round(1.3) = 1, and 0.7 ≥ 0.50196: **reject: density**.\n- D, cell (1,1), (0.5, 0.5, 0.3): position (3, 0, 3). Density 1, grid cell (6,6) free. Distance to B is sqrt(0.5² + 1.5²) = 1.5811 ≥ 0.75: **accept**.\n\n**Expected output:** exactly B (2.5, 0, 1.5) and D (3, 0, 3), both with scale 1.5 and yaw 0. Rejections: one density, one occupancy, zero spacing.",
+  "test": "These are checks to run; none has been executed here. Use float tolerance 1e-5.\n\n**Normal**\n- The fixture reproduces the stated cells, heights, instances and rejection counts.\n- With c = 1, a cylinder at (0.5, 0, 0.5) with r = 1.1 marks (0,0) and (1,0) but not (1,1). The source includes this test.\n- With c = 1, a sphere at the same centre with r = 5 stores 5 at (0,0) and sqrt(25 − 3.5²) = 3.57071 at (4,0).\n\n**Boundary**\n- With c = 4, position (5, 0, −3) maps to (1, −1).\n- At stored height 0.8, y = 0.8 is occupied and y = 0.801 is free.\n- Radius 0 and −1 leave the grid unchanged.\n- Density positions beyond either edge return the edge pixel; an unsupported format returns 0.\n- Equal scale limits return that value exactly.\n- An empty grid rejects nothing.\n\n**Regression**\n- Run 100 chunks in forward, reversed and shuffled completion order. With the layer barrier and sorted commits, sorted output must be identical.\n- Stamping heights 1, 3, 2 into one cell in any order must store 3.\n- No accepted later-layer point may satisfy the occupied test against its dispatch snapshot.\n- Delete a target mid-job and request a missing layer: pending must reach 0, and the queue must still serve the next valid request.\n- Rebuild and regenerate one layer twice: instance sets must match.",
+  "evidence": [
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 66,
+      "end": 107,
+      "symbol": "q_occupancy_map"
+    },
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 109,
+      "end": 126,
+      "symbol": "density_map_image"
+    },
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 128,
+      "end": 170,
+      "symbol": "instances_dim"
+    },
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 171,
+      "end": 207,
+      "symbol": "root_global_transform"
+    },
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 209,
+      "end": 224,
+      "symbol": "pending_tasks"
+    },
+    {
+      "path": "src/scatter/systems/handle_scatter_requests.rs",
+      "start": 227,
+      "end": 262,
+      "symbol": "handle_finished_scatter_tasks"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 45,
+      "end": 88,
+      "symbol": "is_occupied"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 91,
+      "end": 124,
+      "symbol": "add_cylinder"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 127,
+      "end": 166,
+      "symbol": "add_sphere"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 185,
+      "end": 211,
+      "symbol": "draw_scatter_occupancy_map"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 218,
+      "end": 233,
+      "symbol": "test_to_grid_should_return_correct_coordinates"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 273,
+      "end": 297,
+      "symbol": "test_circle_should_occupy_area"
+    },
+    {
+      "path": "src/scatter/occupancy_map/mod.rs",
+      "start": 314,
+      "end": 341,
+      "symbol": "test_sphere_should_have_height_curve"
+    },
+    {
+      "path": "src/scatter/utils.rs",
+      "start": 47,
+      "end": 87,
+      "symbol": "InstanceModifiers"
+    },
+    {
+      "path": "src/scatter/utils.rs",
+      "start": 89,
+      "end": 122,
+      "symbol": "generate_instance_seed"
+    },
+    {
+      "path": "src/density_map/mod.rs",
+      "start": 9,
+      "end": 34,
+      "symbol": "center_offset"
+    },
+    {
+      "path": "src/density_map/mod.rs",
+      "start": 36,
+      "end": 67,
+      "symbol": "TextureFormat"
+    },
+    {
+      "path": "src/scatter/components.rs",
+      "start": 56,
+      "end": 80,
+      "symbol": "external_avoidance_data"
+    },
+    {
+      "path": "src/scatter/components.rs",
+      "start": 309,
+      "end": 338,
+      "symbol": "InstanceRotationYawRange"
+    },
+    {
+      "path": "src/scatter/components.rs",
+      "start": 352,
+      "end": 382,
+      "symbol": "InstanceScaleRange"
+    },
+    {
+      "path": "src/scatter/components.rs",
+      "start": 392,
+      "end": 427,
+      "symbol": "Avoidance"
+    },
+    {
+      "path": "src/scatter/components.rs",
+      "start": 429,
+      "end": 448,
+      "symbol": "HierarchicalScatterState"
+    }
+  ],
+  "files": [
+    "src/scatter/systems/handle_scatter_requests.rs#L66-L107",
+    "src/scatter/systems/handle_scatter_requests.rs#L109-L126",
+    "src/scatter/systems/handle_scatter_requests.rs#L128-L170",
+    "src/scatter/systems/handle_scatter_requests.rs#L171-L207",
+    "src/scatter/systems/handle_scatter_requests.rs#L209-L224",
+    "src/scatter/systems/handle_scatter_requests.rs#L227-L262",
+    "src/scatter/occupancy_map/mod.rs#L45-L88",
+    "src/scatter/occupancy_map/mod.rs#L91-L124",
+    "src/scatter/occupancy_map/mod.rs#L127-L166",
+    "src/scatter/occupancy_map/mod.rs#L185-L211",
+    "src/scatter/occupancy_map/mod.rs#L218-L233",
+    "src/scatter/occupancy_map/mod.rs#L273-L297",
+    "src/scatter/occupancy_map/mod.rs#L314-L341",
+    "src/scatter/utils.rs#L47-L87",
+    "src/scatter/utils.rs#L89-L122",
+    "src/density_map/mod.rs#L9-L34",
+    "src/density_map/mod.rs#L36-L67",
+    "src/scatter/components.rs#L56-L80",
+    "src/scatter/components.rs#L309-L338",
+    "src/scatter/components.rs#L352-L382",
+    "src/scatter/components.rs#L392-L427",
+    "src/scatter/components.rs#L429-L448"
+  ],
+  "blobs": {
+    "src/scatter/systems/handle_scatter_requests.rs": "822ede07a98ffde5e424cb53f1fcc56b43800442",
+    "src/scatter/occupancy_map/mod.rs": "1fe9940bb80dc7131986e5f767ba28013ae5db5b",
+    "src/scatter/utils.rs": "eb9eb879e319b8c88bd3844b7be590a1af53ab95",
+    "src/density_map/mod.rs": "89a587624e52ec70fb62b275117f09ace9a1961c",
+    "src/scatter/components.rs": "de17e94d039d8755a3e890bf4a5aa47a1af76c4d"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:03:52.195Z"
+  },
+  "brief": "In-engine three-quarter close view of one large mossy boulder in a scattered meadow, ringed by grass tufts and small flowers of varied size and rotation. A thin luminous ground grid overlays it. Cells under the boulder glow solid amber. Each open cell shows one dot, nudged off-centre by a short line, with a plant rooted there. Dots landing in amber cells are hollow and empty. Large shapes, high contrast; no text, numbers, logos or interface."
+}

@@ -1,0 +1,186 @@
+{
+  "id": "bulk-attribute-stream-instancing--debuffjp-spryte",
+  "technique": "bulk-attribute-stream-instancing",
+  "variant": "Optional per-instance typed array streams",
+  "repo": "debuffjp/spryte",
+  "sha": "13ebc069a79931484aa6600b117bf932772f1aa2",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Upload caller-owned arrays of position and optional scale, rotation, colour, frame and user values as per-instance GPU attributes, substitute constants for absent streams, and let the vertex shader build the quads or lines in one instanced draw call, except when sprite frames span several images.",
+  "needs": "- A GPU API with instancing, per-instance vertex attributes and integer vertex attributes. The source uses WebGL2.\n- A way to supply a constant for an absent attribute. WebGL2 has generic attribute values; elsewhere, bind a one-element buffer with instance step 0 or compile a shader variant.\n- A 2D affine transform, a texture with known pixel size, alpha blending, and access to the engine's draw queue so it can be flushed.\n- Basic knowledge of premultiplied alpha and vertex layouts.\n\nLimits of the supplied source: the public sprite entry point (argument validation, count clamping, how snap and mixed are computed), the Canvas backend, the sRGB-to-linear helper and the blend factors were not included. Replacements for these below are marked PROPOSED.",
+  "mechanism": "OBSERVED: why it works\nA copy differs from its neighbours by only a few numbers. A static unit quad has four corners: (0,0), (1,0), (0,1), (1,1), drawn as a triangle strip. It advances per vertex, while the data streams advance per instance (divisor 1). On the instanced path, the CPU sets shared uniforms, uploads arrays and issues one instanced draw. The trigonometry and matrix work run in the vertex shader. A Float32Array is passed directly to the upload, so there is no per-item script loop. Other array-likes are copied element by element into a reusable staging array that grows when needed.\n\nOBSERVED: sprite streams (location: contents, value when absent)\n- 1: position, 2 floats, required\n- 2: scale, 1 float, 1\n- 3: rotation in radians, 1 float, 0\n- 4: colour, one uint 0xRRGGBBAA, 0xFFFFFFFF\n- 5 and 6: frame UV rectangle (4 floats) and frame pixel size (2 floats), interleaved at 24 bytes; the shared frame's values when absent\n- 7 and 8: two user floats for custom effects, 0\n\nAn absent stream has its attribute array disabled and a constant set. This happens on every draw, because each field may switch between absent, separate array and interleaved offset.\n\nOBSERVED: interleaved mode\nA non-zero stride S, counted in floats, makes the position array a sequence of S-float records. Numeric fields are then float offsets into the record. The record buffer is uploaded once, and each attribute points into it with byte stride 4S and byte offset 4 x field. Colour bits in the record are read as an unsigned integer, not converted from float.\n\nOBSERVED: frames\nPer-copy frame indices need a CPU loop that writes six floats per copy, so this option is not loop-free. If the frames span several images, the code abandons the instanced path and emits one ordinary quad per copy.\n\nOBSERVED: lines\nEach line is one instance: four floats x1, y1, x2, y2, plus optional width (constant 1) and optional uint colour (constant white). The shader derives direction and normal and expands the unit quad into a rectangle.\n\nOBSERVED: state transitions\nOn the instanced path, pending batched work is flushed first, to preserve draw order; the mixed-frame branch returns before that flush and adds its quads to the current batch. The instancing program and vertex array are bound, the streams are uploaded, the draw is issued, the draw counter is incremented, and the normal batch program and vertex array are restored. After context loss, GPU objects are recreated; the line pipeline detects this by comparing a generation number.",
+  "contract": "Input\n- positions: x,y pairs in local units, or records of S floats. One entry per copy in every optional stream.\n- segments: four floats per line in local units. Width is in local units.\n- Matrix m = [m0..m5]: X = m0*x + m2*y + m4, Y = m1*x + m3*y + m5. Output is in view units, origin top-left, y down.\n- origin: anchor as a fraction of frame size. Frame x, y, w, h: texture pixels.\n- Colour: straight-alpha 0xRRGGBBAA. The shader outputs premultiplied colour.\n\nOwnership and lifetime\n- The caller owns the arrays. The renderer owns the GPU buffers, vertex arrays and staging arrays.\n- In WebGL2 the upload copies the data during the call, so the caller may edit the arrays once it returns. An engine that records commands for later must copy into renderer-owned upload memory to give the same guarantee.\n\nBoundaries\n- OBSERVED, sprites: count <= 0 or a lost context returns without drawing. Drawing a render target into itself throws. An out-of-range frame index throws.\n- OBSERVED, lines: count = min(floor(count), segments.length >> 2, widths.length, colours.length). NaN, zero or negative draws nothing. Zero-length lines collapse to zero area.\n- DOCUMENTED ONLY, sprites: comments say count is clamped to the shortest array. The enforcing code was not supplied, so implement it yourself.\n- A per-copy depth field is declared in the interface, but the supplied instanced sprite path does not consume it. Omit it from a minimal build.\n\nOutput: n textured quads or n solid quads, in array order. On the instanced path they come from one instanced draw. When sprite frames span several images, each copy is instead submitted as one quad through the ordinary batcher.",
+  "steps": [
+    "Create the static data: a buffer of eight floats (0,0, 1,0, 0,1, 1,1) at attribute 0, two floats, per-vertex step. Create one dynamic buffer per separate stream and set the per-instance step to 1 on every instance attribute. Declare colour as an integer attribute using the integer pointer call.",
+    "Validate and clamp on the CPU. Compute n with the rules in integration, return if n is not greater than 0, and validate every offset. Do this before changing any GPU state.",
+    "Write a stream binder with three cases. Absent: disable the array and set the constant. Separate array: upload exactly n x components elements, then set a tightly packed pointer and enable it. Offset: bind the record buffer already uploaded, then set byte stride 4S and byte offset 4 x field and enable it. Run it for every optional attribute on every draw.",
+    "Add the staging fallback. If a float stream is not already a 32-bit float array, grow a reusable array to the needed length and copy into it. Require a uint32 array for separate colours.",
+    "Write the sprite vertex shader from the sprite equations in integration, and a fragment shader that multiplies the premultiplied texture sample by the premultiplied vertex colour.",
+    "Write the line program from the line equations: segment, width and colour attributes, with a fragment shader that outputs the interpolated colour.",
+    "Wrap the draw: flush queued work, bind program, vertex array, uniforms and texture, bind streams, draw 4 vertices x n instances as a strip, then restore the batcher's program and vertex array.",
+    "Write a CPU reference function that returns the four corners and the colour of item i using the same equations. Use it for tests and for a non-instanced fallback, then add rebuilding of GPU objects after device loss."
+  ],
+  "integration": "Update order each frame\n1. The simulation writes the arrays.\n2. The caller issues the bulk draw.\n3. On the instanced path, the renderer clamps, flushes, uploads, draws and restores state. For frames on different textures, it adds quads to the current batch without that flush.\n4. Later draws appear on top.\n\nCount for sprites (PROPOSED, consistent with the documented clamping)\n- Separate arrays: n = min(floor(count), floor(positions.length/2), length of each supplied stream).\n- Interleaved: n = min(floor(count), floor(positions.length/S)). Require S to be a positive integer, every scalar offset to be an integer in 0..S-1, and position offset P <= S-2.\n- Draw only if n > 0; this also rejects NaN.\n\nSprite equations (OBSERVED)\nLet s = sharedScale * eachScale (per axis), r = sharedRotation + eachRotation, and M be the linear part of m.\n- ab = (cos r * sx, sin r * sx)\n- cd = (-sin r * sy, cos r * sy)\n- offset = (-originX * w, -originY * h)\n- l = ab * offset.x + cd * offset.y + position\n- e = M*l + (m4, m5)\n- If snap is on and r == 0: e = floor(e + 0.5), per component\n- For corner (u,v): p = (M*ab) * w * u + (M*cd) * h * v + e\n- clip = (2*p.x/viewW - 1, 1 - 2*p.y/viewH)\n- UV = the frame's UV rectangle interpolated by (u,v), where u0 = x/texW, v0 = y/texH, u1 = (x+w)/texW and v1 = (y+h)/texH for a texture stored top row first\n\nColour: unpack bytes with shifts 24, 16, 8 and 0, divide by 255, multiply by the shared straight colour, then multiply rgb by alpha. The source also applies a colour-space helper to rgb before the alpha multiply. PROPOSED: use identity unless the target blends in linear light.\n\nAn optional flash value f mixes the final rgb toward vec3(alpha) by f. Its neutral value is 0.\n\nLine equations (OBSERVED)\n- d = (x2-x1, y2-y1), L = length(d), W = sharedWidth * eachWidth\n- N = (-d.y, d.x) / L * W if L > 0; otherwise both d and N are zero\n- e = M * ((x1,y1) - N/2) + (m4, m5)\n- p = (M*d)*u + (M*N)*v + e\n- Each colour channel is floor(shared * eachByte + 0.5) / 255, then premultiplied. The sprite shader does not perform this rounding, whereas its CPU counterpart does, so allow a one-level difference there.\n\nInitial values\n- OBSERVED: line width 1, line alpha 1, white colour, and the absent-stream constants listed in mechanism.\n- PROPOSED: origin (0.5, 0.5), shared scale (1,1), shared rotation 0, flash 0.\n- PROPOSED: snap = nearest filtering AND m1 == 0 AND m2 == 0.\n- PROPOSED: blend factors source = ONE, destination = ONE_MINUS_SRC_ALPHA.\n\nFallback\n- Frames on different textures: draw one ordinary quad per copy in order (OBSERVED), or split into consecutive same-texture runs (PROPOSED).\n- No instancing: loop over the CPU reference function.\n\nConnecting outputs: send clip to the rasteriser position, UV and colour to the fragment stage, and pass user values through as varyings for custom effects.",
+  "cost": "Derived upload sizes, not measurements\n- Sprite position: 8 bytes per copy. Scale, rotation, colour and each user value: 4 bytes each. Per-copy frame: 24 bytes.\n- Position + scale + rotation + colour = 20 bytes per copy. For 100,000 copies: 2,000,000 bytes per draw, or 120,000,000 bytes/s at an assumed 60 draws/s.\n- Interleaved [x, y, scale, colour] = 16 bytes per copy, in one upload instead of three.\n- Lines: 16 bytes, or 24 with width and colour.\n- Vertex work: 4 strip vertices per instance, so 400,000 logical vertices for 100,000 copies, each sprite vertex evaluating one sine and one cosine.\n- Script work: a fixed number of calls per draw when typed arrays are supplied; the driver still copies O(n) bytes. Non-typed arrays add one element copy per value. Per-copy frames add six writes per copy.\n- Unused bytes in an interleaved record are uploaded too.\n\nEach bulk call on the instanced path flushes the pending batch, so many tiny calls can cost more than normal batching. The mixed-frame branch returns before that flush and adds its quads to the current batch.\n\nProfiling plan: test n = 1, 100, 10,000 and 100,000 with (a) positions only, (b) all separate streams, (c) interleaved, (d) ordinary arrays, (e) per-copy frames. Record median and 95th-percentile CPU submit time and GPU time over at least 300 frames after warm-up. Repeat with very small quads to separate vertex and upload cost from fill cost. Use the results to choose the minimum n for the bulk path.",
+  "risks": "- All copies stack on one spot or share one value: the instance step is missing. Inspect the divisor of each attribute.\n- Copies vanish or take on an earlier draw's scale or colour: an absent stream kept its old pointer or constant. Alternate draws with and without each stream and inspect attribute state.\n- Colours are black, wrong or trigger a type error: the uint attribute was bound through the float pointer path. Check for the integer call.\n- Interleaved colours are corrupted: the packed number was written numerically through the float view. Write it through a uint32 view of the same memory and compare the raw bits.\n- Interleaved data is sheared or drifts: float offsets were used as byte offsets. Confirm both stride and offset are multiplied by 4.\n- Upload error or missing tail: an array is shorter than n. Log n and all lengths before uploading.\n- Bulk items appear beneath earlier sprites, or the next sprites disappear: the flush or the state restore was skipped. Capture the frame and check draw order and the bound program and vertex array.\n- Unrotated sprites shimmer or rotated ones jump: snapping is applied in the wrong case. Log final r and the snap flag per copy.\n- Lines produce NaN positions: division by zero length. Test identical endpoints.\n- A deferred renderer shows next frame's data: caller memory was retained instead of copied. Mutate the array immediately after the call to expose it.\n- Dark or bright edges: blend factors do not match premultiplied output. Draw a half-alpha white quad on black and read it back.\n- User ids lose precision: 32-bit floats represent every integer exactly only up to 16,777,216.",
+  "fixture": "Sprite input\n- View 100 x 100; m = [2, 0, 0, 2, 10, 20]; frame 8 x 4; origin (0.5, 0.5); shared scale 1; shared rotation 0; snap off.\n- positions = [10,10, 5,6]; scale = [1,2]; rotation = [0, pi/2]; n = 2.\n\nCopy 0\n- offset = (-4,-2), l = (6,8), e = (22,36).\n- Edge vectors: (16,0) and (0,8).\n- Corners in strip order: (22,36), (38,36), (22,44), (38,44).\n\nCopy 1\n- ab = (0,2), cd = (-2,0).\n- l = (0,-8) + (4,0) + (5,6) = (9,-2); e = (28,16).\n- Edge vectors: (0,32) and (-16,0).\n- Corners: (28,16), (28,48), (12,16), (12,48).\n- Check: the centre is (20,32), equal to m applied to (5,6).\n- First corner in clip space: (-0.44, 0.68).\n\nColour for copy 1\n- Shared 0xFFFFFF80 times each 0xFF8000FF gives 0xFF800080 with CPU rounding.\n- With an identity colour-space helper, premultiplied RGBA is about (0.50196, 0.25196, 0, 0.50196).\n\nInterleaved equivalent of [x, y, scale, colour]: S = 4, byte stride 16, byte offsets 0, 8 and 12; two copies occupy 32 bytes.\n\nLine input: identity transform, segment (10,20) to (40,60), shared width 2, each width 5.\n- d = (30,40), L = 50, W = 10, N = (-8,6), e = (14,17).\n- Corners: (14,17), (44,57), (6,23), (36,63).\n- The first and third corners average to (10,20), the line's start.",
+  "test": "These are checks to run; none have been executed here.\n\nNormal\n1. Run the CPU reference on both fixtures. Accept if every corner is within 1e-4 units and the packed colour equals 0xFF800080 exactly.\n2. Render the fixtures and compare with ordinary quads built from the reference corners. Accept if interior pixels differ by at most 1/255 per channel; inspect edge pixels separately.\n3. Render the same data as separate and as interleaved streams on the same device. Accept if the images are identical.\n4. Count GPU draws for 10,000 same-texture copies. Accept exactly 1 instanced draw, excluding any flush of earlier work.\n\nBoundary\n5. Counts of 0, -1 and NaN: no draw and no GPU error.\n6. Count 10 with a 3-entry scale stream: exactly 3 instances.\n7. Line with identical endpoints beside a valid line: only the valid line covers pixels.\n8. Snap on, r = 0: e values -1.5 and 2.5 become -1 and 3. With r = 0.1 they stay unchanged.\n9. Frame index equal to the frame count: an error is raised, and the next valid draw is correct.\n\nRegression\n10. Draw with all streams, then positions only, then all streams. The middle image must equal a positions-only draw from a fresh renderer.\n11. Draw sprite A, bulk B, sprite C overlapping. Final order must be A, B, C.\n12. Overwrite the arrays immediately after the call. The image must show the original values.\n13. Force device loss and restore. The next draw must match the image from before the loss.\n14. Pass ordinary arrays and typed arrays with equal values. The images must match.",
+  "evidence": [
+    {
+      "path": "src/copies.ts",
+      "start": 16,
+      "end": 70,
+      "symbol": "SpritesEach"
+    },
+    {
+      "path": "src/copies.ts",
+      "start": 109,
+      "end": 123,
+      "symbol": "frameAt"
+    },
+    {
+      "path": "src/copies.ts",
+      "start": 129,
+      "end": 164,
+      "symbol": "placeAt"
+    },
+    {
+      "path": "src/copies.ts",
+      "start": 170,
+      "end": 194,
+      "symbol": "copyAt"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 122,
+      "end": 168,
+      "symbol": "EACH_VERT"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 170,
+      "end": 180,
+      "symbol": "EACH_FRAG"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 576,
+      "end": 599,
+      "symbol": "onRestored"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 836,
+      "end": 889,
+      "symbol": "quad"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1301,
+      "end": 1316,
+      "symbol": "external"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1318,
+      "end": 1357,
+      "symbol": "copies"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1358,
+      "end": 1398,
+      "symbol": "vertexAttribI4ui"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1399,
+      "end": 1427,
+      "symbol": "stagingFrame"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1430,
+      "end": 1450,
+      "symbol": "attribute"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1701,
+      "end": 1735,
+      "symbol": "eachPipeline"
+    },
+    {
+      "path": "src/lines.ts",
+      "start": 27,
+      "end": 64,
+      "symbol": "SHADER"
+    },
+    {
+      "path": "src/lines.ts",
+      "start": 83,
+      "end": 126,
+      "symbol": "lines"
+    },
+    {
+      "path": "src/lines.ts",
+      "start": 173,
+      "end": 210,
+      "symbol": "pipeline"
+    },
+    {
+      "path": "src/lines.ts",
+      "start": 213,
+      "end": 224,
+      "symbol": "floats"
+    }
+  ],
+  "files": [
+    "src/copies.ts#L16-L70",
+    "src/copies.ts#L109-L123",
+    "src/copies.ts#L129-L164",
+    "src/copies.ts#L170-L194",
+    "src/webgl2.ts#L122-L168",
+    "src/webgl2.ts#L170-L180",
+    "src/webgl2.ts#L576-L599",
+    "src/webgl2.ts#L836-L889",
+    "src/webgl2.ts#L1301-L1316",
+    "src/webgl2.ts#L1318-L1357",
+    "src/webgl2.ts#L1358-L1398",
+    "src/webgl2.ts#L1399-L1427",
+    "src/webgl2.ts#L1430-L1450",
+    "src/webgl2.ts#L1701-L1735",
+    "src/lines.ts#L27-L64",
+    "src/lines.ts#L83-L126",
+    "src/lines.ts#L173-L210",
+    "src/lines.ts#L213-L224"
+  ],
+  "excerpted": [
+    "src/webgl2.ts"
+  ],
+  "blobs": {
+    "src/copies.ts": "f485bf6ce3ada711948e13ec44e0e851546fe13d",
+    "src/webgl2.ts": "d9891236d2978d9267255449f5813bb4f95714c6",
+    "src/lines.ts": "fb83e0f9f6f0c3e80f7283cc7d4fbeccab31105e"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "On the instanced sprite path the renderer clamps the count before flushing, uploading and drawing.",
+        "verdict": "unsupported",
+        "note": "The supplied copies method uses c.count without clamping, and the sprite entry point that would clamp is not included."
+      }
+    ],
+    "overlap": 15,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:32:49.179Z"
+  },
+  "brief": "In-engine 2D view: a bold spiral school of identical flat fish sprites on deep navy, differing only in position, size, angle and tint. Thin white overlay: one large square with four corner dots, split into two triangles, sits beside the school. Fine lines fan from it to a few highlighted fish, each framed by a matching square, rotated and scaled to fit. Large shapes, generous spacing around highlights; no text, numbers, logos or interface."
+}

@@ -1,0 +1,204 @@
+{
+  "id": "terrain-generation-erosion--dunkean-magna-urbis",
+  "technique": "terrain-generation-erosion",
+  "variant": "WebGPU flow-graph erosion with breaching",
+  "repo": "dunkean/magna-urbis",
+  "sha": "773ea757bc6a2fe787e0a90913e13023fa361ba9",
+  "tech": "WGSL / TypeScript",
+  "license": "AGPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Erode a heightfield by flooding it to find outlets, partly filling and breaching pits, splitting drainage between downhill neighbours, solving implicit incision on that acyclic graph, then relaxing slopes, with convergence checks and retries.",
+  "needs": "You need compute shaders with storage buffers, workgroup memory and barriers, 32-bit atomic min/add/or, float/uint bit casts, and a barrier between dispatches. You also need a square height grid in metres, an uplift field, and a host scheduler with buffer readback. A CPU version can replace tile solves with priority-flood and topological traversal. Noise generation, plan defaults, device-limit checks and coast cutting live in files that were not supplied, so provide your own noise and tuning.",
+  "mechanism": "OBSERVED\n\nFlood. Each cell stores (W, P): water level and routing potential. Edges start at (h, 0), interiors at (3.4e38, 1e9). Across neighbour j, the candidate level is max(h_i, W_j). If h_i > W_j its potential is 0. Otherwise it is P_j + d·(1 + 8·exp(−max(0, level − (h_i+h_j)/2)/max(0.1, 0.1·L)))·(q_i+q_j)/2. Here L is cell size in metres, d is 1 or √2, and q is a seeded priority in 0.5–1.5. The lexicographically smallest pair wins. P orders flats without altering heights.\n\nReceivers. Only a lexicographically lower neighbour can receive water, so the graph is acyclic. Steepest W drop per distance wins; on flats the steepest P drop wins, with lower h breaking ties. Flow then tests the eight 45° facets between adjacent directions. If a facet has a steeper gradient, flow splits (1−t) to its first neighbour a and t to its second b, where t is the angle fraction. Flow distance is D = (1−t)d_a + t·d_b, in cells.\n\nPits. Cells with W − h > 0.05 join a union-find using atomic minimum on the larger root, alternated with compression. Each root reduces its lowest bed B, lowest exit level S and smallest pour-cell index. Filling moves h toward S by strength × stage amount × fill multiplier. The stage amount is 0.6 in the main loop and 0.5 in finishing.\n\nBreaching. The pour cell is cut to c = min(h_pour, S − f(S−B)). The walk goes downstream for at most 400 cells, lowering c by 0.01L per step but never below max(0.5, B), and stops when existing ground is at or below c. The eight neighbours are lowered by the same cut, but not below c. All reads use uncut heights and writes use atomic minimum, so basin order does not matter. An accumulator adds t at split cells and takes the second receiver at 0.5 or more, then subtracts 1. For downhill slope s with 0 < s < 0.01, the bearing shifts by 0.8(1−s/0.01)[0.7sin(2πx/1000+φ)+0.3sin(2πx/430+2φ)] octants. x is travelled metres and φ is hashed from the pour index. The shift is accepted only if both new neighbours are lower.\n\nIncision. Accumulation A counts cells, including self. It resolves once every donor is resolved; heights resolve once their receivers are. The coarse factor is F = min(6, K·min(√A, C)/D)·s²/(s²+s0²), with C = 4√0.004·M/L and motif length M in metres. The new height is min(h, (h+F·z)/(1+F)), where z is the weighted, already solved receiver height. The surface pass instead uses min(4, K·min(√A,C)·(0.08+0.92s²/(s²+(0.1T)²))/D), where T is talus slope.\n\nTile solver. Each 16×16 tile loads a one-cell halo and performs up to 16 Jacobi rounds, checking for a fixed point every four. Changed tiles wake themselves and neighbours touching changed borders. Two global phases alternate.\n\nLimits. The regional uplift gain, K, T, iteration count and default multipliers come from an external plan, so their values are not visible here.",
+  "differs": "SebLague's version erodes with independent droplets carrying water and sediment. This one solves drainage across the whole grid, so catchment size drives incision and depressions gain explicit outlets, but it has no sediment-capacity or deposition model. The Godot beach simulates live water depth, pipe flux and suspended sand at 1/240 s; this is offline terrain shaping without moving water. The Blender script's thermal pass uses cardinal edges and a fixed 33° slope, whereas this uses eight neighbours and adds hydraulic incision, pit filling and sill breaching. Pick this for large maps needing connected valleys and reusable drainage data. The price is 112 bytes per node, many dispatches and convergence handling. Droplets or thermal-only erosion are far simpler for small decorative terrain.",
+  "contract": "OBSERVED: grids are row-major squares with x increasing by index and y by row. World position is (index + 0.5)·L + origin. Heights are signed metres, A is in cells and slopes are rise/run. A node uses 112 bytes: height, uplift, accumulation, receiver, two flood phases, split flow, two solve phases, thermal data, scratch, priority and five atomics. Source cells use four floats. Simulation state is held in GPU buffers, and the host normally reads the final height raster plus an error count. On resumable runs with an active coast cut, the host also reads back an intermediate height field, modifies it on the CPU and writes it back to the GPU.\n\nRegional edge cells have no receiver, act as outlets and are reset to 0 each cycle. The surface pass does not reset its edges. Missing neighbours are −1.\n\nAtomic minimum on floats needs an order-preserving encoding: flip the sign bit of nonnegative values and invert all bits of negative ones; reverse this to decode.\n\nPROPOSED: expose erode(height, uplift, N, L, settings) returning height, A, receiver pairs, unresolved count and passes used. Reject N < 3, L ≤ 0 and non-finite input. Publish results only when the error count is zero.",
+  "steps": [
+    "Allocate the grid, two solver phases, tile flags and an error counter. Define eight directions in angular order so adjacent entries bound a 45° facet. Precompute a deterministic positive priority q per cell.",
+    "Build a serial reference: priority-flood for W, relaxation for P, topological accumulation, and incision from outlets upstream. Keep it for comparison.",
+    "Implement the flood. Seed edges, relax (W, P) to a fixed point, and record an error if work remains when the budget ends. Then choose receivers and test all facets for a split.",
+    "Label pits by repeated union and compression. In later separate dispatches reduce bed and spill, select the pour index and partially fill. Report an error if adjacent pit cells keep different roots.",
+    "Snapshot heights into ordered integers. Walk one breach per root while reading only the original heights, and combine cuts by minimum. Decode after a barrier.",
+    "Initialise each graph solve with a resolved bit. Solve accumulation from donors, cache F from fixed heights, then solve implicit heights from receivers. Count every unresolved cell.",
+    "Apply two-pass thermal transfer and diffusion through a separate next-height field, then enforce regional boundaries.",
+    "Add 16×16 tile solving, active-tile wakeups, budget retries, and stage checkpoints keyed by budget and all upstream settings. Compare each stage with the serial reference."
+  ],
+  "integration": "OBSERVED regional order: uplift; flood and receivers; pit labelling and fill; split flow; sill carve; accumulation; incision; three thermal passes; diffusion; bounds. Flow and carving read the flood taken before filling.\n\nThermal excess is e_ij = max(0, h_i−h_j−T·m·L·d), with m = 1 normally and 0.95 in finishing. An interior cell loses 0.1·strength·thermalMultiplier·max(e) and shares it in proportion to e. Diffusion blends toward 0.2×each cardinal plus 0.05×each diagonal neighbour. Its weight is multiplied by 0.75 where A ≥ 0.001N².\n\nFinishing clamps heights at zero and edges to 0, runs four thermal passes, then six rounds of flood, fill, flow and carve, then diffuses with weight 0.5·strength. Repetition matters because one basin may drain into another closed basin.\n\nThe surface stage samples the reconstructed terrain and saves the original. Each step routes, accumulates, incises, runs one thermal pass and diffuses. Unrouted steps use raw height as W and skip pit handling; routed steps flood and carve without filling. Only the height change is upsampled, by cubic B-spline, and added to the fine terrain, preserving detail.\n\nConvergence: retry multipliers are 1, 2, 4, 8, 16. Coarse budgets are 64 flood and 128 graph passes, multiplied by at most 4. Surface budgets start at 32 or 64, cap at 512 and scale with max(1, N/1048). Failure clears checkpoints and retries; the last failure is reported.\n\nCheckpoints are kept for eligible sources up to 1024². The scheduler reuses the longest valid stage prefix, restoring node or source data plus control state.\n\nPROPOSED untuned start: N=256, L=20 m, 40 cycles, uplift field 0–1 times 10 m per cycle, M=2400 m, K=0.1, T=0.65, s0=0.2, strength=1, fill multiplier 0.5, main carve 0.5, final carve 1, diffusion weight 0.1. Tune K first, then T, then carving. Use even pass budgets so results finish in phase 0. If the largest retry fails, keep the previous terrain or use the serial solver. Connect height to mesh and collision, and A·L² to river or moisture masks.",
+  "cost": "DERIVED, not measured. With simulation, regional and source grids all 1024²: nodes take 112 MiB, source fields 16 MiB, output 4 MiB, readback about 4 MiB, tile flags 32 KiB and uniforms 64 KiB. That is about 136 MiB before noise tables and checkpoints. Each node checkpoint of that size adds 112 MiB.\n\nAt budget ×1, one regional cycle with carving and one diffusion call encodes about 690 dispatches: 133 flood, 20 pit, 1 flow, 3 carve, 520 for two graph solves, 9 thermal, 2 diffusion, 2 uplift/bounds. The solver upper bound is (64+128+128)·16 = 5120 updates per cell per cycle, or 5.4 billion at 1024². Sleeping tiles and early exits reduce this.\n\nProfile with timestamps around flood, accumulation, incision, pits and thermal separately. Log active tiles per pass, passes to convergence, retries and peak allocation. Test long winding valleys as well as noise, since path length drives pass count.",
+  "risks": "Unresolved cells: long paths exceeded the budget, or receivers form a cycle. Check that every receiver is lexicographically lower, then raise the budget.\nRepeated failure at high multipliers: coarse budgets stop growing at ×4. Log which solve failed.\nStraight or striped channels on flats: missing P or constant q. Visualise P and receiver directions.\nLakes survive finishing: nested basins, weak carving, the 0.5 m floor or the 400-step limit. Plot each walk's stop reason.\nTrenches vanish after resampling: the cut is one cell wide. Verify neighbour lowering.\nResults vary between runs: breach walks read partly cut heights. Separate the snapshot, minimum and decode dispatches.\nSeams every 16 cells: wrong halo or missing diagonal wakeups. Compare with a full-grid solve.\nTerrain loses mass: expected from incision, carving and zeroed edges. Thermal transfer alone should balance before bounds.\nStale terrain after a setting change: incomplete checkpoint key. Include every upstream input and the budget factor.\nAllocation failure: estimate bytes and compare device limits before starting, then reduce N or use the CPU.",
+  "fixture": "Use a 5×5 grid with L=10 m and q=1 everywhere. All edges are 0. Interior cells are 4 except the centre (2,2)=1 and east cell (3,2)=3. Use a combined fill fraction of 0.3 and breach fraction f=0.5.\n\n1. Flood: W(3,2)=3 with P=0. The centre gets W=3 and P = 1+8·exp(−(3−2)/1) ≈ 3.943. Its receiver is (3,2).\n2. Pit: only the centre qualifies, with depth 2. B=1, S=3, pour index 12.\n3. Fill: centre = 1+0.3·2 = 1.6.\n4. Breach: c=min(1.6, 3−0.5·2)=1.6. One step gives c=1.6−0.01·10=1.5, so (3,2) becomes 1.5, a cut of 1.5.\n5. Neighbours: (2,1), (3,1), (2,3) and (3,3) become max(1.5, 4−1.5)=2.5. The centre becomes min(1.6, max(1.5, 0.1))=1.5. Edges stay 0.\n6. The next cell is edge (4,2), already below c=1.4, so the walk stops.\n\nExpected interior rows: [4, 2.5, 2.5], [4, 1.5, 1.5], [4, 2.5, 2.5].\n\nSeparate incision check: h=10, z=4, F=0.5 gives (10+2)/1.5 = 8.\nSeparate thermal check: an interior cell at 10 has one cardinal neighbour at 0 and seven at 10. With threshold 3.6 and strength and multiplier 1, excess is 6.4, so 0.64 moves and the pair becomes 9.36 and 0.64, provided no other transfers touch them.",
+  "test": "These are proposed checks; none has been run.\n\nNormal: reproduce the fixture within 1e-5. On seeded 64² noise, compare W and A with the serial reference: W within 1e-4 m, A within 0.1% relative, and zero unresolved cells. For A, supply identical receivers and weights to both solvers.\n\nGraph: every receiver must be strictly lower in (W, P). Split weights must sum to 1, and A summed over receiverless cells must equal N² within 0.1%.\n\nBoundary: a 3×3 grid with zero edges and centre 5 must have no pit. Flat and negative-height grids must stay finite. Grid sizes 15, 16, 17 and 33 must match a non-tiled solve.\n\nFailure: force a two-pass budget on a long serpentine valley. It must report non-convergence and publish nothing; a sufficient budget must then succeed.\n\nRegression: incision never raises a cell. Breaching never raises a cell. Thermal transfer preserves total height within 1e-5 relative before bounds. Reversing basin processing order gives bit-identical breach heights. A checkpoint resume matches a clean run on the same device, and changing K invalidates the regional stage and everything after it.",
+  "evidence": [
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 5,
+      "end": 11,
+      "symbol": "routingPriority"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 55,
+      "end": 79,
+      "symbol": "seededRoutingPriority"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 106,
+      "end": 111,
+      "symbol": "floodInit"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 147,
+      "end": 203,
+      "symbol": "depthCost"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 204,
+      "end": 231,
+      "symbol": "tileChanged"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 235,
+      "end": 262,
+      "symbol": "flatDrop"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 263,
+      "end": 291,
+      "symbol": "localResponse"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 292,
+      "end": 305,
+      "symbol": "pitReduce"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 307,
+      "end": 337,
+      "symbol": "sillFlow"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 338,
+      "end": 347,
+      "symbol": "thermalFlux"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 405,
+      "end": 417,
+      "symbol": "surfaceReconstruct"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.wgsl",
+      "start": 452,
+      "end": 457,
+      "symbol": "surfaceWeights"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 285,
+      "end": 295,
+      "symbol": "generateWithBudget"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 325,
+      "end": 335,
+      "symbol": "coarseFactor"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 404,
+      "end": 416,
+      "symbol": "simulationN"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 480,
+      "end": 534,
+      "symbol": "solveStats"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 535,
+      "end": 545,
+      "symbol": "thermal"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 594,
+      "end": 640,
+      "symbol": "stageKey"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 683,
+      "end": 719,
+      "symbol": "cutCoastField"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 731,
+      "end": 765,
+      "symbol": "regionalFinish"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 817,
+      "end": 840,
+      "symbol": "surfacePasses"
+    },
+    {
+      "path": "rust/bridge/terrainErosion.ts",
+      "start": 871,
+      "end": 919,
+      "symbol": "ConvergenceError"
+    }
+  ],
+  "files": [
+    "rust/bridge/terrainErosion.wgsl#L5-L11",
+    "rust/bridge/terrainErosion.wgsl#L55-L79",
+    "rust/bridge/terrainErosion.wgsl#L106-L111",
+    "rust/bridge/terrainErosion.wgsl#L147-L203",
+    "rust/bridge/terrainErosion.wgsl#L204-L231",
+    "rust/bridge/terrainErosion.wgsl#L235-L262",
+    "rust/bridge/terrainErosion.wgsl#L263-L291",
+    "rust/bridge/terrainErosion.wgsl#L292-L305",
+    "rust/bridge/terrainErosion.wgsl#L307-L337",
+    "rust/bridge/terrainErosion.wgsl#L338-L347",
+    "rust/bridge/terrainErosion.wgsl#L405-L417",
+    "rust/bridge/terrainErosion.wgsl#L452-L457",
+    "rust/bridge/terrainErosion.ts#L285-L295",
+    "rust/bridge/terrainErosion.ts#L325-L335",
+    "rust/bridge/terrainErosion.ts#L404-L416",
+    "rust/bridge/terrainErosion.ts#L480-L534",
+    "rust/bridge/terrainErosion.ts#L535-L545",
+    "rust/bridge/terrainErosion.ts#L594-L640",
+    "rust/bridge/terrainErosion.ts#L683-L719",
+    "rust/bridge/terrainErosion.ts#L731-L765",
+    "rust/bridge/terrainErosion.ts#L817-L840",
+    "rust/bridge/terrainErosion.ts#L871-L919"
+  ],
+  "blobs": {
+    "rust/bridge/terrainErosion.wgsl": "1348605bf98f65a0312fed5bff464d7cc3828c8f",
+    "rust/bridge/terrainErosion.ts": "95f8683724be9b3fc1d1d4e9ce5c328b7c5164a3"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:12:08.542Z"
+  },
+  "brief": "In-engine oblique view of a generated mountain region: a river escapes a brimming highland lake through a narrow breached notch in its rim, then winds across lowlands past a tiny historical town. One large basin, strong low sunlight, deep relief. Thin overlay: a fine glowing line runs from the lake's pour point down through the notch, with a faint dashed profile of the former rim and small downslope flow arrows."
+}

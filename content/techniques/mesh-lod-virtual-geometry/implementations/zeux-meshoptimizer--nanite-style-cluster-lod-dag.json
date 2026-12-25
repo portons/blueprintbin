@@ -1,0 +1,239 @@
+{
+  "id": "mesh-lod-virtual-geometry--zeux-meshoptimizer--nanite-style-cluster-lod-dag",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Nanite-style cluster LOD DAG",
+  "repo": "zeux/meshoptimizer",
+  "sha": "67a14bf4845963b35b67f857234ab3baf62260d9",
+  "tech": "C / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Offline builder that repeatedly groups neighbouring triangle clusters, locks positions shared between groups, simplifies each group to about half and re-splits it, emitting groups whose nested bounds let a renderer pick a consistent cut by a local error test.",
+  "needs": "Inputs: an indexed triangle list (32-bit indices, count divisible by 3), float3 positions, and optionally per-vertex float attributes with weights, a mask of attributes that form seams, and per-vertex lock flags.\n\nYou must supply five helpers. The two files call them but do not contain their algorithms:\n- a cluster splitter with vertex and triangle limits;\n- an attribute-aware simplifier with vertex locks that returns an object-space error;\n- an exact-position weld map;\n- a bounding-sphere merge;\n- a spatial ordering of points.\n\nMinimal proposed versions are given in the steps and integration. At runtime you need the camera position in mesh space, cot(fovY/2), the positive near distance and the viewport height.",
+  "mechanism": "**Why it works.** A group is simplified as one patch. Interior edges, including old cluster borders, may collapse; positions shared with another current group may not. Members and simplified products therefore meet neighbours on the same vertices. Both sides of the switch refer to one record, the group's (sphere, error). Regrouping at the next level can turn a locked border into an interior one.\n\n**Preparation (observed).** Vertices with equal positions map to a canonical index. If a protect mask is set, a non-canonical copy whose masked attribute differs from the canonical vertex's gets a Protect bit. The mesh is split into clusters with error 0, a precise sphere, and refined = -1 (original geometry).\n\n**Grouping (observed).** If the cluster count is at most the target T, all form one group. Otherwise:\n1. Deduplicate each cluster's welded indices. The adjacency weight is the number of positions two clusters share.\n2. Start with one group per cluster in a min-heap keyed by vertex count.\n3. Pop the smallest group. If its size is at least T, finalize it.\n4. Otherwise score each unfinalized neighbour whose combined size is at most M = T + floor(T/3):\n   score = s·(1/sqrt(Va) + 1/sqrt(Vb))·(1 + 0.4·Ra/Rm)\n   Here s is the shared count, V the vertex counts, Ra the popped group's radius and Rm the radius of the two merged spheres. The last factor applies only when positions are supplied.\n5. Merge the best neighbour, set V = max(1, Va + Vb − s), and push the group back. With no candidate, finalize it.\n\nWith positions supplied, a second pass handles undersized groups by proximity alone. It recursively splits group centres at the mean of the highest-variance axis, stopping at 8 groups or when the total cluster count is at most M. It uses a half-count split if either side has 4 or fewer groups or depth reaches 40. In each leaf, every group below T joins the partner with the largest Ra/Rm that fits within M.\n\n**Locking (observed).** Each level clears lock bit 0 and scratch bit 7. Groups are visited in order: first, positions already marked \"seen\" become locked; then the group's own positions are marked seen. The two passes stop a group from locking its own interior. The lock is copied to every vertex at that position, Protect bits survive, and caller locks are ORed in.\n\n**Simplification (observed calls).** The target is 3·floor(triangles·0.5) indices with an effectively unlimited, absolute error. Default options are sparse, error-clamped and permissive. If the target is missed, a permissive retry is optional, then a sloppy simplifier runs on a de-indexed copy of the group, with locks. Its relative error is multiplied by the scale that meshopt_simplifyScale returns for that de-indexed group copy (not for the whole mesh), and then by the sloppy error factor, 2 by default. An empty result becomes the group's first triangle. An optional cap, off by default, is e = min(e, k·L), where k is the configured edge-limit factor and L² is the maximum over triangles of max(shortest², longest²/4).\n\n**State transitions (observed).**\n- Output above 0.85 of the input indices: the group is stuck. It is emitted immediately with error FLT_MAX, and its members leave the pool without a retry.\n- Otherwise E = max(Echild·a, e) + e·b, with a = 1, b = 0 by default. Echild is the largest member error. The sphere is the merge of the members' *stored* spheres, not a tight refit, which could break nesting. The group is emitted, the result is re-split, and the new clusters inherit (sphere, E) and record the group ID as refined.\n\nThe loop ends at one cluster or none. A remaining cluster is emitted as a terminal group.\n\n**Optional border dilation (observed, off by default).** This is aimed at foliage. A is the area of triangles having an open edge that is not locked at both ends. If Aold/4 ≤ Anew < Aold, the offset distance is D = (Aold − Anew)/perimeter. Each unlocked border position moves by n·D/max(|n|², 0.15), where n is its edge-length-weighted mean outward edge normal. This mutates positions in place.\n\n**Limit (derived).** Locks consider only clusters still in the pool. Once a stuck group leaves, nothing in these files keeps its border locked at later levels, so neighbours may move away from it.",
+  "differs": "Bevy and Scthe delegate grouping to METIS; this source includes its own heap-based partitioner, normalizing shared positions by group size and adding a proximity bonus. VictorZakharov grows groups from Morton-ordered seeds, and apekshik's builder uses greedy matching rounds. Those two builders let stuck clusters try again; here a stuck group becomes terminal immediately, which is simpler but can leave more unreduced geometry. Scthe adds errors and limits simplification error; this takes the maximum by default and leaves error unlimited, with a sloppy fallback. The other meshoptimizer entry covers the edge-collapse simplifier itself, not the hierarchy. This version also adds optional border dilation and a per-level group forest. Choose it for a configurable, callback-driven offline builder; choose another for a finished GPU renderer or streaming system.",
+  "contract": "**Observed output.** One callback per group, in build order, with depth, simplified bounds and an array of member clusters. Each cluster has refined, bounds, indices into the original vertex buffer, index count and unique vertex count. The callback's return value becomes refined for the clusters produced from that group.\n\n**Units and spaces.** Centre, radius and error are in mesh-space length units.\n\n**Ownership.** The builder owns the working arrays. Treat pointers as valid only during the callback and copy the indices. With dilation enabled, copy positions too, because later groups overwrite them.\n\n**Two kinds of bounds.** Use group bounds for LOD decisions. Cluster bounds are for culling only; an option recomputes them tightly for simplified clusters, so they need not nest.\n\n**Boundary conditions.**\n- Terminal groups have error FLT_MAX, meaning \"never replace my members\".\n- refined = -1 means no finer data exists.\n- M is a hard cap in the partitioner; T is only a target.\n- a must be at least 1 and b at least 0 to guarantee that errors never decrease (derived).\n\n**Hierarchy output.** A flat node array in which nodes[0..levels−1] are the roots of one tree per DAG level. An internal node stores a child offset and count, with group = −1. A leaf stores one group index.",
+  "steps": [
+    "Weld and flag. Hash exact positions (treat -0 as +0) to build remap[v]. Allocate one lock byte per vertex: bit 0 = locked, bit 7 = scratch, another bit = Protect. Set Protect where masked attributes differ from the canonical vertex. Reject out-of-range indices and non-finite positions.",
+    "Split into clusters. Proposed minimal splitter: grow from a seed triangle, repeatedly adding the edge-adjacent unused triangle that introduces the fewest new vertices, breaking ties by distance to the running centroid. Close the cluster at 128 triangles or 128 vertices, or when no neighbour remains. Store unique vertex count, index range, sphere, error 0 and refined -1.",
+    "Group clusters. Build position-to-cluster lists, then shared-count adjacency, then run the min-heap merge with T = 16, M = 21 and the score in mechanism. Follow with the spatial pass for undersized groups. Prefix-sum the group sizes and reorder clusters so each group is contiguous. Optionally order groups along a space-filling curve.",
+    "Lock borders. Clear bits 0 and 7, run the two-pass seen/lock sweep per group on canonical positions, then copy bit 0 to all co-located vertices and OR in caller locks. Proposed addition: keep a separate persistent flag for every position used by an emitted stuck group, and OR it in at all later levels.",
+    "Simplify each group. Proposed minimal simplifier: accumulate area-weighted plane quadrics Q and total weight W per welded position; consider edge collapses onto an existing endpoint only, so original vertex indices remain usable. Cost = sqrt(max(0, Q(x))/W), using the summed Q and W of both endpoints, or 0 if W = 0. Never move locked positions. Move open-border positions only along the border. Reject normal flips, link-condition failures and seam collapses where a vertex copy has no matching copy at the destination. Collapse cheapest first until the target or no legal edge; return the largest accepted cost as e. This version ignores attribute error, so protect seams explicitly.",
+    "Accept or terminate. If the result is empty, use the first input triangle. If output indices > 0.85 x input, emit the group with error FLT_MAX and drop its members from the pool. Otherwise compute E and the merged sphere, emit the group, split the simplified indices, and give every new cluster that sphere, E and group ID.",
+    "Iterate. Swap the pending pool in, increment depth and repeat from grouping while more than one cluster remains. Emit a single leftover cluster as a terminal group. If the pool is empty, stop; every branch already ended in a terminal group.",
+    "Build the forest. For each depth, make one leaf per group. While the row has more than one node, order it into spatial runs of W nodes, append that row to the array, and replace it with parents holding the merged sphere and maximum error. Write the final node to the slot for that depth."
+  ],
+  "integration": "**Observed defaults for maximum triangles N (4–256).**\n- Raster: max vertices N, min triangles floor(N/3), T 16, split factor 2, reduction ratio 0.5, stuck threshold 0.85, sloppy fallback on, permissive on, local cluster optimization level 1. Group sorting, edge limit, regularization, fold preservation, dilation and tight bounds are off.\n- Ray tracing: min triangles floor(N/4), max vertices min(256, 2N), spatial splitter with fill weight 0.5.\n\n**Proposed start:** N = 128, forest width W = 8, pixel threshold τ = 1.\n\n**Sphere merge (proposed).** Fold spheres pairwise. With centre distance d and radii r, R: keep whichever sphere contains the other; otherwise R' = (d + r + R)/2, moving the first centre toward the second by R' − r. After the fold, set the radius to max(|c − ci| + ri) over all inputs and multiply by 1.0001 to absorb rounding.\n\n**Runtime decision.** The projection formula and rule are documented in the source header; no renderer is supplied. For group g:\n\nP(g) = E / max(|centre − camera| − radius, znear) · cot(fovY/2)/2\n\nThis is a fraction of screen height. Let t = τ/H, with H in pixels. Draw cluster c, contained in group g, iff:\n\nP(g) > t and (refined(c) = −1 or P(refined(c)) ≤ t)\n\n**Proposed frame order.**\n1. Transform the camera to mesh space. For uniform instance scale, divide znear by that scale. For nonuniform scale, compute world distances and multiply error and radius by the largest axis scale.\n2. Start from every per-level root. Skip a node if P(node) ≤ t; otherwise push its children. At a leaf, test the group's clusters.\n3. Cache P per group per view, so all consumers use a bit-identical value.\n4. Cull survivors by cluster sphere, then write their index ranges to indirect draws, mesh-shader tasks or a CPU draw list.\n\nDo not cull LOD nodes with a different threshold or camera from the cluster test.\n\n**Fallback (proposed).** For streaming, define R(g) = resident(g) and P(g) > t. Draw c iff R(g) and (refined(c) = −1 or not R(refined(c))). Keep terminal groups resident, and load a group only after every group that contains its products. Missing fine data then selects coarser clusters without overlap. If the simplifier fails, emit the group as terminal rather than losing geometry.",
+  "cost": "These figures are derived, not measured.\n\n**Build memory.** Remap is 4 bytes per vertex and locks 1 byte. Dilation adds 16 bytes per vertex plus an 8-byte-per-slot edge table, with a power-of-two slot count of at least 1.5 × group indices. A maximum group of 21 clusters × 128 triangles is 8,064 indices, about 32 KB.\n\n**Output.** If every level halves exactly, total triangles approach twice the source. For 1 million triangles that is about 6 million indices, or 24 MB at 32 bits. Leaves number at least 7,813 at 128 triangles each, or about 489 groups at 16 clusters each. Partly filled clusters and weaker reduction raise these numbers.\n\n**Work.** Each level performs lock sweeps over all V vertices as well as active indices, so many levels on a large vertex buffer cost O(V·levels). The hierarchy builder rescans all groups for every level. Leaves of the spatial merge pass compare all pairs, but each leaf is bounded in size.\n\n**Node bound (observed).** Start with the level count; while f > 1, starting at the group count, add f + levels and set f = ceil(f/W).\n\n**Profiling plan.** Time weld, grouping, locking, simplification and splitting separately per level. Record active clusters, stuck groups, locked-position fraction, fallback count and mean triangles per cluster. At runtime record nodes visited, groups projected and clusters drawn over a fixed camera path.",
+  "risks": "- **Cracks along group borders:** locks were computed from raw indices rather than welded positions, or not copied to all co-located vertices. Compare the locked bit across each weld class.\n- **Cracks only beside stuck groups:** their borders were released after they left the pool. List positions shared with terminal groups and check that they persist; enable the persistent lock.\n- **Overlapping or missing patches:** a consumer used cluster bounds, a tight refit, or a separately computed error. Assert that every product references the producing group's record and that parent spheres contain child spheres.\n- **Stuck far too early:** too many locked positions or protected seams, or disconnected pieces. Plot locked fraction and output/input ratio per group; inspect group shapes.\n- **Groups follow seams or stay undersized:** adjacency was built without welding, so seams hide neighbours. Check shared counts for a known neighbouring pair.\n- **LOD switches at the wrong distance on differently sized meshes:** simplifier error is relative or squared but treated as absolute length. Scale the mesh by 10 and confirm that errors scale by 10.\n- **Coarse levels appear too late:** attribute error may dominate. Test clamped error, then the edge-length cap.\n- **Corrupted finer levels with dilation:** positions were not copied in the callback before mutation. Hash each group's copied positions at emission and again at the end.\n- **Wrong finer-group links:** the callback did not return its stored group ID.",
+  "fixture": "**A. Accept and combine.** A group has 4 clusters of 128 triangles: 512 triangles, 1,536 indices. Target = 3·floor(512·0.5) = 768. The stuck limit is 1,536·0.85 = 1,305.6, so 435 triangles (1,305 indices) is accepted and 436 (1,308) is stuck. With Echild = 0.01 and e = 0.02, E = max(0.01, 0.02) + 0 = 0.02. With Echild = 0.03, E = 0.03.\n\n**B. Partner choice.** Popped group: V = 100, radius 1. Both candidates also have V = 100, radius 1.\n- X shares 20, centre distance 2: Rm = (2+1+1)/2 = 2. Score = 20·(0.1+0.1)·(1+0.4·0.5) = 4.8.\n- Y shares 22, distance 8: Rm = 5. Score = 22·0.2·(1+0.4·0.2) = 4.752.\n\nX wins; without positions Y wins, 4.4 to 4.0. After merging X, V = 100+100−20 = 180.\n\n**C. Selection.** Take E = 0.02, radius 2, cot(fovY/2) = 1, H = 1080, τ = 1, znear = 0.1. Members have refined = −1, and the products sit in a terminal group.\n- Camera distance 10: 0.02/8·0.5·1080 = 1.35 px, above 1. Draw the members, not the products.\n- Camera distance 20: 0.02/18·540 = 0.6 px. Draw the products, not the members.\n- The switch distance is 0.02·540/1 + 2 = 12.8.\n\n**D. Forest.** Ten groups, W = 4, two levels holding 9 and 1 groups. Bound = 2 + (10+2) + (3+2) = 19. Actual: 2 root slots + 9 leaves + 3 parents = 14 nodes. The second level's root is itself a leaf.",
+  "test": "These are checks to run; none have been executed here.\n\n**Normal**\n1. Reproduce fixtures A–D. Integers and choices must match exactly, floats within 1e-5 relative.\n2. Build a closed 100k-triangle sphere. For every accepted group, check that each product's stored error is at least each member's, and that the group sphere contains member spheres within 1e-5 of the radius.\n3. For 1,000 random cameras, compute the cut with cluster culling off and count welded directed edges. Every edge must have exactly one opposite. Use a closed, consistently wound manifold, the persistent lock and a topology-preserving simplifier (no sloppy fallback).\n4. Compare forest traversal with a brute-force scan of all clusters: the selected sets must be identical.\n\n**Boundary**\n1. Empty input emits no groups. One cluster emits one terminal group.\n2. Exactly 16 clusters form one group; 17 connected clusters run the partitioner, and no group exceeds 21.\n3. Locking every vertex makes every group terminal at depth 0 for a mesh of two or more clusters, with input triangles preserved, provided the simplifier honours locks.\n4. A simplifier stub returning nothing must yield one triangle, never an empty cluster.\n\n**Regression**\n1. Split a cube's vertices by UV without moving them. Co-located vertices must have equal bit 0 at every level when no caller locks are given.\n2. Force one group to be stuck while its neighbours simplify for two more levels. With the persistent lock, its border positions must remain in the neighbours.\n3. Scale the mesh by 10: errors and radii scale by 10 within tolerance when the simplifier is scale invariant.\n4. Build twice in single-threaded mode: outputs must be byte-identical.",
+  "evidence": [
+    {
+      "path": "demo/clusterlod.h",
+      "start": 104,
+      "end": 163,
+      "symbol": "clodBounds"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 182,
+      "end": 191,
+      "symbol": "clodBuildHierarchy"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 244,
+      "end": 254,
+      "symbol": "boundsMerge"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 256,
+      "end": 306,
+      "symbol": "clusterize"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 308,
+      "end": 364,
+      "symbol": "partition_offsets"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 366,
+      "end": 416,
+      "symbol": "lockBoundary"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 424,
+      "end": 456,
+      "symbol": "meshopt_simplifyScale"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 458,
+      "end": 494,
+      "symbol": "simplify_error_factor_sloppy"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 496,
+      "end": 525,
+      "symbol": "simplify_error_edge_limit"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 527,
+      "end": 547,
+      "symbol": "outputGroup"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 560,
+      "end": 602,
+      "symbol": "boundaryArea"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 604,
+      "end": 658,
+      "symbol": "dilateBorders"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 658,
+      "end": 688,
+      "symbol": "dilate_offsets"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 702,
+      "end": 746,
+      "symbol": "clodDefaultConfigRT"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 756,
+      "end": 795,
+      "symbol": "attribute_protect_mask"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 797,
+      "end": 852,
+      "symbol": "simplify_threshold"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 854,
+      "end": 869,
+      "symbol": "FLT_MAX"
+    },
+    {
+      "path": "demo/clusterlod.h",
+      "start": 876,
+      "end": 935,
+      "symbol": "clodBuildHierarchyBound"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 23,
+      "end": 56,
+      "symbol": "filterClusterIndices"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 157,
+      "end": 203,
+      "symbol": "adjacency"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 270,
+      "end": 305,
+      "symbol": "boundsScore"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 307,
+      "end": 362,
+      "symbol": "pickGroupToMerge"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 364,
+      "end": 413,
+      "symbol": "mergeLeaf"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 436,
+      "end": 476,
+      "symbol": "kMergeDepthCutoff"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 484,
+      "end": 533,
+      "symbol": "max_partition_size"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 535,
+      "end": 590,
+      "symbol": "best_shared"
+    },
+    {
+      "path": "src/partition.cpp",
+      "start": 592,
+      "end": 621,
+      "symbol": "mergeSpatial"
+    }
+  ],
+  "files": [
+    "demo/clusterlod.h#L104-L163",
+    "demo/clusterlod.h#L182-L191",
+    "demo/clusterlod.h#L244-L254",
+    "demo/clusterlod.h#L256-L306",
+    "demo/clusterlod.h#L308-L364",
+    "demo/clusterlod.h#L366-L416",
+    "demo/clusterlod.h#L424-L456",
+    "demo/clusterlod.h#L458-L494",
+    "demo/clusterlod.h#L496-L525",
+    "demo/clusterlod.h#L527-L547",
+    "demo/clusterlod.h#L560-L602",
+    "demo/clusterlod.h#L604-L658",
+    "demo/clusterlod.h#L658-L688",
+    "demo/clusterlod.h#L702-L746",
+    "demo/clusterlod.h#L756-L795",
+    "demo/clusterlod.h#L797-L852",
+    "demo/clusterlod.h#L854-L869",
+    "demo/clusterlod.h#L876-L935",
+    "src/partition.cpp#L23-L56",
+    "src/partition.cpp#L157-L203",
+    "src/partition.cpp#L270-L305",
+    "src/partition.cpp#L307-L362",
+    "src/partition.cpp#L364-L413",
+    "src/partition.cpp#L436-L476",
+    "src/partition.cpp#L484-L533",
+    "src/partition.cpp#L535-L590",
+    "src/partition.cpp#L592-L621"
+  ],
+  "blobs": {
+    "demo/clusterlod.h": "fd83f7164fb0f215a14ec7b555950fa46df1a4ff",
+    "src/partition.cpp": "5f0426da696c972429a60ff995c91a12ae83aa7a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:51:59.490Z"
+  },
+  "brief": "In-engine close view of one weathered stone guardian head, filling the frame against a plain dark backdrop. A thin wireframe overlay divides it into a few large cluster patches. Left half: many tiny triangles. Right half: far fewer, broad triangles. Between them runs one bold glowing seam, the locked group border, with bright dots where fine and coarse edges meet on exactly the same vertices. The stone surface stays smooth, continuous and crack-free."
+}

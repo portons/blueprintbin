@@ -1,0 +1,309 @@
+{
+  "id": "encrypted-packet-framing--mas-bandwidth-netcode",
+  "technique": "encrypted-packet-framing",
+  "variant": "AEAD with sequence-number nonces",
+  "repo": "mas-bandwidth/netcode",
+  "sha": "1ec37c13e78a3bcae6f8d97778c344ffc27aedd9",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Frame each datagram as a self-describing prefix byte, a trimmed little-endian sequence and an AEAD-sealed body, using the sequence as nonce under per-connection, per-direction keys and authenticating protocol version, protocol ID and prefix.",
+  "needs": "- ChaCha20-Poly1305, IETF variant: 32-byte key, 12-byte nonce, 16-byte tag appended to the ciphertext. Use a vetted library.\n- HChaCha20: 32-byte key, 16-byte input, 32-byte output, with the standard ChaCha constant. The source passes a null constant to libsodium, which selects it.\n- A cryptographic random source, unsigned 64-bit integers, constant-time comparison and secure memory wipe.\n- Two independent random 32-byte root keys per session, client-to-server (C2S) and server-to-client (S2C), already known to both peers. The source carries them in an encrypted connect token. Issuing that token is outside this guide, so you must supply an equivalent secure channel. Never send root keys in clear.\n- An unreliable datagram transport that reports the source address.\n- A 64-bit protocol ID, equal on both peers and different for incompatible builds.",
+  "mechanism": "OBSERVED\n\nWhy it works: an AEAD needs a nonce that never repeats under a key, but the nonce need not be secret. A per-sender counter meets this without sending a 12-byte nonce. Leading zero bytes of the counter are trimmed, and the prefix records how many bytes remain.\n\nKey derivation: packetKey = HChaCha20(key = root key for that direction, input = clientSalt[8] || serverNonce[8]). Fresh salt and nonce make each connection's keys distinct even though its counters start low. Separate roots mean client sequence 5 and server sequence 5 never share a key/nonce pair.\n\nSealing:\n1. n = the smallest byte count from 1 to 8 that holds the sequence. Zero uses 1 byte.\n2. prefix = type | (n << 4).\n3. Write the prefix, then n sequence bytes, least significant first.\n4. Denied (type 1) and challenge (type 2) packets then carry the 8-byte serverNonce in clear.\n5. Write the plaintext body and seal it in place. The tag adds 16 bytes.\n\nNonce = four zero bytes || sequence as 8 bytes. Associated data (AD) = 13 version bytes (\"NETCODE 1.03\" plus NUL) || protocolId (8 bytes) || prefix, 22 bytes in total. Types 1 and 2 append serverNonce, giving 30. The AD is rebuilt by the receiver; the version and protocol ID are not sent in encrypted packets. The sequence is absent from the AD, but altering it changes the nonce, so authentication still fails.\n\nOpening: validate the header, reconstruct the sequence, check replay, authenticate and decrypt, then advance replay state. Because the advance follows authentication, a forged high sequence cannot move the window.\n\nBootstrap: the client cannot derive keys until it learns serverNonce. While requesting, it reads the clear nonce from a denied or challenge packet, derives a candidate S2C key and tries to open the packet. Only a successfully opened challenge commits the nonce and both keys.\n\nNonce partition: the server sends handshake (global) packets and connected-client packets under the same S2C packet key. Global sequences start at 2^63, and per-client sequences start at 0, so the ranges are disjoint. The global counter is re-seeded at each server start.\n\nException: a connection request has first byte 0 and uses a separate, unencrypted outer format containing an encrypted token.\n\nLIMITS OF THE EVIDENCE: the 64-bit writer body and type enumeration are not in the supplied excerpt. Little-endian 64-bit fields are inferred from the visible 16-bit writer and sequence loop; the fixture will expose a mistake. Types 1, 2 and 4 are visible in test vectors or comments. Response=3, payload=5 and disconnect=6 are inferred from ordering.",
+  "contract": "OBSERVED wire layout, in bytes:\n\n| Field | Size |\n|---|---|\n| prefix | 1 |\n| sequence | n = 1..8 |\n| serverNonce, types 1 and 2 only | 8 |\n| ciphertext | B |\n| tag | 16 |\n\nTotal = 1 + n + H + B + 16, where H is 8 for types 1 and 2 and otherwise 0.\n\nPlaintext size B by type:\n- Denied (1): 0\n- Challenge (2): 308, an 8-byte challenge sequence plus a 300-byte opaque token\n- Response (3): 308, same body\n- Keep-alive (4): 8, clientIndex and maxClients as 32-bit integers\n- Payload (5): 1..1200\n- Disconnect (6): 0\n\nThe packet buffer is 1300 bytes. The largest payload packet is 1 + 8 + 1200 + 16 = 1225.\n\nOwnership and lifetime:\n- Each connection direction owns one 32-byte packet key and one u64 send counter.\n- Each receiver owns one replay window: a u64 most-recent value plus 256 u64 slots. Empty slots hold 2^64-1.\n- The client regenerates its salt, clears its packet keys and resets replay state before each connection attempt.\n- The encrypt and decrypt operations work in place, so the receive buffer is modified. A successful open returns a separately allocated packet and its sequence; the consumer must free it.\n\nFailure output is no packet. The reader may already have written the unauthenticated sequence to its output, so callers must ignore that value on failure.\n\nCoordinate spaces do not apply. Sequences are dimensionless packet counts, not times or byte offsets. They do not wrap in this design, and 2^64-1 is reserved and rejected by the reader.\n\nPROPOSED API: seal(type, body, sequence, key, protocolId, optional serverNonce) returns bytes or an error. open(bytes, key, protocolId, allowedTypes, optional replay) returns type, sequence and body, or a reject reason.",
+  "steps": [
+    "Build byte primitives. Write and read u32 and u64 least significant byte first, with explicit shifts rather than struct copies. Implement n as the smallest value in 1..8 for which the remaining high bytes are zero. Check 0 -> 1, 0xFF -> 1, 0x100 -> 2 and 2^63 -> 8.",
+    "Wrap the crypto. Expose HChaCha20 and IETF ChaCha20-Poly1305 with an appended 16-byte tag. Derive one packet key per direction from its root key and clientSalt || serverNonce, in that order. Run the derivation and packet vectors in the fixture before adding networking.",
+    "Implement seal. Validate type, body size, output capacity and sequence. Write prefix and trimmed sequence, add serverNonce for types 1 and 2, and copy the body. Build the 22- or 30-byte AD and the 12-byte nonce, then seal only the body. Return header length + body length + 16.",
+    "Implement structural checks in open. Require a key and at least 18 bytes. Decode type and n, reject unknown or disallowed types, require n in 1..8, and require at least 1 + n + H + 16 bytes. Reconstruct the sequence and reject 2^64-1.",
+    "Add the replay window. For types 4 and above, test the sequence before decrypting. Rebuild AD and nonce from local constants and received header fields, then decrypt. Advance the window only after authentication succeeds, then enforce the exact body size for the type.",
+    "Add connection state. The client generates a fresh salt for each attempt. The server generates a fresh nonce for a new mapping and derives both keys. The client opens the challenge with a candidate key and commits both keys only on success. Restrict accepted types by connection state.",
+    "Assign counters. Use one client counter for all client sends, one server counter per connected client starting at 0, and one server global counter starting at 2^63 for denied and challenge packets. Consume a value for every seal and never reuse it for a different packet.",
+    "Connect the output. Route decoded control packets to the connection state machine and payload bodies, with their sequence, to a bounded receive queue. Run the fixture and tamper tests on every target platform."
+  ],
+  "integration": "OBSERVED receive order:\n1. The client drops packets from any address other than its selected server before opening them, so they cannot affect replay state. The server finds the key by source address.\n2. Choose the allowed types. Client requesting: denied, challenge. Client responding: denied, keep-alive, payload, disconnect. Client connected: keep-alive, payload, disconnect. Server: request, response, keep-alive, payload, disconnect.\n3. Open the packet, then dispatch it. Payloads are queued only for a connected client; the queue holds 256 packets and frees a new packet when full.\n\nReplay rule, for sequence s, most-recent value m and slot i = s mod 256:\n- Reject if s = 2^64-1.\n- Reject if m >= 256 and s <= m - 256. This form avoids overflow.\n- Accept if slot[i] is empty.\n- Otherwise reject if slot[i] >= s, else accept.\n\nAfter authentication, set m = max(m, s) and slot[i] = s. Reset sets m = 0 and every slot to empty. The server supplies a replay window only once the sender has a client slot; packets below type 4 bypass replay checking.\n\nA packet that authenticates but has a wrong body size has already consumed its replay entry. Every rejection silently drops the datagram; there is no error reply.\n\nThe server update receives, sends, then checks timeouts. Client counters are also incremented for unencrypted connection requests, so the first encrypted client sequence need not be 0. Changing to the next server resets salt and keys; the visible per-attempt reset does not reset the client counter.\n\nTuned values: window 256 packets, payload cap 1200 bytes, packet buffer 1300 bytes, periodic control/keep-alive rate 10 Hz.\n\nPROPOSED choices for a new engine:\n- Reject type 0 in the encrypted reader. Handle an exact first byte of 0 in a separate request parser.\n- Refuse to seal ordinary sequences at or above 2^63, and global sequences at 2^64-1. Force a new session instead of wrapping.\n- If sealing fails, send nothing and discard that sequence. The visible callers do not explicitly branch on the error result.\n- Protect a shared counter with one owner thread or an atomic reservation. Two threads must never seal with the same value.\n- Reset the server replay window whenever new packet keys are installed. The supplied excerpt does not show where the source does this.\n- Use your own fixed-length version tag for a private protocol. Keep the exact 13 source bytes when running the supplied vectors.\n- Do not resume a session from saved keys with an older counter. Establish new keys.\n\nConnect the decoded payload to the game's message layer. Encryption does not add ordering, retransmission or fragmentation.",
+  "cost": "Derived from the layout, not measured.\n\nBandwidth: a payload packet adds 17 + n bytes before UDP/IP headers. At 60 packets/s with a 3-byte sequence, that is 20 * 60 = 1200 bytes/s per direction. A keep-alive with a 1-byte sequence is 26 bytes, so 10 Hz costs 260 bytes/s.\n\nMemory: logical replay state is 8 + 256 * 8 = 2056 bytes per receiving connection. Two packet keys add 64 bytes and a send counter adds 8, giving 2128 bytes before padding, queues and handshake data.\n\nCrypto work for a 1200-byte payload:\n- ChaCha20: 19 data blocks plus 1 block for the Poly1305 key = 20 blocks.\n- Poly1305: 2 padded blocks for the 22-byte AD, 75 ciphertext blocks and 1 length block = 78 blocks.\n- Opening performs the same block counts. Key derivation is one HChaCha20 call per direction per new mapping, not per packet. A client in the requesting state also derives a candidate key for each plausible denied or challenge packet.\n\nReplay lookup and update are O(1).\n\nProfiling plan: in a release build, time seal and open separately for bodies of 1, 64, 256 and 1200 bytes. Record median and 99th percentile, allocations per packet, and rejects by reason. Then flood with bad-tag packets at the expected peak rate; these cost authentication work but should create no packet allocation. Compare CPU time with the engine's own network budget.",
+  "risks": "- All packets fail authentication: the peers differ in direction key, salt/nonce order, protocol ID, version NUL, byte order or AD length. Compare the hex of the derived test key, nonce and AD against the fixture. Do not log production keys.\n- Only denied and challenge packets fail: serverNonce was omitted from the AD, or was encrypted instead of left in clear. Check for a 30-byte AD and a body starting at 1 + n + 8.\n- Failures start at sequence 256: n or the byte order is wrong. Test 255, 256 and 65536.\n- Confidentiality or forgery protection breaks without visible errors: a key/nonce pair was reused after a restart, thread race or counter reset. In test builds, record (key, nonce) pairs and fail on a repeat. The source has an optional audit for this.\n- Handshake and connected packets collide: the global counter was not re-seeded to 2^63. Assert its high bit on every global send.\n- Valid traffic is dropped after a forged packet: the window advanced before authentication. Corrupt a tag and assert that every replay field is unchanged.\n- Late packets are lost: reordering exceeded the 256-sequence window. Log m - s for rejects. Keep-alives and disconnects consume sequences as well as payloads.\n- A new session rejects its first packets: old replay state survived a key change. Reset both together.\n- Retrying open on the same buffer fails: decryption is in place. Keep an untouched copy for tests.\n- Handshake packets can be replayed: types below 4 bypass the window. The connection state machine must handle duplicates safely.\n- Traffic analysis: type, sequence, serverNonce and packet length remain visible. This format does not hide them.",
+  "fixture": "These vectors come from the source's tests. All arrays are hex.\n\nA. KEEP-ALIVE SEAL\nInputs: type 4; clientIndex 10; maxClients 16; sequence 0x44556677; protocolId 0x1122334455667788.\nPacket key byte i = (7i + 1) mod 256 for i = 0..31:\n01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3da\n\nIntermediate values:\n- n = 4, so prefix = 4 | (4 << 4) = 44\n- header = 44 77665544\n- nonce = 00000000 7766554400000000\n- AD, 22 bytes = 4e4554434f444520312e303300 8877665544332211 44\n- plaintext = 0a000000 10000000\n\nExpected 29-byte packet, 1 + 4 + 8 + 16:\n44 77665544 8e8104bdf6ca06d9 a8328e8c6b42bb0a7e84d1ab70f5aa31\nThe last two groups are ciphertext and tag. Opening it must return type 4, sequence 0x44556677 and values 10 and 16.\n\nB. KEY DERIVATION\nC2S root byte i = (3i + 1) mod 256. S2C root byte i = (5i + 2) mod 256.\nclientSalt = 15283b4e6174879a\nserverNonce = 1d344b627990a7be\nHChaCha20 input = 15283b4e6174879a1d344b627990a7be\n\nExpected C2S packet key:\na5225053ddedabd2fdf737924c4e7cda5c2f334fe78957b499adf7e0ad1471df\nExpected S2C packet key:\n8be2caf26f26a9bc1710172def250ad1b5bcf543138d7534994ae65ddc25a6fb\n\nC. DENIED SEAL\nUse B's S2C packet key, A's protocolId and sequence 2^63, with an empty body.\nPrefix = 1 | (8 << 4) = 81. The AD is 30 bytes: version, protocolId, 81, serverNonce.\nExpected 33-byte packet:\n81 0000000000000080 1d344b627990a7be eaa7d8857591ae6325d0ed98fd6a36e5\n\nD. REPLAY CALCULATION (derived)\nAfter accepting sequence 1000 into an empty window, m = 1000 and slot 232 holds 1000. Sequence 744 is rejected because 744 <= 1000 - 256. Sequence 745 maps to empty slot 233 and is accepted once. A second 1000 is rejected.",
+  "test": "These checks are for the new implementation. They were not executed for this guide.\n\nNormal:\n1. Reproduce fixtures A, B and C byte for byte. Any difference fails.\n2. Round-trip payloads of 1, 64 and 1200 bytes. Require the exact body, sequence and total length 17 + n + B.\n3. Seal the same body and sequence under both direction keys. Each packet must open only with its matching key.\n\nBoundary:\n4. Use sequences 0, 255, 256, 65535, 65536, 2^63 and 2^64-2 at the low-level codec. Expected n: 1, 1, 2, 2, 3, 8, 8. Reject 2^64-1. Test any proposed sender caps separately.\n5. For every truncation from 0 bytes to full length - 1, require no packet and no out-of-bounds access. Run under a memory sanitizer.\n6. Reject n = 0 and n = 9, unknown types and types disallowed by state. Reject payload bodies of 0 and 1201 bytes even when correctly sealed by a test-only writer.\n7. Run fixture D. Also set m = 256 and require sequence 0 to be rejected.\n\nRegression:\n8. On fresh copies of fixture A, flip bit 0 separately at offsets 0, 1, 5 and 28, and also change protocolId by one bit. All five cases must fail. For fixture C, flip offset 9; it must fail.\n9. Corrupt the tag with an empty replay window. Require no state change, then open the original successfully. Open another fresh copy and require a replay reject.\n10. Exchange 10,000 packets each way with a seeded shuffle confined to blocks of 32, 5% loss and 10% duplication. Every non-dropped sequence must be delivered exactly once, with an identical body. Drain the queue often enough that it never fills.\n11. Start, stop and restart a server while recording all (key, nonce) pairs. Accept only zero repeats and a first global sequence of 2^63 after each start.\n12. Send a validly keyed packet with a high sequence from the wrong address. It must not alter the client's replay state.",
+  "evidence": [
+    {
+      "path": "netcode.c",
+      "start": 40,
+      "end": 59,
+      "symbol": "NETCODE_REPLAY_PROTECTION_BUFFER_SIZE"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1000,
+      "end": 1011,
+      "symbol": "netcode_write_uint16"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1157,
+      "end": 1196,
+      "symbol": "netcode_encrypt_aead"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1614,
+      "end": 1631,
+      "symbol": "netcode_derive_packet_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1633,
+      "end": 1644,
+      "symbol": "netcode_sequence_number_bytes_required"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1648,
+      "end": 1665,
+      "symbol": "netcode_nonce_audit_record_t"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1780,
+      "end": 1821,
+      "symbol": "prefix_byte"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1827,
+      "end": 1877,
+      "symbol": "NETCODE_CONNECTION_KEEP_ALIVE_PACKET"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1881,
+      "end": 1924,
+      "symbol": "additional_data_bytes"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1927,
+      "end": 1980,
+      "symbol": "netcode_replay_protection_already_received"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2122,
+      "end": 2175,
+      "symbol": "header_nonce_bytes"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2177,
+      "end": 2200,
+      "symbol": "UINT64_MAX"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2202,
+      "end": 2246,
+      "symbol": "netcode_replay_protection_advance_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2352,
+      "end": 2386,
+      "symbol": "decrypted_bytes"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2619,
+      "end": 2633,
+      "symbol": "netcode_packet_queue_push"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3221,
+      "end": 3258,
+      "symbol": "netcode_client_reset_before_next_connect"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3445,
+      "end": 3486,
+      "symbol": "netcode_client_process_packet"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3488,
+      "end": 3531,
+      "symbol": "candidate_read_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3533,
+      "end": 3568,
+      "symbol": "allowed_packets"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3629,
+      "end": 3655,
+      "symbol": "netcode_client_send_packet_to_server_internal"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3700,
+      "end": 3714,
+      "symbol": "NETCODE_PACKET_SEND_RATE"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4688,
+      "end": 4732,
+      "symbol": "global_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4754,
+      "end": 4772,
+      "symbol": "client_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5066,
+      "end": 5108,
+      "symbol": "receive_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5186,
+      "end": 5203,
+      "symbol": "client_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5460,
+      "end": 5513,
+      "symbol": "client_replay_protection"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5838,
+      "end": 5842,
+      "symbol": "netcode_server_receive_packets"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6372,
+      "end": 6425,
+      "symbol": "kat_derived_c2s_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6429,
+      "end": 6441,
+      "symbol": "kat_packet_keep_alive"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6552,
+      "end": 6607,
+      "symbol": "packet_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6609,
+      "end": 6623,
+      "symbol": "pkt_work"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6757,
+      "end": 6793,
+      "symbol": "kat_packet_denied"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8518,
+      "end": 8560,
+      "symbol": "most_recent_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8856,
+      "end": 8880,
+      "symbol": "other_address"
+    },
+    {
+      "path": "netcode.c",
+      "start": 9406,
+      "end": 9437,
+      "symbol": "test_server_restart_global_sequence"
+    }
+  ],
+  "files": [
+    "netcode.c#L40-L59",
+    "netcode.c#L1000-L1011",
+    "netcode.c#L1157-L1196",
+    "netcode.c#L1614-L1631",
+    "netcode.c#L1633-L1644",
+    "netcode.c#L1648-L1665",
+    "netcode.c#L1780-L1821",
+    "netcode.c#L1827-L1877",
+    "netcode.c#L1881-L1924",
+    "netcode.c#L1927-L1980",
+    "netcode.c#L2122-L2175",
+    "netcode.c#L2177-L2200",
+    "netcode.c#L2202-L2246",
+    "netcode.c#L2352-L2386",
+    "netcode.c#L2619-L2633",
+    "netcode.c#L3221-L3258",
+    "netcode.c#L3445-L3486",
+    "netcode.c#L3488-L3531",
+    "netcode.c#L3533-L3568",
+    "netcode.c#L3629-L3655",
+    "netcode.c#L3700-L3714",
+    "netcode.c#L4688-L4732",
+    "netcode.c#L4754-L4772",
+    "netcode.c#L5066-L5108",
+    "netcode.c#L5186-L5203",
+    "netcode.c#L5460-L5513",
+    "netcode.c#L5838-L5842",
+    "netcode.c#L6372-L6425",
+    "netcode.c#L6429-L6441",
+    "netcode.c#L6552-L6607",
+    "netcode.c#L6609-L6623",
+    "netcode.c#L6757-L6793",
+    "netcode.c#L8518-L8560",
+    "netcode.c#L8856-L8880",
+    "netcode.c#L9406-L9437"
+  ],
+  "excerpted": [
+    "netcode.c"
+  ],
+  "blobs": {
+    "netcode.c": "caba575a2a8778ef653481d3741e58ef2d70a2d8"
+  },
+  "verify": {
+    "score": 0.926,
+    "supported": 25,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "Client counters are also incremented for unencrypted connection requests.",
+        "verdict": "unsupported",
+        "note": "The shared send helper increments the counter, but the body of the connection-request send case is not in the supplied lines."
+      },
+      {
+        "section": "integration",
+        "claim": "Changing to the next server resets salt and keys.",
+        "verdict": "unsupported",
+        "note": "The body of the next-server function is cut off before any call to the reset function."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:46:09.395Z"
+  },
+  "brief": "In-engine three-quarter view of one armoured hover-tank in a multiplayer arena, large in the foreground. A thin cyan line arcs from it to a distant server pylon, carrying three oversized packet capsules. Each has a short clear front cap, a frosted body obscuring its cargo, and a glowing seal clasping the tail. Each cap shows one more counting notch than the capsule sent before. At the pylon, a red duplicate capsule bounces off a shield ring."
+}

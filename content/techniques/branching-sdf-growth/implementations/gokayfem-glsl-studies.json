@@ -1,0 +1,196 @@
+{
+  "id": "branching-sdf-growth--gokayfem-glsl-studies",
+  "technique": "branching-sdf-growth",
+  "variant": "locally evaluated forked coral skeleton",
+  "repo": "gokayfem/glsl-studies",
+  "sha": "fbd8580b87b6b29578f3a4a0f9249128a7de64c9",
+  "tech": "GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a small deterministic stem/lateral/bud skeleton, skip subtrees with bounding spheres that respect blend and fade widths, then evaluate only nine lattice cups on the nearest branch.",
+  "needs": "You need 3D vectors, trigonometry including two-argument arctangent, square root and power, and an SDF consumer such as a sphere tracer or mesher. You also need a deterministic scalar hash returning [0,1), keyed by branch id, a purpose number and the seed. Any such hash works, but the layout will differ from upstream. No textures or repository files are required.\n\nHelpers:\n- sat(x) limits x to 0..1.\n- S(a,b,x) is cubic smoothstep: t=sat((x-a)/(b-a)), result t²(3-2t).\n- lerp is linear interpolation.\n- Blend(a,b,k): with g=max(k-|a-b|,0)/k, the result is min(a,b) - k·g²/4. The smooth maximum is its negated dual.",
+  "mechanism": "Observations below come from the library file unless marked \"animated\".\n\n**Why it works.** Each branch is a planar straight-arc-straight curve, so its closest point has a closed form. That point gives distance, arc length and azimuth together. These form surface coordinates in which cups can be placed on a lattice and found by index. The tree has only three levels, so a nested loop replaces recursion.\n\n**Hierarchy.** There are 1-4 stems, 0-3 laterals per stem and at most one bud per lateral. Branch ids are 16i for stem i, plus 1+j for lateral j, plus 5+j for its bud. Storage has seven slots per stem: one stem, three laterals, three buds.\n\n**Growth rules (H is a fresh hash each time).**\n- Stem: rooted at height -0.8 cm on a 1.05 cm circle (at the centre for a single stem). Length is 15 cm times 0.9..1.1. The lean is 20° times 0.8..1.2. Straight exit is 20% of length and the arc 35%. Final elevation moves from the start toward 86° by the upturn fraction 0.65.\n- Lateral: fork fraction f = 0.3 + 0.45(j + 0.5 + 0.2(H-0.5))/count. Length is 5.6 cm times (1.1 - 0.35(f-0.3)/0.45), times 0.9..1.1. The arc is 45% of length, aiming at 80°.\n- Bud: forks at 62% of its lateral. Length is 2.2 cm times growth, times 0.85..1.15. The arc aims at 78°.\n- Branching angle is 70° ± 8°, limited to 50..95°.\n\n**Thickness.** Tip area and child base areas add under a pipe exponent. Each child's contribution fades out smoothly across its fork. Near the tip the radius narrows to the axial cup radius.\n\n**Culling.** A lateral's sphere encloses its bud; a stem's sphere encloses its whole subtree. A subtree is skipped only when it can affect neither the blended field nor the nearest/second-nearest gap used for fading.\n\n**Relief.** Only the nearest branch owns cups. Their size falls to zero where another branch comes close, which hides ownership changes.\n\n**Animated variant.** It changes hash ranges, widens the fork radius transition from 0.8 to 2.7 tip radii, softens the cup unions, adds animated polyps and warps the domain. Its host sets 4 stems, 3 laterals, angle 53°, lean 33° and pipe 2.45. That lean exceeds the documented 0..30° range.\n\n**Limits.** Source comments report clearance figures from a sampled test that is not supplied; those figures are unverified here.",
+  "contract": "**Space and units.** Internal space is centimetres with +Y up. Multiply world position by 10/scale (scale = world units per 10 cm), then divide the resulting distance by the same factor. Specification angles are degrees; computation uses radians.\n\n**Branch record.**\n- root (3 values), horizontal unit heading (2)\n- start and end elevation, exit length E, arc radius Q, final straight length, total length\n- tip radius, id, level, blend width to parent\n- three fork positions and three child areas\n- cosine and sine of both elevations\n\nThis is 25 scalars, plus a 4-scalar bounding sphere. Negative length marks an empty slot.\n\n**Lifetime and ownership.** The skeleton depends only on growth and shape parameters. Upstream keeps it in per-fragment globals behind a 19-value key and rebuilds on mismatch. Proposed: build once on the CPU, own it with the colony instance, and upload it read-only.\n\n**Query output.** Signed-distance estimate, nearest branch id and level, arc length s, azimuth, local radius, age (length minus s), tangent, relief weight and optional cup masks. If the far bound returns early there is no nearest branch, so attributes keep defaults: branch and cup ids are -1.\n\n**Boundaries.** Arc length is limited to the branch extent, giving rounded ends. An arc turning less than 0.02 rad, or shorter than 0.001 cm, becomes a straight branch. Azimuth is zero when the query lies on the axis. The field is a marching estimate, not an exact Euclidean distance: blends, varying radius and relief all break exactness.",
+  "steps": [
+    "Create the parameter record and hash. Generate stem records: evenly spaced headings with up to 11% spacing jitter, then lean, length, exit, arc and final straight. Compute arc radius as arc length divided by turn angle. Store each stem's future child fork positions and areas before evaluating its radius.",
+    "Write a centreline evaluator returning position and elevation at any arc length. Use it to root laterals on stems, then buds on laterals. Pick lateral azimuth slots -1, 0, +1, rotated and optionally mirrored per stem, and solve each start elevation with the rule in integration.",
+    "Implement the closest-point query. Project the query into the branch plane and keep the perpendicular offset w. Test the first segment, the arc only if the query lies in its angular wedge, and the last segment. Keep the smallest planar distance, then combine it with w by Pythagoras.",
+    "Implement the radius rule and subtract it from axis distance. Optionally carve the axial tip bore. Test single branches before any union.",
+    "Build spheres bottom-up: centre on the root-to-tip midpoint; cover root, both arc ends and tip; add arc sagitta, root radius and 0.01 cm. Merge the bud into its lateral, then laterals into the stem.",
+    "Traverse stem, lateral, bud with the skip rule. Return the blended distance plus nearest and second-nearest ranking distances. Compare against an unculled reference.",
+    "Add the ring lattice on the winning branch, visit three rings by three cells, and combine cups, missed-cup bound and bores.",
+    "Join the substrate, then connect distance, normals and attributes to the renderer. Provide a skeleton-only path for soft shadows and occlusion."
+  ],
+  "integration": "**Update order.** Parameters change → rebuild branches → rebuild spheres → per query: convert units, traverse, blend substrate, locate on the winner, add relief, convert back.\n\n**Child direction (observed rule, restated).** View the parent's tangent inside the child's vertical plane. Its horizontal part is the cosine of parent elevation scaled by the cosine of the azimuth offset; its vertical part is the sine of parent elevation. Call the length of that 2D vector M (at least 0.0001) and its elevation β. Divide the cosine of the desired branching angle by M, limit the ratio to ±1, and take the angle γ having that cosine. The child starts at elevation β - γ, the lower and more outward of the two solutions. If the limit activates, the requested angle is unreachable and the nearest available one is used.\n\n**Azimuth fan.** Half-width = (0.8 + 0.2·sector) × the smaller of 180°/stems and 80°. Lateral offset = slot × half-width, plus jitter up to ±7.5% of it. Buds deviate up to ±0.125 rad from their lateral.\n\n**Exit length.** Parent radius divided by max(sin(branching angle), 0.5), plus 0.5 cm for laterals or 0.3 cm for buds, capped at branch length.\n\n**Closest point on the arc.** Let D0 and D1 be the start and end directions in the plane. The arc centre sits Q to the left of D0 from the first segment's end. With m the vector from centre to projected query, the wedge is m·D0 > 0 and m·D1 < 0. Planar distance is | |m| - Q |. The elevation φ there is the angle whose sine and cosine are proportional to m's horizontal part and negated vertical part. Arc length = E + Q(φ - start elevation). Azimuth is the two-argument arctangent of w against the offset along the left normal of the tangent.\n\n**Radius.** With pipe exponent P, tip radius T and taper 0.03/cm:\n- area = T^P (1 + 0.03·age) + Σ childArea × [1 - S(fork - 0.8T, fork + 0.8T, s)]\n- body radius = area^(1/P)\n- blend from min(0.2 cm, T) at the tip to body radius using S(0, 1, (age - 0.15)/0.9)\n\nChild area uses the same tip expression at the child's full length; a lateral also adds its bud's area.\n\n**Traversal.** Initialise the field F, nearest N1 and second N2 to 1e9. A stem subtree is skipped when centre distance > max(F, N1 + 0.8) + sphereRadius. A child is skipped when centre distance > max(parentField + k, N1 + 0.8) + sphereRadius. Here k is 0.5 × child root radius, times 1.2 for buds. Blend bud into lateral, lateral into stem, and take a hard minimum between stems. For ranking only, add max(exitClear - s, 0) to a child's distance, where exitClear is the exit length minus its 0.5 or 0.3 cm allowance, floored at zero. This leaves the parent as owner around a buried child root.\n\n**Whole-colony shortcut.** A coarse enclosing-sphere bound is returned only when it exceeds 8 cm.\n\n**Relief weight.** W = S(0, 0.8, N2 - N1) × S(0.3, 1.6, substrate distance in cm). Without a supplied substrate, the plain entry uses height.\n\n**Cup lattice.** Pitch p = density^(-1/2). Ring coordinate is s/p until the last 2 cm, where ring density ramps linearly to 1.2 times; integrate that ramp and invert it by the quadratic formula. Visit the containing ring and both neighbours. Each ring holds max(3, round(2π·radius/localPitch)) cells, computed at the ring centre so azimuth wraps without a seam. Offset successive rings by 0.381966 of a cell plus a branch hash. Visit the nearest cell and both neighbours. Local coordinates are axial offset, axis distance × wrapped azimuth offset, and height z above the branch surface.\n\n**Cup sizing.** Nominal radius 0.1 cm and protrusion 0.16 cm, both capped so a cup cannot escape the searched window. For defaults no cap activates. Both scale by W and by maturity (0.6 to 1 over 2 cm, vanishing at the tip). Protrusion uses maturity^1.5 and loses up to 55% between ages 4 and 10 cm. Tubes tilt 40° toward the tip.\n\n**Combining.** Let H = 1.2 × protrusion and A = 1.288 × nominal radius; shell top = H + A. If z - shellTop ≥ max(1.2p, minimum margin), return min(skeleton, z - shellTop) and skip cups. Otherwise take the minimum of skeleton, cups and max(z - shellTop, clampedMargin), then carve bores by a maximum with the negated bore. The raw margin is the distance to the nearest unvisited cell centre, less half-jitter, 1.3A, and (axially) half of H·tan(tilt). Before the max, clamp the raw margin to the range Lmin..Lskip to obtain clampedMargin. With jitter j as a cell fraction and pmin = p/(1 + crowd), where crowd is 0.2 by default, Lmin (the minimum margin above) is the smaller of (1.5 - 0.5j)·pmin - 1.3A - 0.5·H·tan(tilt) and 0.857·(1.5 - 0.5j)·pmin - 1.3A, floored at 0.02 cm; Lskip = max(1.2p, Lmin). Before this union, divide cup distance by 1 + (H + 1.3A)·|∇W| bound.\n\n**Substrate.** Subtract crust thickness (0.3 cm, fading between 45% and 100% of 3.4 cm radius) from the substrate SDF, then blend with the skeleton at width 0.9 cm before adding relief. Upstream perturbs the outline with noise.\n\n**Proposed choices.**\n- Start with a capsule plus a capped cylindrical bore as the cup; add flare and lip cuts later.\n- Inflate each lateral sphere by a quarter of the bud blend width, since a smooth union can protrude beyond both inputs.\n- March with 0.7 × distance initially. The animated host observed uses 0.69 above 0.45 cm, 0.51 below, a 0.003 hit threshold and 235 steps maximum.\n- On nonfinite input or a missing winner, return the skeleton or substrate distance without relief.",
+  "cost": "Derived counts, not measurements:\n- **Branches:** S stems, L laterals each, one bud per lateral gives S(1+2L). Defaults give 3×5 = 15; the maximum is 4×7 = 28.\n- **Memory:** (25+4) scalars × 28 slots × 4 bytes = 3,248 bytes tightly packed, before alignment padding. An upstream-style cache adds 19 key scalars and a flag per shader invocation.\n- **Query:** at most one closest-point solve per branch plus one full solve for the winner, and at most nine cups. A subtree rejection costs one squared-distance test.\n- **Normals:** a four-sample gradient costs four more complete queries.\n\nProfiling plan: count visited stems, laterals, buds and cups per query, and display them as heatmaps. Time skeleton-only, culled and unculled variants at fixed camera and resolution. Compare a per-invocation build with an uploaded skeleton. Record march steps separately, because relief changes both step count and step cost.",
+  "risks": "- **Holes or cut branches near forks:** culling omits blend width or fade width. Render culled minus unculled distance and inspect the largest error.\n- **Tiny error only near buds:** the union sphere lacks blend allowance. Apply the proposed inflation and retest.\n- **Bands along a branch:** ring count is using radius at the query instead of the ring centre, or the density integral and its inverse disagree. Plot the round trip.\n- **Azimuth seam:** cell count is noninteger, or the wrapped cell index is not used for hashing. Colour cells by id.\n- **Cups popping at forks:** relief is not scaled by W, or ranking lacks the buried-root penalty. Display N2 - N1 and owner id.\n- **Marcher skipping cups:** the missed-cup bound is absent, so the skeleton distance overstates free space. Compare against a brute-force search of all cells.\n- **Speckled tips:** an uncapped bore cuts distant geometry. Disable bores, then restore with both caps.\n- **Laterals pointing inward:** the upper elevation solution was selected. Measure the angle to the parent and compare both solutions.\n- **Overlapping branches:** seeds and extreme settings are not proven safe. Sample clearances between unrelated branches; exclude parent/child pairs and stem roots below 1.5 cm.\n- **Warped or scaled domains overshoot:** distance no longer matches space. Reduce the step factor and measure finite-difference slopes.",
+  "fixture": "**A. Closest point.** One level-0 branch, no children or substrate. Root (0,0,0), heading +X, start elevation 0°, end 90°, E=2, Q=2, final straight 1, so length = 2+π+1 = 6.141593 cm. T=0.33, P=2, taper 0.03. Query (4.121320, -0.121320, 0.4).\n1. Planar query (4.121320, -0.121320); w = 0.4.\n2. Arc centre (2,2); m = (2.121320, -2.121320). m·D0 is positive and m·D1 negative, so the arc is valid.\n3. |m| = 3, planar distance 1. Both straight segments give about 2.1248, so the arc wins.\n4. φ = 45°; s = 2 + 2(π/4) = 3.570796.\n5. Axis distance = √1.16 = 1.077033.\n6. Age = 2.570796. Area = 0.1089 × 1.077124 = 0.117299; radius = 0.342489. The tip blend is fully body radius.\n7. Skeleton distance = 0.734544 cm. Azimuth = atan2(0.4, -1) = 2.761086 rad.\n\n**B. Relief shell.** Default cups: H = 0.192, A = 0.1288, shell top 0.3208; p = 0.288675, skip distance 0.346410. Since 0.734544 - 0.3208 = 0.413744 exceeds 0.346410, no cups are visited. Expected full result: 0.413744 cm.\n\n**C. Lattice index.** The density ramp starts at s = 4.141593, so the ring coordinate is 3.570796/0.288675 = 12.3696: ring 12, neighbours 11 and 13. Ring 12's centre is s = 3.60844, radius 0.34231, giving round(7.45) = 7 cells.\n\n**D. Child elevation.** Parent 75°, azimuth offset 60°, branching angle 70°. The projected vector is (0.129410, 0.965926), M = 0.974556, β = 82.369°, γ = 69.455°. Expected start elevation 12.914°. Check: the dot product of the two 3D tangents is 0.34202 = cos 70°.\n\n**E. Blend and cull.** Parent 0.50, child 0.55, k 0.20: g = 0.75, result 0.471875. For a child sphere of radius 1.2 with N1 = 0.50, threshold = max(0.70, 1.30) + 1.2 = 2.5. Centre distance 3.0 skips; 2.4 evaluates.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n- Reproduce fixtures A-E within 0.0001 cm or 0.01° using double precision.\n- For 10,000 seeded points around each of 20 random branches, compare the closed-form axis distance with dense centreline sampling at 0.001 cm spacing. Accept differences up to 0.001 cm.\n- Measure every child/parent tangent angle where the cosine ratio was not limited; accept 0.01° error.\n\n**Boundary**\n- Evaluate at both ends of the arc ± 0.0001 cm; position and tangent must be continuous within 0.001.\n- Test zero laterals, growth 0 (no buds), one stem (root at centre), a turn below 0.02 rad, and a point exactly on the axis. All outputs must be finite.\n- Cross azimuth ±π at fixed s: cup ids and distance must agree within 0.0001 cm in the limit.\n- Round-trip the ring coordinate for s across the whole branch, including the dense tip zone; accept 0.0001 cm.\n\n**Regression**\n- Compare culled and unculled skeletons at 100,000 seeded points inside the 8 cm early-out distance. Distance must match within 0.0001 cm. Fade W must also match; compare W rather than raw N2, which may legitimately differ beyond the fade width.\n- Compare the nine-cell result with an all-cells reference. The local result must not exceed the reference by more than 0.001 cm outside the surface.\n- Rebuild twice with one seed: records must be identical. Change only a colour setting: no rebuild should occur.\n- Record the 99th percentile and maximum finite-difference slope. Choose a march factor no greater than the reciprocal of the maximum observed, and rerun after shape changes.",
+  "evidence": [
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 207,
+      "end": 242,
+      "symbol": "CoralForkBr"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 248,
+      "end": 280,
+      "symbol": "coralFork_make"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 283,
+      "end": 319,
+      "symbol": "coralFork_locate"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 351,
+      "end": 393,
+      "symbol": "coralFork_radius"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 395,
+      "end": 438,
+      "symbol": "coralFork_stem"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 441,
+      "end": 473,
+      "symbol": "coralFork_bud"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 476,
+      "end": 495,
+      "symbol": "coralFork_branchDistDS"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 522,
+      "end": 541,
+      "symbol": "coralFork_Finv"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 548,
+      "end": 579,
+      "symbol": "coralFork_cup"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 584,
+      "end": 626,
+      "symbol": "coralFork_sphere"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 628,
+      "end": 652,
+      "symbol": "coralFork_build"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 659,
+      "end": 714,
+      "symbol": "coralFork_skeleton"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 720,
+      "end": 736,
+      "symbol": "coralFork_core"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 753,
+      "end": 802,
+      "symbol": "Lloc"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 803,
+      "end": 839,
+      "symbol": "Lskip"
+    },
+    {
+      "path": "materials/lib/13_coral.glsl",
+      "start": 844,
+      "end": 891,
+      "symbol": "coralFork_crust"
+    },
+    {
+      "path": "materials/animated/13_coral.glsl",
+      "start": 529,
+      "end": 561,
+      "symbol": "coralFork_radius"
+    },
+    {
+      "path": "materials/animated/13_coral.glsl",
+      "start": 728,
+      "end": 776,
+      "symbol": "crown"
+    },
+    {
+      "path": "materials/animated/13_coral.glsl",
+      "start": 1188,
+      "end": 1218,
+      "symbol": "growthSpace"
+    },
+    {
+      "path": "materials/animated/13_coral.glsl",
+      "start": 1306,
+      "end": 1326,
+      "symbol": "reef"
+    },
+    {
+      "path": "materials/animated/13_coral.glsl",
+      "start": 1365,
+      "end": 1397,
+      "symbol": "colony"
+    }
+  ],
+  "files": [
+    "materials/lib/13_coral.glsl#L207-L242",
+    "materials/lib/13_coral.glsl#L248-L280",
+    "materials/lib/13_coral.glsl#L283-L319",
+    "materials/lib/13_coral.glsl#L351-L393",
+    "materials/lib/13_coral.glsl#L395-L438",
+    "materials/lib/13_coral.glsl#L441-L473",
+    "materials/lib/13_coral.glsl#L476-L495",
+    "materials/lib/13_coral.glsl#L522-L541",
+    "materials/lib/13_coral.glsl#L548-L579",
+    "materials/lib/13_coral.glsl#L584-L626",
+    "materials/lib/13_coral.glsl#L628-L652",
+    "materials/lib/13_coral.glsl#L659-L714",
+    "materials/lib/13_coral.glsl#L720-L736",
+    "materials/lib/13_coral.glsl#L753-L802",
+    "materials/lib/13_coral.glsl#L803-L839",
+    "materials/lib/13_coral.glsl#L844-L891",
+    "materials/animated/13_coral.glsl#L529-L561",
+    "materials/animated/13_coral.glsl#L728-L776",
+    "materials/animated/13_coral.glsl#L1188-L1218",
+    "materials/animated/13_coral.glsl#L1306-L1326",
+    "materials/animated/13_coral.glsl#L1365-L1397"
+  ],
+  "blobs": {
+    "materials/animated/13_coral.glsl": "b63d79a0680d74063b7f5be5af9e2f43a537c431",
+    "materials/lib/13_coral.glsl": "3474e431aa17fec99cefc42aaedc1af6334df2aa"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 12,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:41:19.592Z"
+  },
+  "brief": "A single forked coral, rendered in-engine, fills the frame against deep, plain blue water: thick upswept stems, short side branches, tiny buds, cup-textured skin. Its left half is solid; its right half turns glassy, revealing a thin glowing skeleton of straight-arc-straight curves that fork exactly where the branches do. One fine line drops from a surface point to its nearest curve, ringed there by a slim circle. Crisp silhouette, warm coral against cool background."
+}

@@ -1,0 +1,294 @@
+{
+  "id": "drainage-and-lake-hydrology--dunkean-magna-urbis",
+  "technique": "drainage-and-lake-hydrology",
+  "variant": "priority-flood with climate water budget",
+  "repo": "dunkean/magna-urbis",
+  "sha": "773ea757bc6a2fe787e0a90913e13023fa361ba9",
+  "tech": "Rust",
+  "license": "AGPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Route every raster cell to an outlet with a priority flood, then use runoff and open-water evaporation to decide whether each depression becomes a spilling lake, a smaller closed lake, or no lake.",
+  "needs": "Required inputs: a finite square height grid in metres, its side length n, a square cell size in metres, mean sea-level temperature in °C and annual precipitation in mm/yr. You also need a min-heap or a stable sort, FIFO queues, 8-neighbour lookup and 64-bit floats for summed water volumes.\n\nUseful background: D8 routing (each cell drains to one of 8 neighbours), topological accumulation and Dijkstra's algorithm.\n\nLimits of the supplied source:\n- hydrology.rs was partial. The bodies of rebuild_drainage and lake policy selection were not visible.\n- The invariant module is only visible as a test-only declaration, so its assertions are unknown. The checks below are proposals, except where a runtime error is described as observed.",
+  "mechanism": "**Flood (observed).** Sea is the 8-connected set of cells at height <= 0 that touches the map edge. Sea cells, edge cells and optional outlet cells seed the flood at their own height. The lowest queued cell is popped first. An unseen neighbour gets filled = max(own height, current level) and records the popped cell as its parent. Neighbours at or below the level go into a FIFO that is emptied before the queue resumes; higher ones are queued. Processing in ascending level makes the first arrival the lowest spill path.\n\nThe source has two variants. The standalone kernel sorts heights and breaks ties by insertion rank. The hydrology engine uses a heap with seeded hash ties and a rotated neighbour order.\n\n**Routing.** Each non-outlet cell takes the steepest positive drop on the filled surface, dividing diagonal drops by √2. Without a positive drop it keeps its flood parent. A receiver is therefore always popped before its donor, so reverse pop order is a valid upstream-to-downstream accumulation order.\n\n**Flats.** The hydrology engine replaces flood parents inside equal-level components with a multi-source Dijkstra from the component's exits. Edge cost is step length times the mean of the two cell costs. If the deepest buried point exceeds 0.025 m, cell cost is 1 + 3b², where b = 1 − clamp(smoothed depth / maximum depth, 0, 1). Paths therefore favour buried valleys. Flats of at least 128 cells and deeper than 0.4 m get a second solve, with costs divided by 1 + 12q². Here q starts as sqrt(supply / maximum supply) and spreads through six maximum-propagation passes, losing 0.15 per unit step. A later slope-consolidation pass also exists; the minimal build omits it.\n\n**Climate.** With t = T − 0.0065·max(z,0):\n- Evaporation e = max(300 + 25t + 0.05t³, 60) mm/yr.\n- Evapotranspiration ET = P / sqrt(0.9 + P²/e²).\n- Runoff r = max(P − ET, 0.02P, 0.5) mm/yr.\n\n**Water budget.** Each land cell supplies r × cell area. A candidate depression collects the water leaving it and compares that inflow Q with full-surface evaporation E = area × e(level).\n- If Q > E, the lake is open, stays at its sill and passes on the fraction 1 − E/Q.\n- Otherwise it passes nothing and is closed.\n\nA closed lake grows from its lowest floor, taking the lowest cardinal neighbour next, until its evaporation reaches Q.\n\n**State changes.** Depression → candidate → open or closed. A closed result that is too shallow, too small or too narrow is rejected and passes all its water downstream. The budget is then settled again, because that water can change downstream lakes.",
+  "contract": "**Grid.** Row-major, index = y·n + x. Cell centres lie at ((x+0.5)·cell, (y+0.5)·cell) metres. The hydrology engine validates n in 64..1024, width in 1..1e6 m and finite heights. The proposed minimal version accepts n >= 3 so that small fixtures run.\n\n**Per-cell data:**\n- height and filled: float metres. Height is read-only; the drainage result owns filled.\n- receiver: integer index, or an OUT sentinel.\n- order: every cell once, receivers before donors.\n- accumulation: m² of upstream land.\n- sea and sinks: booleans.\n- owner: depression id or none.\n- weight and settlement flow: 64-bit, mm·m²/yr. Divide by 1000 for m³/yr.\n\n**Lake record.** Cell list, level (m), closed flag, lowest cell, maximum depth and bounds.\n\n**Boundaries.** Edge cells are terminal and never look outside the grid. Sea contributes no land area or runoff. Closed-lake cells act as sinks when drainage is rebuilt.\n\n**Lifetime.** Terrain outlives all results. Drainage and lakes are invalid once height, sea or cell size changes. Climate or lake-threshold changes invalidate lakes and later stages, but not the initial flood.\n\n**Output.** Filled surface, acyclic receivers, order, accumulation, lake labels and depths, plus lake records. Every retained lake has exactly one terminal or exit cell.",
+  "steps": [
+    "Validate the input. Flood-fill the sea from edge cells with height <= 0. Seed a min-heap with all sea and edge cells in raster order, keyed by (height, insertion number), and mark them seen with receiver OUT.",
+    "Run the flood. Take from the FIFO first, otherwise from the heap, and append the cell to order. For each unseen neighbour, mark it seen, record the parent and set filled to max(neighbour height, current filled). Put it in the FIFO if its filled value equals the current level, otherwise in the heap.",
+    "Assign D8 receivers on filled using drop / step, where step is 1 or √2. Keep the flood parent when no drop is positive. Initialise land accumulation to cell area and sea to 0, then add each cell to its receiver in reverse order.",
+    "Optionally improve flats. Label components of exactly equal filled height, collect cells that touch the edge or have a strictly lower receiver or sea receiver, and run Dijkstra from those exits with the stated travel cost. Save the settled rank, then rebuild a receiver-first topological order and accumulation.",
+    "Find depressions by 8-connected search over land cells where filled > height and filled levels differ by less than 0.005 m. Record level, cells and lowest cell. Apply the diagonal clearance rule from the integration section if banks matter.",
+    "Mark lake candidates using drawn depth, area and core tests. For the core test, remove cells with any 8-neighbour outside the set, twice, and require at least one survivor. A square lake therefore needs at least 5×5 cells.",
+    "Settle the budget. Set every pass share to 1 and repeat up to 8 times: reset flow to weights, traverse upstream first, add water leaving each candidate to its inflow and forward that water times its share. Recompute shares and stop when none changed by more than 0.001.",
+    "Size each zero-share candidate as a closed lake and repeat the tests from the candidate step. Reject failures and return to settlement, for at most 4 outer rounds. Emit surviving open lakes at their sill and closed lakes at their balanced level.",
+    "Rebuild drainage with sea plus closed-lake cells as sinks. Raise filled inside each closed lake to its level, connect the lake's cells to one internal sink, and route each open lake's cells to one existing exit. Rebuild order and accumulation, then run the invariant checks."
+  ],
+  "integration": "**Update order.** Terrain → sea → flood → flats → lake budget → reroute for closed lakes → optional breaching → lake aggregation → rivers and rendering. Run it when inputs change, not per frame.\n\n**Observed defaults.** T = 18 °C, P = 1000 mm/yr, minimum depth 1 m, minimum area 100,000 m². The engine also raises minimum area to at least three cells.\n\n**Closed-lake rule.** Start a min-heap at the pit. Before accepting the next cell of height z, stop if all of these hold: the set is non-empty, z >= top, and count × cellArea × e(top) >= Q. Here top is the highest floor accepted so far. On stopping, level = (top + z)/2. Otherwise accept the cell, update top and push unseen cardinal neighbours from the same depression. If the heap empties, use the sill level. Q = E counts as closed.\n\n**Drawn depth.** Level minus a smoothed ground value. At a cell centre, a uniform cubic B-spline uses weights (1/6, 2/3, 1/6) on each axis with clamped edge samples. Use the largest result over the lake. If your renderer draws raw heights, substitute raw height (proposed).\n\n**Diagonal clearance.** For diagonal cells i and j, let m be the mean filled height of the other two corners, and hi and lo the larger and smaller filled heights of i and j. The diagonal is open if m <= hi. Otherwise, with x = m − hi, it is open if x²/(m − lo + x) <= budget + 0.0001 m. Proposed: start with every diagonal open and add this rule when channels visibly cut through banks. Once it is active, condition the surface as well, because a flood parent may use a forbidden diagonal.\n\n**Single lake exit.** Among cells whose receiver leaves the lake, choose the one whose receiver comes earliest in receiver-first order; OUT ranks first. Route the other lake cells to it by shortest path inside the lake.\n\n**Rejected depressions.** The simplest fallback is to use filled as the dry ground height. The source can first cut a notch:\n- Target = max(floor, spill − half the maximum cut depth).\n- Default limits are 12 m depth and 1000 m length.\n- A path is accepted only if its cut volume is positive and at most 10% of the estimated avoided fill.\n- The whole proposal is discarded if it changes the filled level of a retained open lake.\n\n**Connections.** Feed receivers and accumulation to river extraction, lake level and cells to water meshing, and filled dry ground to terrain. Accumulation is area, not climate discharge; expose settled flow separately if rivers need discharge.\n\n**Failure policy (proposed).** Keep the last valid result if routing reports a cycle or missing exit.",
+  "cost": "**Derived, not measured.** Let N = n². A heap flood is O(N log N) worst case. The standalone kernel instead uses three 11-bit radix passes, or repairs a previous ordering with at most N shifts.\n\n**Probes at n = 512 (N = 262,144).** Flood and D8 each check at most 8 neighbours per cell, about 4.19 million checks in total. Budget settlement is at most 4 × 8 = 32 traversals, or 8.39 million cell visits, plus depression loops. Closed-lake growth is O(k log k) for k visited cells. Candidate tests are linear in depression cells, apart from core-mask allocation over the bounding box.\n\n**Memory for the standalone kernel.** Filled, receiver, order, accumulation and basin at 4 bytes each plus a 1-byte sea mask give 21 bytes/cell, or 5.25 MiB. Two 8-byte key arrays, queued rank, pit queue and inclusion mask add 25 bytes/cell, or 6.25 MiB, excluding stack, ties and allocator overhead. The budget adds two 64-bit arrays and a 32-bit owner: 20 bytes/cell, or 5 MiB.\n\n**Profiling plan.** Time flood, D8, flats, depression labelling, settlement, closed sizing and reroute separately at n = 128, 256, 512 and 1024. Use a slope, one large bowl, many small bowls and noisy terrain. Record median and worst time, peak memory, heap pushes, settlement passes and rejection rounds.",
+  "risks": "- **Accumulation is lost or loops.** Cause: order became stale after receivers changed. Count topologically visited cells; anything below N means a cycle. Rebuild order after every receiver edit.\n- **Flats show parallel or biased streams.** Cause: flood parents reflect queue ties. Colour cells by settled rank and enable the metric flat solve.\n- **Lakes appear in almost every pit.** Cause: missing depth, area or core gates, or mixed mm and m. Print Q, E, area and each gate result.\n- **A closed lake still feeds a river.** Cause: drainage was not rebuilt with its cells as sinks. Trace receivers from the lake; they must end at its internal sink.\n- **A dry basin blocks downstream water.** Cause: rejection did not restore share to 1, or settlement was not rerun. Log shares per round. The outer loop is capped at 4, so report a rejection in the last round instead of assuming convergence.\n- **A closed lake covers disconnected pockets.** Cause: thresholding by level instead of growing from the pit, or diagonal growth. Check cardinal connectivity.\n- **Evaporation slightly exceeds inflow.** This is expected: whole cells are added until evaporation reaches Q. Compare the excess with one cell's evaporation, allowing for changes in e with height.\n- **A lake has several outlets.** Cause: missing aggregation. Count receivers that leave its label; the source treats multiple or missing outlets as errors.\n- **Breaching drains a chosen lake.** Cause: an unchecked notch. Compare filled levels before and after, and reject the whole proposal on any change.",
+  "fixture": "**Proposed synthetic input.** n = 9, cell = 100 m, so cell area = 10,000 m². There is no sea. All edge cells are 10 m except (0,4), which is 8 m. The interior is x,y = 1..7. Its outer ring (24 cells) is 6 m, the central 5×5 square (x,y = 2..6) is 2 m, and centre (4,4) is 1 m. Use default lake thresholds, all diagonals open, and climate functions overridden to constants r = 500 and e = 1000 mm/yr.\n\n**Flood.** (0,4) pops first at 8 m, and all 49 interior cells get filled = 8. Before lake processing, accumulation at (0,4) is 50 × 10,000 = 500,000 m²; every other edge cell has 10,000 m².\n\n**Candidate.** One depression has 49 cells, area 490,000 m² and level 8. Smoothed ground at the centre is 1 × 4/9 + 2 × 5/9 = 1.5556 m, so drawn depth is 6.4444 m. Two peels leave 3×3 cells, so it passes.\n\n**Budget.** Q = 49 × 10,000 × 500 / 1000 = 245,000 m³/yr. E = 490,000 m³/yr. Q <= E, so share = 0 and the lake is closed.\n\n**Closed size.** 24 cells evaporate 240,000 m³/yr, which is too little. 25 cells evaporate 250,000 m³/yr, which is enough. The accepted cells are the central 5×5 square, with top = 2 and next floor = 6, so level = (2+6)/2 = 4 m.\n\n**Exact outcome.** One closed lake: 25 cells, 250,000 m², level 4 m, pit (4,4), maximum raw depth 3 m and spill 0. Its drawn depth is 2.4444 m and one cell survives the core test. After rerouting, the 24 ring cells drain into it and keep filled = 6 m. Aggregating all lake cells to one sink gives that sink 490,000 m² of accumulation, while (0,4) falls to 10,000 m².\n\n**Open variant.** With r = 1500, Q = 735,000 and share = 1 − 490,000/735,000 = 1/3. The lake is open with 49 cells at 8 m and spills 245,000 m³/yr.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n1. Run both fixture variants. Counts, indices and flags must match exactly; levels within 1e-5 m, share within 1e-9 and volumes within 1 m³/yr.\n2. Climate formula at T = 18, P = 1000, z = 0: e = 1041.6 and r ≈ 259.10 mm/yr, both within 0.01.\n\n**Boundary (same terrain, e = 1000)**\n1. r = 1000: Q equals E at 490,000 m³/yr. Expect a closed lake with 49 cells at 8 m and zero spill.\n2. r = 400: Q = 196,000 m³/yr, so sizing stops at 20 cells. No 5×5 core can exist. Expect no lake, share 1 and 196,000 m³/yr passed downstream after resettlement.\n3. An all-zero grid must be entirely sea, with zero accumulation and no lakes.\n4. A NaN height or wrong array length must be rejected before any output changes.\n\n**Regression**\nGenerate 100 seeded finite grids at n = 64 and assert:\n- filled >= height before breaching, and filled never rises from a cell to its receiver.\n- Order is a permutation, and every receiver precedes its donor.\n- Following receivers reaches a terminal within N steps.\n- Land area summed at terminals equals land-cell count × cell area, within 1e-6 relative error using 64-bit test sums.\n- Each flat path has strictly decreasing rank until its exit, checked before lake aggregation.\n- Each lake is connected, has one exit or sink, and passes its size gates.\n- For every candidate in the final settlement, passed flow equals Q × share. Report runs that hit an iteration cap separately.\n\nRun each seed twice and require identical receivers and lake labels. When adding a sorted flood, compare filled values exactly with the heap version; compare receivers only if both use the same tie rules.",
+  "evidence": [
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 396,
+      "end": 451,
+      "symbol": "any_sea"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 302,
+      "end": 320,
+      "symbol": "reach"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 355,
+      "end": 368,
+      "symbol": "expand_outlet"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 485,
+      "end": 509,
+      "symbol": "radix_sort"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 525,
+      "end": 553,
+      "symbol": "ties"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 559,
+      "end": 601,
+      "symbol": "slope"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 607,
+      "end": 641,
+      "symbol": "accumulation"
+    },
+    {
+      "path": "rust/crates/terrain/src/priority_flood.rs",
+      "start": 644,
+      "end": 662,
+      "symbol": "repair_order"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 25,
+      "end": 38,
+      "symbol": "runoff"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 75,
+      "end": 107,
+      "symbol": "diagonal_open"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 108,
+      "end": 138,
+      "symbol": "drawn_depth"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 139,
+      "end": 176,
+      "symbol": "closed_level"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 211,
+      "end": 262,
+      "symbol": "LAKE_CORE"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 278,
+      "end": 319,
+      "symbol": "inflow"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_balance.rs",
+      "start": 324,
+      "end": 361,
+      "symbol": "top_floor"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_flats.rs",
+      "start": 98,
+      "end": 144,
+      "symbol": "travel_cost"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_flats.rs",
+      "start": 146,
+      "end": 204,
+      "symbol": "influence"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_flats.rs",
+      "start": 646,
+      "end": 688,
+      "symbol": "settled"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_flats.rs",
+      "start": 731,
+      "end": 767,
+      "symbol": "order_at"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_flats.rs",
+      "start": 870,
+      "end": 886,
+      "symbol": "diagonal_open"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_depressions.rs",
+      "start": 155,
+      "end": 187,
+      "symbol": "avoided"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_depressions.rs",
+      "start": 204,
+      "end": 258,
+      "symbol": "next_cost"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology_depressions.rs",
+      "start": 259,
+      "end": 283,
+      "symbol": "breach_cut_volume_m3"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 54,
+      "end": 58,
+      "symbol": "invariants"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 96,
+      "end": 122,
+      "symbol": "min_lake_depth"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 490,
+      "end": 548,
+      "symbol": "flood_neighbors"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 790,
+      "end": 844,
+      "symbol": "closed_sinks"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 877,
+      "end": 930,
+      "symbol": "preserves_lakes"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 951,
+      "end": 981,
+      "symbol": "aggregate_lakes"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 1096,
+      "end": 1119,
+      "symbol": "update_lake_outlets"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 1121,
+      "end": 1132,
+      "symbol": "validate_field"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 1252,
+      "end": 1285,
+      "symbol": "flood_closed"
+    },
+    {
+      "path": "rust/crates/terrain/src/hydrology.rs",
+      "start": 1451,
+      "end": 1484,
+      "symbol": "bspline_weights"
+    }
+  ],
+  "files": [
+    "rust/crates/terrain/src/priority_flood.rs#L396-L451",
+    "rust/crates/terrain/src/priority_flood.rs#L302-L320",
+    "rust/crates/terrain/src/priority_flood.rs#L355-L368",
+    "rust/crates/terrain/src/priority_flood.rs#L485-L509",
+    "rust/crates/terrain/src/priority_flood.rs#L525-L553",
+    "rust/crates/terrain/src/priority_flood.rs#L559-L601",
+    "rust/crates/terrain/src/priority_flood.rs#L607-L641",
+    "rust/crates/terrain/src/priority_flood.rs#L644-L662",
+    "rust/crates/terrain/src/hydrology_balance.rs#L25-L38",
+    "rust/crates/terrain/src/hydrology_balance.rs#L75-L107",
+    "rust/crates/terrain/src/hydrology_balance.rs#L108-L138",
+    "rust/crates/terrain/src/hydrology_balance.rs#L139-L176",
+    "rust/crates/terrain/src/hydrology_balance.rs#L211-L262",
+    "rust/crates/terrain/src/hydrology_balance.rs#L278-L319",
+    "rust/crates/terrain/src/hydrology_balance.rs#L324-L361",
+    "rust/crates/terrain/src/hydrology_flats.rs#L98-L144",
+    "rust/crates/terrain/src/hydrology_flats.rs#L146-L204",
+    "rust/crates/terrain/src/hydrology_flats.rs#L646-L688",
+    "rust/crates/terrain/src/hydrology_flats.rs#L731-L767",
+    "rust/crates/terrain/src/hydrology_flats.rs#L870-L886",
+    "rust/crates/terrain/src/hydrology_depressions.rs#L155-L187",
+    "rust/crates/terrain/src/hydrology_depressions.rs#L204-L258",
+    "rust/crates/terrain/src/hydrology_depressions.rs#L259-L283",
+    "rust/crates/terrain/src/hydrology.rs#L54-L58",
+    "rust/crates/terrain/src/hydrology.rs#L96-L122",
+    "rust/crates/terrain/src/hydrology.rs#L490-L548",
+    "rust/crates/terrain/src/hydrology.rs#L790-L844",
+    "rust/crates/terrain/src/hydrology.rs#L877-L930",
+    "rust/crates/terrain/src/hydrology.rs#L951-L981",
+    "rust/crates/terrain/src/hydrology.rs#L1096-L1119",
+    "rust/crates/terrain/src/hydrology.rs#L1121-L1132",
+    "rust/crates/terrain/src/hydrology.rs#L1252-L1285",
+    "rust/crates/terrain/src/hydrology.rs#L1451-L1484"
+  ],
+  "excerpted": [
+    "rust/crates/terrain/src/hydrology.rs"
+  ],
+  "blobs": {
+    "rust/crates/terrain/src/priority_flood.rs": "d8ee53162ab1be2ba28914b929b4ff9dbf615e82",
+    "rust/crates/terrain/src/hydrology_balance.rs": "7e529bb3440314dfd0ac7570d3b3d0594086003e",
+    "rust/crates/terrain/src/hydrology_depressions.rs": "909a7b5b39820b54de9bcbf9890eea46d640cdef",
+    "rust/crates/terrain/src/hydrology_flats.rs": "0e173f1aa63ef8cd6ba906a6d33b80c4be13706d",
+    "rust/crates/terrain/src/hydrology.rs": "34fd3d44ce5eae7b2a9a2ade00313ed406f4e6c8"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "cost",
+        "claim": "The standalone kernel sorts with three 11-bit radix passes, or repairs the previous order with at most N shifts.",
+        "verdict": "unsupported",
+        "note": "The three passes are shown only for n <= 512, and larger grids call a radix sort whose body is not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:34:14.739Z"
+  },
+  "brief": "In-engine 3D view of a generated fantasy region: twin mountain basins, large in frame, under low side light. The wetter one brims to its rocky sill and spills a bright river toward the sea; the arid one holds a shrunken lake ringed by pale shore, with no outlet. Thin overlay: a dashed contour traces each basin's spill level, while fine branching flow lines run downhill into both, continuing only from the full one. No text or interface."
+}

@@ -1,0 +1,343 @@
+{
+  "id": "city-town-generation--dunkean-magna-urbis",
+  "technique": "city-town-generation",
+  "variant": "grown street graph with parcels",
+  "repo": "dunkean/magna-urbis",
+  "sha": "773ea757bc6a2fe787e0a90913e13023fa361ba9",
+  "tech": "Rust",
+  "license": "AGPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Load drawn streets into a level-aware node/edge/chain graph, seat loose ends on hosts, keep ribbons off water, measure travel from the centre, and turn block edges into continuous street contacts for lot cutting, with a terrain-read street village as one layout source.",
+  "needs": "2D points in metres (f64); streets as polylines with a width per sample, an integer rank (lower is more important) and a role string; a terrain sampler giving height and wet/dry; segment intersection including touches and collinear overlaps; polygon union, difference, area and containment; a seeded random generator; a binary heap and hash grids.\n\nNot supplied by the source files: the values of EPS and the position-key quantum, the intersection helper, deck fitting, culture span tables, the full lot cutter, and part of the village front-growth loop. Proposed substitutes are marked below.",
+  "mechanism": "OBSERVED\n\n**Graph load.** Segments are cut at every same-level crossing or touch. A bridge is level 1 and everything else level 0; the two levels share a node only at a deck's first or last point. Streets load by support class (bridge, quay, ford/causeway, protected, other), then rank, descending maximum width and further tie-breaks. If a run between two nodes matches an already loaded edge, with every sample of each within 0.1 m of the other, the less important street is split around it. Widths interpolate linearly at cuts.\n\n**Seating, in order.**\n1. Removed duplicate streets leave. Chain ends that met them are carried to the survivor, with reach = host width/2 + own width. A nearest-point seat is the fallback when no line meeting qualifies.\n2. Loose ends of different chains join, nearest pairs first, when their distance is at most max(widths) + 2 m.\n3. Remaining loose ends seat within host width/2 + 0.5 m, with no nearest-point fallback.\n\nCases 2 and 3 consider only movable chains (neither protected nor private) whose end node has one arm. Case 1 has no movable check, so it can move a protected or private chain's end, even though a doc comment says those ends are kept. All three cases require a caller-supplied same_ground test; a unit test uses it to represent a wall. The production predicate is not supplied.\n\n**Travel.** This provides costs on the existing network; the supplied files do not show the later growth that consumes them. Edge cost = length × rate + 2 × |height difference|, with zero rise on bridges. Rates:\n- 0.34: regional, road, outbound, approach, gate-street\n- 1.4: bridge, causeway, ford\n- otherwise 0.52 for rank ≤ 1, 0.84 for rank 2, 1.18 for the rest\n\nPrivate ways, wall-lane, stairs, port-stairs, pier and mole are skipped. The seed is the projection of the centre onto the non-bridge span with the lowest distance + 6 × rate. Dijkstra then runs from both ends of that span.\n\n**Frontage.** A block edge touches a street when they are within 20° of parallel and the outward axis distance h lies in [-0.15, 14] m. It must also satisfy |h − w| ≤ 0.8 or |h − w| ≤ 0.3w, where w is the local half width. These are linear inequalities along the edge, so interval clipping solves them exactly, including on tapered streets. Overlaps go to the lowest (rank, street index).\n\n**Water.** Non-water streets are scanned for wet runs. Each run becomes a deck, a platform over reclaimed stilt ground, or a cut. Runs under 1 m, moat-band runs and some short joints to water structures are left alone.\n\n**Street village.** Every 5 m on both sides of an axis, a probe walks outward until water, another road or excessive slope. The resulting reach controls gaps, knots, lanes and strip depth. The middle of the front-growth loop is omitted from the supplied text, so its exact gap decisions are not described here.",
+  "differs": "The leonida entry pairs authored fixed X/Z lines into axis-aligned rectangular cells. MapGenerator traces streets through blended tensor fields. This implementation works on arbitrary polylines instead: it repairs their topology with level-aware nodes and angle-gated seating, trims or bridges wet runs, and derives frontage by clipping block edges against tapered street widths. Its village layout probes terrain reach rather than following a grid or field. The trade-off is many metre-based tolerances, role rules and polygon operations. Pick it for irregular historic settlements where terrain, bridges, water and continuous parcel access matter. Pick the grid approach for simple orthogonal blocks, or tensor fields when smooth, globally steered street patterns matter more than repairing drawn roads.",
+  "contract": "**Space.** Planar x,y in metres; angles in radians unless degrees are stated. Travel cost is in weighted metres, held as integer thousandths during the search.\n\n**Records**\n- Street: {path, widths (one per sample), rank, role}.\n- Node: {point, incident edge ids}. Edge: {two node ids, interior samples, widths for all samples including nodes, chain id, live flag}.\n- Chain: {support, source street, piece number, rank, role, level, movable, ordered edge ids}.\n- Travel span: {a, b, left arrival, right arrival, cost}, grouped by original street index.\n- Internal front: {a, b, rank, street, shared, gate}.\n- Exported contact: {a, b, street, rank, length, kind}. Length is |b − a|; kind is public, private or collective.\n\n**Ownership.** The graph owns its nodes, edges and chains from load to export; killed edges stay in the array but leave adjacency and chains. Travel and frontage indexes are read-only snapshots and must be rebuilt after streets change, because street indices can shift.\n\n**Boundaries.** Travel queries return nothing when the point is not within 0.01 m of a reachable span of the named street. Outer rings are assumed counter-clockwise so the left normal points inward (proposed convention; the normal helper is not supplied). Block contacts exclude the boundary and bridge roles. The frontage index skips tracks of rank 4 or more.\n\n**Output.** Cleaned streets, per-street travel lookup, and ordered contacts around each block.",
+  "steps": [
+    "Build primitives: clamped nearest point on a segment, linear interpolation, intersections returning both parameters, and a quantised position key. Proposed: EPS = 1e-6 m and key quantum = 1e-3 m; return both overlap ends for collinear segments.",
+    "Load the graph: find candidate segment pairs in a grid, reject cross-level hits away from deck landings, sort cuts by parameter, and interpolate widths. Mark street ends and crossings as nodes, order streets by importance, skip doubled runs, and add edges and chains.",
+    "Plan all seats before editing topology: carried ends, then sorted loose-end pairs, then ends inside a host ribbon. Record split requests, extension joints and retractions. A joint also requests a node at each same-level street it crosses.",
+    "Discard any retraction whose own end edge is also being split. Split every requested host in one pass, sorting stations by segment and parameter, then apply retractions, then joints. Export each live chain once.",
+    "Clear water: gather wet runs as arc-length intervals, classify each as deck, platform or trim, and emit the dry pieces between them. Return an old-to-first-new street index map and remap anything that stores street indices.",
+    "Compute travel: load the final streets, create one search vertex per polyline sample, seed at the centre's projection, run Dijkstra, and store spans under their original street index.",
+    "Index street segments in 64 m cells padded by 14 m. For each block edge clip the frontage inequalities, choose the best street per elementary interval, and merge collinear neighbours.",
+    "Group contacts into runs, split strongly curved runs, and cut lots. For a street village, first generate the axis reach table, knots, green, lanes and strips, then pass the resulting blocks and streets through the same stages."
+  ],
+  "integration": "**Proposed update order:** draft layout → load/seat/export → water clearing → travel rebuild → block clipping → contacts → lots. The full upstream call order is not supplied.\n\n**Seat rule (observed).** Let p be the end, prev the sample before it, back = |p − prev|, and d = (p − prev)/back. Stop if back ≤ EPS. For host segment a→b, let r = b − a, L = |r|, and df = distance from p to its nearest point on the segment.\n1. Skip the host if it is dead, on the same chain, on another level, or L ≤ EPS.\n2. Skip it if df ≤ EPS or df > reach. This applies before both the line meeting and the nearest-point fallback.\n3. Compute C = d × r. A line meeting needs |C|/L ≥ 0.35.\n4. Compute s = ((a − p) × r)/C and u = ((a − p) × d)/C. Require 0 ≤ u ≤ 1, s ≥ −back and |sC/L| ≤ reach, each with 1e-9 tolerance.\n5. The seat is p + s·d. Choose the least |s|, then df, then host keys. Negative s retracts; otherwise extend.\n\nPlanning also rejects a seat within EPS of p, or a retraction that would erase a chain's only straight edge. The seat reuses the nearer end node of the host edge within min(max(own width, host widths) + 2, 4) m. Crossing nodes made along a joint use a reuse distance of 0.\n\n**Travel (observed).** At fraction t on a span: min(left + t·cost, right + (1 − t)·cost). Split the seed span at its projection, with zero arrival there. No eligible seed gives empty results.\n\n**Water cuts (observed).** For wet interval [f, g] and maximum street width W, setback = W/2 + 0.5 m. Trim [f − setback, g + setback], stopping at a junction inside the setback. A deck needs all of:\n- a non-private street, 2 m dry abutments that do not run into neighbouring wet runs, and an allowed span\n- path deviation under 0.5 m and exactly one wet interval on the chord\n- alignment within 15° of a fitted deck, and length at most fitted length + 4 m\n- acceptable landing grade, sufficient spacing and no conflict with an existing deck\n\nA piece cut on both sides with no junction is dropped. A junction-free piece cut on one side is dropped below 4 m.\n\nA separate pass handles unattached wet ends, with clearance width/2 + 1 m, 1 m steps and at most three passes. Proposed fallback without a deck fitter: always trim.\n\n**Village core (observed).** For axis length T, a crossroads station j qualifies only if |j − centre| < 0.3T and 0.1T < j < 0.9T. Take the qualifying j nearest the centre station. If none qualifies, use centre + random(−0.08, 0.08)·T, clamped to [0.25T, 0.75T].\n\n**Village reach (observed).**\n- base = clamp(depth × style depth, 28, 200); minimum depth = clamp(0.35·base, 14, 30)\n- probe slope limit = clamp(1.4 × lane grade, 0.12, 0.35)\n- probes start at half width + 3 m and advance 5 m, up to half width + 2.6·base + 30\n- a station is buildable only if it and its immediate neighbours reach the minimum depth and are not road mouths\n\n**Knots (observed).** Extra knots are at least max(0.22T, 70) m apart. Pressure is the maximum over knots of exp(−((s − k)/R)²), where R = max(35, 1.1 × knot budget/4).\n\n**Culture defaults (observed):** clusters 0.4, scatter 0.08, rows 0.15, plot jitter 0.3, field-lane spacing 160 m, at most 2 water lanes per side.\n\n**Proposed strip growth:** repeatedly advance the front with the least x/drive by one farm width, skip forbidden spans and lane seams, and subtract the width from its knot's budget. Stop at the stretch end or a zero budget.\n\n**Runs (observed).** Ignore contacts under 0.05 m. Join same-street contacts with a gap under 1.5 m and a turn under 20°. Runs shorter than 0.35 of the longest sort last; then sort by rank, then length. Start a new bend part once the current chord is at least 8 m and the next piece turns over 45° from the part's first piece. The seam normal is the unit sum of the adjacent chords.\n\n**Proposed minimal lot cutter:** n = max(1, round(run length/14)), equal frontage widths, depth = min(30 m, block depth), clipped to the block and bend seams.",
+  "cost": "Derived, not measured.\n- **Graph load:** candidate-pair tests plus sorting of cuts. Dense overlap can approach S² for S segments.\n- **Travel:** O((V + E) log V), with one vertex per sample.\n- **Frontage:** per block edge, K candidate segments and at most 2K intervals. Choosing a winner by scanning every interval for each elementary piece is O(K²) worst case.\n- **Village probes:** with T = 500 m and base = 50 m there are 101 stations, 2 sides and at most 32 probes per side, so at most 6,464 probe positions before lane tests.\n- **Memory example:** 5,000 frontage segments at an assumed 88 bytes (three 2D points, four scalars, one 64-bit index) take 440 kB, plus grid entries.\n\nProfiling plan: time load, seat, water, travel and contacts separately. Record candidate pairs, split requests, wet runs, heap pushes, and maximum K. Compare sparse, dense and heavily sampled networks before changing cell sizes.",
+  "risks": "- **Ends snap along a parallel road:** the sine gate is missing, or the nearest-point fallback was enabled outside the carried case. Log |C|/L and the seating case.\n- **An end already on an axis moves, or a far host is chosen:** the df test was skipped. Log df, EPS and reach for each candidate.\n- **A protected street's end moves:** it met a removed copy, and carried ends have no movable check. Inspect the case counter; add a guard only as a deliberate deviation.\n- **Ground street connects under a bridge:** the level or landing test is missing. List nodes with arms on both levels and check they are deck ends.\n- **Wide streets fail to join:** the 3×3 search over 16 m cells guarantees coverage only to 16 m, so widths above 14 m can exceed it. Enlarge the search with the threshold.\n- **Travel lookup returns nothing:** the street is an excluded role, is disconnected, lost a doubled run to another street, or changed after the snapshot. Check its source index and span list.\n- **Frontage missing:** wrong ring orientation, a gap outside both width bands, or a stale index. Plot h, w and the clipped intervals.\n- **Reservations point to the wrong street after water clearing:** the index map was not applied.\n- **Village collapses to few plots:** reach is truncated by slope or roads, or lane cuts leave pieces of 150 m² or less, which are rejected. Plot reach, forbidden spans and rejected areas.",
+  "fixture": "**Input.** Flat dry ground, same_ground always true. Street 0: lane, rank 3, width 3, (0,0)→(40,0). Street 1: main, rank 1, width 8, (10,30)→(19,1). Assume neither is protected or private. Centre (10,0). Block: rectangle x 0..40, y −20..−1.5, counter-clockwise.\n\n**Seat.** The last segment is √(9² + 29²) = 30.3645 long. df = 1 and reach = 3/2 + 0.5 = 2, so EPS < df ≤ reach passes. |C|/L = 29/30.3645 = 0.9551. s = 30.3645/29 = 1.0471, giving seat (19.3103, 0) and u = 0.4828. Perpendicular travel is 1. Reuse distance is min(8 + 2, 4) = 4, but host ends are 19.3103 and 20.6897 m away, so a new node is made. Expected: extended = 1; host path (0,0), (19.3103,0), (40,0) with widths 3, 3, 3.\n\n**Travel after export.** Seed scores: lane 0 + 6 × 1.18 = 7.08; main 8.892 + 6 × 0.52 = 12.012. The lane wins. Arrivals:\n- (0,0): 10 × 1.18 = 11.800\n- junction: 9.3103 × 1.18 = 10.986\n- (40,0): 35.400\n- (10,30): 10.986 + 31.4115 × 0.52 = 27.320\n\n**Contact.** On the block's top edge h = 1.5 and w = 1.5, so both bands pass. The two lane segments merge into one contact: a = (40,−1.5), b = (0,−1.5), rank 3, length 40, kind public, with street set to the lane's index in the exported list.\n\n**Proposed lots.** round(40/14) = 3 lots, each 13.333 m wide and min(30, 18.5) = 18.5 m deep, or 246.667 m².\n\n**Separate water case.** A private 60 m way, width 4, wet on [20,26], dry loose ends, no junctions: setback 2.5, cut [17.5,28.5], leaving [0,17.5] and [28.5,60].\n\n**Separate core case.** T = 500, centre 250, crossroads at 120, 300 and 460. Stations 120 and 300 qualify; 460 fails both the distance and the 10–90% tests. Core = 300.",
+  "test": "Proposed checks for your implementation; none were executed for this guide.\n\n**Normal**\n- Run the fixture: geometry within 1e-6 m using unrounded values, travel within 0.002, exactly one contact.\n- Cross two ground streets at (10,0): two exported streets, each with three samples including the crossing.\n\n**Boundary**\n- Host (0,0)→(40,0), width 4; stem (20,30)→(20,−1.1): retracted = 1 and the final point is (20,0).\n- An end with df = reach + 0.01 stays put; an end with df ≤ EPS produces no seat.\n- Approaches with |sine| 0.34 and 0.36, otherwise valid: only the second seats in case 3.\n- Two 3 m lanes ending 3 m apart join when same_ground is true and stay unchanged when a wall predicate separates them.\n- Village junctions at exactly 0.1T or 0.9T are rejected; with no qualifying junction the core lies in [0.25T, 0.75T].\n- Rank-3 streets with roles road, outbound and approach all use rate 0.34, not 1.18.\n\n**Regression**\n- A bridge crossing over a ground street shares no node; a street meeting the deck's end does.\n- A side lane ending on a removed copy lands on the survivor and increments carried.\n- Contact length equals |b − a| within 1e-9.\n- Reversing input order gives the same sorted streets and seat counts for a fixture without unresolved ties.\n- The same seed gives identical village paths; accepted plots overlap by less than 1 m² and no plot's interior point is wet.",
+  "evidence": [
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 28,
+      "end": 65,
+      "symbol": "MIN_SIN"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 67,
+      "end": 96,
+      "symbol": "movable"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 119,
+      "end": 123,
+      "symbol": "REUSE"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 155,
+      "end": 208,
+      "symbol": "lands"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 209,
+      "end": 259,
+      "symbol": "doubles"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 280,
+      "end": 294,
+      "symbol": "DOUBLE"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 370,
+      "end": 418,
+      "symbol": "foot_ok"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 481,
+      "end": 512,
+      "symbol": "carried"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 514,
+      "end": 570,
+      "symbol": "joined"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 572,
+      "end": 606,
+      "symbol": "retracts"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 647,
+      "end": 676,
+      "symbol": "REUSE"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 680,
+      "end": 709,
+      "symbol": "crossings_on"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 712,
+      "end": 768,
+      "symbol": "stations"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 938,
+      "end": 966,
+      "symbol": "wide_stem_on_a_narrow_host_seats_on_its_axis"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph.rs",
+      "start": 1010,
+      "end": 1037,
+      "symbol": "close_ends_across_a_wall_stay_apart"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph/growth.rs",
+      "start": 17,
+      "end": 33,
+      "symbol": "rate"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph/growth.rs",
+      "start": 36,
+      "end": 83,
+      "symbol": "seed"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph/growth.rs",
+      "start": 84,
+      "end": 139,
+      "symbol": "arrival"
+    },
+    {
+      "path": "rust/crates/core/src/urban/street_graph/growth.rs",
+      "start": 141,
+      "end": 149,
+      "symbol": "foot"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 112,
+      "end": 143,
+      "symbol": "merge"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 145,
+      "end": 203,
+      "symbol": "street_contacts"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 205,
+      "end": 233,
+      "symbol": "breaks"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 305,
+      "end": 358,
+      "symbol": "FrontageIndex"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 397,
+      "end": 427,
+      "symbol": "contact_records"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 498,
+      "end": 536,
+      "symbol": "RUN_GAP"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 537,
+      "end": 559,
+      "symbol": "DOMINANT_RUN"
+    },
+    {
+      "path": "rust/crates/core/src/urban/parcels/contacts.rs",
+      "start": 573,
+      "end": 617,
+      "symbol": "bend_runs"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 20,
+      "end": 70,
+      "symbol": "clear_bank_ends"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 97,
+      "end": 133,
+      "symbol": "heading_dry"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 146,
+      "end": 161,
+      "symbol": "remap_reservations"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 188,
+      "end": 213,
+      "symbol": "dry_streets"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 263,
+      "end": 322,
+      "symbol": "setback"
+    },
+    {
+      "path": "rust/crates/core/src/urban/network/water_clearance.rs",
+      "start": 324,
+      "end": 372,
+      "symbol": "STUB"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 80,
+      "end": 103,
+      "symbol": "clusters"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 308,
+      "end": 364,
+      "symbol": "min_depth"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 365,
+      "end": 398,
+      "symbol": "junctions"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 399,
+      "end": 429,
+      "symbol": "knots"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 511,
+      "end": 551,
+      "symbol": "water_lanes"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 751,
+      "end": 781,
+      "symbol": "drive"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 928,
+      "end": 950,
+      "symbol": "accept"
+    },
+    {
+      "path": "rust/crates/core/src/urban/kinds_street_village.rs",
+      "start": 1169,
+      "end": 1226,
+      "symbol": "street_village_reads_its_site"
+    }
+  ],
+  "files": [
+    "rust/crates/core/src/urban/street_graph.rs#L28-L65",
+    "rust/crates/core/src/urban/street_graph.rs#L67-L96",
+    "rust/crates/core/src/urban/street_graph.rs#L119-L123",
+    "rust/crates/core/src/urban/street_graph.rs#L155-L208",
+    "rust/crates/core/src/urban/street_graph.rs#L209-L259",
+    "rust/crates/core/src/urban/street_graph.rs#L280-L294",
+    "rust/crates/core/src/urban/street_graph.rs#L370-L418",
+    "rust/crates/core/src/urban/street_graph.rs#L481-L512",
+    "rust/crates/core/src/urban/street_graph.rs#L514-L570",
+    "rust/crates/core/src/urban/street_graph.rs#L572-L606",
+    "rust/crates/core/src/urban/street_graph.rs#L647-L676",
+    "rust/crates/core/src/urban/street_graph.rs#L680-L709",
+    "rust/crates/core/src/urban/street_graph.rs#L712-L768",
+    "rust/crates/core/src/urban/street_graph.rs#L938-L966",
+    "rust/crates/core/src/urban/street_graph.rs#L1010-L1037",
+    "rust/crates/core/src/urban/street_graph/growth.rs#L17-L33",
+    "rust/crates/core/src/urban/street_graph/growth.rs#L36-L83",
+    "rust/crates/core/src/urban/street_graph/growth.rs#L84-L139",
+    "rust/crates/core/src/urban/street_graph/growth.rs#L141-L149",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L112-L143",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L145-L203",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L205-L233",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L305-L358",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L397-L427",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L498-L536",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L537-L559",
+    "rust/crates/core/src/urban/parcels/contacts.rs#L573-L617",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L20-L70",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L97-L133",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L146-L161",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L188-L213",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L263-L322",
+    "rust/crates/core/src/urban/network/water_clearance.rs#L324-L372",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L80-L103",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L308-L364",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L365-L398",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L399-L429",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L511-L551",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L751-L781",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L928-L950",
+    "rust/crates/core/src/urban/kinds_street_village.rs#L1169-L1226"
+  ],
+  "excerpted": [
+    "rust/crates/core/src/urban/kinds_street_village.rs"
+  ],
+  "blobs": {
+    "rust/crates/core/src/urban/street_graph.rs": "5acd96473e5c95ad2452c27a9018a918f649697e",
+    "rust/crates/core/src/urban/street_graph/growth.rs": "35fdf7fccfb22eb42ab56c691d018bb650fedee0",
+    "rust/crates/core/src/urban/parcels/contacts.rs": "6a78503b794ac91b0d28ccf1ff6b8e53c2a7f461",
+    "rust/crates/core/src/urban/network/water_clearance.rs": "9fb0dd467100f933ba23166d8729286cf97f66a1",
+    "rust/crates/core/src/urban/kinds_street_village.rs": "019d68e11bbfe5d2edc92643086ceaf793c8416f"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:16:43.769Z"
+  },
+  "brief": "High oblique in-engine view of one compact historical river town with a single bridge, terracotta roofs filling its blocks. Across the near half, roofs fade to bare ground, revealing a thin luminous overlay: branching streets as bold lines with dots at junctions, thicker along main roads, and each block edge sliced into narrow parcels fronting its street. The far half stays fully built, so streets visibly become plots, then houses. Muted terrain, high contrast, generous margins."
+}

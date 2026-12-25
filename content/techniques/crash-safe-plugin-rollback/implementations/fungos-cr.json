@@ -1,0 +1,201 @@
+{
+  "id": "crash-safe-plugin-rollback--fungos-cr",
+  "technique": "crash-safe-plugin-rollback",
+  "variant": "Signal and SEH guarded rollback",
+  "repo": "fungos/cr",
+  "sha": "1c3f8302320dee8206cf85d6aeb9e9a9cd78b527",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Run every guest entry call inside a fault guard that turns a crash into a failure code plus a fallback version number, then reload that older binary and its checkpointed state on the next host update.",
+  "needs": "Native host with run-time library loading (dlopen/dlsym/dlclose or LoadLibrary/GetProcAddress/FreeLibrary), file copy and modification-time queries. POSIX: sigaction, sigsetjmp, siglongjmp. Windows: a compiler with structured exception handling (SEH: __try/__except). The guest must export one C-ABI entry taking (context, operation) and returning int. You need a writable directory for versioned binaries, and host and guest must agree on the context layout. This is recovery for development hot reload, not a security sandbox: guest and host share an address space.",
+  "mechanism": "OBSERVED. Notation: V = current version, N = next version number, L = fallback version (last_working_version), F = failure code, T = remembered source modification time in seconds.\n\nWhy it works: each loaded build is a separate numbered copy, so the older binary still exists after a bad build arrives. The guard only abandons the guest call and records V and F. The heavier unload and load work happens later, in ordinary host code, on the next update.\n\nPOSIX guard: one global sigjmp_buf is armed with sigsetjmp (mask saving enabled) before each guest call. One handler serves SIGILL, SIGBUS, SIGSEGV and SIGABRT. It is installed once per process with SA_SIGINFO, SA_RESTART and SA_NODEFER and an empty mask. It calls siglongjmp with the signal number. The resumed branch sets V = L, maps the signal to F and returns -1.\n\nWindows guard: an SEH filter inspects the exception code. If V is 1 it declines, so the search continues to outer handlers. Otherwise it sets V = L. Access violation, illegal instruction, datatype misalignment, array bounds and stack overflow are mapped and handled, returning -1. Other codes continue searching, although V has already been changed. The MinGW variant uses signal and compiler setjmp built-ins, always jumps with value 1 (losing the real signal number) and reinstalls handlers after a rollback attempt.\n\nNormal reload: call UNLOAD under the guard. If the result is non-negative, copy live state to the current buffer and then to the backup buffer. Close the library, set L = V, copy the source to version N, increment N, load it, validate state sections, restore current state if V was nonzero, resolve the entry, then set V to the new number and refresh T.\n\nRollback: skip UNLOAD and skip saving, because the crashed image is untrusted. Close it, load the existing copy numbered V, set L = max(V-1, 0), restore the backup state, then call LOAD under the guard. F clears only if LOAD returns at least 0.\n\nImportant subtlety: a negative guest return without a crash sets F = USER but does not change V. The following rollback therefore reloads the same version with checkpoint state, not its predecessor.",
+  "contract": "OBSERVED data. Context: opaque internal pointer, user pointer, unsigned V, F, N and L. Internals: source path, optional temporary directory, T, library handle, entry pointer, state mode, and current and backup records for two section types (.state and .bss). Each record holds address, byte size and an owned heap copy.\n\nOperations: LOAD 0, STEP 1, UNLOAD 2, CLOSE 3.\nFailure codes: NONE 0, SEGFAULT 1, ILLEGAL 2, ABORT 3, MISALIGN 4, BOUNDS 5, STACKOVERFLOW 6, STATE_INVALIDATED 7, BAD_IMAGE 8, INITIAL_FAILURE 9, OTHER 10, USER 256.\n\nUpdate output: -2 if F is set after the reload or rollback phase; otherwise the STEP result. That is -1 for a STEP crash, and also any negative value the guest itself returned. Read F to tell them apart.\n\nOwnership: the host owns the context, buffers, handle and version files; the guest owns its live statics. Saved addresses are process virtual addresses, valid only while that image is mapped. Copies are restored to the newly mapped address, never the old one. Pointers into an unloaded image become invalid. No spatial coordinates are involved.\n\nBoundaries: V = 0 means no fallback. A missing or zero-byte source yields time -1 and does not trigger a reload. Change detection is strictly newer, with whole-second resolution. State size rules compare old backup size with new size: SAFE needs equality, UNSAFE (default) needs old <= new, SAFEST needs equal size and base, DISABLE skips transfer.\n\nLimits: the guard cannot undo heap corruption, held locks, open files, GPU submissions or writes to host memory. A non-local jump also skips cleanup in abandoned frames.",
+  "steps": [
+    "Define the context and operation/failure enums. Initialise V=0, N=1, L=0, F=NONE, T=0, with null handle and entry. Build version paths as directory + stem + decimal version + extension, and never load the build output directly.",
+    "Write guardedCall(operation). POSIX: arm the jump buffer in the same stack frame that calls the guest; on a nonzero resume set V=L, map the signal to F and return -1. Windows: wrap the call in SEH and do the same from the filter for recognised codes. Return -1 if the entry is null. PROPOSED: keep locals needed after the jump volatile or in the context.",
+    "Install fault handling. PROPOSED for POSIX: save previous dispositions, keep a thread-local pointer to the active guard, and set it only around guest calls. If a fault arrives with no active guard, restore the previous disposition and return, so a synchronous fault recurs under the original policy. Give each guest-calling thread an alternate signal stack and add SA_ONSTACK if stack exhaustion must be caught.",
+    "Implement state checkpoints. PROPOSED portable substitute for parsing binary sections: the guest exports a state address and byte size. After a successful UNLOAD, copy those bytes to current and then to backup before closing the library. Exclude pointers into the image.",
+    "Implement normal load: guarded UNLOAD if a handle exists; stop on a negative result, after closing the library. Set L=V, copy the source to file N, increment N, load with immediate symbol resolution, check state size, restore current state, resolve the entry, publish handle and entry, set T and V. On library-load failure set F=BAD_IMAGE and leave V and T unchanged.",
+    "Implement rollback load: close the image without calling it. If V=0 set F=INITIAL_FAILURE and stop. Otherwise set L=V-1, load existing file V without copying, restore backup and publish the entry. Refresh T unless F is BAD_IMAGE. Call guarded LOAD and clear F only on a non-negative result.",
+    "Implement update and close using the order in integration. Close calls guarded CLOSE, unloads the library, frees state buffers and deletes version files. PROPOSED: delete files 1 through N-1, because the observed 1 through V range misses higher-numbered failed builds after a rollback. Restore saved signal dispositions when the last supervised plugin closes."
+  ],
+  "integration": "OBSERVED update order, once per host tick:\n1. If F != NONE, attempt rollback and do not check for a new build this tick.\n2. Otherwise, if checking is enabled and sourceTime > T, perform a normal load, then guarded LOAD. If LOAD is negative and F is still NONE, set F=USER.\n3. If F != NONE, return -2 without STEP.\n4. Run guarded STEP. If it is negative and F is NONE, set F=USER. Return the result.\n\nA successful rollback therefore runs LOAD and STEP in the same tick. Rollback after a crash is deferred to the next update call, not performed inside the handler.\n\nTransition formulas:\n- open: (V,N,L,F) = (0,1,0,NONE)\n- normal load: L'=V, V'=N, N'=N+1\n- handled crash: V'=L, F'=mapped code\n- rollback load: V'=V, L'=max(V-1,0), N'=N\n\nSignal map: SIGSEGV to SEGFAULT, SIGILL to ILLEGAL, SIGBUS to MISALIGN, SIGABRT to ABORT.\n\nFallback behaviour:\n- A repeated crash after rollback steps down one more version until V=0. INITIAL_FAILURE then persists on every update, because the failure branch precedes the file check. The host must close and reopen, or stop.\n- On POSIX a first-version crash is caught and becomes INITIAL_FAILURE on the next update. In the SEH path version 1 is not caught by this filter.\n- BAD_IMAGE keeps V. The old version is reloaded and T is left alone, so the new file is tried again on a later tick.\n- After a crash rollback T takes the source time, so the same bad build is not retried until its timestamp increases. If the old guest crashed in UNLOAD, this also marks the not-yet-loaded build as seen.\n- State-size rejection sets STATE_INVALIDATED on Linux. A missing entry symbol sets no code directly; the later null-entry STEP becomes USER.\n\nPROPOSED choices: set an explicit code for a missing symbol; close a newly loaded library if validation or symbol lookup fails; if USER should mean the previous version, set V=L when converting a clean negative return into USER; stop automatic retries after 3 consecutive failed updates and notify the host. There are no observed retry limits or time delays.\n\nConnect outputs: log F, V, L and N before the next update, since F clears on success. Suspend consumers of guest function pointers whenever update returns a negative value, and rebind them after a successful LOAD. Join guest-created threads and unregister callbacks before unloading; a crashed guest cannot do this itself, so register such resources with the host.",
+  "cost": "Derived, not measured. Each guest call adds one guard setup. On POSIX, saving the signal mask commonly costs a system call, depending on the C library. With checking enabled and no failure, each update adds one file metadata query: at 60 updates/s, 60 queries/s and 60 guarded STEP calls/s.\n\nA normal reload copies one binary of B bytes; a rollback copies none. Disk use is about B*(N-1): 8 MiB with N=11 gives 80 MiB before cleanup.\n\nFor total tracked state S, two heap copies use 2S. With 64 KiB state plus 16 KiB bss, S=80 KiB and buffers use 160 KiB. A successful unload copies S twice and restoration copies S once.\n\nProfile separately: an empty guest called directly versus guarded (at least 100,000 calls), the metadata query, binary copy, library load, state copy and LOAD callback. Record median and 99th percentile, with cold and warm file caches. Measure crash-to-recovered time across the failing update and the next one, because host tick spacing contributes.",
+  "risks": "- Host exits or jumps somewhere impossible after a non-guest fault: the observed global jump target is stale, or another thread overwrote it. Log the thread ID and guard-active flag; use per-thread guards.\n- Stack overflow kills the POSIX process: the observed handler has no alternate stack. Check for SA_ONSTACK and a registered stack on that thread.\n- Deadlock after recovery: the abandoned call held a mutex. Capture lock owners; avoid shared host locks across guest calls, or restart the process.\n- Later allocator crash: memory was corrupted before the trapped fault. Reproduce with a memory checker; treat rollback as best effort.\n- State jumps backwards: backup dates from the last successful unload, not the last STEP. Log a checkpoint sequence number.\n- The same version reloads forever: a clean negative return set USER without lowering V. Compare F and V across two updates.\n- A fixed build is ignored: its timestamp is not strictly greater than T, or falls in the same second. Log both; a content hash or finer timestamp is a proposed remedy.\n- INITIAL_FAILURE never clears: V is 0. Close and reopen after a valid build exists.\n- Another crash reporter stops working: the observed POSIX installation discards previous handlers. Inspect dispositions before and after opening; save and chain them.\n- An old library remains mapped: another reference or a failed validation path retained its handle. List loaded modules and balance every load with a close.",
+  "fixture": "POSIX, default state mode, one 4-byte tracked integer c. Build A has source time 1000: LOAD returns 0, STEP increments c and returns 0, UNLOAD returns 0. Build B has time 2000: LOAD writes c=99 and then raises an invalid memory access. Start with c=0.\n\nOpen: V=0, N=1, L=0, F=0, T=0.\nUpdate 1: 1000>0, so load file 1. V=1, N=2, L=0, T=1000; STEP makes c=1; return 0.\nUpdates 2 and 3: no change; c=2, then c=3; both return 0.\nInstall B before update 4: 2000>1000. UNLOAD succeeds, so current=backup=3. Set L=1, load file 2, V=2, N=3, T=2000, restore c=3. LOAD writes 99 and faults. The guard sets V=L=1 and F=1 (SEGFAULT). STEP is skipped; return -2.\nUpdate 5: F is nonzero. Close build B without UNLOAD, load file 1, set L=max(1-1,0)=0, restore c=3 from backup and set T=2000. LOAD returns 0, so F=0. STEP makes c=4; return 0.\n\nExact state after update 5: V=1, N=3, L=0, F=0, T=2000, c=4. The value 99 must not survive.\nUpdate 6 with unchanged source: 2000>2000 is false; c=5, return 0.\nInstall a good build C at time 3000 before update 7: L=1, V=3, N=4, T=3000. State 5 is transferred and, if C also increments, c=6. Version number 2 is not reused.",
+  "test": "These are proposed checks; none has been executed here. Run crash cases in a child process so an escaped fault is reported by the parent.\n\nNormal: replay all seven fixture updates. Accept only exact return values, V/N/L/F/T and c, with no UNLOAD call recorded for build B.\n\nBoundary:\n1. First build faults in LOAD on POSIX. Expect update 1 = -2 with V=0, F=SEGFAULT; update 2 = -2 with F=INITIAL_FAILURE; update 3 the same. For the SEH equivalent, expect the version-1 fault to reach an outer handler.\n2. With V=1, publish an invalid nonempty binary. Expect -2, F=BAD_IMAGE, V=1 and T unchanged. The next update restores version 1 and runs STEP. The update after that retries the source; replace it with a valid binary first and expect success.\n3. Enlarge state from 4 to 8 bytes: accept in default mode. Shrink from 8 to 4: reject, then restore the old build.\n4. Raise each of the four POSIX signals from a STEP at V=2, L=1. Expect -1, V=1 and codes 1, 2, 4 and 3 for SEGV, ILL, BUS and ABRT.\n\nRegression:\n1. At V=2, return -7 from STEP without crashing. Expect return -7, F=USER, V still 2; the next update reloads file 2. If you adopted the proposed USER change, expect file 1 instead.\n2. Perform 100 alternating good and crashing builds with increasing timestamps. Every crash must be followed by one successful recovery update, with no duplicate version number and no growth in loaded plugin modules.\n3. Fault on an unguarded host thread. With the proposed guard, the previous handler must receive it and no jump may occur.\n4. After close, tracked buffers are freed and, with the proposed cleanup, no numbered files remain.",
+  "evidence": [
+    {
+      "path": "cr/cr.h",
+      "start": 482,
+      "end": 504,
+      "symbol": "CR_INITIAL_FAILURE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 517,
+      "end": 524,
+      "symbol": "last_working_version"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 652,
+      "end": 670,
+      "symbol": "cr_version_path"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 695,
+      "end": 705,
+      "symbol": "cr_internal"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1155,
+      "end": 1185,
+      "symbol": "__builtin_longjmp"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1187,
+      "end": 1213,
+      "symbol": "cr_seh_filter"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1215,
+      "end": 1247,
+      "symbol": "GetExceptionCode"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1271,
+      "end": 1286,
+      "symbol": "cr_last_write_time"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1511,
+      "end": 1520,
+      "symbol": "CR_STATE_INVALIDATED"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1632,
+      "end": 1663,
+      "symbol": "RTLD_NOW"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1665,
+      "end": 1701,
+      "symbol": "SA_NODEFER"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1703,
+      "end": 1734,
+      "symbol": "sigsetjmp"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1738,
+      "end": 1794,
+      "symbol": "cr_plugin_load_internal"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1796,
+      "end": 1809,
+      "symbol": "CR_BAD_IMAGE"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1811,
+      "end": 1830,
+      "symbol": "cr_plugin_section_validate"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1833,
+      "end": 1879,
+      "symbol": "cr_plugin_sections_store"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1884,
+      "end": 1905,
+      "symbol": "cr_plugin_sections_reload"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1923,
+      "end": 1928,
+      "symbol": "cr_plugin_changed"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1937,
+      "end": 1972,
+      "symbol": "cr_plugin_rollback"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 1979,
+      "end": 2025,
+      "symbol": "cr_plugin_update"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2028,
+      "end": 2044,
+      "symbol": "cr_plugin_open"
+    },
+    {
+      "path": "cr/cr.h",
+      "start": 2052,
+      "end": 2073,
+      "symbol": "cr_plugin_close"
+    }
+  ],
+  "files": [
+    "cr/cr.h#L482-L504",
+    "cr/cr.h#L517-L524",
+    "cr/cr.h#L652-L670",
+    "cr/cr.h#L695-L705",
+    "cr/cr.h#L1155-L1185",
+    "cr/cr.h#L1187-L1213",
+    "cr/cr.h#L1215-L1247",
+    "cr/cr.h#L1271-L1286",
+    "cr/cr.h#L1511-L1520",
+    "cr/cr.h#L1632-L1663",
+    "cr/cr.h#L1665-L1701",
+    "cr/cr.h#L1703-L1734",
+    "cr/cr.h#L1738-L1794",
+    "cr/cr.h#L1796-L1809",
+    "cr/cr.h#L1811-L1830",
+    "cr/cr.h#L1833-L1879",
+    "cr/cr.h#L1884-L1905",
+    "cr/cr.h#L1923-L1928",
+    "cr/cr.h#L1937-L1972",
+    "cr/cr.h#L1979-L2025",
+    "cr/cr.h#L2028-L2044",
+    "cr/cr.h#L2052-L2073"
+  ],
+  "blobs": {
+    "cr/cr.h": "23bae181ff6bfa02205570d97528b2576e0d2bcb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:16:34.262Z"
+  },
+  "brief": "In-engine view of a small platformer hero driven by a hot-reloaded game plugin. Mid-leap, the hero shatters into jagged red fragments, while a solid teal copy stands restored on the last safe ledge. Thin overlay: a stack of translucent module slabs beneath, the top one cracked, a curved arrow dropping to the intact slab below, and a fine tether linking that slab to the restored hero. No text, numbers, logos or interface."
+}

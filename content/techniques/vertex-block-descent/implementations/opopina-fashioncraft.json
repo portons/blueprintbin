@@ -1,0 +1,256 @@
+{
+  "id": "vertex-block-descent--opopina-fashioncraft",
+  "technique": "vertex-block-descent",
+  "variant": "GPU coloured per-vertex cloth solve",
+  "repo": "opopina/fashioncraft",
+  "sha": "92852a2a01f63c01eba02dfe46b0102b6d896970",
+  "tech": "WGSL / Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Advance implicit-Euler cloth by solving one 3×3 system per free vertex, in parallel within conflict-free colours, with barrier contact, lagged damping, conservative movement balls and an energy-checked line search.",
+  "needs": "You need compute shaders with storage buffers, workgroup shared memory and barriers. The observed layout uses 8 storage buffers and one dynamically offset uniform. You also need an indexed triangle mesh, 2D rest coordinates, vertex masses, pins and a CPU reference path, preferably f64.\n\nTwo pieces must be written from scratch because their source was not supplied:\n- **Collision detector and movement bounds.** The solver only consumes their output.\n- **32-lane reductions.** They are called by the shader, but their bodies live elsewhere. The semantics given here are inferred from how their results are used.\n\nUseful background: implicit Euler, gradients and Hessians, graph colouring.",
+  "mechanism": "**Objective.** With all other vertices held fixed, vertex v minimises\n\nL(p) = ½M|p−y|² + Σ E_i(p)\n\nover its incident terms. Here D = 1 + c·dt, M = m·D/dt² and y = x₀ + (v₀·dt + a·dt²)/D. The acceleration a contains gravity, optional wind and pressure, and a damping shift. Each solve lowers the shared objective because a colour never contains two vertices of the same term, so neighbours are constant during the solve.\n\n**Local solve.** Sum energy e, gradient g and Hessian H, then set direction = −H⁻¹g. The GPU inverts H with column cross products. Its Hessians are positive semidefinite Gauss–Newton style estimates, while its gradients are intended to be exact. The approximation therefore changes the step, not the energy being tested.\n\n**Membrane (kind 0).** Let U and V be per-corner coefficients from the inverse rest matrix, rotated to the grain. Then w = ΣU_j x_j, f = ΣV_j x_j, strains s = ½(w·w−1) and ½(f·f−1), and shear q = w·f. Energy is area·(A(s_w) + A(s_f) + ½k_s q²).\n\nThe axial law A has compression ratio c_r and transition δ:\n- R = √(s²+δ²), P = ½(s+R−δ), P′ = ½(1+s/R), P″ = ½δ²/R³\n- A = ½k(c_r s² + (1−c_r)P²)\n- A′ = k(c_r s + (1−c_r)P P′)\n- A″ = k(c_r + (1−c_r)(P′² + P P″))\n\nFor corner coefficients U_v, V_v define g_w = U_v w, g_f = V_v f, g_s = U_v f + V_v w. The gradient is area·(A′_w g_w + A′_f g_f + k_s q g_s). The Hessian is area times the sum of:\n- max(A″,0) times the outer product of g_w, and likewise g_f\n- k_s g_s g_sᵀ\n- I·[max(A′_w,0)U_v² + max(A′_f,0)V_v² + max(2k_s q U_v V_v,0)]\n\n**Bending (kind 1).** Unit normals a and b of the two hinge faces give ½W|a−b|² for a flat rest. For rest angle θ₀ the energy is W(1 − cosθ cosθ₀ − sinθ sinθ₀).\n\n**Barrier (kinds 10–13).** For gap d, radius r, stiffness k and τ = r/2:\n- d ≥ r: zero\n- τ ≤ d < r: E = ½k(r−d)², E′ = k(d−r), E″ = k\n- d < τ: B = kτ², E = B/2 − B ln(d/τ), E′ = −B/d, E″ = B/d²\n\nValue, slope and curvature agree at τ. A gap ≤ 1e-12 returns a huge sentinel. The stored energy gradient is E′∇d, so the force is −E′∇d, and the local Hessian estimate is E″∇d∇dᵀ. Kinds cover point–point, point–edge, point–face and edge–edge. Edge–edge multiplies E by q(2−q) when q = |e×f|²/ε < 1, and its gradient includes the derivative of that factor.\n\n**Internal damping.** Only membrane and bending are multiplied by 1 + k_d/dt. The matching constant force (k_d/dt)∇E(x₀) enters a as (k_d/dt)∇E(x₀)/m. The net extra force is −(k_d/dt)(∇E(x) − ∇E(x₀)), which vanishes at the starting pose.\n\n**Other terms.** Seams and grabs are weighted quadratic springs, elastic lines are tension-only springs, and friction is smoothed Coulomb with a lagged normal force.",
+  "contract": "**Units.** Metres, seconds, kilograms, newtons, joules. M, contact k and in-plane stiffness are N/m, bending W is J, and k_d is seconds. Strain and compression ratio are dimensionless.\n\n**Observed buffers**\n\n| Buffer | Per element | Contents |\n|---|---|---|\n| positions | 16 B | local xyz, status w |\n| targets | 16 B | y, M |\n| ranges | 16 B | static begin/end, dynamic begin/end |\n| terms | 80 B | 4 ids; kind, count, k_d bits, spare; three float4 parameter blocks |\n| incident | 4 B | term index |\n| balls | 32 B | centre, radius; initial guess |\n| order | 4 B | vertex ids grouped by colour |\n| config | 16 B plus alignment | offset, count, moving count, 1/dt bits |\n| probes | 16 B | gradient, energy |\n\n**Status w.** 0 is active, 1 is pinned or handled on the CPU, 2 is a non-finite solve, 3 is a singular sentinel. Values 2 and 3 are sticky and reject the step.\n\n**Spaces.** Subtract the cloth centroid from positions, targets, guesses and ball centres before converting to f32. Rest coordinates are 2D material space. Add the centroid back after readback.\n\n**Ownership and lifetime.** The CPU owns committed positions and velocities. Static terms and incidence survive until the garment changes. Contacts, targets, balls and colours are rebuilt per detection round. Fixed obstacle vertices follow the moving vertices in the position buffer and are never solved.\n\n**Boundary rule.** Every accepted position lies in the ball from the latest detection; ball centres do not move during sweeps. **Output** is new positions, v = (x−x₀)/dt, and advanced time, committed only after validation.",
+  "steps": [
+    "Build static data. For each triangle compute the inverse rest matrix, area and grain-rotated coefficients; for each interior edge store four hinge ids (shared edge first, then the two opposite vertices), W and rest angle. Append seams or springs if needed. Build vertex-to-term ranges and a neighbour graph joining every pair of vertices that share a term.",
+    "Write a CPU reference for each energy, gradient and Hessian. Check gradients by central differences before porting. Include the barrier branches and the two-part damping rule.",
+    "Write the detector. For each nearby pair, classify the closest feature as point-point, point-edge, point-face or edge-edge, exclude pairs sharing vertices, and emit ids, r, k and mollifier epsilon. Proposed bound: radius_v = 0.45*min(query radius, smallest distance from any feature containing v to any non-adjacent feature). Both sides can then consume at most 0.9 of a gap.",
+    "Colour greedily in ascending vertex id. Block the colours of already coloured neighbours from the static graph, current contacts and any multi-vertex grab, then take the lowest free colour. A 64-bit mask works until 64 colours are blocked; then switch to an unbounded marker array. Skip fixed obstacle vertices.",
+    "Pack and upload centroid-relative f32 data. Emit one config record per non-empty colour, containing its slice of the order buffer. Exclude pins and CPU-handled vertices from that order.",
+    "Write the warm-start kernel. Move each active vertex from its ball centre toward the guess, scaling the displacement by min(1, radius/length).",
+    "Write the solve kernel with one 32-invocation workgroup per vertex. Lane j evaluates incident entries j, j+32, j+64 and so on; lane 0 also adds the inertia term. Reduce e, g and H so lane 0 holds the totals. Lane 0 validates, solves and broadcasts a finished flag.",
+    "Add the line search. Lane 0 publishes a ball-clamped candidate, a barrier follows, all lanes sum energy only, and lane 0 accepts or halves the step. Share the finished flag uniformly before any lane leaves the loop.",
+    "Encode the warm start once, then for every sweep dispatch the colours in order with a storage dependency between dispatches. Read positions back, check status, finite values, balls and triangle areas, then commit or restore the old state."
+  ],
+  "integration": "**Observed frame order**\n1. Validate settings and choose the split count: ceil(max(|v|dt + ½|g|dt²)/(0.3·4r)), clamped to 1…max_substeps. Each part uses dt/parts and max(4, ceil(iterations/parts)) iterations, never more than the original count.\n2. Evaluate external and damping accelerations at the start state, then compute y and M.\n3. Detect with query radius clamp(r + predicted motion, 2r, 4r), freeze friction data, colour, pack and upload.\n4. Warm start, sweep all colours for each iteration, read back.\n5. Refine CPU-handled vertices, validate, commit.\n\n**Observed GPU decisions**\n- Skip the solve if w > 0.5.\n- Set w = 2 if any input, e, g or H is non-finite; otherwise set w = 3 if e ≥ 1e29.\n- Leave the vertex unchanged if det(H) ≤ 1e-20 or the direction is non-finite.\n- Try α = 1, ½, … for 8 attempts. Clamp x_old + α·direction to the ball, then accept if E ≤ E_old + 1e-9 and E < 1e25.\n- If all attempts fail, keep the old position.\n\nThe CPU path uses 10 attempts by default and tolerance 1e-14. When the lowest Gershgorin row bound is below 1e-8 it adds (1e-8 − bound + 0.01M) to the diagonal.\n\n**Observed settings.** Defaults are dt = 1/240 s, 16 iterations, c = 1.5 s⁻¹, gravity −9.81 m/s² on y, friction 0 and at most 16 parts. Default contact radius, contact stiffness and refresh fraction are defined outside the supplied files, although comments mention a 3 mm radius.\n\n**Observed precision fallback.** Let margin = 16·ε_f32·max(1, largest absolute local centre coordinate). GPU ball radii are reduced by this margin. Vertices with radius below 4·margin, or with directional half-space bounds, are solved in f64 on the CPU.\n\n**Observed contact refresh.** If the obstacle moved, the GPU path reads back after each sweep and redetects when the clipped count is positive and reaches refresh_fraction·n. A still obstacle gets one detection per part.\n\n**Proposed choices for a minimal build**\n- r = 0.003 m, k = 1000 N/m, refresh fraction 0.1. Tune k until the resting gap is acceptable.\n- Use y as the warm-start guess. The original uses an adaptive guess whose formula was not supplied.\n- Require δ > 0 so R is never zero.\n- Start with membrane, bending and point–face contact. Add edge–edge before relying on self-collision, because point–face alone misses crossing edges.\n- On rejection, restore the state and report the vertex. Retry with dt/2 at most three times, then pause.\n\nFeed committed positions to rendering and recompute normals there. Never render a partly swept buffer.",
+  "cost": "**Derived memory (not measured).** Per-vertex buffers total 16+16+16+32+4+16 = 100 B. Assume 10,000 vertices, 20,000 triangles and 30,000 hinges, with no contacts:\n- Vertex data: 1.00 MB\n- Terms: 50,000 × 80 B = 4.00 MB\n- Incidence: (3·20,000 + 4·30,000) × 4 B = 0.72 MB\n- Total: 5.72 MB, before alignment, staging and readback copies\n\nEach contact adds 80 B plus up to 16 B of incidence. Friction can add the same again.\n\n**Derived work.** One sweep makes 180,000 full term evaluations and 180,000 to 1,440,000 energy evaluations, depending on line-search attempts. Sixteen sweeps make 2.88 million full and 2.88–23.04 million energy evaluations, assuming every vertex is active. Dispatches equal sweeps × colours, plus one warm start. Position readback is 160,000 B.\n\nReduction arrays need about 32×(4+16+48) = 2,176 B of workgroup memory with 16-byte vector alignment.\n\n**Profiling plan.** Time detection, colouring, packing, upload, encoding, GPU passes, wait and post-processing separately. Do not add GPU time to wait time, because the wait contains it. Record colour count and sizes, incidence maximum, mean line-search attempts, clipped vertices and CPU-refined vertices. Compare still cloth, a fall and dense self-contact, reporting medians and 95th percentiles after warm-up.",
+  "risks": "- **Flicker or rising energy:** two vertices of one term share a colour, or a storage dependency is missing. Assert that colours differ within every term, then compare with a serial sweep.\n- **Damping drags rigid motion or shifts rest shape:** only the scale factor or only the constant shift was applied. At x = x₀, check that the combined elastic force equals the undamped force.\n- **Cloth hangs in mid-air or falls slowly:** balls are too small for the motion. Plot clipped vertices; increase splitting or redetect. Never enlarge a ball without new distances.\n- **Penetration:** the detector missed a feature pair, or ball centres were reset without detection. Brute-force all pairs on a small mesh.\n- **Jitter far from the origin:** positions were converted to f32 before centring. Repeat the test translated by 1 km.\n- **Vertex stuck at contact onset:** halving ended before finding an acceptable step. Log every attempted energy and gap; try more attempts in the CPU reference.\n- **Status 2 or 3:** non-finite input, a collapsed hinge face, or a near-zero gap. Dump that vertex's terms. Do not clear the flag and continue.\n- **Shader hang or undefined result:** lanes disagree on loop exit. Broadcast the flag before branching.\n- **Large mesh fails to dispatch:** one workgroup per vertex can exceed the device's per-dimension limit. Split that colour into several slices.\n- **Six-vertex stitches differ from the CPU:** GPU terms hold four ids. The original keeps the two heaviest vertices per side and rescales them, so exact agreement is not expected.",
+  "fixture": "**A. Complete local solve.** One free vertex and one fixed point at the origin, using a point–point barrier.\n\nInput: x₀ = (0, 0.002, 0) m, v₀ = 0, m = 0.001 kg, dt = 0.01 s, c = 0, gravity −9.81 m/s², r = 0.003 m, k = 1000 N/m. Ball centre is x₀ with radius 0.45·0.002 = 0.0009 m. For this isolated test, start at x₀ and skip the warm start.\n\n1. M = 0.001/0.0001 = 10 N/m and y_y = 0.002 − 0.000981 = 0.001019 m.\n2. d = 0.002 ≥ τ = 0.0015, so contact E = 0.0005 J, E′ = −1 N, E″ = 1000 N/m.\n3. Inertia energy = ½·10·0.000981² = 4.811805e-6 J. Total e = 5.04811805e-4 J.\n4. g_y = −1 + 10·0.000981 = −0.99019 N. H = diag(10, 1010, 10), det = 101,000.\n5. Direction_y = 0.99019/1010 = 9.80386e-4 m. The raw candidate is y = 0.002980386 m.\n6. This exceeds the ball, so it is clamped to y = 0.0029 m.\n7. Contact energy is 5e-6 J and inertia energy is 5·0.001881² = 1.7690805e-5 J. Total = 2.2690805e-5 J, so the first attempt is accepted.\n\nExpected position is (0, 0.0029, 0) m and velocity (0, 0.09, 0) m/s. A second sweep with the same ball stays at 0.0029 m.\n\n**B. Log branch.** With d = 0.001 m and the same r and k: B = 0.00225 J, E ≈ 0.002037296 J, E′ = −2.25 N, E″ = 2250 N/m.\n\n**C. Damped membrane.** Rest corners (0,0), (1,0), (0,1) m; current corners (0,0,0), (1.1,0,0), (0,1,0) m. Set warp = weft = 100 N/m, k_s = 20 N/m, c_r = 1, δ = 0.01. Area is 0.5 m² and warp strain is 0.105.\n\nUndamped energy is 0.275625 J. At corner 1 the gradient is (5.775, 0, 0) N and the Hessian is diag(65.75, 15.25, 5.25) N/m. With k_d = 0.002 s and dt = 0.01 s, multiply all three by 1.2: energy 0.33075 J, gradient 6.93 N, Hessian diag(78.9, 18.3, 6.3) N/m. If this is also the starting pose, the inertia target's constant force cancels 1.155 N, leaving 5.775 N.",
+  "test": "These are checks to run; none has been executed for this guide.\n\n**Normal**\n- Reproduce fixtures A–C. Accept relative error ≤ 1e-10 in f64. For f32, allow 1e-4 relative error on energies, gradients and Hessians, and 1e-7 m on position.\n- For each term, compare the f64 gradient with central differences, h = 1e-6 m, at 100 seeded non-degenerate poses. Keep h below 1% of the contact gap. Accept error ≤ 1e-5·max(1,|g|).\n- Compare GPU and CPU at identical rounded positions. The source's own limits are gradient error ≤ 0.003 + 0.003|g| N and energy error ≤ 1e-5 + 0.001|E| J.\n\n**Boundary**\n- Barrier at d = r gives zero. At d = τ, both formulas agree to 1e-12 relative error in f64.\n- A pinned vertex stays bit-identical through the kernels.\n- With 70 mutually connected vertices, colouring returns 70 colours with no conflict.\n- Test vertices with 0, 1, 32, 33 and 100 incident terms; reductions must match a serial sum within the GPU limits above.\n- NaN in a target returns status 2, a zero gap returns status 3, and committed state remains unchanged in both cases.\n\n**Regression**\n- For 1,000 seeded local solves in f64, every accepted energy is ≤ the previous energy + 1e-14 J and every position is within its ball + 1e-12 m.\n- Drop a 20×20 sheet onto a triangle floor for 300 steps. Require finite state, positive gaps, no edge–face intersection by brute force, and squared doubled triangle area above 1e-24 m⁴.\n- Translate the same scene by 1 km and subtract the offset. Final positions should agree within 1e-4 m, a proposed tolerance.\n- Force a failure in the second of three parts. Position, velocity, time and solver history must equal the snapshot taken before the full step.",
+  "evidence": [
+    {
+      "path": "src/vbd.wgsl",
+      "start": 25,
+      "end": 36,
+      "symbol": "barrier"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 39,
+      "end": 43,
+      "symbol": "damping_scale"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 44,
+      "end": 84,
+      "symbol": "evaluate"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 85,
+      "end": 107,
+      "symbol": "first_weight"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 109,
+      "end": 142,
+      "symbol": "moll"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 199,
+      "end": 222,
+      "symbol": "incident_at"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 227,
+      "end": 242,
+      "symbol": "reduce_system"
+    },
+    {
+      "path": "src/vbd.wgsl",
+      "start": 253,
+      "end": 299,
+      "symbol": "initial_energy"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 236,
+      "end": 250,
+      "symbol": "DEFAULT_MAX_SUBSTEPS"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 277,
+      "end": 292,
+      "symbol": "MIN_PART_ITERATIONS"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 725,
+      "end": 771,
+      "symbol": "inertia_target"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 811,
+      "end": 862,
+      "symbol": "prepare_damping"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 971,
+      "end": 995,
+      "symbol": "validate_pre_commit"
+    },
+    {
+      "path": "src/vbd.rs",
+      "start": 1059,
+      "end": 1074,
+      "symbol": "SPLIT_SHARE"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 32,
+      "end": 58,
+      "symbol": "Term"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 64,
+      "end": 84,
+      "symbol": "four_terms"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 374,
+      "end": 387,
+      "symbol": "rq"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 427,
+      "end": 441,
+      "symbol": "roundoff_margin"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 571,
+      "end": 627,
+      "symbol": "inverse_dt"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 676,
+      "end": 709,
+      "symbol": "refresh_fraction"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 774,
+      "end": 784,
+      "symbol": "validate_pre_commit"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 899,
+      "end": 914,
+      "symbol": "dispatch_workgroups"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 1009,
+      "end": 1034,
+      "symbol": "probes"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 1056,
+      "end": 1076,
+      "symbol": "check_gpu_positions_w"
+    },
+    {
+      "path": "src/gpu_vbd.rs",
+      "start": 1088,
+      "end": 1136,
+      "symbol": "inv_dm"
+    },
+    {
+      "path": "src/vbd/coloring.rs",
+      "start": 5,
+      "end": 56,
+      "symbol": "trailing_ones"
+    },
+    {
+      "path": "src/vbd/coloring.rs",
+      "start": 58,
+      "end": 96,
+      "symbol": "colors_unrestricted"
+    },
+    {
+      "path": "src/vbd/local_step.rs",
+      "start": 9,
+      "end": 16,
+      "symbol": "backtracks"
+    },
+    {
+      "path": "src/vbd/local_step.rs",
+      "start": 108,
+      "end": 161,
+      "symbol": "truncate_step"
+    }
+  ],
+  "files": [
+    "src/vbd.wgsl#L25-L36",
+    "src/vbd.wgsl#L39-L43",
+    "src/vbd.wgsl#L44-L84",
+    "src/vbd.wgsl#L85-L107",
+    "src/vbd.wgsl#L109-L142",
+    "src/vbd.wgsl#L199-L222",
+    "src/vbd.wgsl#L227-L242",
+    "src/vbd.wgsl#L253-L299",
+    "src/vbd.rs#L236-L250",
+    "src/vbd.rs#L277-L292",
+    "src/vbd.rs#L725-L771",
+    "src/vbd.rs#L811-L862",
+    "src/vbd.rs#L971-L995",
+    "src/vbd.rs#L1059-L1074",
+    "src/gpu_vbd.rs#L32-L58",
+    "src/gpu_vbd.rs#L64-L84",
+    "src/gpu_vbd.rs#L374-L387",
+    "src/gpu_vbd.rs#L427-L441",
+    "src/gpu_vbd.rs#L571-L627",
+    "src/gpu_vbd.rs#L676-L709",
+    "src/gpu_vbd.rs#L774-L784",
+    "src/gpu_vbd.rs#L899-L914",
+    "src/gpu_vbd.rs#L1009-L1034",
+    "src/gpu_vbd.rs#L1056-L1076",
+    "src/gpu_vbd.rs#L1088-L1136",
+    "src/vbd/coloring.rs#L5-L56",
+    "src/vbd/coloring.rs#L58-L96",
+    "src/vbd/local_step.rs#L9-L16",
+    "src/vbd/local_step.rs#L108-L161"
+  ],
+  "blobs": {
+    "src/vbd.wgsl": "48ad152aef252a7ac47e376a056baef3bcb862f5",
+    "src/vbd.rs": "e8bdbe66d7e475f75f5528c987382506c1751c7d",
+    "src/gpu_vbd.rs": "6f14bf9194cbeefa9c35009773c6675cfe5da0e8",
+    "src/vbd/coloring.rs": "64601b7c455482801c08ed195a3b0cefbd81d217",
+    "src/vbd/local_step.rs": "2cc9f3a9d5b8c4986e38a8e8beb1a8d736d4b019"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 17,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:02:18.803Z"
+  },
+  "brief": "A 3D viewport shows one garment from this design tool, a flared dress draping mid-settle on a neutral mannequin, filling the frame. A thin overlay traces the cloth mesh across one side of the skirt, vertices tinted in a few alternating colours so no neighbours match. All vertices of one colour glow brighter. One glowing vertex has fine spokes to its neighbouring triangles and a short arrow showing its step downhill. Dark plain background; no text, numbers or interface."
+}

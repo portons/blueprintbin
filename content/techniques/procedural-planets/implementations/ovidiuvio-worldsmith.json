@@ -1,0 +1,324 @@
+{
+  "id": "procedural-planets--ovidiuvio-worldsmith",
+  "technique": "procedural-planets",
+  "variant": "GPU-baked tectonics, hydrology and climate",
+  "repo": "ovidiuvio/worldsmith",
+  "sha": "4090861f5f29934e9ecdce388635099b54681198",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake a terrestrial planet from a spec and seed by generating plate-driven coarse height, solving climate and drainage on a cube-sphere grid, then re-evaluating the height at high resolution with the solved height change and rasterised rivers applied.",
+  "needs": "You need:\n- Seeded RNG, 3D gradient or value noise, fBm and ridged fBm.\n- Vector maths and a min-heap.\n- A worker thread, or a sliced CPU job.\n- Optionally, a GPU with float cube render targets, multiple render targets, instancing, MAX blending and asynchronous readback. A CPU-only build is possible because every formula below is per cell or per texel.\n\nThe supplied elevation file is partial. The continental base profile, the gully kernel, the final river-carving statements and the shader noise helpers are not fully visible. This guide marks proposed replacements for them.",
+  "mechanism": "**Why it works.** Erosion and climate need neighbour communication, so they run on a modest CPU grid. Fine detail needs only local evaluation, so it runs per texel. Both stages evaluate the same seeded height function. The solver therefore returns a height change (delta), and adding it to the high-resolution evaluation keeps both detail and drainage.\n\nNotation: S(a,b,x) is clamped cubic smoothstep, mix(a,b,t) is linear interpolation, G(x,w)=exp(-(x/w)²).\n\n**Plates (observed; tectonic grid 96² per face)**\n- Default 15 plates grow from separated seeds by cheapest path. Step cost = distance·resistance·jitter/plateRate.\n- Resistance is the exponential of noise. Jitter is 0.35+1.3u at default jaggedness, with u uniform.\n- Each plate has angular velocity ω with magnitude 0.35–1.0 before the speed multiplier.\n- At a boundary cell p on plate a facing plate b, v=ωa×p−ωb×p and n is the unit tangent toward b. Closing c=v·n; shear s=|v−cn|. Both are smoothed along the boundary for 6 passes.\n- With k=transformShare, c'=c+0.5·convergence and m=hypot(c',s):\n  - convergent if c'>0.3km and c'>0.12\n  - divergent if c'<−0.3km and c'<−0.12\n  - otherwise transform if s>0.15/max(k,0.05)\n- Convergent and divergent rate = clamp(|c'|/1.1,0.15,1).\n- Crust is a warped smooth union of craton blobs, thresholded at an area quantile and converted to signed margin distance.\n\n**Mountain ridge term (observed)**\n- Inputs: d is angular distance to the convergent boundary, Wm the mountain-width control, C collision 0..1, R rate, L=S(−0.03,0.015,crust).\n- x=d/Wm; n1 and n2 are separate fBm samples.\n- w=mix(0.024,0.045,C)·(1+1.1·n1)\n- o=mix(0.032,0,C)+0.02·n2\n- O=S(0.05,0.75,side)\n- Subduction envelope Es=G(x−o,w)·O.\n- Collision envelope Ec=G(x−o,1.15·w). The extra 1.15 applies only to this branch, and it has no side fade.\n- seg=clamp(0.72+1.7·n3,0,1)\n- E=mountains·R·seg·mix(Es,Ec,C)\n- Δh=E·heightScaleTerm·mix(0.86,1.22,C)·shape·mix(0.42,1,L), where heightScaleTerm is the mountain-height control.\n- shape=clamp(0.1+0.66·ridged^mix(1,1.7,sharpness)+0.34·par²,0,1), where par is a boundary-parallel ridge noise.\n- Foothills and plateaus are separate additional terms.\n\nThe block runs only when d<0.4·max(Wm,Wt) and R>0.01, where Wt is the trench-width control. Trenches subtract on the under side: R·under·(1−C)·G(d−0.004Wt,0.011Wt)·trenches·S(0.1,0.26,−h)·(0.34+0.12·n1)·(1−L), with under=1−S(−0.45,0.45,side).\n\n**Rain belts (observed)**\n- The belt coordinate is not plain latitude: a=|latitude in degrees|+15·fbm(1.7p)+5·fbm(4.3p), three octaves each and separate seeds.\n- With humidity H, sector=S(−0.16,0.2,fbm(1.25x,0.6y,1.25z)).\n- sub=clamp(1.5−1.4H,0.2,1.1)·clamp(1+2·fbm(2.6p),0.2,1.6)·(0.2+1.35·sector)\n- F=max(0.08, 1+1.25·G(a,itcz)−sub·G(a−27,10)+0.45·G(a−52,12)−0.35·S(64,88,a))\n- Tidally locked worlds use a substellar-angle formula instead.\n\n**Solver order (observed)**\n1. Find sea level.\n2. Solve climate at no more than 128² per face.\n3. Run the stream-power iterations.\n4. Optionally rebuild landforms and fill the hollows created by blending.\n5. **Run thermal talus erosion, three passes by default.**\n6. Flood, route and accumulate again.\n7. Find basins, apply deposition, then mark lakes and playas.\n8. Extract rivers.\n9. Output delta and temperature.\n\n**River footprint (observed)**\n- q=clamp((width−0.00035)/0.0026,0,1)\n- W=(0.0045+0.012q)·V·Fp\n- V=1+1.6·clamp(canyonStrength,0,1.5), so V exceeds 1 on canyon worlds.\n- Fp=riverWidth/referenceWidth, normally 1. The flood radius is 2.2W.",
+  "differs": "The existing Solar-System entry subdivides an octahedron into a mesh and evaluates crater, simple and ridged noise per vertex, then packs shading data into UVs. This implementation bakes cube-map textures instead, and its height depends on neighbouring cells: plate boundaries, wind-carried moisture, implicit erosion, drainage and lakes. Its controls are plate motion, ocean coverage, humidity, talus and river density rather than crater counts and noise layers. The cost is a much heavier asynchronous pipeline, with readback, a CPU solver, large temporary textures and strict stage ordering. Choose this one for Earth-like or canyon worlds that need connected rivers, rain shadows and climate-consistent materials. Choose the existing approach for airless moons, simple meshes or quick local height evaluation.",
+  "contract": "**Grid.** Six N×N faces, cell index face·N²+j·N+i. With u=2(i+0.5)/N−1 and v=2(j+0.5)/N−1, the unnormalised directions for faces 0..5 are:\n- (1,−v,−u), (−1,−v,u)\n- (u,1,v), (u,−1,−v)\n- (u,−v,1), (−u,−v,−1)\n\nCell area is (4/N²)/(1+u²+v²)^1.5 steradians. Eight neighbours are stored per cell; off-face neighbours come from projecting the extended coordinate and finding its cell. Neighbour lengths are unit-sphere chords, effectively radians at cell scale.\n\n**Units.** Height is in unitless terrain units, and heightScale converts it to planet radii when normals are built. The lapse rate is temperature per terrain unit. River widths are unit-sphere lengths. Drainage area is steradians weighted by rainfall. Object space has +Y as the pole.\n\n**Solver input.** Size, finite-valued height array and parameters. Non-finite heights become 0.\n\n**Solver output per cell.**\n- delta, temperature, moisture 0..1, log-scaled flow 0..1, playa 0..1\n- lake level relative to sea, with −10 meaning none\n- river segments as two directions plus two widths\n\nIt also returns sea level and statistics.\n\n**Final maps.** Height (R16F), normal (RGB10A2), albedo plus roughness (sRGB8A8), material masks water/ice/metal/vegetation-or-context (RGBA8), and clouds. Emissive, lights, ambient visibility and geology maps are optional.\n\n**Ownership.** The baker owns temporaries and releases them after use. A completed texture set replaces the previous one as a unit, then the old set is freed. A disposed bake must reject outstanding work.",
+  "steps": [
+    "Build and cache the cube grid: directions, areas, eight neighbours and chord lengths. Verify that the areas sum close to 4π and that every edge neighbour is adjacent. Add an area-weighted quantile (observed: 4096-bin histogram with interpolation).",
+    "Generate crust and plates at 96² per face. Grow plates with a priority queue, compute closing and shear, classify the boundaries, then propagate nearest-source distance, rate, side and collision. Blur side, rate and collision so classes do not switch abruptly.",
+    "Write one deterministic function coarseHeight(direction, footprint). Proposed base: mix(-0.35, 0.05, S(-0.08,0.04,crust)) plus low-amplitude fBm, because the original base profile is not visible. Add the ridge term, including the collision-only 1.15 width factor, then the trench. Evaluate it at hydrology resolution.",
+    "Compute sea level as the area quantile at ocean coverage. Aggregate height onto a climate grid of at most 128² per face. Calculate temperature, wind, the noise-perturbed belt coordinate a and factor F, then advect moisture and convert rain to normalised moisture. Upsample it to the solver grid.",
+    "Mark cells below sea as outlets; if none exist, use the single lowest cell. Every third erosion iteration, flood depressions, select receivers, build a downstream-first order and accumulate area times (rainFloor + moisture). On every iteration apply the implicit height update in that order.",
+    "If landforms are implemented, blend them here and refill blend hollows. Then run the thermal talus passes. Only after those passes, perform the final flood, receiver selection, ordering and accumulation.",
+    "Find connected depressions, deposit sediment, classify lakes and playas, and emit river segments. Store delta as solved height minus original height, and recompute temperature from solved height.",
+    "Smooth river nodes along receiver and largest-donor links for two passes, and split each edge into three Catmull-Rom pieces. Rasterise great-circle capsules to a cube map with component-wise MAX, using W with both valley and footprint scales.",
+    "Evaluate the same height function at final resolution, add interpolated delta and subtract sea level. Apply detail, ice, dunes, lakes and rivers, clamp to ±1.9, then derive normals and climate-driven materials. Publish the complete set."
+  ],
+  "integration": "**Observed update order.** Prepare layout and programs → coarse height → readback → worker solve → upload fields → river raster → final height → normals → surface → clouds → publish. Defaults are final 1024, preview 160, hydrology 256. A preview runs when its size is below 0.8 of the final size, with hydrology capped at 96. The full solve then repeats from the start.\n\n**Temperature.** s=|y|, z=clamp(s^2.2·(1−0.35|sin tilt|)+0.08s,0,1). T=mix(equator,pole,z)−lapse·elevation+noise·fbm(3.1p). Solver defaults: equator 28, pole −25, lapse 38, tilt 0.4 rad, humidity 0.6, itcz 11, noise 5.\n\n**Moisture.**\n- For each cell take the two neighbours best aligned upwind, weighted max(0,alignment)^6+1e−4 and normalised. m is their weighted moisture.\n- Evaporation e=clamp(0.18+(T+5)/42,0.04,1.15). Start q=e at sea and 0.35·H·e on land.\n- Passes: max(20,round(0.7·Nc·clamp(wind,0.3,2))), where Nc is the climate grid size. Use double buffers.\n- Sea: m←m+0.22(e−m).\n- Land: rise=max(0,h−upwindHeight), r=m·clamp(0.028F+2.2·orographic·rise,0,0.7), then m←m−r+0.55Hr+0.006HF.\n- Near the end, accumulate rain as 0.05mF, plus 0.6r on land, using the updated m. The observed condition selects the last 13 passes but divides by 14.\n- Normalise by area-mean sea rain if sea area exceeds 0.3 sr, otherwise by 0.035, giving x. moisture=clamp((1−exp(−1.25x))·(0.25+1.35H),0,1). Blur 3 times, then add small noise.\n\n**Erosion.**\n- Defaults: 14 iterations, strength 1, uplift 1.\n- U=uplift·0.012·max(0,h0−sea)\n- f=0.055·strength·sqrt(A)/length\n- v=(h+U+f·hr)/(1+f), where hr is the already updated receiver height.\n- If v<hr, set v=min(h,hr+1e−6). Land above sea+1e−5 is not lowered past that level.\n- Receiver score is filledDrop/length·(0.55+0.9·hash).\n\n**Talus, before final routing.** For each non-outlet cell find the steepest descending neighbour, with slope g and length l. If g>14, move 0.25(g−14)l from the cell to that neighbour, in place. Skip cells with landform weight above 0.5.\n\n**Deposition and lakes.** Where filled−h>1e−4, add 0.6·0.35·depth. A lake then needs an ocean world, lakes enabled, sufficient basin size, remaining depth >0.006, moisture >0.3 and permission from the landform mask.\n\n**Rivers.** Threshold t=0.0028/max(0.05,density). Emit when A>t, the moisture minimum passes and the link is not lake-to-lake. Amax is the larger of 4t and the greatest land A. Width=0.00035+0.0026·(A/Amax)^0.45. In the raster, valley=clamp(1−d/W,0,1), and the flood channel is clamp(1−d/(2.2W),0,1)·(0.35+0.65q).\n\n**Outputs.** For tangent gradient g, normal=normalize(p−g·normalScale/max(1+heightScale·h,0.5)). Surface temperature adds lapse·(max(smoothedHeight,0)−max(h,0)) on ocean worlds.\n\n**Proposed minimal choices, not observed.**\n- N=64 solver and 256² output; landforms, craters and geology disabled.\n- Replace the bucket flood with a binary heap.\n- Carve rivers by subtracting (0.003+0.022q)·S(0.05,0.75,valley)² times a depth control. Those factors are visible upstream, but the statement applying them is omitted.\n- Use a simple temperature/moisture palette.\n- If float render targets are unavailable, evaluate on the CPU. If the worker fails, run the solver as sliced main-thread work. Upstream also falls back to local execution, but does not slice it.",
+  "cost": "These are derived budgets, not measurements.\n\n**CPU grid.** At N=256 there are 393,216 cells. Directions, area, neighbours and lengths need 12+4+32+32=80 bytes per cell, about 31.5 MB before solver arrays. The climate grid at 128² has 98,304 cells; with wind 1 it runs 90 passes, about 8.85 million cell updates. Fourteen erosion iterations use five drainage rebuilds, and the solver then does one final rebuild. Optional landforms add more grids and routing.\n\n**GPU at 1024² per face.** There are 6,291,456 texels.\n- Height, normal, albedo, material and clouds total 18 bytes per texel, about 151 MB with full mips.\n- The main temporary set (R32F height, five RGBA8 masks, river RGBA8 and a half-size settlement RGBA8) averages 29 bytes per texel, about 182 MB.\n- Optional maps, climate fields, driver overhead and an old preview are extra.\n\n**Profiling plan.** Time plate layout, shader compile, coarse bake, readback wait, climate, each flood, erosion, river raster, final height and materials separately. Record peak live texture bytes. Repeat at N=64,128,256 with fixed seeds. Tile GPU work and tune tile size to the target frame budget; upstream uses 256-pixel tiles for the expensive passes.",
+  "risks": "- **Collision ranges are too narrow:** the 1.15 factor is missing or was applied before the branch split. Plot Es and Ec separately.\n- **Straight horizontal deserts:** the belt formula received raw latitude. Visualise a, including its 15° and 5° noise amplitudes, before viewing F.\n- **Steep spikes or rivers off the valleys:** talus was omitted or ran after final routing. Log stage order, and compare heights before and after the final flood.\n- **Canyon valleys are too narrow:** V or the footprint scale was lost, or the capsule geometry clips the wider shader radius. Display q, V, Fp and W.\n- **Seams or broken rivers at cube edges:** wrong face orientation or neighbour projection. Colour cells by face and inspect cross-edge links.\n- **Rivers disappear in basins:** routing used raw height instead of filled height, or the flood epsilon was lost to 32-bit precision. Use 64-bit filled heights, and assert that every non-outlet reaches an outlet.\n- **Detail and drainage disagree:** the coarse and final height functions use different seeds or module order. Compare them with delta set to zero.\n- **Dry worlds have odd shorelines:** the solver uses a 0.015 quantile internally for outlets, but returns sea level 0 and a median datum. Keep the outlet level separate from the visible sea.\n- **Stale or leaking worlds:** late jobs publish after disposal. Tag jobs with a generation number and reject mismatches.",
+  "fixture": "Use these as isolated unit fixtures. Noise values are injected.\n\n**A. Collision ridge.**\n- Inputs: d=0.045, Wm=1, C=1, side=1, R=0.5, n1=n2=n3=0, mountains=1, mountain height=0.6, shape=0.5, L=1.\n- w=0.045, o=0, effective width=0.05175, G=exp(−0.756144)=0.469473.\n- E=0.5·0.72·0.469473=0.169010.\n- Ridge Δh=0.169010·0.6·1.22·0.5=**0.061858**, excluding foothill and plateau terms.\n- Omitting 1.15 wrongly gives 0.048472.\n\n**B. Rain belt.**\n- Inputs: latitude 27°, belt noises 0.2 and −0.2, H=0.6, itcz=11, subtropical patch noise 0, sector noise 0.02.\n- a=27+3−1=29, sector=0.5, sub=0.66·1·0.875=0.5775.\n- F=1+0.001198−0.554856+0.011423=**0.457765**.\n- Using raw latitude wrongly gives 0.431387.\n\n**C. Stream power.**\n- Inputs: h=h0=0.1, sea=0, receiver=0.04, A=0.01 sr, length=0.02.\n- U=0.0012, f=0.275, new h=(0.1012+0.011)/1.275=**0.088**.\n\n**D. Talus.** Heights 0.5 and 0.1 with length 0.02 give slope 20. Transfer=0.25·6·0.02=0.03, so the results are **0.47 and 0.13**.\n\n**E. River.**\n- Inputs: width=0.00165, canyon strength=0.5, footprint scale=1, distance=0.00945.\n- q=0.5, V=1.8, W=0.0105·1.8=**0.0189**.\n- valley=0.5, flood radius=0.04158, flood output=0.772727·0.675=**0.521591**.",
+  "test": "These are proposed tests; none has been executed here.\n\n**Normal**\n1. Fixtures A–E match within 1e−5 absolute error using 64-bit arithmetic.\n2. On a 64² per face ocean world, two runs with the same seed and platform give byte-identical solver arrays.\n3. At 60% ocean coverage and zero bias, the initial area below sea is within one cell area plus one histogram bin of 60%.\n4. Every non-outlet receiver chain reaches an outlet in at most n steps. With unit weights, the area arriving at outlets, including their own cells, equals total grid area within 1e−6 relative error.\n\n**Boundary**\n1. Every cell on every face edge has valid neighbours, and rendered river capsules cross face edges without a gap wider than one texel.\n2. An all-land world creates exactly one fallback outlet. A fully submerged world skips erosion and emits no rivers.\n3. Zero-length capsules, constant height and non-finite input produce finite output.\n4. A cell with slope exactly 14 transfers no talus.\n\n**Regression**\n1. Record the stage trace. Talus must come after erosion and any landforms, and before the final flood, receivers, accumulation and deposition.\n2. With C=0 the 1.15 factor has no effect; with C=1 fixture A must detect its removal.\n3. Changing either belt-noise sample must change a; fixture B must detect raw latitude.\n4. Canyon strengths 0, 0.5 and 2 give V=1, 1.8 and 3.4.\n5. With delta zero and detail disabled, coarse and final height functions agree at identical directions and footprint within 1e−5 after the sea-level subtraction.\n6. Dispose during readback and solving: no later publish occurs, and the tracked live resource count returns to zero.",
+  "evidence": [
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 922,
+      "end": 922,
+      "symbol": "gauss"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 1028,
+      "end": 1070,
+      "symbol": "envC"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 147,
+      "end": 206,
+      "symbol": "buildCrust"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 213,
+      "end": 230,
+      "symbol": "TECTONIC_DEFAULTS"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 251,
+      "end": 281,
+      "symbol": "plateMotions"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 283,
+      "end": 314,
+      "symbol": "buildPlates"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 317,
+      "end": 358,
+      "symbol": "closing"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 359,
+      "end": 413,
+      "symbol": "transformShare"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 1801,
+      "end": 1812,
+      "symbol": "valleyDepth"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 1923,
+      "end": 1934,
+      "symbol": "uHydroA"
+    },
+    {
+      "path": "src/gen/terrain/shaders-elevation.js",
+      "start": 1984,
+      "end": 2019,
+      "symbol": "gullyErosion"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 18,
+      "end": 71,
+      "symbol": "dirOf"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 91,
+      "end": 104,
+      "symbol": "quantile"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 138,
+      "end": 183,
+      "symbol": "temperatureAt"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 185,
+      "end": 236,
+      "symbol": "latFactor"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 237,
+      "end": 266,
+      "symbol": "orographic"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 269,
+      "end": 321,
+      "symbol": "priorityFlood"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 323,
+      "end": 348,
+      "symbol": "accumulate"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 510,
+      "end": 523,
+      "symbol": "thermal"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 525,
+      "end": 560,
+      "symbol": "oceanCoverage"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 562,
+      "end": 594,
+      "symbol": "uplift"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 595,
+      "end": 651,
+      "symbol": "landforms"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 652,
+      "end": 668,
+      "symbol": "talus"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 669,
+      "end": 700,
+      "symbol": "deposition"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 702,
+      "end": 734,
+      "symbol": "amax"
+    },
+    {
+      "path": "src/gen/terrain/hydrology.js",
+      "start": 881,
+      "end": 912,
+      "symbol": "runLocal"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 52,
+      "end": 64,
+      "symbol": "uHeightScale"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 146,
+      "end": 170,
+      "symbol": "uValleyScale"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 245,
+      "end": 298,
+      "symbol": "refineRivers"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 338,
+      "end": 354,
+      "symbol": "dispose"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 554,
+      "end": 589,
+      "symbol": "usePreview"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 651,
+      "end": 703,
+      "symbol": "runWorld"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 738,
+      "end": 768,
+      "symbol": "rasterise"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 829,
+      "end": 863,
+      "symbol": "uFootScale"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 882,
+      "end": 937,
+      "symbol": "albedo"
+    },
+    {
+      "path": "src/gen/terrain/baker.js",
+      "start": 940,
+      "end": 946,
+      "symbol": "publish"
+    },
+    {
+      "path": "src/gen/terrain/shaders-surface.js",
+      "start": 303,
+      "end": 326,
+      "symbol": "uLapse"
+    },
+    {
+      "path": "src/gen/terrain/shaders-surface.js",
+      "start": 784,
+      "end": 792,
+      "symbol": "oMaterial"
+    }
+  ],
+  "files": [
+    "src/gen/terrain/shaders-elevation.js#L922-L922",
+    "src/gen/terrain/shaders-elevation.js#L1028-L1070",
+    "src/gen/terrain/shaders-elevation.js#L147-L206",
+    "src/gen/terrain/shaders-elevation.js#L213-L230",
+    "src/gen/terrain/shaders-elevation.js#L251-L281",
+    "src/gen/terrain/shaders-elevation.js#L283-L314",
+    "src/gen/terrain/shaders-elevation.js#L317-L358",
+    "src/gen/terrain/shaders-elevation.js#L359-L413",
+    "src/gen/terrain/shaders-elevation.js#L1801-L1812",
+    "src/gen/terrain/shaders-elevation.js#L1923-L1934",
+    "src/gen/terrain/shaders-elevation.js#L1984-L2019",
+    "src/gen/terrain/hydrology.js#L18-L71",
+    "src/gen/terrain/hydrology.js#L91-L104",
+    "src/gen/terrain/hydrology.js#L138-L183",
+    "src/gen/terrain/hydrology.js#L185-L236",
+    "src/gen/terrain/hydrology.js#L237-L266",
+    "src/gen/terrain/hydrology.js#L269-L321",
+    "src/gen/terrain/hydrology.js#L323-L348",
+    "src/gen/terrain/hydrology.js#L510-L523",
+    "src/gen/terrain/hydrology.js#L525-L560",
+    "src/gen/terrain/hydrology.js#L562-L594",
+    "src/gen/terrain/hydrology.js#L595-L651",
+    "src/gen/terrain/hydrology.js#L652-L668",
+    "src/gen/terrain/hydrology.js#L669-L700",
+    "src/gen/terrain/hydrology.js#L702-L734",
+    "src/gen/terrain/hydrology.js#L881-L912",
+    "src/gen/terrain/baker.js#L52-L64",
+    "src/gen/terrain/baker.js#L146-L170",
+    "src/gen/terrain/baker.js#L245-L298",
+    "src/gen/terrain/baker.js#L338-L354",
+    "src/gen/terrain/baker.js#L554-L589",
+    "src/gen/terrain/baker.js#L651-L703",
+    "src/gen/terrain/baker.js#L738-L768",
+    "src/gen/terrain/baker.js#L829-L863",
+    "src/gen/terrain/baker.js#L882-L937",
+    "src/gen/terrain/baker.js#L940-L946",
+    "src/gen/terrain/shaders-surface.js#L303-L326",
+    "src/gen/terrain/shaders-surface.js#L784-L792"
+  ],
+  "excerpted": [
+    "src/gen/terrain/shaders-elevation.js",
+    "src/gen/terrain/shaders-surface.js"
+  ],
+  "blobs": {
+    "src/gen/terrain/baker.js": "89d2150f526fc68f6b6f6507bd12719b176c7c8b",
+    "src/gen/terrain/shaders-elevation.js": "f0c6e8363f48018c5c1fa3ff23703584766d475e",
+    "src/gen/terrain/hydrology.js": "012d8ad6213a52947275e7f36a742997b8ee87de",
+    "src/gen/terrain/shaders-surface.js": "72a0613bd911e5483028c1adeec59e4156b30727",
+    "src/gen/terrain/geology.js": "aa98d08dc6d10ea1dd46112f3cf25e0c5567c6ef"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:34:29.713Z"
+  },
+  "brief": "A generated Earth-like planet fills the frame, lit from one side, with mountain chains, branching rivers and rain-belt greens and deserts. A thin, coarse curved cube-face grid hovers just above one half, its few large cells carrying simple raised and lowered contours. Fine vertical guide lines drop from grid points to the surface, where those broad shapes become crisp ridges and river valleys. Glowing hairlines trace plate boundaries beneath the mountains. Dark, empty space behind; no lettering."
+}

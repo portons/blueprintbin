@@ -1,0 +1,188 @@
+{
+  "id": "continuous-collision-detection--avianphysics-avian",
+  "technique": "continuous-collision-detection",
+  "variant": "Speculative contacts plus swept tests",
+  "repo": "avianphysics/avian",
+  "sha": "85e38751db4028363d02c683a8905da41f4edbaf",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Detect bodies that move far relative to their thickness, clamp their solved motion to the earliest swept impact, and let predicted (speculative) contacts resolve the velocity in the next discrete step.",
+  "needs": "A fixed-step rigid-body engine with: linear/angular velocity; per-step position and rotation deltas that are held separately until committed; a broad phase that accepts an AABB query; persistent collider-pair records; a contact solver with accumulated normal impulses; and a signed-distance function for the supported shape pairs. The minimal build below needs only sphere versus oriented box, whose distance formula is given. General convex shapes need a GJK-style distance query. Units: metres, seconds, radians, kilograms.\n\nSource limit: the supplied file fully shows swept-CCD orchestration. It only calls the time-of-impact (TOI) and shape-cast routines of the Parry library. For speculative collision it shows the configuration component and documentation, not the AABB expansion, narrow-phase filter or contact solver. Formulas for those hidden parts are marked PROPOSED.",
+  "mechanism": "WHY IT WORKS. A discrete step tests only end poses, so a small body can start on one side of a wall and finish on the other. The sweep tests the path between them. On impact the body's displacement is shortened so it stops beside the obstacle, and the next discrete step sees the pair. Velocity is not edited by this pass, so the next contact solve still receives the incoming speed.\n\nOBSERVED FAST TEST. Only dynamic bodies with a non-empty filter are considered. With velocity v, angular velocity w, solved displacement dp, solved rotation dq, timestep h and sweep radius R:\n- travelA = |dp| + chord(dq)*R\n- travelB = (|v| + |w|*R)*h\n- maxMotion = max(travelA, travelB)\nThe body is skipped when maxMotion <= threshold*thickness. The default threshold is 0.5.\n\nOBSERVED SWEEP. Each collider moves with constant velocity dp/h and angular velocity rotationVector(dq)/h about the body's centre of mass, which supports offset colliders. A swept AABB covering start and end poses queries the trees chosen by a four-bit filter: dynamic, kinematic, static, standalone. The default is kinematic plus static. Candidates are rejected if they belong to the same body, are sensors, are on disabled bodies, have incompatible layers, or already have a touching contact. The last rule prevents the clamp from overwriting a correction the contact solver has already computed.\n\nA target with solver state is swept too; any other target is stationary. Linear mode is used only when both sides are Linear, and stationary targets count as Linear. Otherwise NonLinear, the default, is used. minTOI starts at h. Only a TOI strictly greater than zero and strictly less than minTOI replaces it.\n\nOBSERVED INITIAL OVERLAP. In the convex NonLinear path, a zero-fraction result triggers a retry using a small ball at the fast shape's centroid, with radius equal to a library fraction times the shape's minimum extent. This ignores shallow starting overlap yet can still stop the core from crossing.\n\nOBSERVED COMPOSITES. The special composite handling described here is reached only in NonLinear mode; a Linear fast body against a stationary composite goes to the library's linear shape cast (cast_shapes) instead. In NonLinear mode, stationary composites use a library composite sweep. Moving composites are queried in local space with a margin bounding their motion, then tested part by part. Fast shapes that are trimeshes, heightfields, polylines or voxels are not swept.\n\nOBSERVED COMMIT. Results are sorted by solver-body index. For fraction t < 1, the position delta is multiplied by t and the rotation delta is interpolated from identity by t. If the impact pair already exists, its speculative distance is raised to at least maxMotion. This matters for moving targets: only the fast body is shortened, so the target may finish away from the impact point. A source comment says contact edges are created at impact, but the visible code only updates an existing pair.\n\nSPECULATIVE CONTACTS. The documentation describes velocity-expanded AABBs plus a maximum distance at which separated shapes generate contacts. This is opt-in. Without the component, only a small fixed contact tolerance applies. Contacts act like infinite planes, which can cause ghost collisions.",
+  "contract": "OBSERVED CONFIGURATION. Swept settings are {filter bits, mode, threshold}; absent settings use {kinematic|static, NonLinear, 0.5}. An empty filter disables swept CCD. Speculative settings are {maxDistance in length units}; the component's default is unbounded and zero effectively disables it. A missing component means no velocity-based prediction.\n\nPROPOSED DATA\n- Body: world position p; unit rotation q; local centre of mass c; velocities v and w; deltas dp and dq; inverse mass; type; thickness; sweepRadius; optional settings. dp is the world displacement of the centre of mass. dq is a world-space rotation applied on the left.\n- thickness: smallest full width of any attached collider (sphere: 2r; box: twice its smallest half-extent). The source reads a precomputed thickness but does not show its definition.\n- sweepRadius: greatest distance from the centre of mass to any collider point.\n- Collider: owner body, local pose, shape, layers, sensor flag.\n- Pair, keyed by ordered collider IDs: normal n pointing from obstacle to fast body, separation s (negative when overlapping), touching flag, requestedDistance.\n- Transient result: body index, fraction in [0,1], optional {colliderA, colliderB, distance}.\n\nOWNERSHIP AND LIFETIME. The solver owns velocities and deltas. CCD reads all bodies during sweeps and writes only the fast bodies' deltas and pair requests during commit. Results live for one CCD pass.\n\nBOUNDARIES. h <= 0 returns immediately. Motion equal to the threshold is not fast. A TOI of 0, or one equal to the current best, is rejected. No hit means fraction 1 and unchanged deltas.\n\nOUTPUT. Possibly shortened dp and dq, plus a request that keeps the impact pair eligible in the next step. CCD applies no impulse.",
+  "steps": [
+    "Build the data and distance layer. Store the body, collider and pair fields from the contract. For a sphere centre transformed into box-local space as x, with half-extents e, compute component-wise g = abs(x)-e. Signed distance is length(max(g,0)) + min(max(g.x,g.y,g.z),0) - r. Test it outside a face, outside a corner and inside the box.",
+    "Build pose evaluation at fraction f. Let C0 = p + rotate(q,c), the starting centre of mass, and D(f) = the rotation about dq's shortest-arc axis through f times its angle. For a collider with starting world pose (x0,r0), use x(f) = C0 + f*dp + rotate(D(f), x0-C0) and r(f) = D(f)*r0. Stationary targets return their starting pose.",
+    "Build fast-body selection. After velocities and deltas are solved but before poses are committed, compute maxMotion from both travel estimates. Skip non-dynamic bodies, empty filters and maxMotion <= threshold*thickness. Set minFraction = 1 for each remaining body.",
+    "Gather candidates. Build an AABB enclosing the fast collider's start and end poses, padded by angle*(distance from centre of mass to farthest collider point) to cover the rotational arc. Query the filtered body types. Bounds for moving targets must also cover their motion. Apply the self, sensor, disabled, layer and touching rejections.",
+    "Implement the TOI search by conservative advancement, using the integration section's formulas. Pass minFraction as the search limit, accept only strictly earlier positive hits, and retry a starting contact with the core ball. Store the winning pair and maxMotion.",
+    "Commit after every sweep has finished. Sort by body index, shorten each hit body's dp and dq, then create or find its pair and raise requestedDistance to at least maxMotion. Do not write deltas during sweeps, because other fast bodies may be reading them.",
+    "Add speculative contacts. Expand opted-in AABBs, generate closest-point contacts with positive separation, apply the distance and approach filters, and solve the non-penetration inequality with an accumulated non-negative impulse. Consume pair requests in this narrow phase.",
+    "Add counters and debug output for fast bodies, candidates, distance evaluations, hit fractions, core retries, iteration-limit exits and speculative contacts. Run the fixture, then the boundary and regression tests."
+  ],
+  "integration": "UPDATE ORDER. Observed: CCD runs in a dedicated continuous-collision solver stage, before solver deltas are applied to poses. PROPOSED full order:\n1. Broad phase with speculative expansion.\n2. Narrow phase, consuming requests.\n3. Integrate forces into velocity.\n4. Solve contacts, producing v, w, dp and dq.\n5. Sweep all fast bodies.\n6. Commit clamps and requests.\n7. Apply deltas to poses, then clear them.\n\nPROPOSED TOI SEARCH. Let L be the engine's length unit (1 for metre-scale scenes).\n- slop = 0.005*L. The value is observed; using it as the target separation is a choice here, because the library's treatment is not shown.\n- tol = 0.1*slop; maximum iterations = 32.\n- a1, a2 = rotation angles over the step; R1, R2 = greatest distance from each centre of mass to its collider's points.\n- B = |dp1-dp2| + a1*R1 + a2*R2, an upper bound on closing distance per unit fraction.\n- Start at f = 0 and evaluate signed distance d(f).\n- If d(f) <= slop+tol: return a hit at f, or 'initial contact' if f = 0.\n- If B = 0: return a miss.\n- Otherwise set f = f + (d(f)-slop)/B. If f >= minFraction: return a miss.\n- At the iteration limit, return f as a conservative hit and count it.\nThis cannot skip an impact, because no point pair closes faster than B.\n\nFor initial contact, repeat with a sphere at the fast shape's centroid of radius 0.25*thickness (PROPOSED; the library constant is not shown). If the core also starts in contact, return no hit and leave recovery to the discrete solver.\n\nLINEAR MODE. Hold both rotations at their starting values, set a1 = a2 = 0, and use the same search. Use it only if the fast body selects Linear and the target also counts as Linear, either by selecting it or by being stationary. A NonLinear fast body stays NonLinear even against a stationary target.\n\nCOMMIT. For t < 1: dp = t*dp and dq = D(t). Constant-rate rotation is PROPOSED so the clamped pose matches the sweep exactly; the observed code uses normalized interpolation in 2D and quaternion linear interpolation in 3D. Shortest-arc rotation cannot represent more than pi radians per step, so reduce h for faster spin.\n\nPROPOSED SPECULATIVE RULES\n- m_i = min(maxDistance_i, |v_i|*h), or 0 without the component.\n- Expansion vector E_i = normalize(v_i)*m_i, or zero at zero speed. Add min(E_i,0) to AABB minima and max(E_i,0) to maxima.\n- contactTolerance = 0.01*L, which exceeds slop+tol so a clamped static contact is always found.\n- pairLimit = max(contactTolerance, m_1+m_2, requestedDistance).\n- vn = dot(n, contact-point velocity of fast body - contact-point velocity of obstacle), including pending force acceleration.\n- Accept a contact when s <= pairLimit and s + vn*h <= contactTolerance.\n- For s >= 0, enforce vn >= -s/h. With inverse effective mass K: accumulatedNew = max(0, accumulated - (vn+s/h)/K); apply the difference along n. For translation only, K = invMass1+invMass2.\n- For s < 0, use the engine's normal penetration correction.\n- Set touching when at least one contact was accepted this step.\nTest requested pairs once even if their AABBs do not overlap. Clear the request after that test, before the next CCD pass can write a new one.\n\nFALLBACK. If a shape pair lacks a distance query, skip it and report it; do not silently claim protection. The source instead falls back to general linear or nonlinear shape casts. For a moving composite, sweep each part at bodyPose(f)*partLocalPose and keep the earliest hit.\n\nTUNING. Start with threshold 0.5. Lower it if deep overlap occurs below the trigger. Start opted-in maxDistance at one expected step of travel; reduce it if ghost contacts appear.",
+  "cost": "Derived budget, not a measurement. Let N be dynamic bodies, F fast bodies, S colliders per fast body, C surviving candidates per collider and I distance evaluations per candidate. Work is O(N) for selection, F*S broad-phase queries, about F*S*C*I distance evaluations, and O(F log F) for sorting. Core retries can add up to another I evaluations per affected pair.\n\nExample: N = 1000, F = 20, S = 1, C = 4, I = 8 gives 1000 fast tests, 20 tree queries and 640 distance evaluations. The 32-iteration cap gives 2560 evaluations before retries and at most 5120 if every pair retries.\n\nAssuming 32-bit IDs and floats, a result holds an index, fraction, two collider IDs, distance and a hit flag: 24 bytes after padding, or 480 bytes for 20 fast bodies. A requested distance adds 4 bytes per persistent pair before alignment.\n\nProfiling plan: record separate timers for selection, tree query, TOI and commit, plus the counters from the final build step. Compare CCD disabled, swept only, speculative only and both, using identical initial states. Report median and 95th-percentile step cost at several values of F and C. Measure speculative pair growth separately, since AABB expansion moves cost into the broad and narrow phases. Parallelise sweeps only after serial results are correct: use per-worker result lists, then sort before commit.",
+  "risks": "- Body still tunnels. Causes: filter excludes the target type, layers reject it, the fast shape is unsupported, or target bounds omit target motion. Log the first rejection reason for each expected pair.\n- Body freezes at a moving obstacle. Cause: every step hits a TOI but no discrete contact is accepted afterwards. Log final separation, requestedDistance and vn; confirm the pair exists and is tested despite separated AABBs.\n- Contact correction disappears. Cause: a touching pair was swept and its solved displacement scaled away. Assert that touching pairs never reach TOI.\n- Visible slowdown at impact. Cause: the unused part of the step is discarded; this time loss is a documented limitation. Plot hit fractions. A smaller timestep reduces the lost interval.\n- Invisible walls or bumps at edges. Cause: a speculative plane extends beyond the real surface. Draw normals and predicted points, then lower maxDistance.\n- Elastic bodies lose energy. The documentation notes that speculation can absorb energy. Compare rebound speeds with speculation disabled.\n- Thin spinning body passes through. Causes: Linear mode, wrong centre-of-mass pivot, or more than pi radians per step. Draw intermediate poses and log a1.\n- Iteration-limit hits. Cause: grazing motion or a loose bound B. Log d, B and f; check that distances are in world units.\n- Two fast dynamic bodies miss each other. Cause: dynamic targets are off by default. Enable the dynamic filter bit; the documentation also recommends speculative collision for crossing projectiles.\n- Results vary between runs. Cause: unordered commits or ties between equal TOIs. Sort commits by body index and use a stable candidate order.",
+  "fixture": "All values follow the PROPOSED rules. L = 1, h = 1/60 s, no gravity, restitution or friction. A sphere has r = 0.1 m, mass 1 kg, centre (-1,0,0), v = (120,0,0) m/s and w = 0. A static box is centred at the origin with half-extents (0.05,1,1). Default swept settings apply, with no speculative component.\n\nSTEP 1\n- dp = (2,0,0); without CCD the centre would finish at x = 1, beyond the wall.\n- thickness = 0.2 and trigger = 0.5*0.2 = 0.1. maxMotion = max(2,2) = 2, so the body is fast.\n- Starting separation = |-1| - 0.05 - 0.1 = 0.85.\n- B = 2. First advance: f = (0.85-0.005)/2 = 0.4225.\n- Centre there is -1 + 0.4225*2 = -0.155; separation is 0.005, so it is a hit on the second distance evaluation.\n- TOI = 0.4225/60 = 0.007041667 s.\n- Commit: dp = (0.845,0,0); final centre (-0.155,0,0); velocity remains (120,0,0); requestedDistance = 2.\n\nSTEP 2\n- n = (-1,0,0), s = 0.005, vn = -120.\n- Filter: 0.005 <= 2 and 0.005 - 120/60 = -1.995 <= 0.01, so the contact is accepted.\n- Required vn >= -0.005*60 = -0.3. K = 1, so impulse = 119.7 N*s.\n- New velocity = (0.3,0,0); dp = (0.005,0,0); final centre (-0.15,0,0), exactly touching.\n- maxMotion = 0.005 <= 0.1, so no sweep runs.\n\nSTEP 3\n- s = 0 and vn = -0.3, so impulse = 0.3 N*s and velocity becomes zero. Centre stays at (-0.15,0,0).",
+  "test": "These are specifications to run in the target engine; none have been executed here. Use 64-bit arithmetic with absolute tolerance 1e-9 unless stated, or 1e-5 for 32-bit.\n\nNORMAL\n1. Run the fixture. Require fraction 0.4225, the three listed end positions, and impulses 0, 119.7 and 0.3.\n2. Repeat with an empty filter. Require step-1 centre x = 1, proving the scene tunnels without CCD.\n3. Speculative only: empty swept filter, unbounded maxDistance. Starting separation 0.85 gives limit 2; required post-solve velocity is 0.85*60 = 51 m/s and final centre x = -0.15 after one step.\n\nBOUNDARY\n4. With thickness 0.25 and threshold 0.5, pass maxMotion 0.125 directly to selection: not fast. Pass 0.1250001: fast.\n5. h = 0 changes no state and performs no division.\n6. Move the sphere away from the wall: no hit, fraction 1 and dp unchanged.\n7. Set the fixture pair touching before CCD: it is rejected before any distance evaluation.\n8. Start the sphere centre at x = -0.13 (separation -0.02) with dp.x = 2 and touching false. The first search reports initial contact. The core radius is 0.05, its separation is 0.03, and its fraction is (0.03-0.005)/2 = 0.0125. Final centre x = -0.105.\n\nREGRESSION\n9. Moving target: make the fixture wall kinematic with velocity 24 m/s, so its displacement is 0.4. Require B = 1.6, fraction 0.845/1.6 = 0.528125, sphere centre 0.05625 and wall near face 0.35. Final separation is 0.19375, larger than contactTolerance, so the request of 2 is essential. In the next step require sphere velocity 24 + 0.19375*60 = 35.625 m/s, and both sphere surface and wall near face at x = 0.75.\n10. Two walls: add an identical wall centred at x = 0.6. Reverse candidate order. Both runs must select the first wall at fraction 0.4225.\n11. Rotation: sweep a sphere collider of radius 0.05 offset 1 m from its body's centre of mass through pi/2, with a small box on the arc. NonLinear must report a hit in (0,1); Linear with zero dp must report none. Sample 1000 fractions before the hit and require separation >= slop - 1e-9.\n12. Run a many-body scene serially and in parallel with stable candidate ordering. Require identical sorted body indices, winning pairs and fractions.",
+  "evidence": [
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 99,
+      "end": 121,
+      "symbol": "SpeculativeCcd"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 143,
+      "end": 161,
+      "symbol": "contact_tolerance"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 182,
+      "end": 192,
+      "symbol": "SpeculativeCcd"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 253,
+      "end": 262,
+      "symbol": "solve_continuous"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 363,
+      "end": 376,
+      "symbol": "threshold"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 410,
+      "end": 445,
+      "symbol": "CcdFilter"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 509,
+      "end": 545,
+      "symbol": "max_distance"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 608,
+      "end": 629,
+      "symbol": "linear_slop"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 641,
+      "end": 692,
+      "symbol": "max_motion"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 706,
+      "end": 764,
+      "symbol": "trees_to_query"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 776,
+      "end": 821,
+      "symbol": "is_touching"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 823,
+      "end": 880,
+      "symbol": "sweep_mode"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 887,
+      "end": 935,
+      "symbol": "sort_unstable_by_key"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 937,
+      "end": 954,
+      "symbol": "speculative_distance"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 966,
+      "end": 996,
+      "symbol": "collider_sweep_motion"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 1012,
+      "end": 1032,
+      "symbol": "max_motion_distance"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 1047,
+      "end": 1104,
+      "symbol": "CORE_FRACTION"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 1106,
+      "end": 1133,
+      "symbol": "sweep_time_of_impact_composite"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 1135,
+      "end": 1171,
+      "symbol": "as_composite_shape"
+    },
+    {
+      "path": "src/dynamics/ccd/mod.rs",
+      "start": 1173,
+      "end": 1204,
+      "symbol": "cast_shapes"
+    }
+  ],
+  "files": [
+    "src/dynamics/ccd/mod.rs#L99-L121",
+    "src/dynamics/ccd/mod.rs#L143-L161",
+    "src/dynamics/ccd/mod.rs#L182-L192",
+    "src/dynamics/ccd/mod.rs#L253-L262",
+    "src/dynamics/ccd/mod.rs#L363-L376",
+    "src/dynamics/ccd/mod.rs#L410-L445",
+    "src/dynamics/ccd/mod.rs#L509-L545",
+    "src/dynamics/ccd/mod.rs#L608-L629",
+    "src/dynamics/ccd/mod.rs#L641-L692",
+    "src/dynamics/ccd/mod.rs#L706-L764",
+    "src/dynamics/ccd/mod.rs#L776-L821",
+    "src/dynamics/ccd/mod.rs#L823-L880",
+    "src/dynamics/ccd/mod.rs#L887-L935",
+    "src/dynamics/ccd/mod.rs#L937-L954",
+    "src/dynamics/ccd/mod.rs#L966-L996",
+    "src/dynamics/ccd/mod.rs#L1012-L1032",
+    "src/dynamics/ccd/mod.rs#L1047-L1104",
+    "src/dynamics/ccd/mod.rs#L1106-L1133",
+    "src/dynamics/ccd/mod.rs#L1135-L1171",
+    "src/dynamics/ccd/mod.rs#L1173-L1204"
+  ],
+  "blobs": {
+    "src/dynamics/ccd/mod.rs": "eff3c24ab1b8293d1c2a737e411481dc31988d1a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:33:16.138Z"
+  },
+  "brief": "In-engine 3D view of a physics sandbox: a small, bright ball fired at a thin upright panel, side-on in close-up. The solid ball sits just touching the panel's near face. A faint dashed ghost ball floats beyond the panel, where one discrete step would have put it. Thin luminous lines sweep a capsule from the starting pose through the panel to the ghost, with a crisp ring marking first impact. Plain dark background, high contrast."
+}

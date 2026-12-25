@@ -1,0 +1,120 @@
+{
+  "id": "desync-detection-checksums--gschup-bevy-ggrs",
+  "technique": "desync-detection-checksums",
+  "variant": "Composable order-independent ECS hashing",
+  "repo": "gschup/bevy_ggrs",
+  "sha": "b2c42e8e1e197f7daeaaa0e589cde96256788245",
+  "tech": "Rust",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each component type, resource and the entity population writes its own hash part, and the parts are XOR-folded into one per-frame checksum that peers can compare.",
+  "needs": "- A deterministic fixed-step simulation with rollback: save, restore and resimulate.\n- A stable per-entity identity that survives despawn and restore.\n- A registry assigning each identity an integer index, itself saved and restored with the world.\n- A fixed-seed, fully specified 64-bit hash with an explicit byte encoding, identical on all peers. Never use a randomly seeded or platform-dependent hasher.\n- A network layer that can exchange (frame number, checksum) pairs.",
+  "mechanism": "OBSERVED (bevy_ggrs at the supplied revision). H(a, b) means: start a fresh checksum hasher, feed a then b, take the 64-bit result.\n\nIdentity: when an entity first gets the rollback marker, it receives an ID wrapping its entity handle. The ID is appended to a list, and its zero-based position is recorded in a map as a u64 index. If the entity already carries an ID, as on a restore respawn, nothing is appended. A source comment says the registry is restored by its own snapshot; that snapshot code was not supplied.\n\nComponent part, one per registered type:\n- For each rollback entity holding the component, v = user-supplied value hash (u64). The default feeds the value's Hash into a fresh hasher.\n- h = H(index, v).\n- r is the XOR of all h, starting at 0.\n- part = H(r), widened to 128 bits.\n\nXOR ignores iteration order, so ECS storage order does not matter. Including the index binds each value to an identity, so two entities exchanging values changes the part.\n\nResource part: the value hash of the resource, widened to 128 bits. There is no index and no second hash.\n\nEntity part: H(active, total) as two u64 values. Active is the number of entities currently carrying a rollback ID. Total is the size of the registry, which counts despawned entities too.\n\nFrame checksum: XOR of every part, starting at 0. The fold runs after all part producers and before the snapshot stage.\n\nStorage: each producer overwrites its own dedicated part record, tagged by type, or creates it if absent.\n\nLimits:\n- The hasher factory was not supplied. A test comment names SeaHash, but its configuration is not shown.\n- The handoff to GGRS and the peer comparison are described in comments but not implemented in these files.\n\nConsequence of the code (derived, not tested): no type tag enters any part. Two component types with the same set of (index, value hash) pairs produce equal parts, which cancel to zero. Two resources with equal value hashes cancel in the same way. The final H(r) does not prevent this, because it is the same function for every type.",
+  "contract": "- Identity index: u64, zero-based, assigned in registration order. It is never reused or changed by later registrations. It must match across peers, so spawn order must be deterministic.\n- Value hash: u64, a pure function of simulation state. No pointers, raw engine handles, padding bytes or wall-clock data. If a value refers to another entity, hash that entity's rollback index.\n- Part: an unsigned 128-bit slot. The built-in producers fill only the low 64 bits. One slot per producer, living as long as the world, owned and overwritten by that producer.\n- Checksum: one unsigned 128-bit value, recomputed from scratch at every save, including saves made during resimulation.\n- Output: (frame number, checksum). Units are dimensionless bits, and no coordinate space applies. Positions are hashed as stored by the simulation, never after render interpolation.\n- Empty cases: a component type with no instances yields part H(0), not 0. No producers at all yields checksum 0.\n- An unregistered ID in the index lookup is a hard failure (panic) in the source.\n- Detection is probabilistic. A mismatch shows the hashed data differs. A match does not prove equality, and unregistered state is invisible.",
+  "steps": [
+    "Identity registry: keep a list of IDs and a map from ID to index. Register once on first marking and skip entities restored with an existing ID. Include the registry in snapshots, so a rolled-back spawn also rolls back its index.",
+    "Hash primitive: implement an injectable 64-bit hasher with canonical little-endian encoding. A proposed default is FNV-1a 64 (offset 0xcbf29ce484222325, prime 0x100000001b3). Start every hash from the same initial state. Length-prefix variable-length data and write fields in a fixed order.",
+    "Producers: write three kinds (component, resource, entity population) using the formulas in the mechanism. Each takes a value-hash function so non-hashable types such as floats can be encoded explicitly. Each overwrites one slot. Do not add to the previous frame's value.",
+    "Aggregator: after all producers finish, XOR every slot into a fresh zero accumulator and store the result for the current frame.",
+    "Hardening (proposed, not in the source): give each producer a unique stable 64-bit tag chosen in code, not from registration order or memory addresses. Compute component part = H(tag, r), resource part = H(tag, v) and entity part = H(tag, active, total). Reject duplicate tags at startup.",
+    "Comparison and diagnostics: store checksum and per-slot parts for recent frames. Exchange the checksum for confirmed frames only. On mismatch, exchange parts to locate the failing producer."
+  ],
+  "integration": "Observed order per save: the producers run, then the fold, then the snapshot.\n\nProposed per-tick order:\n1. Restore if rolling back, including the identity registry.\n2. Simulate the step.\n3. Apply all deferred spawns and despawns.\n4. Run producers.\n5. Fold.\n6. Save the snapshot and record the checksum under the frame number.\n\nThe source creates a missing part record through a deferred command. Your engine must make it visible before the fold, or the first checksum will omit it. The simplest proposed solution is to allocate all slots at registration.\n\nDecision rule (proposed): a desync exists when both peers have a confirmed checksum for the same frame and the two differ. Do not compare predicted frames. Start by comparing every confirmed frame. If bandwidth matters, compare every Nth frame with the same N on all peers.\n\nInitial values: every slot and accumulator is 0 before its first computation.\n\nFallbacks (proposed):\n- Absent resource: hash a distinct \"absent\" marker with the producer tag. The supplied code does not show what happens when the resource is missing.\n- Missing remote checksum: report unknown, not matched.\n- Different registered tag sets or build versions: refuse to start the session.\n\nFloats: hash their bit patterns. Optionally map all NaNs to one pattern. Do not round, because rounding hides real divergence.\n\nRegister a type for checksumming only if it is also rolled back, as the source's documentation advises.",
+  "cost": "Derived estimate, not measured. Let N_t be the number of instances of type t, R the resource count, and S the saves per tick (about 1 + d when resimulating d frames, if every frame is saved).\n\nWork per tick is about S × [sum over t of N_t × (one value hash + one index lookup + one 16-byte pair hash) + one final hash per type + R resource hashes + one entity hash + one XOR per slot].\n\nExample: 4 component types, 1000 entities each and d = 8 give 9 × 4000 = 36,000 entity-component visits per tick. Each visit also pays for its value hash.\n\nMemory:\n- 16 bytes per slot, plus record overhead.\n- The registry holds at least an 8-byte ID in the list, plus an 8-byte ID and 8-byte index in the map, per entity ever registered. The source shows no removal, so it grows with total spawns. 100,000 spawns is at least 2.4 MB per copy, multiplied by the number of retained snapshots if copied whole.\n\nProfiling plan: time each producer and the fold separately. Vary N_t, value size and d. Track registry length and snapshot bytes over a long session. Optimise only producers that matter against your step budget.",
+  "risks": "- Mismatch from the first compared frame: hasher seed or encoding differs, builds differ, or tag sets differ. Diagnose by hashing a constant vector on both peers, then diffing slot lists.\n- Mismatch only after spawning: spawn order is nondeterministic (parallel systems, map iteration), or the registry is not rolled back. Dump (index, entity kind) pairs and compare.\n- Mismatch only after rollback: simulation state is missing from snapshots, or a restored entity was registered twice. Run a local test that rolls back and resimulates each frame, comparing parts.\n- Known difference but equal checksum: two equal parts cancelled, the state is not registered, or the value hash skips a field. Inspect the parts and add producer tags.\n- XOR weakness: an even number of identical contributions cancels. Unique indices make identical per-entity inputs impossible within one type, but hash collisions and cross-slot cancellation remain possible. Tags greatly reduce systematic cancellation but do not eliminate collisions. XOR is not protection against a malicious peer.\n- Swapped-part blind spot: exchanging the values of two untagged slots leaves the XOR unchanged. Tags inside each hash address this.\n- Entity counts alone do not identify which entities are alive. Despawning entity A on one peer and B on another gives equal counts. Only components hashed with indices can reveal it, so hash at least one component present on every rollback entity.\n- Unbounded growth over long sessions comes from the append-only registry.",
+  "fixture": "Test-only injected hash, chosen for hand calculation and not for production: start s = 1; for each input word w, set s = 31·s + w (mod 2^64). The value hash is the identity.\n\nState: a Health component with index 0 = 100 and index 1 = 50; one resource = 7; 2 active entities; 3 ever registered.\n\nObserved (untagged) formulas:\n- h0 = H(0,100): 1 → 31 → 1061.\n- h1 = H(1,50): 1 → 32 → 1042.\n- r = 1061 XOR 1042 = 55.\n- Component part = H(55) = 86.\n- Resource part = 7.\n- Entity part = H(2,3): 1 → 33 → 1026.\n- Checksum = 86 XOR 7 XOR 1026 = 1107.\n\nSwap the two Health values: h0 = 1011, h1 = 1092, r = 1975, part = 2006, checksum = 979. This differs from 1107.\n\nCancellation: add a second component type with the same data as the original state. Its part is also 86, so the checksum becomes 1107 XOR 86 = 1029, the same as having neither type.\n\nWith proposed tags 1 and 2, the two component parts are H(1,55) = 1047 and H(2,55) = 1078. Their XOR is 33, not 0.",
+  "test": "These are tests to write; none have been executed.\n\nNormal:\n- The fixture yields exactly 1107.\n- Shuffling component iteration order and producer execution order leaves it unchanged.\n- Running the aggregator twice on the same state gives the same value, with no accumulation and no duplicate slots.\n\nBoundary:\n- With the fixture hash, an empty component type gives H(0) = 31.\n- A world with no producers gives 0.\n- Zero active and zero registered entities gives H(0,0) = 961.\n- The first frame includes every slot, so it equals the second frame's checksum when state is unchanged.\n- An unregistered ID fails loudly.\n\nRegression:\n- Swapping values gives 979.\n- Two identically populated tagged types do not cancel.\n- Despawn and restore keeps the same index and does not increase the registry length.\n- Spawn, roll back past the spawn, then resimulate: the index and checksum match the first run.\n- Cloning an entity gives the clone a new ID.\n\nEnd to end: run two instances with the production hash on each target platform, using a recorded input stream of at least 10,000 ticks with forced rollbacks. Accept only if all confirmed frames match. Then flip one bit of one hashed value on one peer; the first confirmed frame containing it must report a mismatch and name the right slot.",
+  "evidence": [
+    {
+      "path": "src/snapshot/checksum.rs",
+      "start": 88,
+      "end": 99,
+      "symbol": "fold"
+    },
+    {
+      "path": "src/snapshot/checksum.rs",
+      "start": 104,
+      "end": 111,
+      "symbol": "SaveWorldSystems"
+    },
+    {
+      "path": "src/snapshot/checksum.rs",
+      "start": 118,
+      "end": 125,
+      "symbol": "from_value_is_deterministic"
+    },
+    {
+      "path": "src/snapshot/component_checksum.rs",
+      "start": 44,
+      "end": 48,
+      "symbol": "default_hasher"
+    },
+    {
+      "path": "src/snapshot/component_checksum.rs",
+      "start": 67,
+      "end": 95,
+      "symbol": "custom_hasher"
+    },
+    {
+      "path": "src/snapshot/component_checksum.rs",
+      "start": 103,
+      "end": 110,
+      "symbol": "single_mut"
+    },
+    {
+      "path": "src/snapshot/resource_checksum.rs",
+      "start": 63,
+      "end": 83,
+      "symbol": "custom_hasher"
+    },
+    {
+      "path": "src/snapshot/entity_checksum.rs",
+      "start": 29,
+      "end": 52,
+      "symbol": "active_entities"
+    },
+    {
+      "path": "src/snapshot/rollback.rs",
+      "start": 45,
+      "end": 59,
+      "symbol": "on_rollback_added"
+    },
+    {
+      "path": "src/snapshot/rollback.rs",
+      "start": 69,
+      "end": 93,
+      "symbol": "push"
+    }
+  ],
+  "files": [
+    "src/snapshot/checksum.rs#L88-L99",
+    "src/snapshot/checksum.rs#L104-L111",
+    "src/snapshot/checksum.rs#L118-L125",
+    "src/snapshot/component_checksum.rs#L44-L48",
+    "src/snapshot/component_checksum.rs#L67-L95",
+    "src/snapshot/component_checksum.rs#L103-L110",
+    "src/snapshot/resource_checksum.rs#L63-L83",
+    "src/snapshot/entity_checksum.rs#L29-L52",
+    "src/snapshot/rollback.rs#L45-L59",
+    "src/snapshot/rollback.rs#L69-L93"
+  ],
+  "blobs": {
+    "src/snapshot/checksum.rs": "a1237ca1fb38896ac5660befc5d4c9fc3741d226",
+    "src/snapshot/component_checksum.rs": "00f0d9728c18c75134f7617c4715e3abb79ed03c",
+    "src/snapshot/entity_checksum.rs": "52adb2638db3cb57a251e26ad889e39c25c55a0c",
+    "src/snapshot/resource_checksum.rs": "d23238fe6e692c3f6212801abc37b286196dfbbf",
+    "src/snapshot/rollback.rs": "68abc040cb025c801d8bc785f55e479365fb4612"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 23,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:31:36.560Z"
+  },
+  "brief": "In-engine three-quarter view of one game arena, split cleanly down the middle to show two peers simulating the same duel. Fighters match exactly except one on the right, displaced by a small step, with a faint ghost marking where it should be. On each side, thin luminous threads rise from every fighter, crossing in different orders, into a single geometric seal. The seals visibly differ in shape and color. No text, numbers, logos or interface."
+}

@@ -1,0 +1,124 @@
+{
+  "id": "procedural-surface-wear--onyro-onyro-tools",
+  "technique": "procedural-surface-wear",
+  "variant": "Curvature masks shared CPU/TSL",
+  "repo": "Onyro/onyro-tools",
+  "sha": "62c0fc01f383f0b6ae23f2487585a437450cf832",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A material filter derives convexity and cavity from screen-space derivatives, then layers age, edge wear, oxidation and dirt through one scalar formulation that runs on both numbers and shader nodes.",
+  "needs": "You need a fragment shader with screen derivatives, smooth world-space unit normals, world positions in metres (the guide's assumption), a PBR surface (linear albedo, roughness, metalness), seedable 3D noise in [0,1], and a CPU test harness. No textures or baked maps are required.",
+  "mechanism": "**Curvature (observed).** Let P be world position, N the geometric (not bumped) normal, and dx, dy the screen derivatives. Then κ = (dxN·dxP + dyN·dyP) / (|dxP|² + |dyP|² + 1e-8). The normal turns along a surface step in proportion to bending, so κ has units of 1/length and is positive when convex. edge = clamp(0.12κ, 0, 1). cavity = 1 − clamp(−0.12κ, 0, 1), where 1 means open.\n\n**One formulation.** The core receives an operation table (constant, add, subtract, multiply, mix, saturate, smoothstep, max) instead of using language operators. A numeric table runs it on the CPU and a node table builds the shader. This shares the weathering math only; curvature exists only on the shader side.\n\nBelow, S(a,b,x) is cubic smoothstep, sat clamps to [0,1], mix is unclamped linear interpolation, and L = 0.2126r + 0.7152g + 0.0722b.\n\n**1. Age.** reach = 1 + 0.6·age. Each channel becomes mix(c, L, 0.3·age)·(1 − 0.12·age). Roughness gains (1 − rough)·0.25·age.\n\n**2. Edge wear.** A = 1.6·edgeWear·reach. W = sat((1.1·edge + 0.7·S(0.6,0.95,height))·A − 0.5·(1 − fine)). The pale target is 0.96c + 0.6L + 0.012, with L taken from the aged colour. Colour mixes toward it by 0.75W. Roughness mixes toward 0.7·rough by W. Fine noise breaks up the edge.\n\n**3. Oxidation.** O = oxidation·reach·(0.4 + 0.6·metal), h = 1 − cavity. Coverage v = 0.8·noise + 0.3h + 0.3(fine − 0.5) − 0.7W. Threshold t = mix(0.78, 0.3, sat(O)). Mask X = S(t − 0.05, t + 0.12, v)·sat(6O). Rim = sat(4X(1 − X)), which peaks at the patch border.\n\nThe tint depends on the current colour. copper = sat(4(r − max(g,b))). Start with mix(stain, rust, metal), then mix toward verdigris by copper·metal, where verdigris = mix(dark, light, fine). Colour mixes to the tint by 0.92X, roughness to 0.72 + 0.2·fine by X, and metalness is multiplied by 1 − 0.97X. bump = 0.5·rim + 0.2·X·fine.\n\nLinear tints: dark verdigris (0.026, 0.159, 0.133), light (0.078, 0.376, 0.275), rust (0.323, 0.068, 0.023), stain (0.1, 0.065, 0.04), grime multiplier (0.34, 0.31, 0.27).\n\n**4. Dirt.** D = dirt·reach. base = 0.5h + 0.25·up + 0.25(1 − height) + 0.5(fine − 0.5) + 0.4(noise − 0.5). Mask M = S(1 − D, 1.35 − D, base)·sat(5D)·(1 − 0.5W). Each channel mixes toward channel × grime by 0.85M. Roughness mixes to 0.92 by M. Metalness is multiplied by 1 − 0.6M.\n\nA second surface-weather layer in the same file reuses the edge-wear function and the curvature formula. It takes the larger of derived and supplied edge, and uses A = 1.6·wear with no age reach.",
+  "differs": "Unlike the Blender version's per-vertex angular proxy from a radius search, this estimates signed curvature in inverse length per fragment from screen derivatives: no bake or neighbour query, but hard edges and coarse normals defeat it. Unlike the KonstruktJS masonry, it builds no joints or plaster loss; it filters any existing PBR surface with age, wear, oxidation and dirt. Pick it for smooth or bevelled meshes needing live knobs and CPU-testable math.",
+  "contract": "**Inputs.** Linear RGB albedo; roughness; metalness; edge (1 = strongly convex); cavity (1 = open); up (1 = faces sky); noise (low-frequency patches); fine (grain); height (the surface's own relief). Masks are in [0,1].\n\n**Defaults.** rough 0.5, metal 0, edge 0, cavity 1, up 0.5, noise 0.5, fine 0.5, height 0.5.\n\n**Knobs.** age, oxidation, edgeWear and dirt are in [0,1] and default to 0. The CPU wrapper treats a missing knob as 0. The shader falls back to the instance's shared uniform.\n\n**Output.** Colour, roughness, metalness, a unitless bump value, and masks. The CPU returns oxide, rim, dirt and wear. The shader apply step returns oxide, dirt and wear, without rim.\n\n**Spaces.** P and N are world space with +Y up. The automatic up value is clamp(N.y, 0, 1).\n\n**Lifetime and ownership.** Each factory instance owns four knob uniforms shared by all materials it builds. Changing a value needs no rebuild. Attaching wraps a material's colour, roughness and metalness nodes and preserves alpha. The attach step has no double-application guard. Nothing is displaced and no alpha is cut.",
+  "steps": [
+    "Write the pure core with an injected operation table. Implement the numeric table first. Define smoothstep with clamped t and a tiny denominator substitute (1e-9) when both edges are equal.",
+    "Implement the four layers in order: age, edge wear, oxidation, dirt. Pass updated colour, roughness and metalness forward. Edge wear's mask W must exist before oxidation and dirt. Compute the copper test from the colour after age and wear, and the metal share from metalness before oxidation changes it.",
+    "Add the shader operation table, converting plain numbers to float nodes. Wrap evaluation in a shader function with a runtime branch that runs only when the sum of the four knobs is above 0. Initialise outputs to the input surface and masks to 0. Observed packing returns a 3×3 matrix: albedo; roughness, metalness, bump; oxide, dirt, wear.",
+    "Add the curvature helper and call it outside any branch, because derivatives need uniform control flow. Skip it only when the host supplies both edge and cavity.",
+    "Add the attach step. Read the existing colour, roughness and metalness, supply fallbacks, call the core, and write the three results back. The observed default masks are signed 3D noise at P×2.3 (noise), P×11 (fine) and P×5 (height), each remapped as 0.5n + 0.5."
+  ],
+  "integration": "**Update order (observed).** Host surface, then curvature, then the knob gate, then age, wear, oxidation and dirt, then the material outputs. Lighting consumes the results. A knob change only writes a uniform.\n\n**Decision rules.** With all knobs 0 the gate skips the work, and the core itself is also an identity there. Copper-like tinting is continuous: it is absent when red does not exceed max(green, blue), and full when the excess is at least 0.25 and metal is 1.\n\n**Initial values.** All knobs start at 0. The curvature gain is 0.12, so under the metre assumption a convex sphere of radius 0.12 m or less saturates edge.\n\n**Fallbacks.** Supply authored or baked edge and cavity where derivatives are unsuitable.\n\n**Proposed choices, not observed.**\n- Try age 0.4, edgeWear 0.5, oxidation 0.3, dirt 0.4 as a first look.\n- Attach only returns bump; it does not perturb the normal. Treat bump as height with an adjustable scale, starting near 0.001 m per unit, and use your engine's derivative bump mapping.\n- Keep an attached flag per material and refuse a second wrap.\n- Fade the 11 per metre fine noise toward 0.5 when the pixel footprint approaches its feature size.\n- If your world unit is not a metre, convert P to metres before both curvature and noise.",
+  "cost": "**Derived, not measured.** Per fragment, curvature needs screen derivatives of two 3-vectors in two directions, then four 3-component dot products, one divide and two clamps. The core is fixed-size scalar arithmetic with three smoothsteps, no loops and no texture reads. The default attach path also evaluates three 3D noises per fragment, which is likely the largest cost. Persistent parameter data is four floats before alignment; there are no per-vertex or texture buffers.\n\nWhether your compiler moves the noise or derivative work inside the gate is not established, so do not assume zero knobs are free.\n\n**Profiling plan.** Fill a fixed-resolution view with one material and record GPU time for: unwrapped; wrapped with knobs at 0; all knobs at 1 with constant masks; all knobs at 1 with procedural noise; and supplied edge and cavity instead of derivatives. Compare medians over many frames and inspect the generated shader.",
+  "risks": "Items about rasterisation behaviour are engineering inferences.\n\n- **Hard edges show no wear.** Split or flat normals are constant within each triangle, so derivatives are zero. View κ directly, then use smooth or bevelled normals, or supply an edge mask.\n- **Faceted or blocky wear.** Interpolated normals on coarse meshes give piecewise curvature. Tessellate or bake.\n- **Cylinders read weaker than spheres.** Only one direction bends. With equal, orthogonal pixel steps on a cylinder of radius R, κ = 1/(2R). Anisotropic footprints at grazing angles change this.\n- **Wear weakens at extreme close-up.** The 1e-8 term stops being negligible. At a 0.1 mm footprint with two equal steps, κ is about two thirds of its true value. Scale the epsilon for your units.\n- **Edge wear is invisible at edge 0.** High height values can still wear; view W and height separately.\n- **Sparkling or swimming speckle.** Fine noise is aliasing. Filter it by footprint.\n- **Green patches on red painted metal.** The copper test is only a colour heuristic. Add a material class if this is wrong for your content.\n- **Effect doubles after reload.** The material was attached twice.",
+  "fixture": "**Input.** Albedo (0.6, 0.3, 0.2), rough 0.4, metal 1, edge 0.5, cavity 0.5, up 1, noise 1, fine 0.5, height 0.5. Knobs: age 0, oxidation 1, edgeWear 0.5, dirt 1.\n\n**Wear.** reach = 1 and A = 0.8. The height term is 0, so W = 0.55×0.8 − 0.25 = 0.19. L = 0.35656. The colour becomes (0.628776, 0.330486, 0.231056) and roughness 0.3772.\n\n**Oxidation.** O = 1, v = 0.8 + 0.15 − 0.133 = 0.817, t = 0.3, so X = 1 and rim = 0. copper = 1, so the tint is (0.052, 0.2675, 0.204). The colour becomes (0.098142, 0.272539, 0.206164), roughness 0.82, metal 0.03, bump 0.1.\n\n**Dirt.** base = 0.825 and D = 1, so M = 1×(1 − 0.095) = 0.905. The channel factors are (0.492295, 0.469218, 0.438448).\n\n**Expected.** Albedo (0.048315, 0.127880, 0.090392), roughness 0.9105, metal 0.01371, bump 0.1; masks oxide 1, rim 0, dirt 0.905, wear 0.19.\n\n**Curvature.** A sphere of radius 0.5 m seen from outside, ignoring epsilon, has κ = 2, edge 0.24, cavity 1. Seen from inside with inward normals, κ = −2, edge 0, cavity 0.76.",
+  "test": "These are tests to write; none were executed for this guide.\n\n- **Normal.** Run the fixture on the CPU and require every value within 1e-5.\n- **Identity.** With zero knobs and random in-range inputs, colour, roughness and metal equal the inputs within 1e-7, and bump and masks are 0.\n- **Rim boundary.** Use metal 1, oxidation 1, other knobs 0, cavity 1, fine 0.5, edge 0, noise 0.41875. Expect oxide 0.5, rim 1, bump 0.55.\n- **Range sweep.** Over a grid of inputs and knobs including 0 and 1, require no NaN, and masks, roughness and metalness within [0,1].\n- **Monotonicity.** With other values fixed, raising edge must not lower wear, and raising edgeWear must not raise oxide coverage.\n- **CPU/GPU parity.** Render constant-input patches to a float target and compare colour, roughness, metal, bump and the three shared masks within 1e-3.\n- **Curvature.** Render smooth spheres of radius 0.1, 0.5 and 2 m plus a plane. Expect edge near 1, 0.24, 0.06 and 0, within a tolerance chosen for your tessellation.\n- **Regression.** Attaching preserves alpha, a second attach is rejected (proposed guard), and knob changes trigger no pipeline rebuild.",
+  "evidence": [
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 21,
+      "end": 26,
+      "symbol": "edgeWearCore"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 33,
+      "end": 43,
+      "symbol": "weatheringCore"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 44,
+      "end": 58,
+      "symbol": "hollow"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 59,
+      "end": 67,
+      "symbol": "dBase"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 14,
+      "end": 15,
+      "symbol": "WEATHERING_COLOURS"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 71,
+      "end": 78,
+      "symbol": "JS_OPS"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 86,
+      "end": 89,
+      "symbol": "tslOps"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 96,
+      "end": 111,
+      "symbol": "apply"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 113,
+      "end": 117,
+      "symbol": "curvature"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 119,
+      "end": 128,
+      "symbol": "attach"
+    },
+    {
+      "path": "web/sdk/src/materials/weathering.js",
+      "start": 182,
+      "end": 206,
+      "symbol": "edgeWearCore"
+    }
+  ],
+  "files": [
+    "web/sdk/src/materials/weathering.js#L21-L26",
+    "web/sdk/src/materials/weathering.js#L33-L43",
+    "web/sdk/src/materials/weathering.js#L44-L58",
+    "web/sdk/src/materials/weathering.js#L59-L67",
+    "web/sdk/src/materials/weathering.js#L14-L15",
+    "web/sdk/src/materials/weathering.js#L71-L78",
+    "web/sdk/src/materials/weathering.js#L86-L89",
+    "web/sdk/src/materials/weathering.js#L96-L111",
+    "web/sdk/src/materials/weathering.js#L113-L117",
+    "web/sdk/src/materials/weathering.js#L119-L128",
+    "web/sdk/src/materials/weathering.js#L182-L206"
+  ],
+  "blobs": {
+    "web/sdk/src/materials/weathering.js": "034f930327b83532f8b53855c9df8e06455e4086",
+    "web/sdk/src/materials/wet.js": "7069dfd3ea19a22bf895c33cae44cb4f2d5c9841"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:44:14.063Z"
+  },
+  "brief": "In-engine view of one cluster of fluted blue-green sea trunks under a pink polyp crown, alone on a warm-grey studio floor, soft shadow. Split it down the middle: left smooth and pristine; right aged, ridges rubbed boldly pale, grooves packed with dark grime and mottled patina. Across one thick trunk, a thin cross-section ring sprouts short surface normals, fanning apart in amber on crests, converging in cyan inside grooves."
+}

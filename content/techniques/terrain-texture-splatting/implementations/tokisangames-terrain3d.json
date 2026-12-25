@@ -1,0 +1,154 @@
+{
+  "id": "terrain-texture-splatting--tokisangames-terrain3d",
+  "technique": "terrain-texture-splatting",
+  "variant": "Bit-packed control map blending",
+  "repo": "TokisanGames/Terrain3D",
+  "sha": "ea9067bfcecf8f91d2db0cf96697b4ff7010f5a7",
+  "tech": "GLSL / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each terrain grid vertex stores a 32-bit word naming two materials, their blend and a UV transform, and the fragment shader blends the four surrounding vertices' texture-array samples using bilinear mass and texture height.",
+  "needs": "- A heightfield on a regular XZ grid (Y up) with spacing s in world units.\n- Fragment shading with integer bit operations, unfiltered texel fetch, 2D texture arrays and explicit-gradient sampling.\n- Two arrays with up to 32 layers: albedo (RGB colour, A height 0..1) and normal (RG tangent XY, B up, all encoded 0..1; A roughness).\n- A per-vertex R32_UINT control texture (proposed). Upstream stores the same bits in a float texture and reinterprets them.",
+  "mechanism": "**Why it works.** IDs cannot be filtered, because averaging ID 3 and ID 7 gives a meaningless ID. The shader fetches the four corner words unfiltered, turns them into materials and weights, and blends the results. Height in the weight exponent lets the taller texture win, so transitions follow surface detail instead of crossfading.\n\n**Observed word layout (LSB = bit 0).**\n- Bits 27–31: base ID. Bits 22–26: overlay ID.\n- Bits 14–21: blend byte; b = byte/255.\n- Bits 10–13: rotation code r; angle = −r·2π/16 radians. The editor setter takes degrees, computes round(deg/22.5) and clamps to 0..15.\n- Bits 7–9: scale code q; UV multiplier m = 0.9 − (((q+3) mod 8)+1)·0.1.\n- Bit 2: hole. Bit 1: navigation. Bit 0: auto-material.\n\nFor q = 0..7, m = 0.5, 0.4, 0.3, 0.2, 0.1, 0.8, 0.7, 0.6. The editor labels these 0, +20, +40, +60, +80, −60, −40, −20 percent. So neutral is 0.5, not 1, and a larger percentage gives a larger texture.\n\n**Corners.** p = world.xz/s, f = min(fract(p), 1−1e−7). Corners and bilinear weights w are:\n- c0 = (0,1): (1−fx)·fy\n- c1 = (1,1): fx·fy\n- c2 = (1,0): fx·(1−fy)\n- c3 = (0,0): (1−fx)·(1−fy)\n\n**Detail cutoff.** mip = log2(max(|ddx(world.xz)|, |ddy(world.xz)|)/s), using coarse derivatives. Four-corner blending runs only if mip < 4 and at least one corner lies in a loaded region. Otherwise only c3 is shaded.\n\n**Shared ID mass.** In four-corner mode, each corner's base and overlay ID receives the total mass of that ID over all corners: M(id) = Σ w_i·[(1−b_i)·(base_i = id) + b_i·(over_i = id)]. In single-corner mode the masses are just (1−b, b).",
+  "contract": "**Ownership and lifetime.** The CPU owns the editable words and uploads them when edited. The GPU copy is read-only per frame. Upstream keeps one array layer per square region, with a 32×32 region lookup map centred on the origin. For a minimal build (proposed), use one N×N texture and clamp corner coordinates to 0..N−1.\n\n**Coordinates.** Texel (x,z) belongs to the vertex at world (x·s, z·s). Weights use p in vertex units. Material UVs use world units.\n\n**Per-material parameters** (arrays of 32): uv_scale (UV repeats per world unit, before m), detile (2D: rotation amount, shift amount), tint RGB, roughness_mod, ao_strength, ao_affect, normal_depth. Proposed starting values: uv_scale 0.1, detile (0,0), tint white, roughness_mod 0, ao_strength 0.5, ao_affect 0, normal_depth 1.\n\n**Output.** Blended linear albedo, height, unit normal, roughness, normal depth, AO and AO influence, each divided by the accumulated weight.\n\n**Not covered.** Triplanar/projection code and the final PBR output statements are injected from files that were not supplied. Upstream also has an optional distant second-scale mode, omitted here.",
+  "steps": [
+    "**Encode and decode.** Write pack and unpack functions for the layout above. Mask each field before shifting, and preserve the other bits when editing one. Fetch words with no filtering or mips.",
+    "**Gather corners.** Compute p, f, the four coordinates and w. Compute screen derivatives of world position once, outside any branch. Decide four-corner or single-corner mode.",
+    "**Terrain normals.** At each corner take n = normalize(h(x,z) − h(x+1,z), s, h(x,z) − h(x,z+1)). Four corners need eight distinct heights. Interpolate the four normals with w. Build T = normalize(cross(n,(0,0,1))), B = normalize(cross(n,T)). A tangent-space (x, up, z) then maps to T·x + n·up + B·z.",
+    "**Accumulate materials.** Compute M(id). For each corner, sample the base and/or overlay with the transform and weight given under integration.",
+    "**Normalise and shade.** Divide every accumulator by the total weight, renormalise the normal and feed your lighting model."
+  ],
+  "integration": "**Define** R(v,θ) = (cosθ·vx + sinθ·vy, cosθ·vy − sinθ·vx). Let c be the control angle of the corner and m its multiplier.\n\n**Per corner and material id (observed):**\n1. P = corner_world_xz·m, then R(P,c), where corner_world_xz = corner_coordinate·s.\n2. U = fragment_world_xz·m, then R(U,c).\n3. k = uv_scale[id]. Cell C = floor(P·k + 0.5).\n4. z = 2·fract(sin(dot(C,(12.9898,78.233)))·43758.5453) − 1.\n5. a = z·detile[id].x·2π, t = z·detile[id].y·2π.\n6. uv = R(U·k − C, a) + C + (t − 0.5), with t − 0.5 added to both components.\n7. Gradients = R(world xz derivative·bias·m·k, a+c). Sample both arrays with these.\n8. albedo.rgb *= tint[id]; rough = clamp(A + roughness_mod[id], 0, 1).\n9. v = (R, B, G)·2 − 1 from the normal texture. Its length holds AO: e = 2·|v| − 1. Then ao = mix(e²·strength + 1 − strength, 1, height²).\n10. normal = normalize(v); normal.xz = R(normal.xz, a+c).\n\n**Weights (observed).** K = 4 + 60·blend_sharpness. blend_sharpness is 0..1, default 0.5, so K = 34.\n- Base is sampled if b < 1: W = w·(w + M(base) + height)^K. Then set ny to the Y of this sample's normal after the T, n, B transform.\n- Overlay is sampled if b > 0 and the IDs differ: W = w·(w + M(over) + height·clamp(ny,0,1))^K. ny = 1 if the base was skipped.\n\nAdd value·W for each attribute and W to the total. Upstream divides by max(total, 1e−8).\n\n**Mip bias (observed).** bias = mix(mipmap_bias, depth_blur+1, smoothstep(0,1,(d − bias_distance)/1024)). d is horizontal distance from the clipmap target. Defaults: mipmap_bias 1, depth_blur 0, bias_distance 512. The mip cutoff is computed before the bias.\n\n**Auto-material (observed).** Applies to a corner with bit 0 set or outside any region. auto_b = clamp(2·auto_slope·(n.y − 1) + 1 − 0.01·auto_height_reduction·worldY, 0, 1), with n the interpolated terrain normal. The whole word is replaced by the auto base ID, auto overlay ID and floor(auto_b·255 + 0.5), so rotation and scale codes become 0. Defaults: slope 1, height reduction 0.1, base 0, overlay 1. Flat ground near Y = 0 therefore shows the overlay.\n\n**Final adjustments (observed).**\n- Normal depth is multiplied by clamp(max length of biased world-xz derivatives, 1, distant_normal_scale), default scale 2.\n- A separate colour map (default RGBA 1,1,1,0.5) gives a roughness offset: roughness = clamp(rough − (1 − 2·alpha), 0, 1).\n- Holes are cut in the vertex stage by making the vertex position NaN.\n\n**Proposed fixes and fallbacks.**\n- Sample the base when b < 1 or the two IDs are equal. Upstream's conditions sample nothing for equal IDs with b = 1.\n- Replace the 1e−8 floor. For each candidate compute L = log(w) + K·log(max(sum, 1e−6)), where sum is the bracketed term. Keep a running maximum Lmax. When it rises, multiply the accumulators by exp(old − new). Add each candidate with weight exp(L − Lmax).\n- In single-corner mode use w = 1.\n- Skip any candidate with w = 0.",
+  "cost": "These are upper bounds counted from the formulas, not measurements.\n\n**Per fragment, four-corner mode:**\n- 4 control fetches.\n- 8 height fetches.\n- 8 to 16 gradient samples (4 corners × 1–2 materials × 2 arrays). The degenerate skip case can give fewer.\n- The ID mass loop is 4 corners × 4 slot pairs.\n\n**Single-corner mode:** 1 control fetch, 3 heights and 2 to 4 gradient samples. The colour map adds a few reads in either mode. Anisotropic filtering multiplies the hardware taps.\n\n**Memory** (assuming N = 1024, 4-byte control and height): 4 MiB each per region. Two arrays of 32 layers at 1024², uncompressed RGBA8 with mips, come to about 2·32·4 MiB·4/3 ≈ 341 MiB, so use block compression.\n\n**Profiling plan.** Capture GPU time at fixed resolution for near, grazing and distant cameras. Compare single-material paint, four-ID checkerboard paint, the cutoff disabled, and anisotropy off and on. Record frame time and texture bandwidth counters where available.",
+  "risks": "- **Black or dark patches.** Either both IDs are equal with b = 1 (nothing is sampled), or the total weight fell below 1e−8. Low heights with large K do this: 0.5^34 is about 6e−11. Visualise the total weight and apply the fixes above.\n- **Random materials or blend.** The control texture is being filtered, sRGB-converted or mipmapped, or a float path is altering NaN bit patterns. Read back a known word and use an integer format.\n- **Seams at cell or region edges.** Check the corner order, that c3 is (floor x, floor z), and that neighbouring regions are addressed correctly.\n- **Lighting rotates wrongly.** The normal and gradient angle must be a+c. Test with a directional normal map.\n- **Blurry or shimmering rotated tiles.** Gradients were not scaled and rotated like the UVs. Implicit derivatives also break at cell discontinuities.\n- **Visible change in the distance.** The mip < 4 switch drops to one corner. Draw the mode as a debug colour.\n- **Hash differs across GPUs.** The sine hash loses precision for large C. An integer hash is a proposed substitute.",
+  "fixture": "**Setup.** Flat terrain, f = (0.5,0.5), so every w = 0.25. blend_sharpness = 0 gives K = 4. Textures are constant:\n- ID 0: red, height 0.25.\n- ID 1: green, height 0.5.\n- Both use flat normals (0.5,0.5,1) in float, white tint and detile 0.\n\n**Words.** c2 and c3 use 0x00400000 (base 0, overlay 1, blend 0). c0 and c1 use 0x007FC000 (the same IDs, blend 255).\n\n**Intermediates.**\n- M0 = 0.5, M1 = 0.5.\n- Each base corner: W = 0.25·(0.25+0.5+0.25)^4 = 0.25. Two give 0.5.\n- Each overlay corner: ny = 1, W = 0.25·1.25^4 = 0.6103515625. Two give 1.220703125.\n- Total = 1.720703125.\n\n**Expected.** Albedo = (256/881, 625/881, 0) ≈ (0.290579, 0.709421, 0). Height = 376.5/881 ≈ 0.427355. The normal is straight up.\n\nWith blend_sharpness 0.5 (K = 34), the overlay-to-base ratio is 1.25^34 ≈ 1972, so red ≈ 0.000507.\n\n**Decode check.** 0x19E01080 means base 3, overlay 7, blend 128 (0.501961), r = 4 (−90°, so R(v) = (−vy, vx)), q = 1 (m = 0.4), with no flags set.",
+  "test": "These are proposed checks; none has been run.\n1. **Normal case.** Render the fixture into a float target. Albedo and height must match within 1e−4.\n2. **Packing.** Round-trip every value of each field, alone and with all other bits set. Results must be exact and unrelated bits unchanged.\n3. **Continuity.** Paint one distinct ID at one vertex and approach it from all four cells with sharpness 0 and constant textures. Across each edge, samples 0.001 cell apart must differ by at most 2/255.\n4. **Degenerate.** All corners have equal IDs and blend 255. With the fix the texture colour appears. Without it the result is black.\n5. **Underflow.** Four corners, two IDs, heights 0, sharpness 1. Output must be finite and lie between the two texture colours.\n6. **Transform.** Use an arrow texture with all 16 rotations and 8 scales. Arrow orientation and period must match R and 1/(uv_scale·m), and lit normals must rotate with the arrow.\n7. **Cutoff.** Sweep the camera so mip crosses 4. On uniform paint the colour must not change by more than 2/255.\n8. **Regression.** Save golden images of a four-ID checkerboard and compare after every shader change.",
+  "evidence": [
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 29,
+      "end": 36,
+      "symbol": "DECODE_SCALE"
+    },
+    {
+      "path": "src/terrain_3d_util.h",
+      "start": 228,
+      "end": 271,
+      "symbol": "enc_uv_rotation"
+    },
+    {
+      "path": "src/terrain_3d_data.h",
+      "start": 370,
+      "end": 397,
+      "symbol": "scale_align"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 426,
+      "end": 462,
+      "symbol": "region_mip"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 473,
+      "end": 532,
+      "symbol": "index_normal"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 535,
+      "end": 549,
+      "symbol": "w_tangent"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 578,
+      "end": 609,
+      "symbol": "t_weights"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 279,
+      "end": 308,
+      "symbol": "control_scale"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 312,
+      "end": 357,
+      "symbol": "id_detile"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 359,
+      "end": 402,
+      "symbol": "world_normal"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 611,
+      "end": 650,
+      "symbol": "total_weight"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 481,
+      "end": 486,
+      "symbol": "mipmap_bias"
+    },
+    {
+      "path": "src/shaders/auto_shader.glsl",
+      "start": 14,
+      "end": 27,
+      "symbol": "auto_blend"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 263,
+      "end": 269,
+      "symbol": "rotate_vec2"
+    },
+    {
+      "path": "src/shaders/main.glsl",
+      "start": 219,
+      "end": 230,
+      "symbol": "DECODE_HOLE"
+    }
+  ],
+  "files": [
+    "src/shaders/main.glsl#L29-L36",
+    "src/terrain_3d_util.h#L228-L271",
+    "src/terrain_3d_data.h#L370-L397",
+    "src/shaders/main.glsl#L426-L462",
+    "src/shaders/main.glsl#L473-L532",
+    "src/shaders/main.glsl#L535-L549",
+    "src/shaders/main.glsl#L578-L609",
+    "src/shaders/main.glsl#L279-L308",
+    "src/shaders/main.glsl#L312-L357",
+    "src/shaders/main.glsl#L359-L402",
+    "src/shaders/main.glsl#L611-L650",
+    "src/shaders/main.glsl#L481-L486",
+    "src/shaders/auto_shader.glsl#L14-L27",
+    "src/shaders/main.glsl#L263-L269",
+    "src/shaders/main.glsl#L219-L230"
+  ],
+  "blobs": {
+    "src/shaders/main.glsl": "65cc814fbb7b1d44b441aa04e86f8a0b620efccf",
+    "src/shaders/auto_shader.glsl": "5e07125f97efba4ee571bf84f132e87a49c5c427",
+    "src/shaders/dual_scaling.glsl": "6cad7e174fcef50988a1b7b29966d6e668ebc2a7",
+    "src/terrain_3d_util.h": "69495308248a24cf0b2d35241f2d66bf25176a42",
+    "src/terrain_3d_data.h": "3bbfeff334c1d5e9398ae6a8f669eeed1e078f0a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:50:26.349Z"
+  },
+  "brief": "Low, close in-engine view of terrain where pale sand meets dark raised cobblestones under raking light. Sand fills the crevices while stone crowns poke through, never a soft crossfade. Drape a thin white square grid over the ground. Highlight one large central cell: four corner dots, each filled with a sand or stone swatch, send lines to a single sample ring inside, with line thickness showing each corner's weight."
+}

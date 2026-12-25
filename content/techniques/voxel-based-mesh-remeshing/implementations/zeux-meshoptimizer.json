@@ -1,0 +1,189 @@
+{
+  "id": "voxel-based-mesh-remeshing--zeux-meshoptimizer",
+  "technique": "voxel-based-mesh-remeshing",
+  "variant": "Quadric-guided voxel surface extraction",
+  "repo": "zeux/meshoptimizer",
+  "sha": "67a14bf4845963b35b67f857234ab3baf62260d9",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Rebuild a triangle mesh by sampling it into a padded voxel grid, filling enclosed space, placing one quadric-solved vertex per occupied voxel, and joining those vertices with a 256-entry cell table, with optional smoothing.",
+  "needs": "You need 32-bit float vector math, zeroed dynamic arrays, a symmetric 3x3 solve, and bit operations. Input is an indexed triangle list with finite positions and valid indices.\n\nParameters:\n- R: integer grid resolution, 4 to 256.\n- Capacity: maximum number of output triangles.\n- Options: Solve (use quadrics), Smooth, Shell (skip interior filling), Thicken (split thin sheets).\n\nNumeric values of the public option flags are declared outside the supplied file, so define your own. No reference table is needed: the integration section gives a proposed generator for the cell table.",
+  "mechanism": "OBSERVED\n\n1. Grid fit. Let E be the largest bounding-box side times (R+0.01)/R. Then scale s=(R-2)/E voxels per model unit, and offset_j=min_j-(E-(max_j-min_j))/2. The outermost voxel layers stay empty. Zero extent gives s=0.\n\n2. Occupancy sampling. For each triangle, n=clamp(trunc(2*s*longestEdge),1,2R). Samples are a+(u/n)(b-a)+(v/n)(c-a) for integers u,v>=0 and u+v<=n. Let L be the cross-product length (twice the area); triangles with L=0 are skipped. Each sample weighs L/((n+1)(n+2)), so a triangle's weights sum to its true area. This makes accumulation nearly independent of tessellation.\n\n3. Two passes. Pass one marks bytes. Each x-row is then compacted: occupied bytes become a 1-based ordinal within the row, and a row table stores the row's first voxel index, or an all-ones sentinel for an empty row. Pass two revisits the same samples and accumulates voxel records.\n\n4. Quadrics. For unit normal m and local sample p, let d=-m.p and w be the sample weight. Accumulate A+=w*m*m^T, b+=w*d*m, c+=w*d*d, P+=w*p and W+=w. The error p^T A p+2b.p+c is the weighted squared distance to the sampled planes. Where planes meet, its minimum recovers an edge or corner that averaging would round off.\n\n5. Solidify. Empty bytes inside non-empty rows are provisionally set to 255 (inside). Zero (outside) then spreads from the boundary along x and into the four neighbouring rows, using a queue with a per-row queued flag. Remaining 255 values are enclosed. They count as solid but have no voxel record.\n\n6. Extraction. Each 2x2x2 cell forms an 8-bit code from nonzero bytes. Unlike classical marching cubes, triangles connect cell corners (voxel vertices), not edge crossings. The source expands 24 base cases by rotation, some with an alternate triangulation. Mode 1 selects the alternate when no recorded corner has samples in its octant facing the cell. Mode 2 chooses a quad diagonal by quadric error, and only when Solve is enabled.\n\n7. Smooth. Vertices move toward neighbours in proportion to normal agreement, then are solved again against their original quadrics.\n\nThicken separates the sides of double-sided sheets. It is optional and not needed for the minimal build.",
+  "contract": "SPACES: Model space is the input space. Local space is model minus offset, still in model units. Unpadded voxel coordinates q are 0..R-3 per axis; the grid coordinate is q+1. Voxel q covers local [q/s,(q+1)/s].\n\nGRID: R^3 bytes, index x+R*(y+R*z). Values: 0 outside, 1..254 row ordinal, 255 enclosed. Record index = rowStart[y+R*z]+byte-1. Never look up a record for 0 or 255.\n\nVOXEL RECORD: packed coordinate (10 bits per axis), 8-bit octant mask, P (3 floats), W, optional normal sum (3), A (6 unique values), b (3), c. P holds a weighted sum before a solve and a position afterwards. Smoothing must multiply by W again before re-solving.\n\nCELL CORNERS: corner i has x=bit0, y=bit1, z=bit2. Winding is counter-clockwise seen from outside, so normals point toward empty space.\n\nOUTPUT: unindexed triangles, nine floats each, in model space. The return value is the number required, even if capacity truncated the writes. With no destination, primary-table counts are returned; this is an upper bound because an alternate never has more triangles. For indexed output, use voxel record indices as vertex ids.\n\nOWNERSHIP: the caller owns input and output; all grids, records and ids are temporary to the call.\n\nLIMITS: features smaller than a voxel merge. Open sheets become double-sided and their rims shrink toward voxel centroids. Balanced connectivity does not guarantee freedom from self-intersection or non-manifold contacts.",
+  "steps": [
+    "Validate R, indices and finite positions. Compute offset and scale. Return zero triangles for empty input or zero extent before computing 1/s. Allocate a zeroed R^3 byte grid.",
+    "Write one deterministic triangle sampler and use it for both passes. In pass one, convert each local sample p to half-voxel integers h=trunc(2*s*p) and q=h>>1. On each axis keep q if it lies in 0..R-3; otherwise replace it with R-3. This is not an ordinary clamp: the comparison is unsigned, so a negative q also becomes R-3, not 0. Then mark grid cell q+1.",
+    "Compact rows: replace marks with ordinals 1,2,3..., store each row's starting record index, use a sentinel for empty rows, and allocate zeroed voxel records.",
+    "Unless Shell is selected, mark zeros in non-empty rows as 255, except on the outer grid layer. Queue every row and flood zero through x and the four y/z row neighbours until the queue is empty.",
+    "Run the sampler again. Accumulate P, W, A, b, c, and set octant bit (hx&1)+2*(hy&1)+4*(hz&1).",
+    "Solve one position per record with lambda=0.03. Fall back to the centroid P/W when the solve is rejected.",
+    "Generate the 256-entry table with the convex-hull rule in the integration section. Check every code before processing meshes.",
+    "Visit all (R-1)^3 cells, skipping codes 0 and 255. Convert table corners to record ids, count every triangle, and write only while capacity remains.",
+    "If Smooth is selected, run the one-iteration smoothing rule, solve again with lambda=0.05, and rewrite the output positions through the saved ids."
+  ],
+  "integration": "ORDER: fit, mark, compact, solidify, accumulate, solve, extract, smooth, optional thicken.\n\nSOLVE (observed): (A+lambda*W*I)x=lambda*P-b, using the weighted sum P. Lambda is 0.03 initially and 0.05 after smoothing. The source uses LDL^T and accepts only if every pivot magnitude exceeds 1e-6*W. It also requires |x-P/W|^2<3/s^2, one voxel diagonal squared. An accepted x is clamped to its voxel box; otherwise P/W is used unclamped. Without Solve, always use P/W.\n\nSMOOTH (observed): for each vertex, sum unit normals of its k incident triangles and let g=|sum|/k. The strength is 0 if g<0.5, otherwise 2g-1. For each incident triangle, add (other1+other2)/2-self. Move by strength*sum/k, computing all offsets before updating any vertex. Set P=newPosition*W and re-solve. Creases and double-sided sheets therefore move little or not at all.\n\nTABLE GENERATOR (PROPOSED, replaces the source's stored cases):\n1. For each code, collect the occupied corner points. Fewer than three gives no triangles.\n2. For every ordered triple (a,b,c), compute N=(b-a)x(c-a). Keep the plane if N.(p-a)<=0 for every occupied p.\n3. Gather all occupied points on that plane. Remove duplicates by point set plus direction of N.\n4. Discard the facet if all its points lie on one cube face and N points out of the cube through that face.\n5. Sort the points counter-clockwise around N and fan-triangulate.\n\nA flat set yields both directions; step 4 removes one if it lies on a cube face. Neighbouring cells see the same occupied polygon on their shared face with opposite outward directions, so the omitted pieces cancel and the edges balance. An enclosed corner has all three of its cell neighbours solid, so it touches only discarded facets and never needs a record.\n\nALTERNATES (observed behaviour, optional to build):\n- Mode 1: for occupied corner i with a record, test octant bit 7-i. Any set bit keeps the primary; if all are clear, use the alternate. This can remove thin bridges.\n- Mode 2: for a quad a,b,c,d with primary diagonal bc and alternate ad, sum the four quadrics and evaluate absolute error at the two diagonal midpoints, e0 and e1. Switch if e0>Wsum*(0.1/s)^2 and e1<0.7225*e0.\n\nPROPOSED: ship primary-only first. Then add mode 2 by swapping only the diagonal of a four-point facet. Add mode 1 only with alternates whose directed boundary edges, after cancelling opposite pairs, equal those of the primary.\n\nCONNECT: weld by record id, not by float comparison. Recompute normals and reproject UVs or materials, since the source outputs positions only.",
+  "cost": "DERIVED, not measured. The grid uses R^3 bytes, the row table 4R^2, and solidify scratch 5R^2. With 4-byte floats and usual alignment, a full voxel record is 76 bytes and the optional smoothing or thickening scratch is 28 bytes per voxel.\n\nAt R=128 the grid is 2,097,152 bytes, the row table 65,536 and solidify scratch 81,920. Assuming 60,000 occupied voxels, records add 4,560,000 bytes and smoothing scratch 1,680,000. Output is 36 bytes per triangle, plus 12 for saved ids.\n\nEach non-degenerate triangle costs (n+1)(n+2)/2 samples per pass, with n<=2R. Extraction visits at most (R-1)^3 cells, or 2,048,383 at R=128, minus skipped empty row groups. Solves are linear in occupied voxels.\n\nPROFILE: time each stage separately at R=32, 64, 128 and 256 on one dense mesh and one mesh of few large triangles. Record sample count, occupied voxels, row requeues, cells visited, triangles and peak memory. Large triangles should stress sampling; high R should stress grid memory and extraction.",
+  "risks": "- Holes or unbalanced edges: the table orientation or alternate boundary is wrong. Compare directed edges per code, then across pairs of cells sharing a face.\n- Inside-out surface: corner bits or cross-product order differ. Code 7 must produce one triangle facing +z.\n- Internal shell remains: solidify was skipped, or the input leaks. Display the 0/255 grid and trace the path from the outside. A gap wide enough to leave unoccupied voxels lets the flood enter.\n- Invalid record access: byte 0 or 255 was used as an ordinal, or the two passes sampled differently. Assert on lookup and share one sampler.\n- Vertices collapse toward the origin after smoothing: P was not multiplied by W before the second solve.\n- Spikes: missing regularization, distance rejection or clamping. Log pivots, displacement and voxel bounds.\n- Stray geometry on the far side: the source clamps any out-of-range coordinate, including negatives, to R-3. Reject non-finite input and count clamps.\n- Results vary across compilers: samples lie on voxel boundaries. An axis-flat mesh centred with even R sits on such a boundary. Compare topology using fixtures away from voxel boundaries.\n- Truncated mesh: the returned count exceeds capacity. Compare them, then reallocate and rerun.",
+  "fixture": "FIXTURE A, whole pipeline. R=5; triangle (0,0,0),(1,0,0),(0,1,0); Solve on, Shell off.\n\nE=1*5.01/5=1.002, s=3/1.002=2.994012, 1/s=0.334, offset=(-0.001,-0.001,-0.501). The longest edge is 1.414214, so n=trunc(8.468)=8. That gives 45 samples of weight 1/90, total 0.5.\n\nAlong x or y, sample indices 0-2 map to voxel 0, 3-5 to voxel 1, and 6-8 to voxel 2. All samples have voxel z=1. The six occupied voxels, with sample count and model-space position:\n- (0,0): 9, (0.125,0.125,0)\n- (1,0): 9, (0.5,0.125,0)\n- (0,1): 9, (0.125,0.5,0)\n- (2,0): 6, (0.833333,0.083333,0)\n- (0,2): 6, (0.083333,0.833333,0)\n- (1,1): 6, (0.458333,0.458333,0)\n\nThe plane quadric leaves these centroids unchanged. One XY cell has four occupied corners (2 triangles) and two cells have three (1 triangle each). That is 4 triangles per side.\n\nEXPECTED: exactly 8 triangles, 4 facing +z and 4 facing -z; 6 unique ids; signed area projected on +z of 0.234375 per side, cancelling overall. Smooth changes nothing because opposite normals sum to zero. Use position tolerance 1e-5.\n\nFIXTURE B, solver only. s=1, voxel q=(0,0,0), W=2, weighted P=(0.2,0.3,0), so the centroid is (0.1,0.15,0). Planes x=0.2 and y=0.3 each have weight 1: A=diag(1,1,0), b=(-0.2,-0.3,0). With lambda=0.03, lambda*W=0.06.\n\nx=(0.006+0.2)/1.06=0.194340; y=(0.009+0.3)/1.06=0.291509; z=0. Squared displacement is about 0.0289, below 3, so the expected result is (0.194340,0.291509,0) within 1e-5.",
+  "test": "These are proposed checks; none have been run.\n\nNORMAL\n1. Fixture A matches its count, ids, orientation and area; fixture B matches within 1e-5.\n2. Table counts: codes 0, 1, 3, 6, 24 and 255 give 0; 7 and 127 give 1; 15, 22 and 126 give 2; 60 and 105 give 4. No code exceeds 4.\n3. Remesh a closed, outward-wound cube with R=17. For every pair of ids, the number of directed edges i->j must equal j->i. Signed volume must be positive, and all vertices must lie within the padded grid bounds.\n\nBOUNDARY\n4. Empty, single-point and collinear inputs return 0 with no NaN.\n5. R=4 and R=256 stay in bounds; R=3 and R=257 are rejected. A row with 254 occupied voxels must keep all ordinals distinct from 255.\n6. For fixture A with capacity 3, exactly 27 floats are written, guard values after them are intact, and the return value is 8.\n7. For a primary-only build, the no-destination count equals the full count. With alternates, it must be greater than or equal to it.\n\nREGRESSION\n8. For the cube, Shell on must yield both outer and inner surfaces, while Shell off yields only the outer one. Verify by connected components using shared ids.\n9. For random occupied sets inside a padded 8^3 grid, extract with ids and require balanced directed edges in every trial. Save the seed of any failure.\n10. After smoothing with Solve, every accepted solution lies in its voxel box within 1e-5*E. Vertices with g<0.5 receive zero smoothing offset before the second solve.\n11. Repeat identical input on one build and require identical triangle order and bytes.",
+  "evidence": [
+    {
+      "path": "src/remesher.cpp",
+      "start": 23,
+      "end": 58,
+      "symbol": "kBaseCases"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 65,
+      "end": 111,
+      "symbol": "rotations"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 113,
+      "end": 133,
+      "symbol": "kTriangleCount"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 137,
+      "end": 185,
+      "symbol": "voxelAccumulateQ"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 187,
+      "end": 233,
+      "symbol": "voxelSolve"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 235,
+      "end": 272,
+      "symbol": "measureGrid"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 289,
+      "end": 332,
+      "symbol": "max_edge"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 334,
+      "end": 374,
+      "symbol": "cutoff"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 376,
+      "end": 412,
+      "symbol": "rowpack"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 423,
+      "end": 463,
+      "symbol": "solidify"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 465,
+      "end": 494,
+      "symbol": "solidifyQueue"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 496,
+      "end": 545,
+      "symbol": "cutoff"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 547,
+      "end": 589,
+      "symbol": "octantDecider"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 591,
+      "end": 623,
+      "symbol": "quadricDecider"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 633,
+      "end": 671,
+      "symbol": "kTriangleAlt"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 673,
+      "end": 700,
+      "symbol": "max_triangle_count"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 804,
+      "end": 851,
+      "symbol": "smooth"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 853,
+      "end": 890,
+      "symbol": "voxel_count"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 894,
+      "end": 942,
+      "symbol": "meshopt_remesh"
+    },
+    {
+      "path": "src/remesher.cpp",
+      "start": 944,
+      "end": 974,
+      "symbol": "polygonize"
+    }
+  ],
+  "files": [
+    "src/remesher.cpp#L23-L58",
+    "src/remesher.cpp#L65-L111",
+    "src/remesher.cpp#L113-L133",
+    "src/remesher.cpp#L137-L185",
+    "src/remesher.cpp#L187-L233",
+    "src/remesher.cpp#L235-L272",
+    "src/remesher.cpp#L289-L332",
+    "src/remesher.cpp#L334-L374",
+    "src/remesher.cpp#L376-L412",
+    "src/remesher.cpp#L423-L463",
+    "src/remesher.cpp#L465-L494",
+    "src/remesher.cpp#L496-L545",
+    "src/remesher.cpp#L547-L589",
+    "src/remesher.cpp#L591-L623",
+    "src/remesher.cpp#L633-L671",
+    "src/remesher.cpp#L673-L700",
+    "src/remesher.cpp#L804-L851",
+    "src/remesher.cpp#L853-L890",
+    "src/remesher.cpp#L894-L942",
+    "src/remesher.cpp#L944-L974"
+  ],
+  "blobs": {
+    "src/remesher.cpp": "e47080411184dc0220e733b2e0fa6650e26974a8"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:29:25.851Z"
+  },
+  "brief": "A chunky stone anvil, rendered in-engine at three-quarter view, fills the frame against a plain dark backdrop. Its left half shows a dense, finely triangulated original; a diagonal sweep turns the right half into a clean, sparse remesh with crisp edges. Along the transition, a thin cyan overlay shows a few large voxel cubes hugging the surface. At one corner cube, a glowing vertex slides along a short arrow to where three faint planes meet."
+}

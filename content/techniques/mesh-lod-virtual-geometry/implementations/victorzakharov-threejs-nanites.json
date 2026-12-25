@@ -1,0 +1,187 @@
+{
+  "id": "mesh-lod-virtual-geometry--victorzakharov-threejs-nanites",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Nanite-style cluster DAG with foliage",
+  "repo": "VictorZakharov/threejs-nanites",
+  "sha": "33a38f68916bf9975ffa3769e3bf8c62aa86f4e5",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build one cluster hierarchy format for solid surfaces (locked-border simplification) and leaf cards (thin and grow), then have compute passes pick a per-cluster cut by projected error and draw it indirectly with vertex pulling.",
+  "needs": "You need:\n- An indexed triangle mesh with position, normal and UV, in consistent object units (the source treats them as metres).\n- For foliage, a list of leaf cards. Each leaf has a fixed vertex count V, a multiple of 4, stored as consecutive quads. Vertices 1 and 2 of the first quad form its bottom edge.\n- An offline or worker build step.\n- A mesh clusterizer, and a simplifier that supports per-vertex locks and reports object-space error. The source uses meshoptimizer; a replacement recipe is given in integration.\n- A GPU API with compute, storage buffers, atomics, indirect dispatch and indirect draw. Without compute, use the CPU cut described in mechanism.\n\nNot in the supplied files: sphere merging, Morton ordering, meshlet splitting, leaf coverage measurement, the depth-pyramid test, most capacity constants, buffer upload and frame scheduling. Replacements below are marked PROPOSED.",
+  "mechanism": "**Why it works.** Every cluster stores two pairs: its own (error, sphere) and its parent group's (error, sphere). A group is simplified as a unit. All its members receive the group pair as parent, and all its products receive the same pair as own. Both sides of a switch therefore evaluate identical numbers and flip together. Vertices shared with other groups are locked, so neighbouring groups at different levels still meet on the same vertices. If parent error ≥ child error and the parent sphere contains the child sphere, projected error never decreases toward the root, so each region has one valid level.\n\n**Solid build (observed).** Triangles are split into clusters (128 triangles, per the source's description) with own error 0. Each level then does the following:\n1. Count the welded positions shared by each cluster pair.\n2. Visit seeds in Morton order. Grow each group by the unassigned neighbour with the largest accumulated shared count, up to GROUP_SIZE (described as about 8).\n3. If no connected neighbour remains, search Morton ranks from r0−48 up to, not including, r0+48, where r0 is the seed's rank. Take the nearest cull-sphere centre. Stop growing if its distance exceeds 3R+1, where R is the merged group radius.\n4. Mark each welded position used by more than one group as locked.\n5. Merge each group and simplify toward floor(T/2) triangles, T being its triangle count. Error is absolute, the limit is effectively off (1e9), and the base attribute weights are 0.5 per normal axis and 0.08 per UV axis, multiplied by caller-supplied normal and UV factors (barkAttr) that default to 1.\n6. If more than 0.85T triangles remain, return the members unchanged to the next pool, where they may get different neighbours.\n7. Otherwise E = max(largest child error, simplifier error, 1e-5). A sum mode, childMax + max(error, 1e-5), is optional. The sphere S is the merge of the child LOD spheres. Re-split the result with own = (E, S).\n\nAn empty result still assigns the parent, so that group disappears at distance. The loop stops at one cluster, after 32 levels, or when no group progresses.\n\n**Leaf build (observed).** Separate cards have no shared edges to collapse, so half are removed and the rest enlarged. Leaves per cluster = floor(128/(V/2)), which is 64 for single-quad leaves. Clusters are Morton-sorted by cull sphere and cut into runs of LEAF_GROUP_SIZE. A lone trailing cluster is carried forward. For a group of n leaves:\n- Keep k = max(1, ceil(n/2)), taking Morton positions floor(j·n/k) for j = 0..k−1.\n- Without an alpha mask, scale g = sqrt(n/k), which preserves total card area.\n- With a mask, bisect g between 1 and 1.3·sqrt(n/k) for 5 iterations, so the kept cards' measured coverage approaches the whole group's. Use the lower bound, or the upper limit if even that does not exceed the target.\n- Append new vertices scaled about each card's centre. Copy normals and UVs.\n- E = max(1.05·childMax + 1e-4, 0.175·mean grown leaf size). S merges the children's LOD and cull spheres.\n\n**Runtime cut (observed).** For instance scale s, sphere world centre w, radius r and LOD origin L:\n\ndist = max(|w−L| − r·s, 0.05)\nP(e) = e·s·K/dist, in pixels\n\nDraw iff P(own) ≤ τ and P(parent) > τ. Each test uses its own sphere.\n\n**Prefix trim (observed).** Before the cluster pass, each instance computes thr = τ·max(dCam−R, 0.05)/(K·s), where R is its scaled bounding radius. A 20-step binary search counts the clusters with parent error > thr. This needs each mesh's clusters sorted by descending parent error. The supplied packer does not sort, so sorting must happen elsewhere.\n\n**Occlusion (observed).** In the main view, phase 1 sends occluded instances and clusters to retest lists. Phase 2 tests them again and appends survivors to a second draw set. The source describes phase 1 as using last frame's depth pyramid and phase 2 as using one rebuilt from phase 1 depth.\n\n**CPU cut (observed).** A helper selects clusters with own ≤ e < parent for one uniform object-space error e, ignoring spheres.",
+  "differs": "Unlike the three.js and Onyro per-object LOD chains, this mixes levels within one object. Unlike apekshik/three-nanite's CPU stack or heap traversal, compute shaders choose the cut, after a binary search over sorted parent errors trims each instance's clusters. Scthe/nanite-webgpu also tests clusters on the GPU, but groups with METIS and adds child and simplification errors; this groups greedily and defaults to their maximum, which coarsens sooner but does not bound accumulated drift. Its foliage path is distinctive: alpha cards are halved and enlarged to retain coverage, using the same records and cut test. Pick it for many instanced trees plus solid meshes. Prefer apekshik's version for triangle budgets or streaming fallback, and per-object LOD for simpler builds.",
+  "contract": "**Vertex (observed):** 8 floats: x, y, z, u, nx, ny, nz, v. Solid vertices come first. Leaf vertices follow in cluster order, so each cluster's cards are contiguous quads.\n\n**Cluster record (observed):** 16 floats.\n- 0–3: own LOD sphere (centre, radius)\n- 4–7: parent sphere (own sphere for roots)\n- 8–11: cull sphere\n- 12: own error; 13: parent error (1e30 or more marks a root); 14: level; 15: kind (0 solid, 1 leaf)\n\n**Cluster meta (observed):** 4 uints: first index, triangle count, level, kind.\n\n**Instance (observed fields):** a = (world x, y, z, uniform scale); b = (cos yaw, sin yaw, mesh type, other). Rotation: x' = x·cos − z·sin, z' = x·sin + z·cos.\n\n**Mesh type (observed):** first cluster, cluster count, bounding radius, height. The instance sphere is centred at half the height above the origin.\n\n**Work item (observed):** 2 uints: instance ID, and (local start | n << 16). Here n is the trimmed count, so n must stay at or below 65,535.\n\n**Draw list (observed):** (instance, cluster) uint pairs. Solid entries use the first LIST_CAP slots and leaves the second.\n\n**Spaces and units:** errors, spheres and vertices are object space. Culling is world space. τ is in pixels. K is pixels per unit of size/distance.\n\n**Ownership and lifetime (PROPOSED):** DAG buffers are immutable and shared by all instances of a mesh. Each view owns its counters, items and lists and resets them every frame.\n\n**Output:** one indirect draw per kind and set, with instance count = the clusters appended to that kind's draw list, clamped to LIST_CAP. In the source's main-view sets, selected clusters that are tiny on screen go to a software rasterizer's list instead, so they are not in these counts. Overflowing entries are dropped.\n\n**Limits:** only uniform scale and yaw are supported. Wind or curvature must be covered by extra culling margin.",
+  "steps": [
+    "Implement the helpers: exact-position welding, Morton ordering, enclosing-sphere merge, clusterizer (at most 128 triangles) and lock-aware simplifier. Verify that locked vertices never move and that every merged sphere contains its inputs.",
+    "Build the solid DAG: create leaf clusters with error 0 and parent error 1e30. Then loop over grouping, border locking, simplification to half, the 85% rejection test, parent assignment and re-splitting. Append every created cluster to one output list and keep the coarser generation as the next pool.",
+    "Build the leaf DAG in the same record format: chunk cards, group clusters in Morton order, keep alternate leaves, grow them around their centres and append new vertices. Compute the size-based error and assign one shared group pair to children and products.",
+    "Pack the result. Copy leaf vertices into cluster order, offset leaf indices past the solid vertices, and write records and meta. Sort each mesh's records and meta together by descending parent error; index ranges need not move. Check finite values, sphere containment and monotonic error.",
+    "Write the CPU reference cut with the exact runtime predicate, including spheres. Render it first. This separates DAG faults from GPU scheduling faults.",
+    "Add the instance pass: frustum and distance cull, compute thr, binary search the sorted parent errors, and append ceil(n/64) work items. Clamp the total and convert it to a 2D indirect dispatch.",
+    "Add the 64-thread cluster pass: reject slots at or beyond n, evaluate the cut, test the cull sphere, and atomically append to the solid or leaf list. Clamp both draw counts to capacity.",
+    "Draw indirectly with vertex pulling. Solids use 384 non-indexed vertices per instance. Leaves share a 384-entry index buffer with the pattern 0,1,2,0,2,3 per quad. Collapse unused triangles to one point.",
+    "Once the unoccluded path matches the CPU cut, add two-phase occlusion with separate retest lists and a second draw set."
+  ],
+  "integration": "**PROPOSED helper algorithms**\n- *Sphere merge:* for (c1, r1) and (c2, r2) with d = |c2−c1|, keep the first if d + r2 ≤ r1, or the second if d + r1 ≤ r2. Otherwise r = (d+r1+r2)/2 and c = c1 + (c2−c1)·(r−r1)/d. Finish with r·1.0001.\n- *Morton:* normalize centres to their bounding box, quantize to 10 bits per axis, interleave and sort. Break ties by index.\n- *Clusterizer:* grow over welded edge adjacency from an unused triangle, preferring the smallest sphere growth, until 128 triangles.\n- *Simplifier:* use half-edge collapses a→b, so outputs reference original vertices. For each triangle with unit normal n, plane offset h and area w, add w·qqᵀ, q = (n, h), to its three welded positions, and w to their total W. Cost at b is C = [b,1](Qa+Qb)[b,1]ᵀ/(Wa+Wb); reported error is the largest accepted sqrt(max(C, 0)). Process the cheapest first and refresh stale costs. Reject a collapse if a is locked, on an open border or on an attribute seam, if a remaining triangle flips or degenerates, or if the edge's endpoints have other than two common neighbours. This omits the source's attribute error, so inspect shading.\n- *Coverage:* start with g = sqrt(n/k). To add mask matching, rasterize alpha-tested cards into a fixed grid from three axis directions, count covered cells, and use the observed bisection.\n\n**Update order (PROPOSED, consistent with the observed passes)**\n1. Upload camera, planes, L, τ and K. Reset counters.\n2. Instance pass → clamp dispatch → indirect cluster pass → clamp draws.\n3. Draw the solid and leaf lists.\n4. With occlusion: build the depth pyramid, write retest dispatch sizes, retest instances and clusters into set B, run set B's cluster pass, clamp and draw.\n\nPlace storage-to-indirect barriers between writers and consumers.\n\n**Decision rules (observed)**\n- An instance is visible if no frustum plane gives n·c + d < −R and dCam − R < maxDist.\n- Dispatch x = min(items, MAX_DIM) and y = ceil(items/MAX_DIM). Item index = groupX + groupY·x. Skip indices at or beyond the item count.\n- Solid vertex j is valid when floor(j/3) < triangles. For leaves, floor(j/2) < triangles.\n\n**Values**\n\n| Value | Setting | Status |\n|---|---|---|\n| Halving target / rejection | 0.5 / 0.85 | observed |\n| Leaf error share | 0.175 | observed default; lowering it lets leaves get larger on screen, see note |\n| Minimum distance | 0.05 | observed |\n| K | viewport height/(2·tan(vertical fov/2)) | PROPOSED definition |\n| τ | 1 px to start | PROPOSED |\n| Solid / leaf group size | 8 / 4 | PROPOSED (8 follows the source's description) |\n| MAX_ITEMS / LIST_CAP | 65,536 / 131,072 | PROPOSED; size from counters |\n| MAX_DIM | device workgroup limit per axis | PROPOSED |\n\nNote: a leaf level switches in when its mean leaf size projects to about τ/share pixels, or 5.7 px at τ = 1 and share 0.175. Lowering the share therefore switches earlier, with fewer and larger-on-screen leaves; raising it keeps more detail.\n\n**Connecting outputs.** Entry (instance, cluster) gives the first index and triangle count. Fetch the vertex, apply yaw, scale and translation, and rotate the normal. Leaves use two-sided alpha testing. Observed shading keeps the authored normal on both faces.\n\n**Fallback (PROPOSED).** Disable occlusion on the first frame, after a resize or camera cut, or without a valid pyramid. If a counter exceeds capacity, raise τ next frame and report it. Without compute, draw a few fixed CPU cuts per distance band.",
+  "cost": "**Memory (derived).** Each cluster needs 64 B of record and 16 B of meta. A full solid cluster adds 128·3·4 = 1,536 B of indices. Vertices cost 32 B. With ideal halving, all levels together hold about twice the finest clusters.\n\nExample: 1,000,000 solid triangles need at least 7,813 finest clusters, or about 15,626 in total. That is about 1.25 MB of record and meta, plus 24.0 MB of indices. Partial clusters and rejected groups change this. Solid levels reuse source vertices. Leaf levels append vertices, so expect about twice the source leaf vertices.\n\nEach draw set needs 16·LIST_CAP bytes for its two lists: 2.1 MB at the proposed 131,072. Items need 8·MAX_ITEMS bytes: 0.52 MB at 65,536.\n\n**Per frame.** Each emitted instance costs up to 20 search comparisons. The cluster pass runs 64·ceil(n/64) threads per instance, with two projected errors each before culling. Every solid cluster submits 384 vertices, even when partly filled. A full leaf cluster has 256 distinct vertices behind 384 indices.\n\n**Profiling plan.** Time instance, cluster, pyramid, retest, solid and leaf draws separately with GPU timestamps. Record emitted instances, trimmed n, items, selected clusters, triangles and overflow. Sweep τ over 0.5, 1, 2 and 4, and compare near, mid and far foliage. No performance was measured for this guide.",
+  "risks": "- **Cracks at LOD borders:** locks were computed on raw instead of welded vertices, or members and products hold different pairs. Colour by group and compare the pairs bit for bit.\n- **Overlaps or holes on one surface:** error decreases or spheres do not nest. Validate every parent link offline.\n- **Distant meshes vanish:** clusters are unsorted, the search has too few steps, or an empty simplification removed a group. Compare n with a linear scan, then check for groups without products.\n- **Occasional missing parts despite sorting:** the prefix uses the instance sphere, but a merged LOD sphere may extend outside it, so thr can be too high. Compare with the full scan. PROPOSED fix: use a trim radius, measured from the instance sphere centre, that encloses all finite parent spheres.\n- **Large meshes corrupt:** n exceeds 16 bits. Split the mesh or widen the work item.\n- **Flicker under load:** atomic append order varies, so overflow drops different clusters each frame. Check unclamped counters.\n- **Foliage gets thin or bloated:** alpha coverage differs from card area. Compare covered pixels on both sides of a switch and enable mask matching.\n- **Crowns expand:** cards are scaled about the stem instead of the card centre.\n- **Leaf quads scrambled:** the shared index buffer needs contiguous four-vertex cards per cluster.\n- **Objects pop in when uncovered:** phase 2 is missing, reads the old pyramid, or lacks motion margin. Disable occlusion to confirm.",
+  "fixture": "**Solid cut.** One instance at the origin with s = 1, no rotation, K = 1024 and τ = 1. All LOD spheres are centred at the origin with radius 1. For this fixture, take the instance sphere as the same sphere (R = 1). Everything is in the frustum and occlusion is off.\n\nClusters, 128 triangles each, sorted by descending parent error:\n- C: own 0.015625, parent 1e30\n- A: own 0, parent 0.015625\n- B: own 0, parent 0.015625\n\n| Camera distance | dist | P(0.015625) | thr | n | Packed second uint | Drawn | Triangles |\n|---|---|---|---|---|---|---|---|\n| 9 | 8 | 2 | 0.0078125 | 3 | 196608 | A, B | 256 |\n| 17 | 16 | 1 | 0.015625 | 1 | 65536 | C | 128 |\n| 33 | 32 | 0.5 | 0.03125 | 1 | 65536 | C | 128 |\n\nAt distance 17, equality accepts C (own ≤ τ) and rejects A and B (parent is not > τ), so exactly one level is drawn. Each row emits one work item. The solid draw submits 768, 384 and 384 vertices.\n\n**Leaf reduction.** Take 128 single-quad leaves of size 0.1 in two clusters of 64, with child error 0 and no mask.\n- k = 64\n- g = sqrt(2) = 1.41421\n- grown size = 0.141421\n- E = max(0.0001, 0.175·0.141421) = 0.0247487\n\nThe output is one cluster of 64 leaves and 128 triangles, with 256 appended vertices. Total card area is unchanged at 128·0.01 = 1.28 for square cards. With K = 1024 and τ = 1, the switch occurs at E·K = 25.343 units beyond the group sphere's surface.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n- Reproduce the fixture on CPU and GPU. Cluster sets, n and packed values must match exactly; the leaf error must match within 1e-6.\n- Build a closed sphere of at least 10,000 triangles. At 100 logarithmically spaced uniform errors, weld the CPU cut by position. Accept if there are no open edges and no cluster is selected together with one of its ancestors.\n- For random seeded cameras, compare the sorted GPU selection with a full CPU scan after sorting entries by (instance, cluster). Sets must match, except where projected error is within 1e-4 relative of τ.\n\n**Boundary**\n- Test a mesh of one cluster, a leaf group with an odd count, a lone trailing leaf cluster, a camera inside a sphere, and a group whose simplification is rejected. Accept finite values, no endless loop, and unchanged parent data on rejected members.\n- Test trimmed counts of 1, 64, 65 and 65,535. Item counts must be 1, 1, 2 and 1,024. The build must refuse 65,536 or use a wider format.\n- Set LIST_CAP to 1. There must be no out-of-bounds write, draw count must be at most 1, and overflow must be reported.\n\n**Regression**\n- For every non-root cluster, assert parent error ≥ own error and that the parent sphere contains the own sphere within 1e-5 of mesh size.\n- Assert each leaf cluster's vertices are contiguous quads.\n- Render foliage just either side of each switch. PROPOSED limit: covered pixels change by at most 10%, averaged over 16 views.\n- With a static scene, compare two-phase occlusion on and off. Final depth must match within depth precision, including the first frame after a camera cut.",
+  "evidence": [
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 16,
+      "end": 54,
+      "symbol": "groupByAdjacency"
+    },
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 55,
+      "end": 79,
+      "symbol": "bestD"
+    },
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 81,
+      "end": 106,
+      "symbol": "BARK_WEIGHTS"
+    },
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 108,
+      "end": 155,
+      "symbol": "simplifyWithAttributes"
+    },
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 158,
+      "end": 178,
+      "symbol": "barkAttr"
+    },
+    {
+      "path": "src/nanite-lib/dag/build.ts",
+      "start": 180,
+      "end": 226,
+      "symbol": "leafSrc"
+    },
+    {
+      "path": "src/nanite-lib/dag/leaves.ts",
+      "start": 11,
+      "end": 66,
+      "symbol": "leavesPerCluster"
+    },
+    {
+      "path": "src/nanite-lib/dag/leaves.ts",
+      "start": 68,
+      "end": 127,
+      "symbol": "keepN"
+    },
+    {
+      "path": "src/nanite-lib/dag/cut.ts",
+      "start": 19,
+      "end": 38,
+      "symbol": "dagCut"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 20,
+      "end": 68,
+      "symbol": "_buildSet"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 77,
+      "end": 111,
+      "symbol": "clampDispatch"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 113,
+      "end": 156,
+      "symbol": "projErr"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 158,
+      "end": 197,
+      "symbol": "_buildRetest"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 224,
+      "end": 242,
+      "symbol": "sphereVisible"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 277,
+      "end": 326,
+      "symbol": "treeInfo"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 328,
+      "end": 367,
+      "symbol": "clustersPass"
+    },
+    {
+      "path": "src/nanite-lib/gpu/draw.ts",
+      "start": 28,
+      "end": 59,
+      "symbol": "LEAF_INDEX"
+    },
+    {
+      "path": "src/nanite-lib/gpu/draw.ts",
+      "start": 87,
+      "end": 121,
+      "symbol": "setIndirect"
+    },
+    {
+      "path": "src/nanite-lib/gpu/draw.ts",
+      "start": 176,
+      "end": 202,
+      "symbol": "normalViewGeometry"
+    }
+  ],
+  "files": [
+    "src/nanite-lib/dag/build.ts#L16-L54",
+    "src/nanite-lib/dag/build.ts#L55-L79",
+    "src/nanite-lib/dag/build.ts#L81-L106",
+    "src/nanite-lib/dag/build.ts#L108-L155",
+    "src/nanite-lib/dag/build.ts#L158-L178",
+    "src/nanite-lib/dag/build.ts#L180-L226",
+    "src/nanite-lib/dag/leaves.ts#L11-L66",
+    "src/nanite-lib/dag/leaves.ts#L68-L127",
+    "src/nanite-lib/dag/cut.ts#L19-L38",
+    "src/nanite-lib/gpu/culling.ts#L20-L68",
+    "src/nanite-lib/gpu/culling.ts#L77-L111",
+    "src/nanite-lib/gpu/culling.ts#L113-L156",
+    "src/nanite-lib/gpu/culling.ts#L158-L197",
+    "src/nanite-lib/gpu/culling.ts#L224-L242",
+    "src/nanite-lib/gpu/culling.ts#L277-L326",
+    "src/nanite-lib/gpu/culling.ts#L328-L367",
+    "src/nanite-lib/gpu/draw.ts#L28-L59",
+    "src/nanite-lib/gpu/draw.ts#L87-L121",
+    "src/nanite-lib/gpu/draw.ts#L176-L202"
+  ],
+  "blobs": {
+    "src/nanite-lib/dag/build.ts": "db285f4131ef3447cc1812e9234615af92e963f4",
+    "src/nanite-lib/dag/leaves.ts": "5821d11be0da3db245bc18aada0113b78f2e7e8a",
+    "src/nanite-lib/dag/cut.ts": "eb8adba47b92f7f912492e90db1dacd0d1509ec8",
+    "src/nanite-lib/gpu/culling.ts": "4ba5388c90fc78372e29d44519cc7bba2985a7b5",
+    "src/nanite-lib/gpu/draw.ts": "d0400ccc787cb82efc3e02dc0db1c17ec51466f8"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:10:57.612Z"
+  },
+  "brief": "In-engine view of a vast three.js-style forest, seen low from one large foreground tree back to thousands fading into the distance. A thin overlay traces triangle clusters on the trunk and foliage: tiny, dense patches up close, growing into a few broad ones farther away, while silhouettes stay full. Distant leaves become fewer, larger cards. One fine curved contour across the ground marks where detail steps down. No text, numbers, logos or interface."
+}

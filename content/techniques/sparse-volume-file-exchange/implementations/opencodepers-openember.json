@@ -1,0 +1,175 @@
+{
+  "id": "sparse-volume-file-exchange--opencodepers-openember",
+  "technique": "sparse-volume-file-exchange",
+  "variant": "Hand-written OpenVDB read and write",
+  "repo": "opencodepers/openember",
+  "sha": "12dd07b3130dc6aed47b3548d89aecf0dc250def",
+  "tech": "Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Serialize dense smoke fields as a minimal uncompressed OpenVDB file with one internal-node chain and sparse 8-cubed leaves, then turn sparse grids back into bounded dense arrays with explicit shape, type and scale checks.",
+  "needs": "You need little-endian binary I/O, IEEE f32/f64, u64 bit masks, checked integer arithmetic and dense 3D arrays. The compact profile below needs no VDB library.\n\nScope limit: only the compact density/temperature writer is hand-written in the source. Velocity, Zip, Blosc and grids over 128 cells per axis are written by an external OpenVDB library, and all byte parsing on read goes through that library. Its internals were not supplied. The parser below is therefore a proposed design for the compact profile, not an observed one. Full Zip/Blosc support needs a library or the format specification. Have an independent VDB tool available for interoperability testing.",
+  "mechanism": "Why it works: a 5-4-3 tree has a root, 32^3-child nodes, 16^3-child nodes and 8^3-voxel leaves. A leaf spans 8 cells, a 16^3 node spans 128 and a 32^3 node spans 4096. A grid at the origin with every axis <=128 therefore fits in one chain of internal nodes, and only leaves differing from the background need storing.\n\nOBSERVED ROUTING. Encoding rejects zero axes, mismatched array lengths, axes >256 and more than 256^3 cells. The compact path is used when compression is none, no velocity component is nonzero and all axes are <=128. Everything else uses the library, which sets only cells unequal to background (zero for velocity). In that path scalar class is fog volume, or unknown for Zip, because the source states that Zip is not applied to fog volumes. Velocity is written only if some component is nonzero, with class unknown and vector type contravariant-relative.\n\nOBSERVED LEAF RULE. For each leaf coordinate (lx,ly,lz) in 0..15, with lx outermost and lz innermost, keep the leaf if any in-range cell differs exactly from background. Its bit in the 16^3 mask is lz+16*ly+256*lx, so the scan order is ascending bit order. Every voxel in a kept leaf is marked active, including padding outside the grid, which holds the background. All leaf masks are written first, then all leaf buffers in the same order.\n\nOBSERVED READ. The library returns typed grids. The first float grid named density is primary; the first float temperature and first 32-bit vector velocity are optional. The first other float grid of class level set is kept as an extra, or becomes primary when density is absent. Remaining names are listed as undecoded. Each decoded grid gets a box, an array filled with its background, and then every active voxel or tile clipped to that box and written in.",
+  "contract": "DENSE DATA. size=[nx,ny,nz] cells; cell_size is one positive world-length f32 per cell (the source names no physical unit). Density and temperature are f32 arrays and velocity is an f32 triple array, all of length N=nx*ny*nz. Dense index = x+nx*(y+ny*z), x fastest. Leaf index = k+8*j+64*i for local (i,j,k) along (x,y,z), z fastest. Mixing these transposes the volume. The writer requires a full-length velocity array even when it is all zero.\n\nSPACES. Integer index p maps to world p*cell_size. The world box runs from -0.5*cell_size to (n-0.5)*cell_size, so samples are cell centres.\n\nCOMPACT BYTES. All numbers are little-endian. S(text) means u32 byte length followed by the bytes, with no terminator.\nFile header, 65 bytes: magic 20 42 44 56 00 00 00 00 (hex); u32 224; u32 11; u32 0; u8 0 (no grid offsets); 36 ASCII UUID characters; u32 0 file metadata entries; u32 2 grids.\nEach grid, density then temperature:\n1. S(name), S(Tree_float_5_4_3), S(empty).\n2. Three u64: absolute position just after these 24 bytes, then 0, 0.\n3. u32 0 compression flags.\n4. u32 8, then the metadata entries below.\n5. S(AffineMap) and 16 f64: a 4x4 matrix with diagonal s,s,s,1 and zeros elsewhere.\n6. Tree: u32 1; f32 background; u32 0 root tiles; u32 child count, 0 or 1. Stop if 0.\n7. Three i32 zeros (origin); 512 u64 child mask with only word 0 = 1; 512 u64 zero value mask; u8 6; 32768 f32 zeros.\n8. 64 u64 leaf child mask; 64 u64 zero value mask; u8 6; 4096 f32 zeros.\n9. For every leaf: 8 u64 of all ones.\n10. For every leaf: 8 u64 of all ones, u8 6, 512 f32.\nByte 6 means values stored in full with no mask compression.\n\nMETADATA, in order, each S(key), S(type), u32 payload size, payload: name (string); class = fog volume (string); file_compression = none (string); is_saved_as_half_float = 0 (bool, 1 byte); file_bbox_min = 0,0,0 and file_bbox_max = n-1 (vec3i, 12 bytes each, inclusive); world_bbox_min and world_bbox_max (vec3s, 12 bytes each).\n\nOUTPUT AND OWNERSHIP. The encoder borrows its inputs and returns an owned byte buffer. The decoder returns owned dense arrays, the shape, and per-grid name, class, type, active count, background and inclusive box. The dense shape has no origin, so callers must use bbox_min if placement matters.",
+  "steps": [
+    "Define the dense grid, volume and error types. Validate before allocating: nonzero axes, checked N, matching lengths, axes <=256 and N <=16777216. Proposed additions: reject a non-finite or non-positive cell_size and non-finite samples, which the observed writer does not check.",
+    "Build a little-endian byte sink with u8, u32, i32, u64, f32, f64, length-prefixed string and typed-metadata operations. Emit the 65-byte header and assert its length.",
+    "Emit each grid's descriptor, metadata and transform. Compute the first descriptor position as current length + 24 immediately before writing the three u64 values.",
+    "Scan leaf coordinates in lx, ly, lz order and collect those with a non-background in-range cell. The scan can be limited to ceil(n/8) per axis (proposed optimization; output is unchanged). If none are found, write root child count 0 and finish the grid.",
+    "Emit the two internal nodes, then all leaf masks, then all leaf buffers. Reset each 512-value buffer to background before copying, converting from x-fastest to z-fastest indices.",
+    "Build the proposed compact-profile parser with a bounds-checked cursor. Verify magic, version 224, offset flag 0, tree type, compression flags 0 and node byte 6. Read each metadata entry by its declared size and skip unknown keys. Walk child-mask bits in ascending order, saving leaf origins, then read buffers in that same order. Return an explicit unsupported error for anything else.",
+    "Materialize each grid: choose its box, check extent and scale, fill with background, write clipped active values, then reject non-finite results.",
+    "Select grids by name and class, check that companions match the primary shape, fill missing temperature or velocity with zeros, and return the volume plus metadata. For other layouts, route to a full VDB library behind the same interface."
+  ],
+  "integration": "EXPORT ORDER. Finish the simulation step, take an immutable snapshot, validate, encode fully in memory, create the parent directory, then write the file. The observed writer writes directly to the destination. Proposed: write a sibling temporary file and rename it, so a failed write cannot leave a truncated export.\n\nLEAF EQUATIONS. For cell (x,y,z): leaf = floor(coord/8), local = coord mod 8, bit b = lz+16*ly+256*lx, mask word = floor(b/64), bit in word = b mod 64. When parsing, invert with lx=floor(b/256), ly=floor(b/16) mod 16, lz=b mod 16.\n\nIMPORT ORDER. Decode, extract each grid, choose the primary, validate companions, then replace the engine volume in one operation.\n\nBOX RULE (observed). Use file_bbox_min/max when both exist and min<=max on every axis; otherwise use the active-voxel box. Per axis, span=max-min+1 must be 1..256, computed in i64. Local coordinate = p-min.\n\nSCALE RULE (observed). For voxel sizes vx,vy,vz, tolerance = 1e-4*max(|vx|,|vy|,|vz|,1e-12). Require finite vx>0, |vy-vx|<=tolerance and |vz-vx|<=tolerance; then cell_size=f32(vx).\n\nCOMPANION RULES (observed). Temperature and an extra level set must match only the primary's cell count; velocity must match cell count and size. Neither origin nor cell size is compared. Proposed stricter rule: require equal size, bbox_min and cell_size, or resample explicitly.\n\nDEFAULTS AND FAILURES. The default background is 0 and the default compression is none. A missing temperature or velocity becomes zero. A wrong type under a reserved name is an error. With neither density nor a float level set, return unsupported.\n\nCONNECTING OUTPUTS. Upload density and temperature as x-fastest 3D textures. World position of local cell q is (bbox_min+q)*cell_size plus any transform translation, which the observed result does not preserve. If the primary's class is level set, treat its values as signed distance, not smoke density.\n\nPROPOSED EXTENSION above 128 cells, uncompressed: keep one 32^3 node and add one 16^3 child per occupied 128-cell block, at bit cz+32*cy+1024*cx where c=floor(coord/128). Write topology depth-first (each 16^3 node followed by its leaf masks), then all leaf buffers in the same traversal. Validate this with an external VDB tool before relying on it.",
+  "cost": "Derived from the layout, not measured.\n- Nonempty tree: 16+12+139265+17409 = 156702 fixed bytes, plus 2177 bytes per leaf (64 topology mask + 64 buffer mask + 1 + 2048).\n- Empty tree: 16 bytes.\n- A full 128^3 scalar grid has 4096 leaves, so its tree is 156702+8916992 = 9073694 bytes, against 8388608 bytes of raw f32.\n- The observed leaf scan visits up to 4096*512 = 2097152 loop positions per grid, even for a small grid. Limiting it to ceil(n/8) leaves per axis removes the out-of-range visits.\n- A 256^3 import needs 64 MiB for each scalar and 192 MiB for velocity: 320 MiB for the three fields, before file bytes and the sparse tree.\n\nProfiling plan: use release builds on empty, 1%-occupied and full volumes at 32, 64 and 128 cells per axis. Time scan, encode, disk write, parse and materialize separately. Record leaf count, output bytes and peak memory over at least 20 runs, reporting median and 95th percentile. Reserving output capacity from the leaf count is a proposed first optimization.",
+  "risks": "- Axes swapped or striped: dense x-fastest and leaf z-fastest orders were mixed. Test one asymmetric voxel and print both indices.\n- Reader fails after the first leaf: masks and buffers were interleaved. All leaf masks must come before any buffer; log cursor positions at section boundaries.\n- Wrong values with a nonzero background in another tool: the observed writer stores inactive internal tiles as 0, not background, so omitted leaves may sample as 0. The observed reader hides this because it fills from the root background and visits only active values. Proposed fix: write background into unused tile slots, accepting that bytes differ from the observed format.\n- Import is larger than the source: box metadata is missing, and all-active padding expands the active box to leaf boundaries. Compare both boxes.\n- Active count is too high: kept leaves mark all 512 voxels active. Do not use the count as occupancy.\n- Level-set interior has the wrong sign: only active values are copied, so inactive interior values become the root background. Check cells deep inside; proposed fix is to sample inactive tile values too.\n- Fields are offset although import succeeds: companion origins and cell sizes are not compared. Log bbox_min and scale for every grid.\n- Export succeeds but re-import fails: NaN or infinity was written, and only the reader rejects it. Validate before export.\n- Another application rejects the file: the later two descriptor offsets are zero and the offset flag is off. Compatibility with every reader is not established here, so test each target tool.\n- Corrupt input exhausts memory: validate lengths, counts and extents before allocating in your own parser.",
+  "fixture": "INPUT. size=[10,9,2], cell_size=0.5, background=0. N=180. Density is zero except (0,0,0)=1 and (9,8,1)=3. Temperature and velocity are all zero.\n\nCALCULATION.\n- Dense index of (9,8,1) = 9+10*(8+9*1) = 179.\n- Its leaf is (1,1,0) and local coordinate is (1,0,1). Mask bit = 0+16+256 = 272, so word 4, bit 16, word value 65536. Leaf index = 1+0+64 = 65.\n- The other voxel uses leaf (0,0,0), mask word 0 value 1, leaf index 0. It is written first.\n- World box: min (-0.25,-0.25,-0.25), max (4.75,4.25,0.75). Index box: (0,0,0) to (9,8,1).\n\nEXPECTED BYTES (zero-based positions).\n- The header occupies 0..64. The density descriptor's first u64 is 124.\n- Density descriptor, metadata and transform take 63+313+141 = 517 bytes, so its tree starts at 582.\n- The 32^3 node masks start at 610 and the 16^3 node masks at 139875. Mask word 4 is at 139907.\n- Leaf masks start at 157284 and leaf buffers at 157412.\n- Value 1 is at 157477 (00 00 80 3F). Value 3 is at 159590+65*4 = 159850 (00 00 40 40).\n- The density tree is 156702+2*2177 = 161056 bytes, so temperature starts at 161638. Its first descriptor u64 is 161701.\n- Temperature is empty and takes 67+317+141+16 = 541 bytes. Total file length is exactly 162179 bytes.\n\nEXPECTED DECODE. Shape [10,9,2], cell_size 0.5, density active count 1024, temperature active count 0. Density has 1 at index 0, 3 at index 179 and zero in the other 178 cells. Velocity is 180 zero triples. If the two file_bbox entries are absent, the density box becomes (0,0,0)..(15,15,7), or 16x16x8 cells.",
+  "test": "These checks are proposed and have not been run.\n\nNORMAL\n1. Encode the fixture. Require length 162179 and every listed position and value to match exactly. Encode twice and require identical bytes.\n2. Decode it. Require bit-exact finite samples, shape and cell size.\n3. Fill a 17x9x5 grid with value = x+100*y+10000*z and require an exact round trip. This detects any axis swap.\n4. Open the fixture in an independent VDB tool. Require two float grids, the stated index box, voxel size 0.5 and the two nonzero samples.\n\nBOUNDARY\n5. All-background volume, fixture shape, both scalars 0: require exactly 1139 bytes, root child count 0 in both grids and full 10x9x2 shape on decode.\n6. Size 128 on an axis takes the compact path; 129 takes the extended path or returns explicit unsupported; 257 and 0 are rejected.\n7. Array length N-1 is rejected before any output file is created.\n8. Voxel sizes (1,1.00005,1) pass and (1,1.001,1) fail.\n9. Truncate the fixture at every section boundary and one byte before the end. Each case must return an error with no crash or partially updated volume.\n\nREGRESSION\n10. Use background 0.25 with one leaf present. Local decode must give 0.25 in omitted leaves. Record what the external tool returns there, to expose zero-valued tiles.\n11. Remove the box metadata and require the 16x16x8 fallback.\n12. A file with only a float level set must become primary and keep its class. Density plus a differently named level set must keep both.\n13. Wrong-typed density, mismatched velocity size and a decoded NaN must each return a named error.\n\nAccept only if all exact comparisons pass and every invalid input fails without changing the current engine volume.",
+  "evidence": [
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 20,
+      "end": 35,
+      "symbol": "NO_COMPRESSION"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 105,
+      "end": 123,
+      "symbol": "write_vdb_with_options"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 131,
+      "end": 173,
+      "symbol": "encode_vdb_with_options"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 178,
+      "end": 214,
+      "symbol": "encode_with_openvdb"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 233,
+      "end": 263,
+      "symbol": "has_velocity"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 267,
+      "end": 299,
+      "symbol": "add_full_bbox"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 301,
+      "end": 357,
+      "symbol": "descriptor_start"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 359,
+      "end": 409,
+      "symbol": "mask4"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 411,
+      "end": 431,
+      "symbol": "leaf_has_data"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 433,
+      "end": 465,
+      "symbol": "write_metadata"
+    },
+    {
+      "path": "crates/openember-io/src/vdb.rs",
+      "start": 481,
+      "end": 535,
+      "symbol": "meta_vec3s"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 29,
+      "end": 51,
+      "symbol": "VdbGridInfo"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 100,
+      "end": 150,
+      "symbol": "decode_grids"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 153,
+      "end": 209,
+      "symbol": "velocity_values"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 239,
+      "end": 276,
+      "symbol": "extract_scalar"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 279,
+      "end": 320,
+      "symbol": "extract_velocity"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 323,
+      "end": 370,
+      "symbol": "extract_shape"
+    },
+    {
+      "path": "crates/openember-io/src/vdb_read.rs",
+      "start": 372,
+      "end": 409,
+      "symbol": "grid_bounds"
+    }
+  ],
+  "files": [
+    "crates/openember-io/src/vdb.rs#L20-L35",
+    "crates/openember-io/src/vdb.rs#L105-L123",
+    "crates/openember-io/src/vdb.rs#L131-L173",
+    "crates/openember-io/src/vdb.rs#L178-L214",
+    "crates/openember-io/src/vdb.rs#L233-L263",
+    "crates/openember-io/src/vdb.rs#L267-L299",
+    "crates/openember-io/src/vdb.rs#L301-L357",
+    "crates/openember-io/src/vdb.rs#L359-L409",
+    "crates/openember-io/src/vdb.rs#L411-L431",
+    "crates/openember-io/src/vdb.rs#L433-L465",
+    "crates/openember-io/src/vdb.rs#L481-L535",
+    "crates/openember-io/src/vdb_read.rs#L29-L51",
+    "crates/openember-io/src/vdb_read.rs#L100-L150",
+    "crates/openember-io/src/vdb_read.rs#L153-L209",
+    "crates/openember-io/src/vdb_read.rs#L239-L276",
+    "crates/openember-io/src/vdb_read.rs#L279-L320",
+    "crates/openember-io/src/vdb_read.rs#L323-L370",
+    "crates/openember-io/src/vdb_read.rs#L372-L409"
+  ],
+  "blobs": {
+    "crates/openember-io/src/vdb.rs": "fe7a9b30243713814371c5ef62053faddc0d7efa",
+    "crates/openember-io/src/vdb_read.rs": "403c3f5cedaca4d96e5ff2243f4d2d79f3f1e55f"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:51:06.799Z"
+  },
+  "brief": "One billowing fire-and-smoke plume in a dark studio viewport, large and centred. Thin pale wireframe blocks enclose only the regions holding smoke, forming a chunky stepped shell around its silhouette, while empty space has none. Two faint nested cubes surround all the blocks, suggesting a tree hierarchy. One edge block glows brighter and reveals its fine voxel grid, including empty cells. Keep lines bold enough to read at thumbnail size."
+}

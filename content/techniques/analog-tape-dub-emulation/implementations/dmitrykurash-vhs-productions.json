@@ -1,0 +1,211 @@
+{
+  "id": "analog-tape-dub-emulation--dmitrykurash-vhs-productions",
+  "technique": "analog-tape-dub-emulation",
+  "variant": "modelled tape deck passes",
+  "repo": "dmitrykurash/vhs-productions",
+  "sha": "b35dd81d10c49f886e7aa51ecd632f9e963ea2cb",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Convert a picture to 760×480 YIQ scan-line samples, run a record/playback deck model once per copy generation with accumulated line timing, then rebuild the picture from two displaced fields.",
+  "needs": "A GPU with fragment or compute passes, RGBA16F render targets, an R32F lookup texture and exact 32-bit unsigned integer arithmetic; a CPU implementation also works. You need FIR filtering, YIQ colour, and a stateless hash returning uniforms in [0,1). Inputs per frame: an RGB picture (display-encoded; the observed code does no linearisation), integer frame number, integer seed, generation count `gens`, and optional wear, sharpness, noise, sideways and hold-step controls. No upstream file is needed.",
+  "mechanism": "OBSERVED. The faults come from operating on a sampled NTSC line rather than overlaying effects on pixels. Sample rate is FS = 4·315e6/88 = 14.318182 MHz (69.8 ns per sample).\n\nRecord. Y, I and Q are combined into composite on a quarter-rate carrier, then separated again. The imperfect separation creates cross-colour and lost luma detail. The carrier inverts between successive lines of a field, so averaging a line with the one above on playback cancels much of the cross-colour.\n\nFM luma is modelled as an error signal. Pre-emphasis boosts edges, a compressive curve limits the boost, and clipping, tuning-curve bend, noise and clicks are collected in e. Playback de-emphasises only e and adds it to the unemphasised luma. With tau1 = 5·tau2, the analogue forms of the emphasis and de-emphasis shelves are exact inverses, so undamaged signal need not make the round trip. De-emphasis has a causal tail of up to 100 samples, turning a one-sample click into a horizontal comet.\n\nCarrier amplitude A falls on bright signal, at head switching and in dropouts. Lower A raises noise and, below 0.42, enables cycle-slip clicks. The noise is a first difference of white noise, so it is weighted to high frequencies before de-emphasis.\n\nGenerations chain: each video output becomes the next record input. Every deck has fixed seeded errors. Timing is accumulated separately and does not move the working samples; the comb and dropout compensator use timing differences between lines, and only the final pass displaces lines. A fractional generation has strength f < 1.\n\nThe supplied files state that a CPU reference model exists elsewhere; it was not supplied, so its agreement with the shaders is not verified here.",
+  "contract": "OBSERVED. Signal: W=760 samples × H=480 rows, row 0 at top. Row r is field r&1, field line floor(r/2)+21. Y is black 0, white 1; I and Q are signed. Time offsets are in samples.\n\nBuffers: three persistent RGBA16F signal targets, reused in rotation. The timing table is R32F, 480 wide by G+2 high, with G=ceil(gens): rows 0..G hold cumulative timing, row G+1 holds displayed timing. It is recomputed per frame. The stage owns the targets and output; the caller owns the source.\n\nGeometry lives in a virtual 1600×1200 picture. Upright: row pitch 2.5, sample pitch 1600/760, origin 0. Turned: row pitch 1600/480, sample pitch (1600·4/3)/760, origin 600−380·samplePitch, axes swapped. Multiply by per-axis source scale to get source pixels.\n\nBoundaries: FIR taps outside a line contribute zero without renormalisation. Read-in likewise counts outside weight but adds no colour, so borders darken. Compensator interpolation clamps x. Output reconstruction treats x outside the line as black and clamps field rows.\n\nOutput is clamped RGB in RGBA8 with mips. An alternative is unclamped luma in R32F without mips. gens ≤ 0 or no request means bypass. Randomness depends only on coordinates, held frame, seed, generation and purpose, so frames can be rendered in any order.",
+  "steps": [
+    "Build kernels on the CPU using y[x]=sum w[j]·s[x+o[j]]. Gaussian G(fc): sigma=0.1325·FS/fc, radius ceil(3.5 sigma), normalise. One-pole O(tau,n): offsets −k for k=0..n−1, weight proportional to exp(−k/tau), normalise. Butterworth B(order,fc): design by prewarped bilinear transform as specified in integration, record a 64-sample impulse response (96 for chroma), normalise its sum, round its centroid to d, use offset d−k, and drop weights with magnitude ≤1e-5. Verify each low-pass sums to about 1.",
+    "Generate deck constants once per seed and generation, using the table in integration. Then compute per-frame line timing for the previous and current field of each parity, accumulate over decks, run the television oscillator follower, and upload the timing rows.",
+    "Read in: the centre of sample x, row r is a=origin+(x+0.5)·samplePitch, b=(r+0.5)·rowPitch. Average source pixels with a Gaussian of sigma 0.45 samples along and 0.5 rows across, out to 3 sigma. Convert with Y=(0.299,0.587,0.114), I=(0.5959,−0.2746,−0.3213), Q=(0.2115,−0.5227,0.3112) dotted with RGB. Then low-pass I with G(1.3 MHz) and Q with G(0.5 MHz).",
+    "Implement record as one pass: form composite, filter to Y1, boost and demodulated chroma, compute the FM error e and carrier amplitude, add noise, clicks and dropout noise, limit chroma. Output (Y1,e,I,Q).",
+    "Implement playback as two passes. First output Y1+De*e and blend chroma toward its low-passed value by f. Second apply the delayed two-line chroma comb, replace compensated dropout samples from earlier lines of the same field, then apply hue rotation and chroma gain.",
+    "Implement video: low-pass plus sharpness, noise canceller, gain and black offset, blended by f. Feed the result to the next generation's record pass and repeat for all decks in order.",
+    "Reconstruct the picture: shift each row by its displayed timing, interpolate along it with a Catmull-Rom cubic, interpolate each field vertically with its own Catmull-Rom cubic, average both fields, convert to RGB, clamp and generate mips.",
+    "Add debug views for Y1, e, A, dropout mask and timing before tuning. Add bypass and resource-recreation handling last."
+  ],
+  "integration": "OBSERVED unless marked. Order: timing upload → read-in → chroma band-limit → for each deck {record, playback 1, playback 2, video} → reconstruct. Use nf=floor(frame/max(1,step)). For gens=3.4 the strengths are 1,1,1,0.4. Below, * is filtering, z is a standard normal, u is uniform, each draw independent.\n\nButterworth: K=tan(pi·fc/FS). For each k<floor(n/2): q=1/(2cos(pi(2k+1)/(2n))), N=1/(1+K/q+K²), b=(K²N,2K²N,K²N), a1=2(K²−1)N, a2=(1−K/q+K²)N. For odd n add b0=b1=K/(1+K), a1=(K−1)/(K+1). Feedback terms are subtracted.\n\nKernels: tau2=FS/(2pi·612000)≈3.724 samples; tau1=FS/(2pi·122400)≈18.618.\n- Trap = delta − 2G(0.3 MHz)·cos(pi·k/2).\n- Ky = B(2,4.5 MHz)*Trap*G(2.7 MHz).\n- Kb = 4(delta−O(tau2,28))*Ky.\n- De = 0.2 delta+0.8 O(tau1,100).\n- Kc = B(3,0.55 MHz).\n- P0 = B(3,4 MHz); P1 = [−0.5,1,−0.5 at offsets −8,0,8]*P0; Kh = (delta−G(1 MHz))*P0.\n\nRecord: phase p=(2floor(r/2)+3(r&1)+2nf+x) mod 4; c=(1,0,−1,0)[p], s=(0,1,0,−1)[p]; comp=Y+Ic+Qs. Y1=Y+f(Ky*comp−Y). B=f(Kb*comp). cB=B/(1+|B|/0.6). En=Y1+cB. Ec=clamp(En,−0.55,1.7). bend=(0.03/0.36)·max(Ec−0.4,0)². e=Ec−En−f·bend+f·mismatch·(cB−B).\nA=exp(−0.25(1+wear)max(Ec−0.2,0))·env·cut. env=0.7 when floor(r/2)+21 equals the deck's switch line, otherwise 1. cut=1−depth inside a dropout, otherwise 1.\nNoise: e += f·0.19·noise/max(A,0.08)·(n[x]−n[x−1])/sqrt(2), where n is white normal noise.\nClicks: t=clamp((0.42−A)/0.32,0,1); probability 0.06·clickFactor·t²(3−2t)·f per sample. Polarity is negative with probability 0.85 if Ec>0.35, otherwise 0.15. Magnitude is (FS/660000)·cycles·(0.7+0.3u). cycles=1 when A≥0.15; below that it is 1, 2 or 3 with probabilities 0.75, 0.18, 0.07.\nChroma: blend I and Q by f toward 2Kc*(comp·c) and 2Kc*(comp·s). With m=length(I,Q), if m>0.5 the target scale is k=(0.5+0.25tanh((m−0.5)/0.25))/m; multiply by 1+f(k−1). Add independent normal noise of sigma f·0.09·noise/max(env·cut,0.15).\n\nDropouts: at most one per row and generation, probability 0.35·dropFactor·(0.4+2wear)·f/240. Start=floor(760u); length=max(4,floor(−ln(max(u,1e-4))·3·14.318182+0.5)); depth=0.35+0.65u. A sample is \"lost\" if depth>0.5 and start+4≤x<start+length. In the first four samples of such a dropout add f·normal noise to e.\n\nPlayback 2: let T be cumulative timing through this generation and up=r−2 (r itself for r<2). Comb(r,x)=(1−f/2)·C[r](x−late·f)+(f/2)·C[up](x−late·f+T[r]−T[up]), with linear interpolation. If a sample at r≥2 is lost, move up one same-field row, adding T[r]−T[r−2] to x; repeat at most seven more times while the source is also lost and has a row above. Take luma there and evaluate the comb there. Rotate IQ by hue·f and multiply by chromaGain^f.\n\nVideo: v=(P0+sharp·P1)*Y−0.5·clamp(Kh*Y,−0.01,0.01); Y=Y+f(v·gain+black−Y).\n\nDeck constants: gain=1+0.02z; black=0.012z plus ±0.03 with probability 0.25; chromaGain=0.98(1+0.03z); hue=3z degrees; late=1.7(1+0.3z); sharp=0.035(1+0.15z); mismatch=0.08z; headSkew=0.1z; baseSkew=6z; switch=256+round(1.2z); two phases 6.283u; flutter period=24+40u lines. Defaults: wear 0.3, noise 1, rate factors 1.\n\nTiming: for parity d, F=2nf+d. Visit fields F−1 then F, lines l=0..262. Per deck, reading field R is the current field before the switch line and the next field from it onward; head=+1 for odd R, −1 for even. absolute=field·262.5+l. Add f·[headSkew·head+baseSkew+3z(R)+3sin(2pi·absolute/262.5+phase0)+0.35sin(2pi·absolute/period+phase1)+jitter]. Jitter=(0.3/1.36)·sum of (1,0.75,0.45,0.2)·z at this and the previous three lines. Start L at the first line's total, then per line L+=(total−L)/22. Displayed timing=total−L. Keep field F lines 21..260 at row 2(l−21)+d.\n\nReconstruct: s=(a−origin)/samplePitch−0.5 and rowCoordinate=b/rowPitch−0.5, with a,b virtual coordinates along and across lines. Sample row r at s−displayed[r]. For parity d, field coordinate=(rowCoordinate−d)/2. Catmull-Rom weights for fraction t: (−t+2t²−t³)/2, (2−5t²+3t³)/2, (t+4t²−3t³)/2, (t³−t²)/2. RGB=(Y+0.956I+0.619Q, Y−0.272I−0.647Q, Y−1.106I+1.703Q).\n\nA temporary fault of strength a can scale jitter, dropout rate and click rate by 1+k·a each, and raise wear by k·a up to 1. The previous-frame input for source-side taping is rebuilt unstruck.\n\nPROPOSED: hash with uint32 state h=0x9e3779b9; for each of x,row,nf,(seed,generation,purpose) set h=mix(h xor value), where mix is xor-shift 16, multiply 0x85ebca6b, xor-shift 13, multiply 0xc2b2ae35, xor-shift 16. Uniform=(h>>8)/2^24; normals by Box-Muller from two purposes, flooring the first uniform at 2^−24. This gives different patterns from upstream but the same model. If float targets are missing, run on the CPU or bypass with a warning; upstream throws an error. Connect the result in place of the source picture before any display/CRT effect, or in place of footage before an effect that reads it.",
+  "cost": "Derived, not measured. Passes=3+4G; gens 3.4 gives G=4 and 19 passes. Each signal pass covers 364,800 samples. Three RGBA16F targets use 3·364,800·8=8,755,200 bytes. The timing table at G=4 is 480·6·4=11,520 bytes. A 1600×1200 RGBA8 output with mips is about 10.24 MB.\n\nPlayback de-emphasis spans at least 100 taps, so it needs at least 36.48 million texture reads per generation before edge skipping. Reconstruction reads at most 40 texels per output pixel (two fields × four rows × four samples plus one timing read each), or 76.8 million at 1600×1200. Timing evaluates 1,052 line records per deck per frame.\n\nProfile with GPU timer queries around each pass at G=1, 2 and 4, after warm-up, reporting median and 95th percentile; time CPU timing generation separately. PROPOSED optimisations if needed: compute row dropouts once in a 1D table, use separate loops for short kernels, or replace the de-emphasis FIR with a per-row recursive compute pass.",
+  "risks": "- Comets trail left: kernel offsets were reversed. Feed one impulse; the De tail must extend to larger x.\n- Whole picture drifts sideways per generation: Butterworth delay was not centred. Compare the impulse centroid with zero.\n- Heavy coloured stripes: carrier phase does not invert between r and r−2, or the comb uses r−1. Display p for four rows.\n- Torn patches in repaired dropouts: timing sign is wrong or the wrong generation row is used. Force T[r]−T[r−2]=5 and inspect the source coordinate.\n- Lines displaced repeatedly: cumulative timing was applied to working buffers. Displacement belongs only in reconstruction.\n- Noise differs across GPUs or crawls unexpectedly: integer precision or frame hold is wrong. Read back hash integers and nf.\n- White areas full of clicks at default wear: A or the threshold is inverted. View A; ordinary white should exceed 0.42.\n- Fractional copy looks fully degraded: f is missing in one pass. Test f near 0 pass by pass.\n- Dark borders: this follows from zero-weighted taps. Renormalising is a proposed deviation, not observed behaviour.\n- Small sources show gaps: the aperture falls between source pixels. Upscale first; upstream notes a limit around 282×160.\n- Feedback corruption: a pass samples its own target. Log input and output identities.",
+  "fixture": "A. Flat luma, interior sample, I=Q=0, all random terms zero, mismatch=0, env=cut=1, wear=0.3, ideal unit-DC filters and zero-DC boost, sharpness and high-pass filters. Input Y=0.7, f=1, gain=1.02, black=0.01.\nY1=0.7, B=0, Ec=En=0.7. Excess over 0.4 is 0.3; bend=0.0833333·0.09=0.0075; e=−0.0075. De-emphasis has unit DC gain, giving 0.6925. Video output=0.6925·1.02+0.01=0.71635.\nWith f=0.4: e=−0.003, playback 0.697, target 0.697·1.02+0.01=0.72094, output=0.697+0.4·0.02394=0.706576.\nReal truncated kernels deviate slightly from ideal DC sums; for an end-to-end comparison substitute their measured sums.\n\nB. Edge sample in the record arithmetic: Y1=1, B=2, f=1, wear=0.3. cB=2/(1+2/0.6)=0.461538; Ec=1.461538; bend=0.0833333·1.061538²=0.0939053; e=−0.0939053. A=exp(−0.325·1.261538)=exp(−0.41)=0.663650, so click probability is 0. Noise standard deviation in e is 0.19/0.663650=0.286295.\n\nC. Dropout: start=100, length uniform 0.5, depth 0.8. Length=floor(0.693147·42.954545+0.5)=30, so damage covers x=100..129 and compensation x=104..129. At row 100, x=110, with T[100]=2.25, T[98]=2.00 and no loss on row 98, the source is row 98 at x=110.25. If luma there is 0.40 at x=110 and 0.60 at x=111, the output is 0.75·0.40+0.25·0.60=0.45.",
+  "test": "These are proposed checks; none has been executed here.\n\nNormal\n1. Run fixtures A–C as CPU unit tests; accept absolute error ≤1e-5. For a GPU stage with injected ideal filters and RGBA16F, accept ≤0.002.\n2. Feed an impulse of e=1 at x=300 through De. Expect about 0.2+0.8(1−exp(−1/18.618)) at x=300 (normalisation correction aside), a decaying tail for x=301..399, zero elsewhere, and total 1 within 1e-5.\n3. Reconstruct a vertical edge with displayed timing 0, then +5 on all rows. The edge must move right by 5·1600/760=10.526 virtual pixels, within 0.25.\n\nBoundary\n4. gens=0 returns the source unchanged with no passes. gens=1 gives 7 passes; gens=3.4 gives 19 and last f=0.4 within 1e-6.\n5. Force lost samples on rows 0 and 1: no upward read. Force every row lost: the search takes at most eight upward moves and always terminates.\n6. Exercise x=0 and x=759, upright and turned. Require finite values and no out-of-range texture access.\n\nRegression\n7. Render frame 40 directly, then frames 0..40 in order. Frame 40 must be byte-identical on the same device; a changed seed must change it.\n8. With wear=0.3, rate factor 1 and f=1, sample 1,000,000 independent row hashes. Expected dropout probability is 0.35/240=0.00145833; accept within ±0.00016 (about four standard deviations).\n9. Hold step=3: noise for frames 0,1,2 is identical on a static source, and frame 3 differs.\n10. Save float readbacks after each pass for a colour-bar image with fixed seed; on later changes accept ≤0.002 per channel on the same device unless the model intentionally changed.",
+  "evidence": [
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 16,
+      "end": 23,
+      "symbol": "FSC"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 70,
+      "end": 79,
+      "symbol": "struckOf"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 86,
+      "end": 145,
+      "symbol": "DECK"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 146,
+      "end": 153,
+      "symbol": "aperture"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 158,
+      "end": 171,
+      "symbol": "gauss"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 202,
+      "end": 236,
+      "symbol": "butter"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 239,
+      "end": 258,
+      "symbol": "filters"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 297,
+      "end": 326,
+      "symbol": "decksOf"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 337,
+      "end": 376,
+      "symbol": "timeBase"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 385,
+      "end": 390,
+      "symbol": "geometry"
+    },
+    {
+      "path": "engine/machina/gl/dub-deck.ts",
+      "start": 411,
+      "end": 425,
+      "symbol": "dubInput"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 54,
+      "end": 64,
+      "symbol": "dropOf"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 68,
+      "end": 98,
+      "symbol": "DUB_IN"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 103,
+      "end": 118,
+      "symbol": "KI"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 128,
+      "end": 182,
+      "symbol": "inDrop"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 184,
+      "end": 202,
+      "symbol": "KD"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 204,
+      "end": 239,
+      "symbol": "comb"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 241,
+      "end": 264,
+      "symbol": "uSharp"
+    },
+    {
+      "path": "engine/machina/gl/dub.ts",
+      "start": 267,
+      "end": 307,
+      "symbol": "uShown"
+    },
+    {
+      "path": "engine/machina/gl/dub-stage.ts",
+      "start": 72,
+      "end": 100,
+      "symbol": "target"
+    },
+    {
+      "path": "engine/machina/gl/dub-stage.ts",
+      "start": 111,
+      "end": 132,
+      "symbol": "run"
+    },
+    {
+      "path": "engine/machina/gl/dub-stage.ts",
+      "start": 133,
+      "end": 169,
+      "symbol": "uLate"
+    },
+    {
+      "path": "engine/machina/gl/dub-stage.ts",
+      "start": 170,
+      "end": 187,
+      "symbol": "pOut"
+    }
+  ],
+  "files": [
+    "engine/machina/gl/dub-deck.ts#L16-L23",
+    "engine/machina/gl/dub-deck.ts#L70-L79",
+    "engine/machina/gl/dub-deck.ts#L86-L145",
+    "engine/machina/gl/dub-deck.ts#L146-L153",
+    "engine/machina/gl/dub-deck.ts#L158-L171",
+    "engine/machina/gl/dub-deck.ts#L202-L236",
+    "engine/machina/gl/dub-deck.ts#L239-L258",
+    "engine/machina/gl/dub-deck.ts#L297-L326",
+    "engine/machina/gl/dub-deck.ts#L337-L376",
+    "engine/machina/gl/dub-deck.ts#L385-L390",
+    "engine/machina/gl/dub-deck.ts#L411-L425",
+    "engine/machina/gl/dub.ts#L54-L64",
+    "engine/machina/gl/dub.ts#L68-L98",
+    "engine/machina/gl/dub.ts#L103-L118",
+    "engine/machina/gl/dub.ts#L128-L182",
+    "engine/machina/gl/dub.ts#L184-L202",
+    "engine/machina/gl/dub.ts#L204-L239",
+    "engine/machina/gl/dub.ts#L241-L264",
+    "engine/machina/gl/dub.ts#L267-L307",
+    "engine/machina/gl/dub-stage.ts#L72-L100",
+    "engine/machina/gl/dub-stage.ts#L111-L132",
+    "engine/machina/gl/dub-stage.ts#L133-L169",
+    "engine/machina/gl/dub-stage.ts#L170-L187"
+  ],
+  "blobs": {
+    "engine/machina/gl/dub-deck.ts": "347834f7944187232cbead486bddb1bdb1ddf7a1",
+    "engine/machina/gl/dub.ts": "8e6afcf5e489b1ba5621d68ff893299c9c3d3f7f",
+    "engine/machina/gl/dub-stage.ts": "9876d0b66c911fd7452db5ec3ca9835f20104090"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:44:26.071Z"
+  },
+  "brief": "A single red parrot fills a browser-rendered video frame, split into three broad vertical bands: clean, once-dubbed, then many-times-dubbed, with colour bleeding, softened detail, ringing edges, horizontal white comet streaks and line jitter increasing rightward. One thin white waveform traces a single scanline across the bird, smooth at left, ragged at right, its sharp spike aligned with a comet and trailing into a decaying tail. No text, numbers, logos or interface."
+}

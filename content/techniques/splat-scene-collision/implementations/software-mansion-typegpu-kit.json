@@ -1,0 +1,174 @@
+{
+  "id": "splat-scene-collision--software-mansion-typegpu-kit",
+  "technique": "splat-scene-collision",
+  "variant": "Density lattice with flooded ground",
+  "repo": "software-mansion/typegpu-kit",
+  "sha": "9b93630bb871d5a82ae16047c3bafc47757b8185",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake a splat cloud once into a flood-filled ground heightfield and a 2D wall-distance grid, then slide a circular walking body along a smooth B-spline of that distance on the CPU.",
+  "needs": "Inputs:\n- Per-splat position, normalized quaternion, three ellipsoid semi-axis scales, opacity in 0..1 and a surface normal.\n- The cloud transform: position, rotation, size.\n- World bounds (min, max) and an initial eye position. World is Y-up, in metres.\n\nEngine features:\n- Compute shaders with 32-bit atomic OR and ADD, storage buffers, buffer clear, and asynchronous GPU-to-CPU readback. A CPU-only bake also works, with ordinary integers replacing the atomics.\n\nNot visible in the supplied file: splat decoding, the normal helper, readback and frame helpers, and the caller's camera code. Proposed normal: the rotated axis of the smallest scale. Confirm whether your stored scale is linear or logarithmic; the maths here needs linear lengths.",
+  "mechanism": "OBSERVED\n\nWhy it works: splats have no surface topology, but a walking body only needs two functions of (x,z): floor height, and distance to anything blocking the body's height band. Opacity accumulation rejects weak evidence, flooding rejects disconnected heights, and a smooth distance function supplies wall normals.\n\n1. Lattice. There are 512 x 384 XZ cells and 512 height bins. Cell size h = max(0.05, extentX/488, extentZ/360). Bin size dy = max(0.025, extentY/504). The XZ origin centres the grid on the bounds; the Y origin is minY - 4dy. All are floored to multiples of h or dy. Ground tiles are 4 x 4 cells, giving 128 x 96 tiles.\n\n2. Ground votes. Skip splats with opacity < 0.25 or world normal |ny| < 0.85. Each remaining splat sets one bit at (tile, height bin) in bitfield A. If atomic OR shows the bit was already set, the bit is also set in B. Thus B holds only bins hit at least twice.\n\n3. Ground extraction (CPU). Histogram B over all tiles. Choose the bin b with the largest sum of bins b-1, b, b+1, from 1 up to a ceiling. The ceiling height is eyeY - 0.35 if the eye is within the XZ bounds, otherwise 65% of the vertical extent. Seed tiles containing best, best-1 or best+1, in that order. Breadth-first flood to 4-neighbours that have a bin within +/-3, nearest first. Mark reached tiles supported. A second flood copies heights into the unreached holes, which stay unsupported.\n\n4. Density scatter. Skip opacity < 0.14 and clamp each world semi-axis to 0.12 m. Build the ellipsoid covariance S. For each cell centre, test the vertical line through the ellipsoid, and add round(255*opacity) if its chord overlaps the open band from floor+0.11 to floor+1.8 m.\n\n5. Filter. A cell is solid if its weight is >= 320 and at least two of its eight neighbours also have weight >= 320. One splat adds at most 255 to a cell, so it cannot make a cell solid alone.\n\n6. Distance transform. A row pass then a column pass, each searching +/-10 cells, gives squared cell distance capped at 100.\n\n7. Walking. A quadratic B-spline over 3 x 3 distances gives clearance and gradient. Movement is substepped, bisected at contact, projected along the wall, and corrected by Newton steps.\n\nState transitions: ground pass -> readback and CPU flood -> field pass -> readback -> ready. Scratch resources are then freed.\n\nLimits: move changes only X and Z. It does not test ground support or alter eye height; support is checked only by the clear-point search. There is no vertical physics, jumping or multi-storey representation. The file contains no tests or timings.",
+  "contract": "OBSERVED\n\nGrid indexing: cell = z*512 + x; tile = tz*128 + tx. Cell centre = origin + (index+0.5)*h. Bin centre = originY + (bin+0.5)*dy.\n\nData:\n- Vote bitfields: 16 u32 words per tile. Word = tile*16 + floor(bin/32); bit = bin mod 32. Total 196,608 words, equal to the cell count, so the same scratch buffers are reused for cell weights.\n- Packed field: one u32 per cell. The low 7 bits hold squared distance in cells (0..100); the high 16 bits hold floor height as a half float in metres. Half precision is used by the debug shading; CPU ground queries use full-precision tile heights.\n- CPU distances: float32 metres, h*sqrt(d2).\n- Supported flags: one byte per tile.\n\nOwnership: the field object owns the packed buffer and its parameters, and outlives the bake. The collider owns scratch, tile-height and readback resources, releasing them on completion, final failure or destruction. CPU arrays stay with the collider.\n\nSpaces: splat position maps to world as rotate(cloudRotation, position*size) + cloudPosition. Orientation is cloudRotation*splatRotation; scales multiply by |size|.\n\nBoundaries: votes outside the grid are dropped, scatter rectangles are clipped, and distance and ground samples clamp to edge indices. Support outside the grid is false. Edges are therefore not walls.\n\nOutputs:\n- ready flag and solid-cell count.\n- ground(x,z) -> height.\n- move(eye, velocity, dt) -> touched-wall boolean, mutating eye X/Z and velocity X/Z.\n- findClear(target, clearance) -> point with the target's Y retained.\n\nDistance is measured between cell centres, which overstates the gap to a solid cell's face by about half a cell, so the body stops about half a cell closer to that face than the clearance value suggests.",
+  "steps": [
+    "Create the lattice and storage. Compute h, dy and snapped origins from the bounds. Allocate two 196,608-word scratch arrays, one packed field and 12,288 tile heights. Unit-test world-to-cell, world-to-tile and bit-index conversions first.",
+    "Run the ground vote. Clear A and B, transform each eligible splat, reject out-of-range indices, and atomically OR its bit into A; if the returned old value already had the bit, OR it into B. Read B back.",
+    "Extract ground on the CPU. Build the histogram, select the strongest three-bin window below the ceiling, seed tiles, flood with the +/-3-bin rule, record support, then flood again copying the source bin. Convert bins to centre heights and upload them.",
+    "Scatter density. Clear A. For each eligible splat build the regularized footprint, visit cells in its clipped rectangle, evaluate the vertical chord against the interpolated floor band, and atomically add the integer opacity weight.",
+    "Filter and transform. Write a 0/1 solid mask into B using the threshold and neighbour rule. Write the row distance into A, then the column result plus packed floor into the field. Place storage barriers between these dependent dispatches if your API does not insert them.",
+    "Read the field back. Mask the low 7 bits, take the square root, multiply by h, and count zeros as solid cells. Publish ready only after the arrays are complete, then free scratch.",
+    "Implement spline clearance with its analytic gradient, then findClear, then move with substeps, bisection, sliding and correction. Validate on the synthetic wall in the fixture before using real splats.",
+    "Connect the walking controller and a debug overlay showing solid cells, floor height and the 0.266 m clearance contour."
+  ],
+  "integration": "OBSERVED RULES\n\nTile interpolation: u = (x-originX)/(4h) - 0.5, likewise v for z. Clamp the base index floor(u) to 0..127 in X and floor(v) to 0..95 in Z, clamp only the fraction (u or v minus its clamped base index) to 0..1, then blend four tile heights bilinearly.\n\nScatter: with S the 3 x 3 covariance and r = 0.5h^2, define A = Sxx+r, B = Sxz, C = Szz+r, D = AC-B^2. Skip if D <= 1e-10. The XZ rectangle has half-widths sqrt(A), sqrt(C). For offset (dx,dz) from splat centre to cell centre:\n- ax = (C*dx - B*dz)/D; az = (A*dz - B*dx)/D\n- q = dx*ax + dz*az; reject q > 1\n- chord centre = py + Sxy*ax + Syz*az\n- V = max(0, Syy - (Sxy^2*C + Syz^2*A - 2*Sxy*Syz*B)/D)\n- half-length = sqrt((1-q)*V)\nReject if the chord top <= floor+0.11 or its bottom >= floor+1.8.\n\nSpline: f = (x-originX)/h, i = floor(f), t = f-i. Weights for cells i-1, i, i+1 are 0.5(1-t)^2, 0.75-(t-0.5)^2, 0.5t^2. Derivative weights are t-1, 1-2t, t, divided by h. Take the tensor product with Z.\n\nMovement: target clearance T = 0.26+0.006 = 0.266 m.\n1. Return false if not ready, dt <= 0, or horizontal travel < 1e-7.\n2. Limit L = T if starting clearance >= T; otherwise starting clearance - 1e-4. Raise L toward T as the body emerges.\n3. Segments = clamp(ceil(speed*dt/(0.25h)), 1, 64).\n4. Accept a segment endpoint with clearance >= L. Otherwise bisect the segment 10 times, keeping the last safe fraction lo.\n5. Normal n = normalized gradient at the safe point. If gradient length < 1e-5, resample at fraction min(1, lo+0.05); if still flat, stop there with zero horizontal velocity.\n6. Tangent velocity = v - n*min(0, v dot n). If its speed is under 2% of incoming speed, stop.\n7. Advance for the unused segment time. Apply up to three corrections of gradient*(L-clearance)/|gradient|^2, ending when safe or |gradient|^2 < 1e-8. Cap displacement from the safe point at tangent speed times remaining time.\n8. Accept only if clearance >= L-1e-4, displacement has a positive dot with the attempted step, and the final normal agrees with n (dot >= 0.6, or the gradient is flat). Otherwise use the safe point. Keep the tangent velocity either way.\n\nDeep start: when clearance < T and gradient length < 1e-4, find a clear point and accept only segments that reduce distance to it, until T is reached or the gradient becomes usable.\n\nfindClear: default clearance is 0.296 m. Test the target, then rings r = 1..40 at radius r*h with max(12, 8r) angles; first require support, then repeat without it. If nothing fits, return the target.\n\nFallbacks:\n- No ground (best three-bin count < 4): fill heights with max(minY, eyeY-1.65) for an eye inside the XZ bounds, otherwise minY; no tile is supported.\n- Readback failure: retry; on the third failure in total, fill distances with 0.532 m, which disables walls, and report ready. The shader-side ready flag is not set on this path. If ground never finished, heights remain zero.\n\nPROPOSED CHOICES\n- Frame order: advance the bake; read input; call move; query ground at the new XZ; set eyeY = ground + 1.65, optionally smoothed; render.\n- Once ready, call findClear on the spawn position.\n- Hold the player still until ready, because move returns false without moving.\n- Expose a distinct failed state instead of silently opening all walls.\n- If unsupported areas must block, check the support flag after move and restore the previous XZ when it is false.",
+  "cost": "Derived, not measured.\n\nMemory: each 196,608-word array is 786,432 bytes. Two scratch arrays, the field and the 49,152-byte tile heights total 2,408,448 GPU bytes during the bake. Two full-size readback staging buffers would add 1,572,864 bytes, assuming one per readback. After the bake the field remains on the GPU (786,432 bytes plus parameters), and CPU distances, heights and flags take 847,872 bytes.\n\nBake work for N splats: ceil(N/256) workgroups for votes and again for scatter; 768 workgroups for each of three cell passes. Each distance pass reads at most 21 entries per cell, or 4,128,768 reads. Scatter cost is the sum of footprint cells, each with four tile-height reads for the floor, so it depends on splat size and atomic contention.\n\nWalking: a clearance query reads 9 distances. A worst-case contact segment uses 17 queries (1 endpoint, 10 bisection, 2 normal, 3 correction, 1 final). With 64 segments plus the initial query that is 1,089 queries or 9,801 reads, excluding the escape search. An exhausted findClear tests 6,564 points per support mode, 13,129 including the initial test.\n\nProfiling plan: timestamp each GPU dispatch separately; time the CPU flood and field decode; record move duration and segment count at median and 99th percentile in open space, along walls and in corners. Test several N on the target hardware and report readback latency separately from compute time.",
+  "risks": "- Floor chosen on a table or ceiling: the ceiling limit or initial eye is wrong, or the real floor is sparse. Plot the histogram, chosen bin and height ceiling.\n- Flood stops at stairs or ramps: adjacent tile bins differ by more than 3 (0.075 m at base dy). Display the bin difference per tile edge. Larger dy changes this physical limit.\n- Floor appears as wall: wrong transform, inaccurate tile height, or noise more than 0.11 m above it. Draw floor+0.11 and the chord interval for a chosen cell.\n- Thin walls vanish: accumulated weight < 320 or fewer than two strong neighbours. View raw weights before the mask.\n- Phantom walls: overlapping haze reaches the threshold. Compare low-opacity contributions with the 0.14 cutoff.\n- Large scenes behave differently: h grows while the weight threshold and 10-cell reach do not. Log h, dy and h*10.\n- Body leaves the map: edge samples clamp and do not block. Add an explicit bounds rule if required.\n- Player walks over unsupported areas: move never checks support. Overlay the flags.\n- Walls suddenly disappear for good: the readback fallback ran. Log every failure and the final state.\n- Missing or phantom splats: the bake runs once over the cloud's capacity, not a separately visible loaded count. Start it only after data is loaded, and ensure unused slots have zero opacity.\n- Corrupt distances: missing barriers, stale scratch contents, or decoding without the 7-bit mask. Compare each stage with a CPU reference.",
+  "fixture": "A. Sliding. Use h = 0.05 and origin X = Z = 0. Mark every cell with x index 20 solid, for all z. Its centre plane is x = 1.025. On the left, for sample cells at indices 10..20, stored distance is 0.05*(20-index); the spline reproduces this linear function, so clearance = 1.025-x and gradient = (-1,0). Contact at 0.266 is x = 0.759.\n\nInput: eye = (0.70, 1.65, 5.00), velocity = (1, 0, 1), dt = 0.1.\n- Travel = 0.141421 m; 0.141421/0.0125 = 11.31, so 12 segments of 0.00833333 s.\n- Starting clearance = 0.325. Seven segments are accepted: x = 0.758333, clearance 0.266667.\n- Segment 8 would reach x = 0.766667, clearance 0.258333, so it fails. The exact safe fraction is 0.08; ten bisections give 81/1024 = 0.0791016 and x = 0.7589925.\n- v dot n = -1, so tangent velocity = (0,0,1). The remaining segment time moves only Z.\n- The last four segments move along Z.\nExpected: eye = (0.7589925, 1.65, 5.10), velocity = (0,0,1), clearance 0.2660075, return true. Position tolerance 1e-5 m.\n\nB. Density. Put a spherical splat of semi-axis 0.05 and opacity 0.8 at a cell centre, 1 m above a flat floor. A = C = 0.0025+0.00125 = 0.00375. The centre has q = 0, edge neighbours q = 0.6667, diagonals q = 1.3333, so exactly five cells receive weight 204. One splat gives zero solid cells. Two identical splats give 408 in those five cells; the centre has four strong neighbours and each arm three, so exactly five cells are solid.\n\nC. Ground. originY = 0, dy = 0.025. In a tile row with no other votes, ten tiles have confirmed bin 40, the next has only 43, and the next only 47. Set the ceiling above bin 47. The first tie-winning window is centred on 39, but seeding still finds 40. The flood accepts 43 (difference 3) and rejects 47 (difference 4). Heights are 1.0125 m, 1.0875 m, and 1.0875 m for the final hole-filled tile; that last tile is unsupported.",
+  "test": "These are proposed checks; none has been executed.\n\nNormal\n- Run fixtures A, B and C. Require exact integer weights, solid counts, bins and support flags; heights within 1e-6 m and positions within 1e-5 m.\n- Compare the two-pass distance field with brute force on 100 seeded random masks: every squared distance must equal min(100, true squared cell distance).\n- Away from saturation and spline cell edges, compare the analytic gradient with central differences using step 1e-5 m in double precision; absolute error must be below 1e-3.\n\nBoundary\n- One vote in a tile bin must not appear in B; two votes must.\n- Weight 319 must fail and 320 with two strong neighbours must pass; 320 with one must fail.\n- Opacity exactly 0.14 enters scatter and exactly 0.25 enters the ground vote, subject to float representation.\n- An empty cloud yields zero solid cells, clearance 10h throughout, fallback heights and no support.\n- move with dt = 0, zero velocity or an unready bake returns false and leaves its inputs unchanged.\n- Samples beyond the lattice must not read out of bounds.\n\nRegression\n- For seeded walks starting with clearance >= 0.266, assert clearance >= 0.2658 after each call; this allows 1e-4 acceptance slack plus numerical margin.\n- Drive straight into the fixture wall: horizontal velocity must become zero with no crossing of x = 0.759 beyond 1e-4 m.\n- Start inside a thick solid block: every accepted flat-gradient escape segment must reduce distance to the selected clear point.\n- Force three readback failures: the bake must terminate, free scratch once, and take the documented fallback or your explicit failed state.\n- Destroy during a pending readback: no later state publication or double free.",
+  "evidence": [
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 13,
+      "end": 48,
+      "symbol": "SOLID_WEIGHT"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 89,
+      "end": 108,
+      "symbol": "computeLattice"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 128,
+      "end": 170,
+      "symbol": "shade"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 203,
+      "end": 258,
+      "symbol": "extractGround"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 260,
+      "end": 287,
+      "symbol": "supported"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 318,
+      "end": 335,
+      "symbol": "groundAt"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 359,
+      "end": 376,
+      "symbol": "groundPipe"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 379,
+      "end": 433,
+      "symbol": "scatterPipe"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 436,
+      "end": 481,
+      "symbol": "filterPipe"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 483,
+      "end": 501,
+      "symbol": "freeTemp"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 502,
+      "end": 553,
+      "symbol": "stages"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 555,
+      "end": 589,
+      "symbol": "retries"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 591,
+      "end": 604,
+      "symbol": "groundHeights"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 608,
+      "end": 652,
+      "symbol": "clearance"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 654,
+      "end": 676,
+      "symbol": "findClear"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 678,
+      "end": 733,
+      "symbol": "minClear"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 734,
+      "end": 789,
+      "symbol": "leftDt"
+    },
+    {
+      "path": "packages/typegpu-kit-examples/src/splat-world/collider.ts",
+      "start": 791,
+      "end": 804,
+      "symbol": "agrees"
+    }
+  ],
+  "files": [
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L13-L48",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L89-L108",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L128-L170",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L203-L258",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L260-L287",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L318-L335",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L359-L376",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L379-L433",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L436-L481",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L483-L501",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L502-L553",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L555-L589",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L591-L604",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L608-L652",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L654-L676",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L678-L733",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L734-L789",
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts#L791-L804"
+  ],
+  "blobs": {
+    "packages/typegpu-kit-examples/src/splat-world/collider.ts": "ae6418b1e8ef8bd496d1ba4d5c4d4615760b79d5"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:55:15.502Z"
+  },
+  "brief": "In-engine view of a soft Gaussian-splat courtyard, seen from a high three-quarter angle. One large capsule walker slides along a fuzzy stone wall. Thin cyan overlay: a square lattice floods outward from beneath its feet across connected ground, stopping at the wall's base and leaving a raised ledge unlit. A clearance ring around the capsule touches the wall, with one arrow pointing away from it and another along the slide."
+}

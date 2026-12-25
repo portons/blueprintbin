@@ -1,0 +1,199 @@
+{
+  "id": "deterministic-physics--mrdav30-fixedmathsharp",
+  "technique": "deterministic-physics",
+  "variant": "Q32.32 fixed-point scalar math",
+  "repo": "mrdav30/FixedMathSharp",
+  "sha": "fb5f164639900a57b34c6a0a0443bec92a3c8d1e",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Store simulation reals as signed 64-bit integers scaled by 2^32, keep products exact in wider integers until one ties-to-even rounding, and evaluate trigonometry with fixed integer polynomials so equal inputs and equal operation order give equal bits.",
+  "needs": "You need signed and unsigned 64-bit integers, defined wraparound for unsigned arithmetic, arithmetic right shift for signed values, a leading-zero count, and unit tests. A native 64×64→128 multiply helps but is optional.\n\nAn arbitrary-precision integer tool (for example, Python integers) is recommended as an offline oracle.\n\nThese pieces are not in the supplied files, so this guide proposes replacements:\n- the ordinary +, −, × and % operator bodies\n- the 192/320/576-bit integer helpers\n- the public angle constants such as HalfPi and TwoPi\n- the Epsilon value used by arctangent",
+  "mechanism": "**Representation (observed).** A real value v is stored as raw = v·2^32. One is 4294967296 raw, and the smallest step is 1 raw, or 2^-32. Integer operations have no platform-dependent rounding mode or extended precision, so results depend only on inputs and operation order.\n\n**Exact products (observed).** Two raw values multiply to a value at scale 2^64. The code takes unsigned magnitudes, including the minimum integer whose magnitude is 2^63. It forms the full 128-bit product and restores the sign in a wider signed integer. On .NET 10 or later it calls a library wide multiply. Otherwise it combines four 32-bit partial products.\n\n**Fused multiply-add (observed).** The addend is raised by 32 bits to match the product's scale, then added exactly. Only then is the sum's magnitude N reduced:\n- quotient q = floor(N / 2^32)\n- guard = bit 31 of N\n- sticky = whether any of bits 0–30 is set\n\nRound up when guard is set and either sticky is set or q is odd. This is round-half-to-even on magnitudes. The sign is applied last. The plain form saturates, while the Try form returns false and zero.\n\n**Other fused forms (observed).**\n- (a−b)·c·d keeps the unsigned difference and a 192-bit product at scale 2^96, then discards 64 bits.\n- a·b/c needs no rescaling because the 2^32 factors leave a raw quotient. It cancels shared powers of two, rejects a product high word that is at least the divisor, and derives guard and sticky from twice the remainder.\n- Clamped a·b−c·d returns zero with success when the exact difference is nonpositive.\n\n**Division (observed).** Power-of-two divisors use shifts. Other divisors build a quotient with one additional fractional bit, which acts as the guard, and use the leftover remainder as sticky. Overflow saturates by sign.\n\n**Sine (observed).** Zero, ±π/2, ±π and ±2π return exact anchors. Other angles are reduced modulo 2π into [−π, π]. The sign is removed and values above π/2 are reflected as π−x.\n\nWith u = x²:\n- For x ≤ π/4: sin x ≈ x·(1 − u·C3 + u²·C5 − u³·C7). Raw coefficients are 715827922, 35789249 and 841334.\n- Above π/4, the cosine polynomial is evaluated at t = π/2−x. With u = t², it is 1 − u·(D2 − u·(D4 − u·(D6 − u·D8))). Raw coefficients are 2147483648, 178956971, 5965232 and 106522.\n\n**Cosine and tangent (observed).** Cosine shifts the angle and calls sine: add π/2 for nonpositive input, and subtract 3π/2 for positive input. The opposite-sign shift avoids overflow. Tangent reduces modulo π and divides the two reduced polynomials. A zero cosine raises a divide error.\n\n**Inverse functions (observed).**\n- Arctangent removes the sign, maps z>1 through π/2−atan(1/z), and maps z in (0.5,1) through π/4−atan((1−z)/(1+z)). Otherwise it sums an alternating odd series through at most the z^13 term.\n- Arcsine below magnitude 0.5 uses x·(1+u·(A1+u·A2)), with A1=0.183320102 and A2=0.0218804099. Larger magnitudes go through arccosine, which uses a square root and arctangent.\n\n**Limits.** The source documents a sine/cosine error bound of 2048 raw units (about 4.77e-7) for canonical angles only. It excludes phase error from reducing many turns. The separate fast multiply truncates and wraps, so it is not interchangeable with the rounded operator.",
+  "differs": "The Box2D entry keeps floating point: it replaces library trigonometry with binary32 approximations and combines worker contact bitsets, but still depends on floating-point semantics and square root. This implementation stores every scalar as a Q32.32 integer, so rounding, saturation, division and square root are explicit integer rules. It adds exact wide intermediates with one ties-to-even rounding, and documents a 2048-raw-unit sine/cosine bound for canonical angles. The trade-offs are 8-byte scalars, multi-word arithmetic and a range of about ±2^31. It supplies no contact or worker ordering. Choose it when floating-point behavior cannot be controlled across platforms. Choose the Box2D approach when an existing binary32 engine has controlled compiler settings and mainly needs deterministic trigonometry and event ordering.",
+  "contract": "**Data.** Each scalar is one signed 64-bit raw integer, 8 bytes, copied by value. It has no heap storage, owner or lifetime beyond its container. The range is [−2^31, 2^31 − 2^-32].\n\n**Units.** The scalar is unitless. Callers choose metres, seconds and so on. Angles are radians. Atan2(y, x) measures from +X, positive toward +Y, and returns zero at the origin. No other coordinate space is implied.\n\n**Boundaries (observed).**\n- Try operations return success plus a value, or failure plus zero.\n- Saturating operations clamp to the signed endpoint.\n- Two-factor fused division by zero reports unrepresentable and returns zero.\n- Arcsine and arccosine reject inputs outside [−1, 1]. Square root rejects negatives.\n- Fast add, subtract and multiply wrap, so the caller must prove the range.\n\n**Determinism.** Bit equality requires identical raw inputs, constants, function versions and evaluation order. Saturating addition is not associative.\n\n**Proposed serialization.** Save and transmit the raw integer in little-endian order, never decimal text or a float. Include a math-version number in replay headers.",
+  "steps": [
+    "Define the scalar and constants. Wrap one signed 64-bit integer in a distinct type so raw and real values cannot mix. Proposed: hard-code integer constants instead of converting floats at startup. Use One = 4294967296, Pi = 13493037704, HalfPi = 6746518852, TwoPi = 26986075408 and QuarterPi = 3373259426. Convert external floats once at import, then store only raw values.",
+    "Build the magnitude and wide-product helpers. Convert a signed raw value to an unsigned magnitude with wrapping negation, so the minimum integer works. Prefer a native widening multiply. If there is none, do base-2^32 long multiplication: cut each factor into two 32-bit digits, multiply every digit pair, and add contributions column by column from least significant upward, passing each column's excess to the next. Compare the result with a big-integer oracle before continuing.",
+    "Build one shared rounding function. Its inputs are an unsigned 64-bit quotient, a guard flag, a sticky flag and a sign. Increment on guard when sticky is set or the quotient is odd. Treat carry out of 64 bits as overflow. Then accept magnitudes up to 2^63 − 1 for positive results and 2^63 for negative results. Return both the saturated value and a representable flag. Route every rounded operation through this function.",
+    "Build add, subtract, multiply and divide. Detect addition overflow when both operands share a sign that differs from the wrapped sum. Detect subtraction overflow when the operands differ in sign and the wrapped result differs in sign from the minuend. For multiply, round the wide product down by 32 bits. For divide, place the dividend magnitude 32 bits higher in a 128-bit numerator, reject a high word at least as large as the divisor magnitude, and obtain a quotient and remainder. Set guard when twice the remainder reaches the divisor, and sticky when a nonzero doubled remainder differs from the divisor.",
+    "Add fused operations. Use a signed two's-complement accumulator of three 64-bit words. For multiply-add, insert the signed product, add the addend scaled by 2^32, take the magnitude and round once. For products of three raw factors, discard 64 bits instead of 32. For multiply-divide, divide the unscaled 128-bit product directly by the divisor magnitude. Test for overflow before narrowing to 64 bits.",
+    "Add sine, cosine and tangent. Return the exact anchors first, reduce with an integer remainder that keeps the dividend's sign, fold into the first quadrant, and choose the sine or cosine polynomial at QuarterPi. Preserve the documented multiplication grouping, because every rounded multiply affects the final bits. Implement cosine through the opposite-sign phase shift and tangent through the two reduced polynomials.",
+    "Add square root and inverse trigonometry. Proposed square root: compute s = floor(sqrt(raw·2^32)) with an integer digit method and remainder r, then increment s when r > s. Build arctangent, arccosine, arcsine and Atan2 in that order. Freeze golden raw outputs before connecting any simulation system."
+  ],
+  "integration": "**Update order (proposed).**\n1. Quantize inputs to raw at the tick boundary.\n2. Process bodies by stable numeric ID.\n3. Compute each velocity: v₁ = fma(a, dt, v₀).\n4. Compute each position: p₁ = fma(v₁, dt, p₀).\n5. Solve contacts in a fixed order.\n6. Hash raw state.\n7. Convert to float for rendering only. Never feed rendered floats back.\n\nAt 60 Hz, use dt = 71582788 raw. Do not derive dt from measured frame time.\n\n**Decision rules (proposed).**\n- Use rounded saturating operators by default.\n- Use fused forms for integration, 2×2 determinants, interpolation and ratios.\n- Use truncating multiply only where bounds are proven and its different rounding is part of the recorded algorithm.\n- Never select truncating or rounded multiply by platform.\n\n**Trigonometric evaluation order.** For sine, compute u = x·x and w = u·u, each rounded. Form u·C3, w·C5 and (w·u)·C7. Starting at One, subtract, add and subtract those terms in that order, then multiply by x. For cosine, evaluate from D8 outward.\n\n**Initial and tuned values.** Observed: 32 fractional bits, the listed coefficients, the π/4 split, and a default comparison tolerance of 256 raw units (2^-24). Proposed: cap world coordinates at ±10000 units so squared lengths stay below the 2^31 range. In three dimensions, differences can reach 20000 per axis, giving 1.2e9.\n\n**Angles (proposed).** Wrap stored orientation into [−π, π] every tick. With the constants above, integer TwoPi differs from true 2π by about 1.07 raw units per turn.\n\n**Arctangent cutoff (proposed).** Drop the undocumented early-exit threshold and always evaluate the terms for powers 3 to 13. This is deterministic but may differ in low bits from the observed library.\n\n**Square root difference.** The observed scalar square root rounds up only when r exceeds s + floor(s/2), so it is not nearest rounding. The proposed r > s rule is nearest, but its outputs can differ.\n\n**Fallback.** On Try failure, keep the previous valid state, record the tick, body ID and operation, and apply one deterministic policy on every peer. Proposed policy: clamp velocity to the configured limit. For tangent near ±π/2, use sine and cosine directly instead of dividing.\n\n**Outputs.** Expose raw integers to physics, networking and hashing. Expose float conversion only through a presentation adapter.",
+  "cost": "**Memory (derived).** Each scalar takes 8 bytes, twice the size of binary32. Position and velocity in 3D take 48 bytes per body, so 10,000 bodies use 480,000 bytes before padding.\n\n**Operations (derived).**\n- A portable wide product uses 4 narrow multiplies plus shifts and adds.\n- Fused multiply-add uses one wide product, one 192-bit addition and one rounding.\n- The sine polynomial uses 7 scalar multiplies, or 28 narrow multiplies in the portable path.\n- The cosine polynomial uses 5 scalar multiplies, or 20 narrow multiplies.\n- Tangent evaluates two polynomials and one division.\n- Semi-implicit integration uses 6 fused operations per 3D body, or 60,000 per tick for 10,000 bodies.\n\n**Profiling plan.** No timings were measured. Benchmark a release build with random, small, power-of-two and near-limit operands. Time multiply, divide, fused multiply-add and sine separately, then a complete tick. Compare native and portable products while also asserting equal bits. Record median and 99th percentile. Consider optimized division only if divide is a visible share of tick time.",
+  "risks": "- **Peers diverge in the lowest bit.** Likely cause: mixed truncating and rounded multiplies, or changed grouping. Log raw operands and results, then find the first differing operation.\n- **Peers diverge only with threading.** Likely cause: accumulation order. Rerun with one worker and compare per-body hashes in ID order.\n- **Large products change sign.** Likely cause: narrowing before the overflow check, or using a wrapping helper. Assert that discarded high bits are zero.\n- **Minimum-value inputs fail.** Likely cause: signed negation of −2^63. Test the magnitude helper on that value alone.\n- **Negative values drift.** Likely cause: arithmetic shift, which floors, instead of rounding a magnitude. Compare positive and negative tie cases.\n- **Rotation drifts after many turns.** Likely cause: accumulated phase error from integer 2π. Compare the wrapped-every-tick angle with the unwrapped angle.\n- **Tangent faults or becomes enormous.** Likely cause: reduced cosine at or near zero. Log the reduced angle and cosine raw value.\n- **Portable build differs from native.** Likely cause: a lost column carry. Compare both product words using all-ones factors.\n- **Outputs differ from the original library.** Likely cause: this guide's proposed square root, arctangent cutoff or angle constants. Treat bit compatibility with that library as unverified.",
+  "fixture": "All expected values below were calculated by hand from the stated rules.\n\n**A. Signed fused multiply-add: 1.5 × (−2.25) + 0.5**\n- Raw inputs: 6442450944, −9663676416, 2147483648.\n- The exact real result is −2.875, with no discarded bits.\n- Expected raw result: −12348030976, representable.\n\n**B. One rounding versus two**\n- Raw inputs: left 1, right 2147483648, addend 1.\n- Exact numerator: 2147483648 + 4294967296 = 6442450944.\n- Quotient 1, guard set, sticky clear. The odd quotient rounds to 2.\n- Expected fused result: 2 raw. Rounding the product first gives 0, then adding gives 1.\n\n**C. Sine of 0.5, x = 2147483648 raw**\n- u = 1073741824 and w = 268435456.\n- u·C3 = 178956980.5, which ties to 178956980.\n- w·C5 = 2236828.0625, which rounds to 2236828.\n- w·u = 67108864. Multiplied by C7 this is 13145.84375, which rounds to 13146.\n- Bracket = 4294967296 − 178956980 + 2236828 − 13146 = 4118233998.\n- Half of that gives the expected result: 2059116999 raw.\n- The true sine is about 2059117009 raw, so the error is about 10 raw units.\n\n**D. One 60 Hz tick from rest**\n- a = −10 exactly, dt = 71582788 raw, v₀ = p₀ = 0.\n- v₁ = −715827880 raw.\n- p₁ before rounding is about −11930464.622 raw.\n- Expected p₁: −11930465 raw.",
+  "test": "These are proposed checks. None have been executed.\n\n**Normal**\n- Reproduce fixtures A–D exactly.\n- Generate 1,000,000 operand triples from a fixed integer seed. Compare multiply, divide, multiply-add and multiply-divide with a big-integer oracle. Accept only zero mismatches in raw value and representable flag.\n- Sample 100,001 evenly spaced raw angles in [−Pi, Pi]. Compare sine and cosine with a high-precision reference. Accept absolute error of at most 2048 raw units.\n\n**Boundary**\n- Max + 1 raw fails in Try form and returns zero.\n- Max × 2 + (−Max) succeeds and returns Max exactly, proving there is no intermediate saturation.\n- With addend zero, raw 1 × 2147483648 returns 0 and raw 3 × 2147483648 returns 2.\n- Negating the left factor in those ties returns 0 and −2.\n- The minimum value multiplied by One returns the minimum value. Multiplied by −One, it saturates to Max and reports failure in Try form.\n- Cos(0) = 4294967296, Sin(Pi) = 0, Atan2(0, −One) = Pi and Atan2(0, 0) = 0.\n- Fused division by zero returns failure and zero.\n- Test angles 1 raw unit on both sides of QuarterPi, HalfPi and Pi against the same error limit.\n\n**Regression**\n- Store golden raw outputs for all functions on 10,000 fixed inputs. Require byte equality across debug, release, every supported CPU, and both native and portable products.\n- Replay 100,000 fixed ticks twice and on two architectures. Require identical state hashes every tick.\n- On failure, report the first differing tick, body, operation and raw operands.",
+  "evidence": [
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.cs",
+      "start": 21,
+      "end": 65,
+      "symbol": "SHIFT_AMOUNT_I"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.cs",
+      "start": 99,
+      "end": 103,
+      "symbol": "DEFAULT_TOLERANCE_L"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.cs",
+      "start": 491,
+      "end": 534,
+      "symbol": "FastMul"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs",
+      "start": 21,
+      "end": 73,
+      "symbol": "IsAddOrSubtractResultExact"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs",
+      "start": 164,
+      "end": 201,
+      "symbol": "Multiply64To128"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs",
+      "start": 406,
+      "end": 434,
+      "symbol": "DivideMagnitude"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs",
+      "start": 436,
+      "end": 476,
+      "symbol": "RoundGuardedQuotientToEven"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs",
+      "start": 478,
+      "end": 499,
+      "symbol": "guardedQuotient"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 43,
+      "end": 55,
+      "symbol": "TryMultiplyAdd"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 57,
+      "end": 105,
+      "symbol": "scaledAddend"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 230,
+      "end": 252,
+      "symbol": "TryRoundNonnegativeTwoFactorDifference"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 348,
+      "end": 406,
+      "symbol": "TryMultiplyDifference"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 440,
+      "end": 486,
+      "symbol": "MultiplyDivide"
+    },
+    {
+      "path": "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs",
+      "start": 764,
+      "end": 804,
+      "symbol": "RoundAndApplySign"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 42,
+      "end": 93,
+      "symbol": "SIN_COEFF_3_LONG"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 384,
+      "end": 440,
+      "symbol": "Sqrt"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 471,
+      "end": 520,
+      "symbol": "SinReduced"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 592,
+      "end": 644,
+      "symbol": "CosReduced"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 652,
+      "end": 703,
+      "symbol": "Acos"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 710,
+      "end": 755,
+      "symbol": "transformedZ"
+    },
+    {
+      "path": "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs",
+      "start": 767,
+      "end": 797,
+      "symbol": "Atan2"
+    }
+  ],
+  "files": [
+    "src/FixedMathSharp/Core/FixedMath.cs#L21-L65",
+    "src/FixedMathSharp/Core/FixedMath.cs#L99-L103",
+    "src/FixedMathSharp/Core/FixedMath.cs#L491-L534",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs#L21-L73",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs#L164-L201",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs#L406-L434",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs#L436-L476",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs#L478-L499",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L43-L55",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L57-L105",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L230-L252",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L348-L406",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L440-L486",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs#L764-L804",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L42-L93",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L384-L440",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L471-L520",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L592-L644",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L652-L703",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L710-L755",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs#L767-L797"
+  ],
+  "blobs": {
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.Arithmetic.cs": "95edfc6813b8319ddab62c2cc407eb4823c6802a",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.FusedArithmetic.cs": "80e6911988b42a2e15f841b3c910de8e824119d2",
+    "src/FixedMathSharp/Core/FixedMath.Trigonometry.cs": "163b883194738e11c80e7d39014e8bfe11f16a29",
+    "src/FixedMathSharp/Core/FixedMath.cs": "4171be8049964ac0d27016b9aa10d029482ad8f7",
+    "src/FixedMathSharp/Numerics/Scalars/Fixed64.WideArithmetic.cs": "40b089427614bd14d8be27d06ecb3cd7813d5ea6"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:04:58.705Z"
+  },
+  "brief": "In-engine view of one large faceted boulder caught mid-bounce on a stone ramp, lit boldly against a dark background. Thin overlay: a fine, perfectly regular lattice with the boulder's past positions snapped exactly to its nodes. Two independent simulation traces, a cyan wireframe and a magenta wireframe, coincide so precisely along the bounce arc that they merge into one crisp white line. Keep the lattice sparse and the arc thick enough to read at thumbnail size. No text or interface."
+}

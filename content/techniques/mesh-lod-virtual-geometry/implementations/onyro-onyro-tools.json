@@ -1,0 +1,211 @@
+{
+  "id": "mesh-lod-virtual-geometry--onyro-onyro-tools",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "WebGPU meshlet pool with eviction",
+  "repo": "Onyro/onyro-tools",
+  "sha": "62c0fc01f383f0b6ae23f2487585a437450cf832",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake meshes into LOD clusters, cache them in a quantized form, and keep them in two GPU buffers that grow, evict the oldest sets and compact by copying vertices and rebasing absolute indices on the card.",
+  "needs": "WebGPU storage buffers, buffer copies and compute; a mesh simplifier and meshlet builder (meshoptimizer or equivalent); typed arrays; your own cluster culling and LOD selection, which the supplied files leave to an unsupplied three.js r187 pipeline. The base pool methods (original add, remove, reserve, compact), GPU admission scheduler and device-limit helper are also unsupplied.",
+  "mechanism": "**Why it works.** Every set is one vertex range and one index range in shared buffers. Stored indices are absolute vertex-data addresses, so shaders need no per-set offset. When a vertex range moves, adding one constant to its indices repairs them, which a compute pass can do without the CPU keeping the data.\n\n**Bake (observed).** Vertices with identical position, normal, UV and extra attributes are welded (-0 equals +0). There are six levels with triangle ratios 1, .55, .25, .1, .04, .015 and simplifier error limits 0, .004, .015, .05, .14, .3. Each level simplifies the previous level's indices, with target min(current, max(3, 3·floor(source·ratio/3))). If the current count exceeds the target and over 85% of it remains, a topology-ignoring simplifier with 4× the error limit is tried and used if it has at least 3 and fewer indices. Level error is previous error + returned error × mesh scale. A result under 3 indices keeps the previous level. Clusters hold up to 64 triangles and 192 vertices, cone weight 0.25. Each is padded to 64 triangles by repeating its first vertex. A separate foliage thinning path exists and is not covered.\n\n**Cache (observed).** Meaningful vertex floats become 16-bit columns. Cluster vertex lists become per-cluster deltas, triangles stay 8-bit, and bounds stay float.\n\n**Pool (observed).** \"Lean\" mode (default) keeps pool data only on the card. Over the byte limit, the direct add route evicts sets in insertion order (not least-recently-used), then compacts. The sliced add route does not evict: it compacts waste or refuses.\n\n**Versioning (observed).** Lean compaction and dispose increment the pool version. Buffer growth copies data to a new buffer and rebinds the node **without** changing the version; offsets stay the same.\n\n**Release (observed).** After upload, sets with a known owner drop their CPU arrays and keep only lengths. A removed released set stays as a \"ghost\" range until compaction, and re-adding it reuses that range. A released set that is neither resident nor a ghost gets a zeroed, degenerate range, and its owner forgets it so it can be rebuilt.",
+  "differs": "The bake uses 64-triangle blocks and six per-object levels, much like the mrdoob/three.js entry (the source says it ports three r187), not the grouped cluster hierarchies of the Nanite-style entries. Its distinct part is memory management: a quantized disk cache, byte-limited GPU buffers, insertion-order eviction, grow-over-frames and compute rebasing of absolute indices. Pick it when many assets must share a fixed WebGPU budget. It does not give per-cluster crack-free LOD transitions or usage-based streaming.",
+  "contract": "**Vertex data.** stride = 2 + number of extra attributes, in vec4s (16 bytes each) per vertex: (x,y,z,u), (nx,ny,nz,v), then one vec4 per extra. Positions are object space.\n\n**Indices.** u32. Local data holds vertex numbers; pool data holds vertexBase + local·stride, where vertexBase is in vec4 units. triangleBase = indexBase/3.\n\n**Cluster record.** Eight floats: center xyz, radius, cone axis xyz, cone cutoff. Level records keep error and cluster count.\n\n**Pool entry.** triangleBase, vb, v (vec4s), ib, i (indices), and size = 4v + i in 4-byte words, the unit of the waste counter. Ends are append cursors. The map's insertion order is the eviction order.\n\n**Limit.** Vertex and index buffers are checked separately: 16·V ≤ L and 4·I ≤ L. A source comment describes L as 85% of the smaller of maxBufferSize and maxStorageBufferBindingSize; the helper is unsupplied. A query switch makes L infinite.\n\n**Ownership.** The producer owns source geometry, the pool owns GPU buffers, and eviction or forget callbacks tell producers. Replaced buffers are retired after in-flight frames and queued work finish.\n\n**Sliced add output.** It returns one of:\n- the triangle base;\n- -1 with **no reason**: no pool, caller cancelled, pool gone, pool version changed, or an upload slice not admitted;\n- a thrown refusal that names its reason, of kind \"limit\" or \"card\".\n\nA cancel or non-admission after the range is taken books it as waste. A version change returns without booking.",
+  "steps": [
+    "Bake: weld, build the six levels, cluster each, compute spheres and cones, pad to 64 triangles, and concatenate levels with their start offsets.",
+    "Encode: for each column store minimum lo and step. step = 1 if the range is 0, or if all values are integers and the range is at most 65535; otherwise range/65535. q = round((x−lo)/step) as u16; decode x = lo + q·step. Store per-cluster vertex and triangle counts as u8, vertex ids as int32 deltas restarting at 0 per cluster, local triangles as u8, and bounds as float32.",
+    "Package: magic 'MLC1', little-endian u32 header length, space-padded JSON header with an array table, then 8-byte-aligned arrays. Reject a bad magic, wrong format number or out-of-range array and rebuild. Include format, engine version and content key in the file name. The observed fingerprint combines vertex count, index count, attribute names and a hash of positions sampled every max(1, floor(n/701)) vertices.",
+    "Allocate: create vertex and index storage buffers with copy source and destination usage. Append each set, rebasing its indices, and register the entry only after all uploads succeed.",
+    "Evict: if the new set alone exceeds L, fail. Otherwise sum all entries plus the new set and, walking oldest first, remove entries until both inequalities hold. Notify producers.",
+    "Compact: lay survivors out contiguously in map order into new buffers. Copy vertex ranges. For indices compute delta = newVb − oldVb; merge adjacent ranges with equal delta; copy zero-delta runs and run a compute shader on the others. Bind, retire old buffers, increment version.",
+    "Grow: allocate under an out-of-memory error scope, copy the used part in pieces across frames, mirror new writes into the new buffer, then rebind. Abort if the version or source array changed."
+  ],
+  "integration": "**Rebase shader (observed).** One uniform per run (src, dst, count, delta as u32), at 256-byte dynamic offsets. Workgroup size 256. Invocation g handles elements g, g + 256·W, …, where W is the dispatched workgroup count, so a capped dispatch still covers the run. It writes dst[dst+k] = src[src+k] + delta with u32 wraparound; negative moves use two's complement. Count is clamped to both buffer lengths. The pipeline is compiled asynchronously. While it is not ready, compaction needing it is deferred with nothing moved. A failed build is retried after 30 s, three builds in all.\n\n**Compaction capacity (observed).** max(ceil(1.25·V), 1024) vec4s and max(ceil(1.25·I), 3072) indices, then cut to L.\n\n**Synchronous growth (observed).** It requests max(need, about 1.5× current capacity), then cuts the request to the device limit. The result can grow by less than 1.5×, and even fall short of need. The sliced add checks this and throws a \"limit\" refusal. If a background growth already covers the need, it is finished immediately instead.\n\n**Planned growth (observed), MiB = 2^20 bytes.** For each buffer with element size B: spare = min(0.5·need, 128 MiB/B); extra = max(k·expected, spare), where k = min(1, 768 MiB/total expected bytes). In tight mode extra ≤ 32 MiB/B. size = max(ceil(need), min(ceil(need+extra), floor(L/B))). Remembered sizes may raise a non-tight plan.\n\n**Grow-ahead (observed).** It starts when free space is at most min(0.3·capacity, 64 MiB). It adds min(0.5·capacity, 128 MiB), cut to L.\n\n**Sliced add order (observed).**\n1. Wait for room; concurrent requests share one growth.\n2. Over L, sum live, requested and in-flight sizes. If they cannot fit, refuse. If they can, wait for uploads to finish, then compact.\n3. Take the range by advancing the ends.\n4. Upload vertex slices, then rebased index slices, each admitted by a per-frame byte budget, checking version and cancellation around waits.\n5. Register.\n\nDefaults: at most 8 room attempts, 15 s stall limit, 30 s cooldown after a \"card\" refusal.\n\n**Proposed for a new engine (not observed).**\n- Rebuild bind groups when buffer identity changes, and offset tables when the version changes. Do not rely on the version alone.\n- Create both compaction buffers before binding either.\n- Book the abandoned range on every early return in which the pool is unchanged.\n- Start with fixed 4 MiB upload and copy pieces, then tune.\n- Call draw data valid only after registration.\n\n**Producer gate (observed).** A separate placement route uses clusters only for 1500–135000 triangles within copy-times-cluster budgets (24000 per kind, 60000 per route) and further page admission.",
+  "cost": "Derived: vertex bytes = 16·stride·vertexCount. Index bytes = 768 per cluster (64·3·4), over all levels. If every level met its ratio with full clusters, all levels would hold about 1.955× the finest level's triangles; real clusters and missed targets raise this.\n\nGrowth and compaction keep old and new buffers alive together, so peak pool memory can approach the sum of both. The byte limit is per buffer, not a total budget.\n\nCompaction work is one copy of 16 bytes per live vec4 plus one copy or shader invocation per live index. Eviction planning is linear in resident sets. The occlusion table used by the placement gate is estimated as instances × (4·finest clusters + 256) bytes.\n\nProfiling plan: record bytes per buffer, peak old+new, waste words, evictions, compaction duration, deferred compactions, longest upload slice and frame time, on a small-limit device and a large one. No performance was measured for this guide.",
+  "risks": "- **Garbage triangles after compaction:** delta was applied in vertex units rather than vec4 units, or stride was applied twice. Read back a few indices and check they lie in [vb, vb+v).\n- **Stale or empty draws after growth:** a bind group still names the old buffer because only the version was watched. Compare buffer identity.\n- **Silent -1:** cancellation, version change or non-admission. Count each cause separately in your own build.\n- **Refusal although old sets could be dropped:** the sliced route never evicts. Add an explicit eviction policy if wanted.\n- **Thrashing:** eviction is by insertion age, so a heavily used old set leaves first. Log evicted sets against visible ones.\n- **Corrupt decoded clusters:** the decoder assumes triangle lists are tightly packed at 3 bytes per triangle. Repack if your builder pads.\n- **Cache seams or precision loss:** each column is quantized over the whole mesh range, so very large meshes have coarse steps.\n- **Stale cache:** the sampled fingerprint can miss edits to unsampled positions or other attributes. Use a full content hash if that matters.\n- **Memory spikes or device loss:** old and new buffers overlap; check error scopes and retirement.",
+  "fixture": "**Eviction and rebase.** L = 1600 bytes, so V ≤ 100 vec4s and I ≤ 400. stride = 2. Resident in order, as (v,i,vb,ib): A(40,150,0,0), B(30,120,40,150), C(20,60,70,270). New D has v=40, i=90.\n\n1. Totals are V=130, I=420. Removing A gives V=90 (1440 bytes) and I=270 (1080 bytes), so the plan is exactly [A].\n2. Compaction: B goes to (vb 0, ib 0), C to (vb 30, ib 120). Both deltas are −40, or 4294967256 as u32.\n3. The index runs merge: src 150, dst 0, count 180. The vertex copy merges to float src 160, dst 0, count 200 (800 bytes).\n4. C's local vertex 3 was stored as 70+3·2 = 76; it becomes 36 = 30+6.\n5. Capacities request 4096 floats and 3072 indices, both cut to 400.\n6. D goes to vb=50, ib=180, triangleBase=60. Its local vertex 5 is stored as 60. Final ends are V=90, I=270.\n\n**Quantization.** Column values are −4, 1.5 and 4, so lo=−4 and step=8/65535. q(1.5) = round(45055.3125) = 45055. It decodes to about 1.499962, with error about 0.000038, within half a step.",
+  "test": "These are proposed checks; none were run.\n\n- **Normal:** run the fixture and read back both buffers. Every index, range, delta and end must match exactly.\n- **Codec:** encode and decode. Topology must match exactly, and each quantized float must be within step/2 plus float32 rounding. Integer columns with range ≤ 65535 must be exact if the values are float32-representable integers.\n- **File:** flip the magic, change the format and truncate an array. Each must give a cache miss, not a crash.\n- **Boundaries:** V·16 exactly L fits; one more vec4 triggers eviction. A new set larger than L is refused and nothing is evicted. An infinite L plans no eviction. A run of 1 index and a run of 257 indices rebase correctly.\n- **Growth:** write during a multi-frame copy. The write must appear in the bound buffer, offsets and version must be unchanged, and bind groups must be refreshed.\n- **Clamp:** capacity 100, L allowing 120, need 110 gives capacity 120 rather than 150.\n- **Cancellation:** cancel between slices. Expect -1, no registered entry, and waste increased by the whole set's words. Compact and check the space returns.\n- **Regression:** call compaction before the shader is ready. Buffers, offsets and version must be unchanged.\n- **Ghost:** remove and re-add a released set before compaction. The triangle base must be the same with no upload.",
+  "evidence": [
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 2,
+      "end": 11,
+      "symbol": "LOD_TARGETS"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 144,
+      "end": 157,
+      "symbol": "buildClusterData"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 169,
+      "end": 182,
+      "symbol": "simplifySloppy"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 130,
+      "end": 142,
+      "symbol": "expand"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 280,
+      "end": 294,
+      "symbol": "encodeClusters"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 295,
+      "end": 308,
+      "symbol": "decodeClusters"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cluster-core.js",
+      "start": 313,
+      "end": 330,
+      "symbol": "packFile"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 137,
+      "end": 142,
+      "symbol": "clusterFingerprint"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 215,
+      "end": 230,
+      "symbol": "planEviction"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 436,
+      "end": 447,
+      "symbol": "planEviction"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 391,
+      "end": 412,
+      "symbol": "releaseClusters"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 414,
+      "end": 434,
+      "symbol": "rebaseOnCard"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 291,
+      "end": 320,
+      "symbol": "REBASE_WGSL"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 327,
+      "end": 348,
+      "symbol": "runsOf"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 361,
+      "end": 380,
+      "symbol": "bindLean"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 382,
+      "end": 390,
+      "symbol": "growAhead"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 463,
+      "end": 476,
+      "symbol": "reserve"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 54,
+      "end": 75,
+      "symbol": "preGrowLean"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 84,
+      "end": 93,
+      "symbol": "planGrowth"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 101,
+      "end": 132,
+      "symbol": "poolRoom"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 564,
+      "end": 575,
+      "symbol": "poolFit"
+    },
+    {
+      "path": "web/sdk/src/speed/meshlet-cache.js",
+      "start": 578,
+      "end": 608,
+      "symbol": "poolAddSliced"
+    },
+    {
+      "path": "web/sdk/src/recipes/lod-solid.js",
+      "start": 85,
+      "end": 94,
+      "symbol": "routeFor"
+    }
+  ],
+  "files": [
+    "web/sdk/src/speed/meshlet-cluster-core.js#L2-L11",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L144-L157",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L169-L182",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L130-L142",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L280-L294",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L295-L308",
+    "web/sdk/src/speed/meshlet-cluster-core.js#L313-L330",
+    "web/sdk/src/speed/meshlet-cache.js#L137-L142",
+    "web/sdk/src/speed/meshlet-cache.js#L215-L230",
+    "web/sdk/src/speed/meshlet-cache.js#L436-L447",
+    "web/sdk/src/speed/meshlet-cache.js#L391-L412",
+    "web/sdk/src/speed/meshlet-cache.js#L414-L434",
+    "web/sdk/src/speed/meshlet-cache.js#L291-L320",
+    "web/sdk/src/speed/meshlet-cache.js#L327-L348",
+    "web/sdk/src/speed/meshlet-cache.js#L361-L380",
+    "web/sdk/src/speed/meshlet-cache.js#L382-L390",
+    "web/sdk/src/speed/meshlet-cache.js#L463-L476",
+    "web/sdk/src/speed/meshlet-cache.js#L54-L75",
+    "web/sdk/src/speed/meshlet-cache.js#L84-L93",
+    "web/sdk/src/speed/meshlet-cache.js#L101-L132",
+    "web/sdk/src/speed/meshlet-cache.js#L564-L575",
+    "web/sdk/src/speed/meshlet-cache.js#L578-L608",
+    "web/sdk/src/recipes/lod-solid.js#L85-L94"
+  ],
+  "blobs": {
+    "web/sdk/src/speed/meshlet-cluster-core.js": "e0acf1d39674a1eb43ef98f4f2c28fd081f5082e",
+    "web/sdk/src/speed/meshlet-cache.js": "5d63f97a6459f3e6508cb3242e2bf3a8764b44df",
+    "web/sdk/src/recipes/lod-solid.js": "c0065a837e0ac6562b833d0e690c2af135bb2231"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:09:22.827Z"
+  },
+  "brief": "In-engine view of one carved stone head, large against a dark backdrop, its surface tiled in coloured meshlet patches with fine triangle edges. Below, a thin outlined strip represents the shared geometry pool, packed with coloured blocks. At the right, a thin line feeds the head's block into the strip. At the left, the oldest block drops out, fading, while small chevrons show the remaining blocks sliding left to close the gap. No text or interface."
+}

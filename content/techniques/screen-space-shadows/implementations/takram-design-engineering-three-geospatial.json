@@ -1,0 +1,145 @@
+{
+  "id": "screen-space-shadows--takram-design-engineering-three-geospatial",
+  "technique": "screen-space-shadows",
+  "variant": "WebGPU depth-buffer ray march",
+  "repo": "takram-design-engineering/three-geospatial",
+  "sha": "b012ad06d858fc035d88aacfd73f092f93c994e4",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compute workgroups are laid along screen-space rays converging on the projected directional light, share 64 perspective-corrected depth samples each, and write a per-pixel visibility mask that complements shadow maps.",
+  "needs": "You need:\n- A compute API with 64-invocation workgroups, workgroup-shared floats, a workgroup barrier and storage-image writes.\n- A readable single-sample depth texture for opaque geometry.\n- A perspective camera's view and projection matrices, using the same clip-Z convention as the depth texture.\n- The world-space unit direction from the scene toward a directional light.\n\nUseful background: homogeneous projection and compute dispatch. The reference file is a modified version of Bend Studio's Apache-2.0 technique. Write original code from this description.",
+  "mechanism": "OBSERVED UNLESS MARKED DERIVED.\n\n**Light point.** The light direction is multiplied by view-projection with w=0. Dividing by w gives a pixel position L (y down), a depth Lz, and a sign: +1 if clip w>0, otherwise -1. All screen-space light rays pass through L.\n\n**Why the march works (derived).** Take clip point p and light vector l. The screen offset and the depth offset of p+t*l from the projected light share the factor 1/(pw+t*lw). So (depth-Lz)/distanceToL is constant along a 3D light ray. After this normalization every ray is a constant value, and occlusion becomes a scalar comparison.\n\n**Wavefront layout.** Each 64-thread group covers 64 consecutive steps on one ray, spaced one pixel along the major axis. A tile of 64 groups sweeps 64 adjacent rays. Tiles form a pinwheel of square rings around L. The CPU builds four quadrant dispatches, and may split each at the diagonal, for at most eight.\n\n**Sharing.** With sampleCount=60, each thread performs floor(60/64)+2=2 read stages, 64 pixels apart. The group stores 128 normalized depths, then hits a barrier. Each thread compares its own depth with the next 60 entries. Neighbouring pixels therefore reuse reads.\n\n**Edge filter.** Each stage reads a center texel and one minor-axis neighbour.\n- If their difference exceeds 0.02*|far-center|, the center depth is used.\n- Otherwise the stored depth is pushed farther by the difference. This is a conservative bias, not an ordinary bilinear blend.\n\n**Shadow window.** Thickness 0.005 is a fraction of the remaining depth to the far value, not world units. The receiver value is shifted one unit toward the camera, so an occluder one unit nearer gives delta 0. With contrast 4, delta<=0.75 is fully dark and delta>=1 is lit. Derived: for u = normalized nearness over the receiver, full shadow is 0.25<=u<=1.75, and there is no shadow at u<=0 or u>=2.\n\n**Sample roles.** The first 4 samples can each fully darken a pixel. The next 48 feed four interleaved minima, whose average softens isolated hits. The last 8 also feed those minima, with an added fade penalty.",
+  "contract": "**Inputs**\n- Depth D[x,y]: perspective depth in [0,1]. Standard: near=0, far=1. Reversed: near=1, far=0. Logarithmic depth is converted to perspective depth first.\n- Out-of-bounds reads return the far value.\n- Pixel centers are at integer+0.5, with a top-left origin.\n\n**Light state**\n- lightCoordinate = (pixel x, pixel y, Lz, sign), recomputed each frame on the CPU.\n- Lz must be in the depth buffer's convention. A [-1,1] clip-Z engine must remap it (proposed adaptation).\n\n**Defaults (observed)**\n\n| Parameter | Value |\n|---|---|\n| sampleCount | 60 |\n| hardShadowSamples | 4 |\n| fadeOutSamples | 8 |\n| thickness | 0.005 |\n| shadowContrast | 4 |\n| shadowIntensity | 1 |\n| bilinearThreshold | 0.02 |\n\nThe first three are compile-time loop counts. The compute program is built in the constructor, so changing those fields later does not rebuild it in this file. The other four are uniforms.\n\n**Output**\n- A drawing-buffer-sized storage texture: 1=lit, 0=shadowed. It is owned by the effect, resized with the drawing buffer and released on dispose.\n- Shared memory holds readCount*64 floats and lives for one workgroup.\n\n**Limits**\n- The file does not show how the mask is combined with shadow maps or lighting.\n- Direction is taken from the light's and target's local position fields, so transformed parents are not accounted for here.\n- Orthographic projection gives w=0 for a direction, and the convergence model above does not cover it.",
+  "steps": [
+    "Allocate a W x H mask, a uniform block (L, Lz, sign, tile offset, tuning values) and a 128-float workgroup array. Bind opaque depth as read-only. Proposed: clear the mask to 1 every frame so unwritten pixels are lit.",
+    "Project the light on the CPU. Compute c=viewProjection*(direction,0). For the XY divide only, clamp |c.w| to at least 0.000128, keeping its sign and treating zero as positive. Store Lx=(c.x/w*0.5+0.5)*W, Ly=(-c.y/w*0.5+0.5)*H, Lz=c.z/c.w (0 when c.w=0), and sign=+1 if c.w>0, else -1.",
+    "Generate tiles. The simple proposed method is one rectangle of integer tiles (a,b), with a from floor(-Lx/64)-2 to ceil((W-Lx)/64)+2 and b likewise using Ly and H, skipping (0,0). Dispatch 64 groups per tile. Add the reference's quadrant and diagonal culling only after this version is correct.",
+    "In each group, derive the pinwheel ray, its start and end pixels, and each thread's pixel and distance using the integration formulas. Save the output pixel before advancing to later read stages.",
+    "For each of the two read stages, load the center and minor-axis neighbour, apply the edge filter, divide (depth-Lz) by the stage distance, and store at localIndex+64*stage. In stage 1, store 1e10 if distance<=0. Then issue the workgroup barrier.",
+    "Compare the receiver with entries localIndex+1 through localIndex+60. Maintain one hard minimum and four soft minima, apply fade and contrast, combine them, and write the mask.",
+    "Bind the mask to the directional-light term, add a debug view, and run the numeric fixture before tuning thickness."
+  ],
+  "integration": "**Frame order.** Update camera and light, render opaque depth, project the light, dispatch, make mask writes visible to shading, then shade. The reference runs its update once per frame.\n\n**Ray setup (observed rules).** Let T=(64a,64b), C=floor(L.xy)+0.5, f=L.xy-C, and g=group index 0..63.\n1. sx=sign(T.x), sy=sign(T.y).\n2. If |T.x+sy| < |T.y-sx|, axis=(sy,0). Otherwise axis=(0,-sx).\n3. R=T+g*axis. X is major if |R.x|>|R.y|. Let m be the major component and K=|m|.\n4. q is f's major component, negated when m>0.\n5. start=R+C, and end=lerp(L.xy, start, (K-64+q)/(K+q)).\n6. For local index j, step k=j if sign=+1, else 63-j.\n7. pixel=lerp(start,end,k/64) and s0=K-k+q.\n8. dir=-sign. Stage n reads at pixel+n*dir*(start-end), with distance s=s0+64*n*dir.\n\nSamples thus move toward L when the light is ahead of the camera and away from L when it is behind.\n\n**Stored depth.** The neighbour offset on the minor axis is +1 if fract(minor)>0.5, else -1. With center c and neighbour e:\n- z=+1 for standard depth, -1 for reversed.\n- If |c-e| > 0.02*|far-c|, h=c. Otherwise h=c+z*|c-e|.\n- V=(h-Lz)/s.\n\n**Comparison.** The receiver uses its unfiltered center depth c0:\n- scale=min(s0+dir, 1/thickness)*s0/|far-c0|\n- ref=scale*(c0-Lz)/s0-z\n- delta_i=|ref-scale*V[j+1+i]|\n\n**Resolve.** Initialize hard and soft[0..3] to 1.\n- i=0..3: hard=min(hard,delta_i).\n- i=4..51: soft[i mod 4]=min(current,delta_i).\n- i=52..59: the same, using delta_i+0.75*(i-51)/9.\n- F(v)=clamp(4v-3,0,1), or in general clamp(v*contrast+1-contrast,0,1).\n- visibility=min(F(hard), average(F(soft))).\n- output=lerp(1,visibility,intensity).\n\n**Reference dispatch.** The upstream CPU code clips quadrants to the screen, applies one-tile biases to form the pinwheel, splits at the diagonal, removes empty pieces, and multiplies tile offsets by 64. The rectangle in the steps covers the same non-origin tile lattice, with extra margin.\n\n**Proposed connections and fallbacks**\n- directLight *= shadowMapVisibility*mask. Do not apply the mask to ambient or emissive light.\n- If c0 equals far, write 1 and skip the division by zero. The reference has no explicit guard.\n- Bind a constant 1 if compute is unavailable, the camera is orthographic, or the light is disabled.\n- Start with the observed defaults, then adjust thickness before contrast.",
+  "cost": "Derived budget with the defaults, at 1920x1080 and assuming about one invocation per pixel:\n- **Pixels:** 2,073,600.\n- **Depth loads:** 2 stages*2 texels=4 per invocation, about 8.29 million.\n- **Shared-memory comparisons:** 60 per invocation, about 124.4 million.\n- **Shared memory:** 128*4=512 bytes per workgroup.\n- **Mask:** about 8.29 MB at an assumed 4 bytes per pixel. The reference sets no explicit format in this file.\n\nActual invocations are higher because of off-screen tile areas and converging rays near the light. The padded rectangle adds more: count tiles*4096 invocations.\n\nProfiling plan: use GPU timestamps around all dispatches. Compare the light at screen center, just off-screen, far off-screen and behind the camera. Record tile count, resolution and GPU time, then vary sampleCount and compare the rectangle with culled quadrants. No timings were measured for this guide.",
+  "risks": "- **Whole surfaces dark or no shadows:** likely a clip-Z, reversed-depth or light-direction mismatch. Display Lz, sign and z. Check that a point moved along the light ray keeps (depth-Lz)/s constant.\n- **Shadows point the wrong way when the camera turns:** sign or thread reversal is wrong. Display s; it must change by dir for each increasing buffer index.\n- **Seams or missing wedges:** tile margins, pinwheel axis or diagonal splitting is wrong. Write tile IDs, then compare with the padded rectangle.\n- **Halos or detached shadows:** thickness is too large, or hidden geometry is absent from depth. Reduce thickness and view the minimum delta. Off-screen and occluded casters cannot be recovered.\n- **Shadows end abruptly:** the march reaches only 60 major-axis pixels. Check the fade indices and rely on shadow maps for long range.\n- **Noise near an on-screen light:** rays converge, so several invocations can write one pixel in undefined order (derived). The light's own pixel has s=0 and may be unwritten, so clear to 1 and visualize write counts.\n- **Instability when light is perpendicular to the view:** clip w is near zero. XY uses clamped w but Lz does not. Log c.w and consider fading the effect there (proposed).\n- **NaNs on sky:** |far-c0| is zero. Add the far-depth guard.\n- **Changed sample count has no effect:** the compute program was not rebuilt.",
+  "fixture": "**Setup.** W=640, H=100, standard depth, L=(400.5,50.5), Lz=1, sign=+1, default parameters. Every row is identical. For columns x<400, D=1-(400-x)/3000. Elsewhere D=1. Evaluate pixel (100,50).\n\n**Ray.** C=L.xy and f=(0,0), so the pixel offset is (-300,0). It belongs to tile (-5,0), group 0, with K=320 and local index j=20. Thus s0=300 and dir=-1. Sample i has s=299-i and reads column 101+i.\n\n**Receiver.** c0=0.9, so |far-c0|=0.1. scale=min(299,200)*300/0.1=600000. The normalized receiver is 600000*(-0.1)/300=-200, and ref=-200-1=-201.\n\n**Baseline.** Every sample on this depth ramp also normalizes to -200, so delta=1. F(1)=1, and the expected output is 1.\n\n**Separate single-column edits** (change the column in all rows, restoring the ramp between cases):\n\n| Case | Column | s | New depth | Scaled value | Result |\n|---|---|---|---|---|---|\n| Hard hit, i=1 | 102 | 298 | 0.90017 | -201 | delta 0, output 0 |\n| Main hit, i=10 | 111 | 289 | 0.903185 | -201 | one soft channel 0, output (0+1+1+1)/4=0.75 |\n| Last fade hit, i=59 | 160 | 240 | 0.9196 | -201 | value 0.6667, F=0, output 0.75 |\n| Too far in front, i=1 | 102 | 298 | 0.899425 | -202.5 | delta 1.5, output 1 |\n\nFor the hard hit, 1-201*298/600000=0.90017. With intensity 0.5, its output is 0.5.",
+  "test": "These checks are proposed and have not been executed.\n\n**Normal**\n- Run the baseline and four edited cases in a CPU reference and on the GPU. Accept absolute error <=0.005 with float output.\n- Repeat with reversed depth D'=1-D and Lz=0. Results must match within the same tolerance.\n\n**Boundary**\n- Place L at screen center, outside each edge and at each corner. In a debug counter pass, every on-screen pixel except possibly the light pixel must be written at least once. Multiple writes near L are allowed.\n- Fill depth with far. With the proposed guard, every output must be 1 with no NaN.\n- Use sign=-1 and verify that s increases with buffer index and samples move away from L.\n- Put pixels within 64 pixels of L and confirm that stage-1 entries with s<=0 contain 1e10.\n- Check that the highest shared index is 63+1+59=123, below 128.\n- Set intensity to 0. Every output must be 1.\n\n**Regression**\n- Resize 640x100 to 321x77 and back. Mask dimensions must match, and the fixture must still pass.\n- Sweep the light across the w=0 plane. Require finite outputs and save images for comparison.\n- When adding culled dispatches, compare with the padded rectangle. Require error <=0.005 for pixels more than 64 pixels from L. Inspect the inner region separately because write order can differ.\n- Render a small box on a plane with shadow maps on. Enabling the mask must never brighten direct light and must leave ambient light unchanged.",
+  "evidence": [
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 94,
+      "end": 122,
+      "symbol": "hardShadowSamples"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 131,
+      "end": 169,
+      "symbol": "createComputeNode"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 171,
+      "end": 203,
+      "symbol": "updateBefore"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 206,
+      "end": 237,
+      "symbol": "fpLimit"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 243,
+      "end": 284,
+      "symbol": "toDispatchIndex"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 286,
+      "end": 335,
+      "symbol": "dispatch2"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 355,
+      "end": 409,
+      "symbol": "maLightFrac"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 411,
+      "end": 442,
+      "symbol": "threadStep"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 444,
+      "end": 481,
+      "symbol": "loadDepth"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 487,
+      "end": 531,
+      "symbol": "usePointFilter"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 533,
+      "end": 576,
+      "symbol": "storedDepth"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 578,
+      "end": 623,
+      "symbol": "depthScale"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 625,
+      "end": 657,
+      "symbol": "fadeOut"
+    },
+    {
+      "path": "packages/core/src/webgpu/ScreenSpaceShadowNode.ts",
+      "start": 659,
+      "end": 693,
+      "symbol": "contrastOffset"
+    }
+  ],
+  "files": [
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L94-L122",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L131-L169",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L171-L203",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L206-L237",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L243-L284",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L286-L335",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L355-L409",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L411-L442",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L444-L481",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L487-L531",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L533-L576",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L578-L623",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L625-L657",
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts#L659-L693"
+  ],
+  "blobs": {
+    "packages/core/src/webgpu/ScreenSpaceShadowNode.ts": "8ab44312ca5de1a68b3be2c2040e5542840b4370"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:56:16.530Z"
+  },
+  "brief": "A single steep, rocky alpine peak from a geospatial Three.js terrain view fills the frame, backlit by a low sun just above its shoulder. Crisp, fine shadows rake from every gully and boulder toward the viewer. Thin pale overlay rays fan from the sun's on-screen position across the terrain. One highlighted ray carries evenly spaced sample dots from a shaded ground point toward the sun, turning amber where the ridge blocks it. Dark, uncluttered sky."
+}

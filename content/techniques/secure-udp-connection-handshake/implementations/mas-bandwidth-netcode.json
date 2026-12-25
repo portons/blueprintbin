@@ -1,0 +1,249 @@
+{
+  "id": "secure-udp-connection-handshake--mas-bandwidth-netcode",
+  "technique": "secure-udp-connection-handshake",
+  "variant": "Stateless-challenge client slot protocol",
+  "repo": "mas-bandwidth/netcode",
+  "sha": "1ec37c13e78a3bcae6f8d97778c344ffc27aedd9",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A client sends a backend-issued token, proves it can receive at its address by echoing an encrypted challenge, and takes a server slot, using per-connection keys held in an expiring address-to-key table.",
+  "needs": "- Non-blocking UDP send/receive with the source address.\n- A monotonic clock in seconds (double) and a Unix-seconds clock for token expiry.\n- A CSPRNG.\n- A vetted crypto library: ChaCha20-Poly1305 IETF (32-byte key, 12-byte nonce, 16-byte tag), a keyed PRF such as BLAKE2b, and XChaCha20-Poly1305 for tokens. Do not write your own primitives.\n- A trusted backend that shares a 32-byte private key with the servers and gives tokens to clients over a secure channel.\n- Single-threaded updates, or your own locking.",
+  "mechanism": "**Stateless challenge.** The challenge token (client_id and 256 bytes of user data) is encrypted under a server-only key. The server recovers it from the client's echo, so it needs no stored challenge record. The design is not fully stateless: the server still holds a key mapping per address and a history of token uses.\n\nThe challenge nonce is 4 zero bytes followed by a 64-bit challenge sequence. Its associated data is the 16-byte tag of the connect token's private section, so a challenge works only with the token it was made for. The sequence advances after each successful encryption.\n\n**Per-connection keys.** The client picks a random salt for each server attempt. The server picks a random nonce for each new mapping. Both directional keys are derived from the token's directional key, the salt and the server nonce. A test comment names HChaCha20; the derivation body is not in the excerpt.\n\n**Packets.**\n- Connection request: type byte 0, version info, protocol id, expiry, token nonce, encrypted private token and client salt. It has no outer encryption.\n- Every other packet: prefix byte = type OR (sequence_byte_count << 4), then 1 to 8 sequence bytes, least significant first.\n- Types: denied 1, challenge 2, response 3, keep-alive 4, payload 5, disconnect 6.\n- Denied and challenge packets add an 8-byte cleartext server nonce, then the encrypted body and tag.\n- Associated data is version info, protocol id, prefix byte and, for types 1 and 2, the server nonce. The AEAD nonce is 4 zeros plus the sequence.\n\n**Client states.** Disconnected 0, sending request 1, sending response 2, connected 3. Errors are negative: denied -1, request timeout -2, response timeout -3, connected timeout -4, invalid token -5, token expired -6.\n\n**Client transitions.**\n- In state 1 the client derives a candidate read key from the cleartext nonce. It commits the nonce and both keys only if an authenticated challenge results, then moves to 2.\n- In state 2 a denial must carry the committed nonce. A keep-alive with max_clients in 1..256 and 0 <= index < max_clients moves to 3.\n- Failover goes to the next address with a usable family. It draws a new salt, clears nonce, keys and replay state, and keeps the original connect start time.\n\n**Server mapping.** An entry is expired if (timeout > 0 and last_access + timeout < now) or (expire_time >= 0 and expire_time < now). A repeated request from the same address with the same token tag and salt, not yet owning a slot, only refreshes expire_time (the lookup also refreshes last_access). Keys and nonce are reused.\n\n**Token history (documented in a comment; body not shown).** An entry is pending on first use and admits retransmits only from the same address and salt, within the timeout. It is consumed on slot install or pre-connect abort, and then admits nothing. A full history of unexpired tokens refuses new tokens rather than evicting one.\n\n**Limits of the excerpt.** The first part of request validation, the condition for the request-time denial, most of slot installation, the client's response sending, the send rate value, replay-window internals and several size constants are not shown. Choices for these below are proposals.",
+  "contract": "**Encoding (proposed).** Integers are little-endian. Fixed-size byte arrays are written field by field, never as raw structs.\n\n**Sizes.**\n- Observed: keys 32 bytes, tag 16, server nonce 8, user data 256, at most 32 server addresses, at most 256 slots. A test comment's 30-byte associated data implies 13 bytes of version info.\n- Proposed: client salt 32, token nonce 24, challenge field C = 300 including its tag. C must be at least 280.\n\n**Private token (proposed layout).** client_id u64, timeout i32 in seconds, client-to-server key, server-to-client key, user_data[256], allowed server list. Encrypt it with the backend private key, binding version, protocol id and expiry as associated data. Its last 16 bytes are the \"token tag\".\n\n**Public token (proposed).** protocol id, create and expiry (Unix seconds), token nonce, private ciphertext, timeout, server list, both directional keys.\n\n**Ownership and lifetime.**\n- The client owns its token, salt, nonce, keys and replay state. Wipe secrets on failover or disconnect, keeping the token during failover.\n- The server owns the private key, a random challenge key, the challenge sequence, a global sequence for pre-slot packets (starts at 2^63), the mapping table, token history and slots.\n- A mapping holds address, send and receive keys, salt, server nonce, token tag, expire_time, last_access, timeout, history index and client index (-1 if unowned). expire_time -1 means none.\n\n**Addresses.** Compare family, address bytes and port. There are no spatial coordinate spaces.\n\n**Output.** The client gets a state, client_index and max_clients. The server gets a slot holding client_id, user_data, address and mapping index, plus one connect callback.",
+  "steps": [
+    "**Codec and crypto.** Implement the prefix byte, the minimal sequence length (at least 1 byte), associated data, AEAD nonce and key derivation. Proposed derivation: BLAKE2b-256, keyed with the token's directional key, over salt followed by server nonce. Reject short packets, sequence lengths outside 1..8, types not allowed in the current state and failed tags. Commit replay state only after authentication.",
+    "**Tables.** Build the mapping table with add, find (refreshes last_access), remove (wipes keys) and the expiry rule. Add overwrites a live entry for the same address. Otherwise it takes the first empty entry, or the first entry that is expired and unowned. Build the token history with pending and consumed states.",
+    "**Server handshake.** Process the request, issue the challenge, process the response, check duplicates and capacity, then assign the lowest free slot.",
+    "**Client state machine.** Implement connect, resend, source-address filtering, challenge handling, keep-alive acceptance, timeouts and failover.",
+    "**Slot maintenance and test wire.** Add keep-alives, inactivity timeout and disconnect. Test with an in-memory wire that can drop and replay packets."
+  ],
+  "integration": "**Client update order (observed).** Set time, receive, send, check token expiry while in states 1 or 2, apply a pending disconnect, check the per-state timeout.\n- Token expiry: time - connect_start >= expiry - create. It ends the attempt with -6 and no failover.\n- Pending disconnect: if not connected, try the next server first.\n- Timeout: timeout > 0 and last_receive + timeout < time. States 1 and 2 fail over, else end with -2 or -3. State 3 ends with -4 and does not fail over.\n- Request resend: send when last_send + 1/R < time. A new attempt sets last_send = time - 1 and last_receive = time.\n\n**Client sending (proposed).** In state 2, resend the response at R, echoing the challenge sequence and ciphertext unchanged. Each packet uses a new packet sequence. In state 3, send keep-alives at R.\n\n**Server request handling.**\n- Proposed checks: size, version, protocol id, token unexpired, private token decrypts, this server is listed, address and client_id not already connected, token history admits (tag, address, salt).\n- Proposed: if full, send a denial under a fresh nonce and derived key.\n- Observed: token_lifetime = expiry - now, or the configured maximum if expiry is UINT64_MAX. expire_time = server_time + timeout if timeout >= 0, else server_time + token_lifetime.\n- With this rule, timeout 0 makes the mapping expire on the next clock advance. Proposed fix: if timeout <= 0 use token_lifetime, and always cap at token_lifetime.\n- Reuse or create the mapping, then send the challenge under the mapping's send key.\n\n**Server receive.** Find the slot by address and use its mapping. Otherwise find a mapping. With no key, drop everything except type byte 0. Apply replay protection to slot traffic.\n\n**Server response handling.** Require a history index and authenticate the challenge with the stored tag. Ignore it if the address or client_id already has a slot. If full, deny using the mapping's nonce. Otherwise assign the lowest free slot.\n\n**Slot install (proposed).** Set the mapping's client index, set expire_time to -1, mark history consumed, reset replay state and the per-slot sequence, then send a keep-alive (client_index, max_clients). Keep sending it at R. Responses from an already connected address are ignored, so this repeat is what recovers a lost keep-alive.\n\n**Confirmation and removal.**\n- The first keep-alive or payload from the client marks the slot confirmed.\n- A slot times out when timeout > 0 and last_receive + timeout <= time.\n- A disconnect from a mapped, unconnected address consumes the matching history entry and removes the mapping.\n- Proposed: send 10 redundant disconnects when closing voluntarily.\n\n**Restart protection (documented).** Ignore tokens whose expiry - max_lifetime is earlier than server start.\n\n**Proposed tuning.** R = 10 Hz, timeout 5 s, token lifetime 30 s, replay window 256, mapping capacity 1024, history capacity 2048.",
+  "cost": "**Operations per packet.**\n- New request: 1 private-token decrypt, 2 key derivations, 1 challenge encrypt, 1 packet encrypt.\n- Retransmitted request: the same without the key derivations.\n- Response: 1 packet decrypt and 1 challenge decrypt.\n- Client in state 1: 1 derivation per candidate packet, plus 1 more on an accepted challenge.\n\n**Scans.** With linear tables, each unknown-address packet costs O(S + M) for S slots and M used mappings. History adds O(H) for H entries. Unauthenticated requests can force the token decrypt, so rate-limit by source and cap packets drained per tick.\n\n**Memory per mapping (proposed layout).** Keys 64 + tag 16 + salt 32 + nonce 8 + address 20 + two doubles 16 + three ints 12 = 168 bytes. 1024 entries take 172,032 bytes before padding.\n\n**Profiling plan.** Count and time decrypts, derivations and table probes per tick. Run a full handshake wave, then a flood of invalid requests from many addresses. Record the worst tick time and mapping occupancy. No performance figures have been measured.",
+  "risks": "- **Client stays in state 1 although the server sends challenges:** salt order, derivation direction or associated data differ. On test builds only, log prefix, sequence, nonce and a key fingerprint.\n- **Response always rejected:** the wrong token tag or challenge sequence is in use, or a retransmitted request regenerated the mapping. Check that the nonce is stable across retransmits.\n- **Stuck in state 2:** the accept keep-alive was lost and not repeated.\n- **Retry with the same token times out:** the history entry is consumed, or pending with a different salt or address. This is intended, so fetch a new token.\n- **Key and nonce reuse:** caused by resetting a sequence while keeping keys, reusing a salt and server nonce pair, or restarting the challenge sequence with an old challenge key. Generate a new challenge key at each start and audit (key, nonce) pairs in tests.\n- **Stale mappings or lost slots:** the table overwrote an owned entry. Assert that each occupied slot's mapping points back to it.\n- **Failover ends early with -6:** the token lifetime is shared across all servers. Keep lifetime above server count × timeout, plus margin.\n- **Spoofed packets disturb state:** check the source address before replay or state updates.",
+  "fixture": "**Inputs (proposed values).** Token with servers A (silent) and B, lifetime 30 s, timeout 5 s, R = 10 Hz, C = 300. The client connects at t = 0 and updates at whole seconds, before the servers each tick. B has 4 slots, all free.\n\n**Failover.**\n- Requests go to A at t = 0..6, so 7 sends.\n- At t = 5, 0 + 5 < 5 is false. At t = 6 it is true, after that tick's send, so the client switches to B.\n- The switch sets last_send = 5 and last_receive = 6, and keeps connect_start = 0.\n- t = 7: the request is sent to B, and B processes it.\n- t = 8: the client receives the challenge, enters state 2 and sends a response in the same update's send phase. B accepts it.\n- t = 9: the client gets the keep-alive: state 3, index 0, max 4. Token expiry 9 >= 30 was false on every earlier handshake tick.\n\n**Wire sizes.**\n- Challenge at global sequence 2^63 needs 8 sequence bytes. Prefix = 2 | (8 << 4) = 0x82. Length = 1 + 8 + 8 + (8 + 300) + 16 = 341.\n- Denial at the same sequence: prefix 0x81, length 1 + 8 + 8 + 16 = 33.\n- First response at client sequence 0: prefix 0x13, length 1 + 1 + 8 + 300 + 16 = 326.\n\n**Expiry.** A mapping created at server time 100 with timeout 5 has expire_time 105. With no other access it is found at 105.0 and not found at 105.1. A find refreshes last_access but not expire_time.",
+  "test": "These tests are specified here and have not been run.\n\n**Normal.**\n- Run the fixture on a zero-delay in-memory wire. Require exactly those states, index and sizes, and one connect callback.\n- Drop the first challenge. The retransmit must yield the same server nonce and keys, and the handshake must complete.\n- Drop the first accept keep-alive. The repeat must complete the connection.\n\n**Boundary.**\n- Flip one bit in each of prefix, sequence, server nonce, ciphertext and tag. Nothing may change state.\n- Decrypt a challenge with the wrong sequence or token tag. It must fail.\n- Keep-alive pairs (index, max) of (-1,256), (0,0), (0,257), (5,5) and (6,5) must be ignored.\n- With full slots and no other server, the client ends with -1.\n- A token with no usable address family gives -5.\n- At exactly last_receive + timeout, the client does not time out but the server slot does.\n\n**Regression.**\n- A valid packet from the wrong source must not advance replay state.\n- A consumed token presented again, or a pending token with a new salt, must be refused.\n- Abort before connecting, then retry with the same token: refused.\n- Expire and remove mappings, then check that their keys are zero.\n- Two servers that both use global sequence 2^63 must not repeat a (key, nonce) pair.\n\n**Acceptance.** All cases are deterministic with injected clocks and randomness, with no assertion failures and no duplicate slot for an address or client_id.",
+  "evidence": [
+    {
+      "path": "netcode.c",
+      "start": 1414,
+      "end": 1463,
+      "symbol": "netcode_encrypt_challenge_token"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1764,
+      "end": 1821,
+      "symbol": "prefix_byte"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1883,
+      "end": 1919,
+      "symbol": "additional_data"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3221,
+      "end": 3236,
+      "symbol": "netcode_client_reset_before_next_connect"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3291,
+      "end": 3325,
+      "symbol": "server_address_index"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3346,
+      "end": 3405,
+      "symbol": "netcode_bytes_equal_8"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3449,
+      "end": 3508,
+      "symbol": "candidate_server_nonce"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3510,
+      "end": 3567,
+      "symbol": "has_server_nonce"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3662,
+      "end": 3681,
+      "symbol": "NETCODE_PACKET_SEND_RATE"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3721,
+      "end": 3753,
+      "symbol": "netcode_client_connect_to_next_server"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3765,
+      "end": 3814,
+      "symbol": "connect_token_expire_seconds"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4080,
+      "end": 4135,
+      "symbol": "netcode_encryption_manager_entry_expired"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4137,
+      "end": 4182,
+      "symbol": "netcode_encryption_manager_remove_encryption_mapping"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4301,
+      "end": 4316,
+      "symbol": "NETCODE_CONNECT_TOKEN_HISTORY_FULL"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5049,
+      "end": 5098,
+      "symbol": "token_lifetime"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5099,
+      "end": 5147,
+      "symbol": "challenge_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5256,
+      "end": 5313,
+      "symbol": "netcode_server_find_client_index_by_id"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5355,
+      "end": 5409,
+      "symbol": "netcode_connect_token_entries_consume"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5457,
+      "end": 5500,
+      "symbol": "read_packet_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5615,
+      "end": 5630,
+      "symbol": "client_timeout"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6748,
+      "end": 6754,
+      "symbol": "crypto_aead_chacha20poly1305_ietf_decrypt"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6757,
+      "end": 6767,
+      "symbol": "netcode_derive_packet_key"
+    },
+    {
+      "path": "netcode.c",
+      "start": 13299,
+      "end": 13311,
+      "symbol": "global_sequence"
+    },
+    {
+      "path": "netcode.h",
+      "start": 97,
+      "end": 106,
+      "symbol": "NETCODE_CLIENT_STATE_CONNECTED"
+    },
+    {
+      "path": "netcode.h",
+      "start": 307,
+      "end": 316,
+      "symbol": "max_connect_token_lifetime"
+    }
+  ],
+  "files": [
+    "netcode.c#L1414-L1463",
+    "netcode.c#L1764-L1821",
+    "netcode.c#L1883-L1919",
+    "netcode.c#L3221-L3236",
+    "netcode.c#L3291-L3325",
+    "netcode.c#L3346-L3405",
+    "netcode.c#L3449-L3508",
+    "netcode.c#L3510-L3567",
+    "netcode.c#L3662-L3681",
+    "netcode.c#L3721-L3753",
+    "netcode.c#L3765-L3814",
+    "netcode.c#L4080-L4135",
+    "netcode.c#L4137-L4182",
+    "netcode.c#L4301-L4316",
+    "netcode.c#L5049-L5098",
+    "netcode.c#L5099-L5147",
+    "netcode.c#L5256-L5313",
+    "netcode.c#L5355-L5409",
+    "netcode.c#L5457-L5500",
+    "netcode.c#L5615-L5630",
+    "netcode.c#L6748-L6754",
+    "netcode.c#L6757-L6767",
+    "netcode.c#L13299-L13311",
+    "netcode.h#L97-L106",
+    "netcode.h#L307-L316"
+  ],
+  "excerpted": [
+    "netcode.c"
+  ],
+  "blobs": {
+    "netcode.c": "caba575a2a8778ef653481d3741e58ef2d70a2d8",
+    "netcode.h": "24439bf37494679b70e5e5ddf04b9382c66b10c1"
+  },
+  "verify": {
+    "score": 0.862,
+    "supported": 25,
+    "unsupported": 4,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "At t = 8 the client enters state 2 and sends a response in the same update's send phase.",
+        "verdict": "unsupported",
+        "note": "The send logic for the response state is not among the supplied lines."
+      },
+      {
+        "section": "fixture",
+        "claim": "At t = 9 the client gets a keep-alive from B and reaches state 3 with index 0 and max 4.",
+        "verdict": "unsupported",
+        "note": "The server code that installs a slot and first sends the keep-alive is mostly omitted, so its timing is not shown."
+      },
+      {
+        "section": "fixture",
+        "claim": "The challenge packet at sequence 2^63 has prefix 0x82 and length 341 with a 300-byte challenge field, including an 8-byte challenge sequence in the body.",
+        "verdict": "unsupported",
+        "note": "The prefix follows from the shown formula, but the serialization of the challenge body is omitted."
+      },
+      {
+        "section": "fixture",
+        "claim": "The denial packet at sequence 2^63 is 33 bytes with prefix 0x81.",
+        "verdict": "unsupported",
+        "note": "The denied-packet body serialization is not shown, so the total length cannot be confirmed."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:50:30.146Z"
+  },
+  "brief": "In-engine view of a lone player avatar on a dim spawn pad, facing a server gateway ringed with unlit player slots. The focal subject is one oversized amber capsule, sealed with a lock shape matching only the gateway's core. A thin cyan overlay traces its round trip from gateway to avatar and back. An empty dashed cradle at the gateway shows that no challenge record is kept; along the return path, one slot lights."
+}

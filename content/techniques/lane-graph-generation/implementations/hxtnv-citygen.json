@@ -1,0 +1,174 @@
+{
+  "id": "lane-graph-generation--hxtnv-citygen",
+  "technique": "lane-graph-generation",
+  "variant": "Turn-aware connectors driving road markings",
+  "repo": "hxtnv/citygen",
+  "sha": "4a3391de7ff913b75f506447eef221a54e24ac49",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Derive lanes, junction connectors and ranked control from a laid-out road network, then generate stop bars, turn arrows and lane lines from those same lane records so paint and traffic use one set of rules.",
+  "needs": "Basic 2D vector maths, polyline interpolation and a painter that accepts quads or convex polygons.\n\nInputs you must supply:\n- Per road: samples (x, y, z, unit direction dx/dz, cumulative distance s in metres), start/end node ids, trimStart/trimEnd (length hidden under each junction), half width, and mid-block crossing distances.\n- Per road section: inner (median edge offset), band (outer edge of the lanes), lane count per direction, lane width, speed in m/s, rank, median type.\n- Per junction: node position, optional control override, optional bulb radius, crossings, and arms. Each arm has a unit direction pointing away from the node, road id, end, half, trim, walk width, kind, class and optional section.\n\nTwo helpers are called but not included in the supplied files: turnLanesAt (are turn lanes enabled at this end?) and medianBlocks (does this median prevent crossing?). Replace both with explicit booleans.",
+  "mechanism": "OBSERVED. A pure per-road function produces lanes and approaches. The whole-network builder and the marking generator both call it, so split points, offsets and permitted turns cannot drift apart.\n\nTurn classification. For incoming arm A (pointing outward), travel is T = -A. For another arm O, angle = atan2(O.dz*T.x - O.dx*T.z, O.dx*T.x + O.dz*T.z), positive to the right. The smallest |angle| below 0.7 rad is the only straight arm. Every other arm is right if its angle is positive, otherwise left. A connector with |angle| > 2.6 rad is relabelled a U-turn, but lane permission still uses left/right.\n\nControl. Rank comes from the section if present. Otherwise: highway 4, road 3, dirt 0, main street 3, local street 1, lane 0, other street 2. With fewer than three arms there is no control. An arm below the top rank stops. If fewer than three arms share the top rank, those arms have priority. If three or more share it, a three-arm junction gives priority to an arm with an equal-rank straight continuation and stops the stem; larger junctions become all-way stops. Overrides: stop forces stop everywhere, none removes control, yield turns ranked stops into yields and leaves the rest uncontrolled. Signals replace every approach's control when explicitly requested. In automatic mode they apply with at least three main-street arms, or with at least one main arm, two arms of rank 3 or more, and a split approach.\n\nSplitting. One lane at least 6 m wide can become two equal lanes near a junction. Inner takes left, or straight if there is no left; outer takes the remaining ways. Existing multi-lane approaches keep their lanes: straight is allowed from all, left only from the innermost, right only from the outermost. A lane left with nothing receives all ways.\n\nConnectors. Each permitted lane/arm pair gets a path. Left joins the innermost departing lane, right the outermost, and straight the same index clamped to the available count.\n\nSOURCE DISCREPANCY, found by algebra. The path comment describes a quadratic through the forward intersection of the two lane lines. The outgoing distance u is computed with the opposite sign to the stated equation p + a*t = q - b*u. Ordinary right-angle turns therefore give negative u, fail the u > 0.5 test and use the cubic Hermite fallback. The fixture shows this.",
+  "contract": "Units are metres, radians and m/s. The ground plane is x/z with y as height. Right of direction (dx,dz) is (-dz,dx). Road distance s always follows the road's own direction, and positive offset is right of that direction, even for traffic travelling backwards (sign = -1).\n\nLane: id, road, sign, kind (travel/turn), s0 < s1, signed offset, width, speed, turns, path in travel order, next ids, crossable flag.\nApproach: id, junction, road, end, sign, turns, lane ids inside-out, split distance or null, arrow-start distance or null, stop interval or null, control.\nConnector: id, junction, from lane, to lane, turn, path.\nSignal post: position, facing, distance to each lane, mast flag.\nMarks: stop rectangles (s0,s1,o0,o1,dashed), arrows (tail s, offset, sign, turns) and lines (s0,s1,offset,dashed).\n\nOwnership: the graph owns all its records. Per-road ids are local and must be rebased when merged. The source caches one graph per layout object with weak keys, so an edit must produce a new layout object or invalidate the cache.\n\nBoundaries: fewer than two samples, or driven length below 0.5 m, yields no lanes. A road end without a junction yields a lane but no approach. Dirt roads and streets of class lane receive no marks, though lanes are still generated. Sampling clamps at polyline ends.",
+  "steps": [
+    "Build the inputs and a sampler. Interpolate position by s, take direction from the containing segment, and place a lane point at centre + offset * (-dz, dx). Divide each lane into max(1, ceil(length/4)) intervals and reverse the points when sign is -1.",
+    "Match each road end to its arm. Compare the direction from the endpoint to a point min(16, length/3) along the road; require the same end, half width within 1e-6 and dot product above 0.95, then keep the best. PROPOSED: if your junction stores stable road-end ids, match by those instead.",
+    "Classify turns for each arm and compute ranked control with overrides. Order turn lists left, straight, right. Leave signals for the network pass.",
+    "For each travel direction, compute the mouth, available room, stop interval and split decision. Emit either one upstream lane feeding inner and outer lanes, or the unchanged lanes. Then emit an approach if a junction arm matched and has at least one way on.",
+    "Merge roads, adding the lane base index to lane ids, next ids and approach lane ids. Index departing lanes by arm, sorted by absolute offset. Then upgrade control to signals per junction.",
+    "Generate connectors for every approach lane and permitted arm. Handle a one-arm bulb separately, with a path round the back of the bulb. Create signal posts last.",
+    "Generate marks from the per-road lanes and approaches: stop bar, arrows, then separators. Convert (s, offset) to world positions with the same sampler used for lanes.",
+    "Draw debug overlays for lane ids, permitted turns, connectors and marks, then run the fixture before adding detailed meshes."
+  ],
+  "integration": "UPDATE ORDER: road layout and junction trims -> per-road lanes -> merge -> signals -> connectors and posts -> marks -> paint mesh and traffic. Rebuild after a layout edit, not every frame.\n\nOBSERVED APPROACH RULES\n- L is total length; start = trimStart, finish = L - trimEnd, driven = finish - start.\n- mouth is finish for sign +1 and start for sign -1. back(b) = mouth - sign*b.\n- An end is real when it offers at least two distinct turn categories.\n- room = driven/2 if the opposite end is real, otherwise driven - 10.\n- A mid-block crossing at c has b = sign*(mouth-c). Keep it when -1.5 < b < room+1.5.\n- far starts at 1. For kept crossings with b < 12, far = max(far, b+2.5). For a junction crossing on this road end, far = max(far, c1 - trimHere + 1), where c1 is that crossing's far distance and trimHere is this end's trim.\n- near = far+0.5. A stop is wanted with a matched arm and either non-none control or enabled turn lanes at a real end. It fits if near+0.5 < max(room, 0.45*driven). Its interval lies between back(far) and back(near).\n- turnLength = min(30, room). Split only if turn lanes are enabled, there is one lane at least 6 m wide, the end is real, a stop exists, turnLength >= 14, and every kept crossing has b < far or b-2.5 > turnLength.\n- With H = band-inner, split offsets are sign*(inner+H/4) and sign*(inner+3H/4), each H/2 wide. The upstream lane is at sign*(inner+H/2). For n unchanged lanes, offset = sign*(inner+(i+0.5)*H/n).\n- A split lane whose only way is left or right has kind turn and speed min(roadSpeed, 9).\n\nOBSERVED MARK RULES\n- Bars span inner+0.3 to inner+H-0.3, signed. Yield bars are dashed.\n- bar is the stop edge met first by traffic: s0 for sign +1, s1 for -1. Arrow length is 3*1.4 = 4.2 m; tail = bar - sign*6.2.\n- D = |bar-split|. Add a second arrow row 14 m upstream when D >= 23.2.\n- On a split, the separator is solid for min(12, D/2) before the bar and dashed upstream to the split.\n- With enabled turn lanes that are not one wide lane, arrows start at back(min(30,room)). No arrows or lines appear if that stretch is under 7.2 m; otherwise separators are solid throughout.\n- A wide lane that fails the split test keeps its stop bar but gets no arrows.\n\nARROW SHAPE, in unstretched [forward,right] metres. Stem half width is 0.13. A straight head runs from 2 to 3 with half width 0.45. A turn branches at 0.75 when combined with straight, otherwise 1.55. It bends through a 0.55 radius quarter circle in six pieces and ends in a sideways head 0.85 long with half width 0.42. Centre the lateral bounds, then multiply forward by 1.4.\n\nCONNECTOR PATH. Let p,q be the endpoints, a,b the unit travel directions, D=q-p, gap=|D|, and N=max(4,ceil(gap/2)). The effective source path for normal turns is Hermite interpolation with tangents gap*a and gap*b; height is linear.\nPROPOSED CORRECTION if you want the described quadratic: cross=a.x*b.z-a.z*b.x; t=(D.x*b.z-D.z*b.x)/cross; u=(a.x*D.z-a.z*D.x)/cross. Use control point p+a*t only when |cross|>0.15 and both t and u lie strictly between 0.5 and 2*gap; otherwise use Hermite. Choose one mode and lock it in tests.\n\nSIGNAL POST. With a straight arm, move trim+2.5 along it and half+0.9 to its right (1.6 instead of 0.9 without a sidewalk). Without one, use the far kerb of crossing arms. Fit a mast only when approach half >= 5 and every pole-to-lane reach is between 1 and 6.6 m.\n\nBULB. Interpolate angle round the node, choosing the sweep whose middle faces away from the street. Blend from endpoint radii towards bulb-half/2-1 using sin(pi*t).\n\nCONNECT OUTPUTS: traffic follows lane.next within a road and connector.from/to across junctions. The painter consumes marks only and never re-derives turns.",
+  "cost": "DERIVED, not measured. A lane has max(1,ceil(length/4))+1 points; a non-bulb connector has max(4,ceil(gap/2))+1. In the four-road fixture each road has 17+9+9+24 = 59 lane points and each approach has 9+10+5 = 24 connector points. The total is 4*(59+24) = 332 points. At three 64-bit floats each, that is 7,968 bytes of raw coordinates, excluding object and array overhead.\n\nEach lane point scans road samples linearly, so sampling costs O(points * samples) in the worst case. PROPOSED: advance a cursor monotonically to reach O(points + samples) per lane. Connector work is proportional to permitted lane/arm pairs.\n\nProfile layout-to-graph, mark generation and mesh upload separately. Record roads, samples, lanes, connectors, points, allocations and median/95th-percentile rebuild time for small, typical and largest maps. Confirm that unchanged frames perform no graph rebuild.",
+  "risks": "- Left and right swapped: the engine has different handedness. Draw T and (-T.z,T.x), then check one known right arm.\n- Ordinary turns do not follow the expected quadratic: the source sign discrepancy selects Hermite. Log t, u and the chosen branch.\n- Reverse lanes appear on the wrong side: travel sign was applied twice. Offset is already signed relative to road direction, so use road direction when sampling.\n- Connectors join unrelated roads: ids were not rebased, or an arm match failed. Assert endpoint equality and log the best arm dot product.\n- Signals appear without a stop bar: stop placement uses ranked control before the signal upgrade. An explicitly signalled priority approach without turn lanes can have a null stop. PROPOSED: resolve signals first, or recompute stops afterwards, if every signal needs a bar.\n- Turn lanes vanish: inspect room, stop presence, real-end status, width and crossing distances; a crossing inside the turn stretch blocks the split.\n- Several side arms collapse into one category: turn lists contain categories, not arm ids. Inspect the connectors, which retain each destination.\n- Stale paint after an edit: the layout was mutated while its identity-keyed cache survived. Compare layout versions.\n- The supplied files do not show painting, traffic movement, signal timing or conflict resolution. A generated connector does not guarantee collision-free movement.",
+  "fixture": "Node (0,0,0) has four main-street arms: W(-1,0), E(1,0), N(0,-1), S(0,1). Each is a separate straight 100 m road with only one end at the node, trim 8 there and 0 at the other end. All have half=7, walk>0, inner=0, band=7, one 7 m lane each way, speed=13, rank=3, turn lanes enabled, automatic control and no crossings. W runs from (-100,0) to the node; the others run outward from it.\n\nFor W inbound (sign +1): driven=92, mouth=92, room=82, far=1, near=1.5, turnLength=30.\nExpected lanes:\n- upstream s 0..62, offset 3.5, width 7\n- inner s 62..92, offset 1.75, width 3.5, [left], kind turn, speed 9\n- outer s 62..92, offset 5.25, width 3.5, [straight,right], kind travel, speed 13\n- outbound s 0..92, offset -3.5, width 7\n\nStop: s 90.5..91, offsets 0.3..6.7. bar=90.5 and D=28.5, so arrow tails are at 84.3 and 70.3, two arrows per row. The front row's nominal tip is 88.5, 2 m before the bar. Separator at offset 3.5: dashed 62..78.5, solid 78.5..90.5.\n\nRanked control is stop on all four equal arms; four main arms then upgrade it to signal. W's pole is at (10.5,0,7.9), its reaches are 6.15 and 2.65, and mast=true.\n\nW connectors: inner->N left, outer->E straight, outer->S right. The full junction has 12 connectors and 16 lanes.\nRight turn: p=(-8,5.25), q=(-3.5,8), a=(1,0), b=(0,1), D=(4.5,2.75), gap=5.27375, N=4. The source gives t=4.5, u=-2.75, so it uses Hermite. Midpoint = (-5.09078, 5.96578) in x,z. The proposed corrected form gives u=2.75, control point (-3.5,5.25) and midpoint (-4.625,5.9375).",
+  "test": "These are specified checks; none has been executed. Use absolute tolerance 1e-4 unless exact equality is stated.\n\nNORMAL\n1. Build the fixture. Require 16 lanes, 4 approaches, 12 connectors, 4 signal posts and all listed W values.\n2. For every connector, require its first and last points to equal the source lane's end and target lane's start. Check the midpoint for the selected path mode.\n3. Rotate all positions and directions by 90 degrees. Require identical turn sets, s intervals and offsets.\n\nBOUNDARY (W road, opposite end not real)\n4. Set driven=24 by changing road length to 32. Require room=14 and a split. At driven=23.99, require no split and no arrows while the stop remains.\n5. Restore length and add a mid-block crossing at s=88. Require b=4, stop 85..85.5, D=23, one arrow row at 78.8, and a dashed/solid change at 73.5.\n6. Put the crossing at s=72 instead. Require no split, because b=20 blocks the 30 m stretch.\n7. Set driven to 0.49 and require no lanes. Remove the junction and require lanes but no approach.\n\nCONTROL\n8. T junction, three non-main arms of rank 2, collinear pair plus stem: require none on the pair and stop on the stem. With yield override, the stem becomes yield and its bar is dashed.\n9. Four arms with ranks 3,3,1,1 and no signals: require none on rank 3 and stop on rank 1.\n\nREGRESSION\n10. Rebuild identical input and compare serialized records exactly. Rebuild from a new layout after moving one arm and confirm no stale graph is returned.\n11. Compare each arrow's turns and offset with its lane; both must match exactly. Accept only if every check passes.",
+  "evidence": [
+    {
+      "path": "src/core/lanes.ts",
+      "start": 124,
+      "end": 159,
+      "symbol": "TURN_LANE_MIN"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 163,
+      "end": 211,
+      "symbol": "armTurns"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 214,
+      "end": 236,
+      "symbol": "armOf"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 243,
+      "end": 278,
+      "symbol": "rankedControl"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 292,
+      "end": 345,
+      "symbol": "roadLanes"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 347,
+      "end": 393,
+      "symbol": "wantsStop"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 396,
+      "end": 417,
+      "symbol": "lanePath"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 419,
+      "end": 464,
+      "symbol": "leaving"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 466,
+      "end": 525,
+      "symbol": "atJunction"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 542,
+      "end": 566,
+      "symbol": "roundBulb"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 573,
+      "end": 604,
+      "symbol": "connectorPath"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 606,
+      "end": 652,
+      "symbol": "signalPost"
+    },
+    {
+      "path": "src/core/lanes.ts",
+      "start": 657,
+      "end": 668,
+      "symbol": "sampleOn"
+    },
+    {
+      "path": "src/core/lane-marks.ts",
+      "start": 22,
+      "end": 77,
+      "symbol": "SECOND_ARROWS"
+    },
+    {
+      "path": "src/core/lane-marks.ts",
+      "start": 83,
+      "end": 136,
+      "symbol": "roadMarks"
+    },
+    {
+      "path": "src/core/lane-marks.ts",
+      "start": 140,
+      "end": 197,
+      "symbol": "arrowShape"
+    }
+  ],
+  "files": [
+    "src/core/lanes.ts#L124-L159",
+    "src/core/lanes.ts#L163-L211",
+    "src/core/lanes.ts#L214-L236",
+    "src/core/lanes.ts#L243-L278",
+    "src/core/lanes.ts#L292-L345",
+    "src/core/lanes.ts#L347-L393",
+    "src/core/lanes.ts#L396-L417",
+    "src/core/lanes.ts#L419-L464",
+    "src/core/lanes.ts#L466-L525",
+    "src/core/lanes.ts#L542-L566",
+    "src/core/lanes.ts#L573-L604",
+    "src/core/lanes.ts#L606-L652",
+    "src/core/lanes.ts#L657-L668",
+    "src/core/lane-marks.ts#L22-L77",
+    "src/core/lane-marks.ts#L83-L136",
+    "src/core/lane-marks.ts#L140-L197"
+  ],
+  "blobs": {
+    "src/core/lanes.ts": "6319a00cf9088ad3e31c276df2d8b5d58e4d4f6c",
+    "src/core/lane-marks.ts": "546c31c7c2326f18a04e2b81df0e1c82bce9a852"
+  },
+  "verify": {
+    "score": 0.929,
+    "supported": 26,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The pipeline order places mark generation after merging, signal upgrades, connectors and posts.",
+        "verdict": "unsupported",
+        "note": "roadMarks calls roadLanes on its own and the lines show no ordering between it and the graph build."
+      },
+      {
+        "section": "steps",
+        "claim": "The sampler takes its direction from the containing segment.",
+        "verdict": "unsupported",
+        "note": "The sampler returns the stored direction of the segment's first sample (line 664), and the lines do not show that this equals the segment's direction."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:40:44.061Z"
+  },
+  "brief": "High three-quarter in-engine view of one generated town junction, filling the frame. The near approach widens from one lane into two, with large painted arrows: inner turns left, outer goes straight or right. Thin glowing curves continue from each arrow across the asphalt into matching exit lanes, cyan from the inner lane, amber from the outer. Sidewalks and simple procedural buildings frame the corners, muted so markings and curves dominate. No text, numbers, logos or interface."
+}

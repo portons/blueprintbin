@@ -1,0 +1,171 @@
+{
+  "id": "planet-terrain--anisb-large-cbt",
+  "technique": "planet-terrain",
+  "variant": "Double-precision LEB matrix vertex decoding",
+  "repo": "AnisB/large_cbt",
+  "sha": "7351e6fc603b9b2c2ab4da399b13a9ab0f327398",
+  "tech": "HLSL / C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Turn each longest-edge-bisection (LEB) heap ID directly into child and parent triangle corners using a 64-entry matrix table, then project them onto a sphere in double precision.",
+  "needs": "- Compute shaders or CPU jobs with 64-bit unsigned integers. fp64 is needed for the precise path.\n- A base triangle mesh around the planet centre, with no vertex at the origin. Corners are ordered v0, v1, v2, and the edge to bisect is v0–v2.\n- An external system that allocates bisector slots, chooses splits and merges, and keeps neighbours conforming. The supplied files only consume its heap IDs and index list.\n- Planet centre and radius in one length unit.\n\nNot supplied, so replacements below are proposals: the element-position helper (`EvaluateElementPosition`), base-depth numbering, constant-buffer types, displacement, drawing, and the code that dispatches the shader.",
+  "mechanism": "**Why it works.** A bisector's path is stored in the bits of its heap ID. After the leading 1, each bit selects one of two halves. Each choice is a fixed 3×3 barycentric matrix, so a whole path is a matrix product and needs no stored ancestors.\n\n**Split rule (observed).** For bit b and c = 1−b, the rows of S(b) are (0,b,c), (½,0,½), (b,c,0). Applied to corners (v0,v1,v2):\n- b = 0 gives (v2, mid(v0,v2), v1).\n- b = 1 gives (v1, mid(v0,v2), v0).\n\nBits are read from most to least significant, and each new matrix multiplies on the left: M = S(last)·…·S(first). Tree depth is the index of the highest set bit.\n\n**Table (observed).** With table depth 5, the CPU builds 2·2⁵ = 64 float matrices. Entry 0 is identity, and entry i ≥ 1 is the full decode of heap ID i. The shader copies them to group-shared memory, one entry per thread, then issues a barrier. The 64-thread group exactly covers the table.\n\n**Tabulated decode (observed).** While ID > 31, use index (ID & 31) | 32, right-multiply the accumulator by that entry, and shift the ID right by 5. Finish with the entry for the remaining ID. Right multiplication is correct because the lowest bits, which are the last splits, are consumed first.\n\n**Mixed precision (observed).** The double version accumulates two float products: m1 while the remaining ID exceeds 32 bits, then m2 for the rest. It converts both to double and forms m1·m2. The untabulated double parent-child version similarly puts up to 32 leading parent splits in one float matrix and the rest in another.\n\n**Why float factors are enough (derived, not stated in the source).** After d splits, every entry is a non-negative multiple of 2^−ceil(d/2) and at most 1. Float32 holds such values exactly up to d = 48. Each factor covers at most about 35 splits, and the double product needs at most 32 fractional bits, so matrix decoding adds no rounding for 64-bit IDs. Rounding starts when weights meet base positions and during projection.\n\n**Parent and child (observed).** The parent is decoded from ID/2. The child is one more double split using bit 0. At depth 0, the tabulated versions set child = parent.\n\n**Projection (observed).** For a decoded point p, output = centre + p·invsqrt(p·p)·radius. The custom inverse square root seeds from the double's bit pattern using 0x5fe6eb50c7b537a9 − (bits >> 1), then runs three Newton steps y ← y(1.5 − 0.5·n·y²). Without fp64, the shader uses ordinary normalisation.\n\n**Fourth point (observed).** When depth exceeds base depth, one parent corner is also exported: parent p0 for even IDs, p2 for odd. That is the parent corner missing from the child.",
+  "differs": "The unit here is one triangle identified by a 64-bit path. Planet-Generator builds square cube-face patches with N×N vertices, borders and dipped skirts. Tailfin recentres three flat height windows, and mote refines volumetric B-spline bricks from parent data. This decoder needs no parent geometry: a 64-matrix table reconstructs both child and parent corners from the ID, and double-precision projection places them on the sphere. In exchange, it needs 64-bit integers, preferably fp64, and a separate system that keeps bisectors conforming. The supplied files provide no height sampling, normals, streaming or split selection. Pick it for GPU-driven adaptive triangle meshes spanning planetary to ground scale. Prefer patches or windows for simple grid meshes and tiled map data, and mote's bricks for volumetric terrain.",
+  "contract": "**Inputs**\n- Heap IDs: uint64, one per slot, owned by the subdivision system. Zero is not a valid node.\n- Active list: uint slot indices.\n- Base vertices: float3 (observed), relative to the planet centre. Only direction matters after projection, but magnitudes affect the interpolation.\n- Matrix table: 64 float3x3, immutable, owned by the renderer for its lifetime.\n\n**Attribute layout (observed).** Array element i holds coordinate i of all three corners, for example (v0.x, v1.x, v2.x). Output corner r of coordinate i is dot(row r of M, element i). Convert to or from per-corner storage explicitly.\n\n**Output (observed layout).** For slot s and capacity N:\n- child corners are at 3s, 3s+1 and 3s+2;\n- the missing parent corner is at 3N+s.\n\nIndexing uses the slot, not the position in the active list. Positions include the planet centre and share the radius unit. They lie on the undisplaced sphere.\n\n**Boundaries.** At base depth, the parent entry is not written, so consumers must not read it. Inactive slots keep old values unless cleared. A separate clear pass zeros every vertex.",
+  "steps": [
+    "Write S(b) and a scalar bit-by-bit decoder on the CPU using doubles. Confirm that multiplying on the left reproduces the two corner rules. Keep this decoder as the reference.",
+    "Build the 64-entry float table: identity at 0, then the reference decode of IDs 1–63. Upload it once. Test row/column layout by reading back entry 2, whose logical rows must be (0,0,1), (0.5,0,0.5), (0,1,0).",
+    "Load the table into group-shared memory. With 64 threads, each copies its own index, followed by a group barrier before any early exit. With another group size, use a loop that covers all 64 entries, or read the buffer directly.",
+    "Split each full heap ID into a base-triangle index and a local ID using the integration rule. Fetch the three base corners, convert them to double, and transpose them into three coordinate vectors.",
+    "Decode the parent matrix from localID >> 1 with the five-bit loop. Use one float accumulator while the remaining ID exceeds 0xffffffff and a second afterwards. Multiply the two in double. If the parent ID is zero, use identity.",
+    "Form the child matrix by left-multiplying the parent by S(localID & 1), or copy the parent at local depth 0. Apply both matrices to the original coordinate vectors, taking care not to overwrite the input before both are evaluated.",
+    "Project the three child corners and, where a parent exists, the missing parent corner. Write them to the slot-based layout.",
+    "Connect a vertex consumer that subtracts the camera in double before converting to float. Then run the fixture and compare all paths with the reference decoder."
+  ],
+  "integration": "**Observed order.** Load the shared table, read the active count, and exit surplus threads. Then map the list entry to a slot, read its heap ID, evaluate child and parent, project, and write. The count is indirect-buffer element 9 in a pre-rendering frame, otherwise element 8 divided by 4. This is specific to that renderer; a port should pass an explicit count.\n\n**Proposed frame order**\n1. Finish split/merge updates and heap-ID writes.\n2. Build the active list and count.\n3. Issue a write-to-read barrier.\n4. Decode positions.\n5. Apply displacement, if any.\n6. Issue another barrier and draw.\n\n**Proposed base mapping.** Let B be the smallest integer with 2^B ≥ base triangle count, and give triangle t the root ID 2^B + t. For ID h with highest set bit D:\n- n = D − B\n- t = (h >> n) − 2^B\n- localID = 2^n | (h & (2^n − 1))\n\nReject h = 0, D < B or t outside the mesh. A 64-bit ID allows n ≤ 63 − B.\n\n**Tuned values**\n- Observed: table depth 5, group size 64, three Newton steps.\n- Proposed: keep these initially. Add a fourth Newton step, or use native double square root, if sub-millimetre absolute radius matters.\n\n**Proposed draw connection.** Compute cameraRelative = float3(positionDouble − cameraDouble) and use a view matrix without translation. Casting the absolute position to float first discards the benefit. Use slot and corner number to fetch vertices, and choose winding by a face-normal test on the base triangle; S(0) and S(1) both have determinant +0.5, so each split preserves corner orientation.\n\n**Displacement (proposed).** Evaluate height from the undisplaced unit direction, then add height × direction. Neighbouring triangles must use identical height inputs.\n\n**Fallback.** The observed no-fp64 path uses floats and standard normalisation. For large planets, a proposed alternative is to decode on the CPU in doubles and upload camera-relative floats. If the table is unavailable, use bit-by-bit decoding.",
+  "cost": "**Derived, not measured.** The table is 64 × 9 × 4 = 2,304 bytes, both in the buffer and in each group's shared memory, assuming tightly packed matrices.\n\nIf an output position is three doubles (24 bytes), each slot needs 4 × 24 = 96 bytes. A capacity of 1,048,576 slots needs 96 MiB. The active count affects compute work, not this allocation.\n\nAt local depth 40, the parent has depth 39. Tabulated decoding uses eight float matrix products: two in m1, five in the m2 loop, and one final. Bit-by-bit decoding needs 39. Both parent-child paths then add one double matrix product and one double child split. A general 3×3 product is 27 multiplies and 18 adds. Applying parent and child matrices takes 18 double dot products, followed by up to four projections.\n\n**Profiling plan.** Time the decode dispatch with GPU timestamps at several active counts and at local depths 5, 20 and 40. Compare tabulated with bit-by-bit, and double with float. Record table loading separately, since small dispatches pay it for every group. Also test decoding only slots whose IDs changed (proposed), because sphere positions depend only on ID, base mesh, centre and radius.",
+  "risks": "- **Triangles scrambled beyond local depth 5, shallow ones correct:** chunks are multiplied in the wrong order. Compare ID 90 with the reference; it must equal table[58]·table[2].\n- **All triangles wrong:** the matrices may be transposed. The CPU builder transposes its literal to suit its own math library, so do not copy that choice blindly. Read back entry 2.\n- **Random corruption:** the group has fewer than 64 threads, the barrier is missing, or CPU and shader table depths differ. Fill unused entries with NaN and check coverage.\n- **Jitter near the ground:** absolute positions were cast to float too early. At Earth radius, float spacing is about 0.5 m.\n- **Small radial error:** three Newton steps leave an estimated worst relative error near 3×10⁻¹¹, or about 0.2 mm at 6,371 km. Compare with native square root; a fourth step should nearly remove it.\n- **Bad root triangle:** the plain double parent-child function lacks the depth-0 guard present in the optimised and tabulated versions. Test local ID 1.\n- **NaN positions:** a base triangle passes through the origin. Check p·p before projecting.\n- **Cracks:** neighbouring bisectors are not conforming, or displacement differs across the edge. First draw without displacement, then compare shared edge endpoints.\n- **Stale fourth vertices:** a base-depth slot was treated as having a parent. Log its depth.\n- **Reusing the other math helpers:** the supplied floor subtracts one even from exact negative integers, acos returns π/2 for every non-positive input, and atan2 divides by zero at (0,0). Position projection does not call them. Correct these cases before using them elsewhere.",
+  "fixture": "Use radius 1000, centre (0,0,0), v0 = (1,0,0), v1 = (0,0,1), v2 = (0,1,0), and local ID 6 (binary 110, depth 2).\n\n**Parent:** ID 3, bit 1. Corners are v1, mid(v0,v2), v0 = (0,0,1), (0.5,0.5,0), (1,0,0).\n\n**Child:** bit 0. Take parent p2, mid(p0,p2), p1 = (1,0,0), (0.5,0,0.5), (0.5,0.5,0).\n\n**Matrix check:** child rows are (1,0,0), (0.5,0.5,0), (0.5,0,0.5). The x-coordinate vector (1,0,0) gives (1,0.5,0.5), matching the child's x values.\n\n**Projection:** the last two child corners have squared length 0.5, so the inverse length is 1.414213562.\n\nExpected child output:\n- (1000, 0, 0)\n- (707.106781, 0, 707.106781)\n- (707.106781, 707.106781, 0)\n\nID 6 is even, so the fourth point is parent p0 = (0,0,1000). Exact outcomes use 1000/√2; the decimals are rounded. Allow 1×10⁻⁶ absolute error.\n\n**Chunk check:** for ID 90, the first index is (90 & 31) | 32 = 58 and the remaining ID is 2. The result must be table[58]·table[2].",
+  "test": "These are proposed checks and have not been run.\n\n**Normal**\n- Decode every local ID from 1 to 65,535 with the bit-by-bit and tabulated paths. Accept only exact matrix equality.\n- Check that each row is non-negative and sums to exactly 1.\n- Run the fixture within 1×10⁻⁶ units.\n\n**Boundary**\n- Test IDs 1, 2, 3, 31, 32, 63, 64, 2³²−1, 2³², 2⁶³ and 2⁶⁴−1. Compare with a rational or integer-numerator reference. Double matrices should match exactly.\n- For ID 1, parent and child must both be identity, and no fourth point may be written.\n- For 10,000 seeded random IDs of depth ≥ 1, check that the even/odd rule selects the only parent corner absent from the child.\n- At radius 6,371,000 m, compare projected points with high-precision normalisation. Accept at most 1 mm error with three Newton steps.\n\n**Regression**\n- Give one group different depths in each thread and repeat 100 dispatches. Results must be bitwise identical on the same device and build.\n- Decode both triangles beside a known shared edge. Accept endpoint differences up to 1×10⁻⁷ m at Earth radius, or require exact equality if vertices are shared by ID.\n- Place the camera 2 m above the surface and move it by 1 mm steps. Camera-relative vertices must follow a double-precision CPU reference within 0.01 mm for vertices within 10 m.\n- Use sparse slots such as 0, 7 and N−1, and verify that no other output entries change.",
+  "evidence": [
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 4,
+      "end": 20,
+      "symbol": "load_leb_matrix_cache_to_shared_memory"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 22,
+      "end": 38,
+      "symbol": "leb_depth"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 76,
+      "end": 99,
+      "symbol": "leb__SplittingMatrix"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 139,
+      "end": 154,
+      "symbol": "leb__DecodeTransformationMatrix"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 158,
+      "end": 199,
+      "symbol": "leb__DecodeTransformationMatrix_Tabulated"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 227,
+      "end": 268,
+      "symbol": "leb__DecodeTransformationMatrix_parent_child_optimized"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 272,
+      "end": 329,
+      "symbol": "leb__DecodeTransformationMatrix_parent_child_Tabulated"
+    },
+    {
+      "path": "shaders/shader_lib/leb.hlsl",
+      "start": 434,
+      "end": 458,
+      "symbol": "leb_DecodeNodeAttributeArray_parent_child"
+    },
+    {
+      "path": "shaders/PlanetGeometry.compute",
+      "start": 35,
+      "end": 51,
+      "symbol": "ClearBuffer"
+    },
+    {
+      "path": "shaders/PlanetGeometry.compute",
+      "start": 53,
+      "end": 62,
+      "symbol": "TransformToPlanetCoordinate"
+    },
+    {
+      "path": "shaders/PlanetGeometry.compute",
+      "start": 64,
+      "end": 102,
+      "symbol": "EvaluateLEB"
+    },
+    {
+      "path": "shaders/shader_lib/double_math.hlsl",
+      "start": 4,
+      "end": 18,
+      "symbol": "invsqrt_double"
+    },
+    {
+      "path": "shaders/shader_lib/double_math.hlsl",
+      "start": 30,
+      "end": 34,
+      "symbol": "floor_double"
+    },
+    {
+      "path": "shaders/shader_lib/double_math.hlsl",
+      "start": 96,
+      "end": 102,
+      "symbol": "acos_double"
+    },
+    {
+      "path": "shaders/shader_lib/double_math.hlsl",
+      "start": 133,
+      "end": 158,
+      "symbol": "atan2_double"
+    },
+    {
+      "path": "demo/src/cbt/leb_matrix_cache.cpp",
+      "start": 7,
+      "end": 25,
+      "symbol": "DecodeSubdivisionMatrix"
+    },
+    {
+      "path": "demo/src/cbt/leb_matrix_cache.cpp",
+      "start": 35,
+      "end": 71,
+      "symbol": "m_CacheDepth"
+    }
+  ],
+  "files": [
+    "shaders/shader_lib/leb.hlsl#L4-L20",
+    "shaders/shader_lib/leb.hlsl#L22-L38",
+    "shaders/shader_lib/leb.hlsl#L76-L99",
+    "shaders/shader_lib/leb.hlsl#L139-L154",
+    "shaders/shader_lib/leb.hlsl#L158-L199",
+    "shaders/shader_lib/leb.hlsl#L227-L268",
+    "shaders/shader_lib/leb.hlsl#L272-L329",
+    "shaders/shader_lib/leb.hlsl#L434-L458",
+    "shaders/PlanetGeometry.compute#L35-L51",
+    "shaders/PlanetGeometry.compute#L53-L62",
+    "shaders/PlanetGeometry.compute#L64-L102",
+    "shaders/shader_lib/double_math.hlsl#L4-L18",
+    "shaders/shader_lib/double_math.hlsl#L30-L34",
+    "shaders/shader_lib/double_math.hlsl#L96-L102",
+    "shaders/shader_lib/double_math.hlsl#L133-L158",
+    "demo/src/cbt/leb_matrix_cache.cpp#L7-L25",
+    "demo/src/cbt/leb_matrix_cache.cpp#L35-L71"
+  ],
+  "blobs": {
+    "shaders/shader_lib/leb.hlsl": "d044033953129b8e62a2ab6b218070d805a9eb5f",
+    "shaders/PlanetGeometry.compute": "4f5c1093aa14ddb181df69a5dcc570e2fb09ec05",
+    "shaders/shader_lib/double_math.hlsl": "ee5fd8e9a09a7d661eb0ae23993c3c60caf34430",
+    "demo/src/cbt/leb_matrix_cache.cpp": "5b644708d422de5d0e727d934ab096aca2b5b42b"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:11:13.347Z"
+  },
+  "brief": "In-engine view of a rugged planet from low orbit, its curved horizon filling the frame against black space, one mountain coast in the foreground. Over it, a thin wireframe of right triangles, repeatedly halved, grows denser toward the camera. One bold amber chain traces the decoding path: a huge triangle, then each chosen half nested inside it, spiralling down to one tiny triangle on a ridge, its three corners marked with bright dots."
+}

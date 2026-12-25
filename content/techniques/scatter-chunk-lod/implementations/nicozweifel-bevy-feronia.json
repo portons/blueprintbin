@@ -1,0 +1,161 @@
+{
+  "id": "scatter-chunk-lod--nicozweifel-bevy-feronia",
+  "technique": "scatter-chunk-lod",
+  "variant": "Distance-driven split and merge hierarchy",
+  "repo": "NicoZweifel/bevy_feronia",
+  "sha": "49de7b618b69857b3bf22b420dd8c0797b51bb65",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Partition a scatter area into a fixed grid of coarse chunks that subdivide near a viewer and collapse when it leaves, using LOD distances padded by the parent chunk's radius.",
+  "needs": "You need:\n- a tree of nodes with stable IDs and recursive deletion\n- a parent-relative transform per node, or stored world centers\n- one viewer position in world space\n- a per-update callback\n- deferred structural edits, or iteration over a snapshot\n- a renderer that accepts per-level distance fades, if you want crossfading\n\nInputs are the area's local bounding box (center, half extents), the area transform, LOD distances D[], densities, size scalars s[] and the top grid dimension n. Distances are in world units.",
+  "mechanism": "OBSERVED\n\n**Levels.** Level 0 is the finest. The highest index K is the coarsest. Defaults:\n- D = 30, 90, 270, float-max\n- density = 1.0, 0.2, 0.1, 0.0\n- s = 1, 2, 4, 8\n- n = 2, giving a 2x2 top grid\n\n**Sizing.** Setup takes the area's world size (local box size times scale) and divides it by n, but keeps the full Y extent. This is the top chunk size. Dividing all three components, including Y, by s[K] gives the base size B. A level's nominal size is B*s[level], and its radius is the half-diagonal R[i] = length(B*s[i])/2.\n\n**Padded thresholds.** For finite D[i], C[i] = D[i] + R[i+1] + buffer. Setup passes a buffer of 5.0. Float-max stays float-max. If R[i+1] is missing, C[i] = D[i] + buffer.\n\nWhy it works: if any point inside a parent sphere of radius R[i+1] is within D[i] of the viewer, the triangle inequality puts the parent's center within D[i] + R[i+1]. The parent therefore splits before its contents need level i, and the buffer adds lead distance. This holds only if the contents really fit inside that sphere.\n\n**Split.** An eligible chunk splits when the 3D distance from viewer to chunk center is strictly less than its split distance. A level L chunk uses C[L-1]. Level 0 is refused. The subdivision factor is b = parent scalar / child scalar (integer division), which creates b*b children in XZ. The parent is not deleted. It only loses its can-split flag, so parent and children coexist.\n\n**Merge.** Children at level c < K carry merge distance C[c], the same number their parent used to split. Eligible children are grouped by parent, and a group must contain at least n*n members. The check uses the PARENT center and the first child's merge distance. Passing children are marked merging, which blocks them from splitting. A later stage deletes them and restores the parent's can-split flag. Top chunks get no merge distance at setup.\n\nState path: splittable parent -> parent with children -> children merging -> children deleted, parent splittable.\n\n**Visibility.** For level i, the start fade is 0..0 at level 0, otherwise D[i-1]..1.05*D[i-1]. The end fade is D[i]..1.05*D[i], or float-max..float-max at the last level. Bounding-box-based distance is turned off.\n\nNOT SHOWN IN THE SUPPLIED FILES\n- the merge comparison itself (its operator and any hysteresis)\n- system scheduling\n- removal of the initialization marker\n- the deletion helper\n- the code that consumes density\n- which distance list feeds the visibility range in practice",
+  "contract": "**Configuration, owned by the area:**\n- D[0..K], ascending world distances\n- density[0..K], each 0 to 1\n- s[0..K], positive integers\n- n, a positive integer\n- derived B (world-space vector) and C[0..K]\n\nProposed validation: equal list lengths, and each s[i+1] divisible by s[i] with a quotient of at least 2.\n\n**Node:** ID, area ID, optional parent ID, child IDs, level, scalar, integer coordinate (x,z), center, split distance (levels 1..K), merge distance (levels 0..K-1), canSplit and merging flags.\n\n**Ownership and lifetime.** The area owns its top nodes until it is removed. Each parent owns its children until they merge. External scatter content must be released when its node is deleted.\n\n**Spaces.** Distances use world centers. Upstream stores top centers in area-local space and child offsets relative to the parent.\n\n**Boundaries.**\n- distance == split distance does not split\n- level 0 never splits\n- a disabled area neither starts splits nor requests merge checks\n- no viewer, or more than one, means no distance decision\n\n**Output.** The set of live nodes, plus each level's density and visibility range. Nodes without children tile the area exactly once. Nodes with children also stay alive, so consumers must use visibility ranges or a leaf filter to avoid double drawing.",
+  "steps": [
+    "Validate the configuration. Compute world box size W = localSize * scale, top size T = (W.x/n, W.y, W.z/n), and B = T/s[K]. Compute every R[i], then C[i] with buffer 5.",
+    "Create n*n top nodes at level K. The local center on X is box.center.x + (x+0.5)*localSize.x/n - halfExtent.x, and Z is analogous. Y is the box center, or the sampled terrain height converted back to local space. Set coordinate (x,z), canSplit = true, and split distance C[K-1] when K > 0.",
+    "Implement split. Reject level 0 and nodes that already have children. Compute b = s[L]/s[L-1] and child size c = B*s[L-1]. For each x,z in 0..b-1, the offset is ((x+0.5)*c.x - b*c.x/2, 0, (z+0.5)*c.z - b*c.z/2) and the coordinate is parentCoord*b + (x,z). Assign the child's level, scalar, split distance C[L-2] if L-1 > 0, and merge distance C[L-1]. Clear the parent's canSplit.",
+    "Implement merge. For each parent with a complete, initialized child group, measure from the viewer to the parent center. If the merge rule passes, mark the children merging, delete their subtrees, release attached content and set the parent's canSplit.",
+    "Build the update pass. Read the viewer once, evaluate merges, apply them, snapshot splittable nodes, evaluate splits, then apply them. Never modify the collection being iterated.",
+    "Connect outputs. On node creation, generate scatter content using density[level] and attach the level's visibility range. On deletion, free that content. Add debug drawing of node bounds colored by level."
+  ],
+  "integration": "OBSERVED VALUES: buffer 5 world units, fade fraction 0.05, strict less-than for splitting, and the defaults listed in mechanism.\n\nPROPOSED UPDATE ORDER\n1. Update the viewer and area transforms.\n2. Run merges, coarsest parents first. Skip descendants of a parent that has already merged.\n3. Apply deletions.\n4. Run splits over a snapshot, so each branch descends at most one level per update.\n5. Compute new world centers immediately.\n6. Build or free content.\n7. Render.\n\nPROPOSED DECISION RULES. Let d be the distance from viewer to node center.\n- Split a level L node if L > 0, canSplit is true, and d < C[L-1].\n- Merge a level L node's children if d >= C[L-1]*(1+h), with h = 0.05.\n\nUpstream stores the same base distance for both directions, so h is an addition that prevents flicker. h = 0 gives exact complements.\n\nPROPOSED GROUP SIZE: require exactly b*b children instead of upstream's n*n minimum. This removes the coupling between the top grid dimension and the subdivision factor.\n\nPROPOSED SCALE HANDLING: B is a world size, but upstream uses offsets derived from it as parent-relative translations. Under a scaled area, inherited scale would apply a second time. Either divide the offset by the area's world scale per axis, or store world centers directly. For a rotated area, rotate the offset by the area's rotation.\n\nFALLBACKS\n- Missing viewer: keep the current tree.\n- K = 0: create the top nodes with no split distance.\n- Missing terrain sample: use the box center height.\n- Invalid scalar list: reject the configuration. Upstream indexes scalars directly at setup and split, so a short list fails there even though the threshold formula has a fallback.\n\nCONTENT CONNECTION (PROPOSED): target instance count = round(baseInstancesPerArea * nodeArea * density[level]). Use D, not C, for the render fades: D is the desired visual transition, while C is the earlier structural trigger. If content loads asynchronously, keep the coarse content until its replacement is ready.",
+  "cost": "With constant b, a fully expanded tree has N = n² * sum over k=0..K of b^(2k) nodes. The defaults (n=2, b=2, K=3) give 4*(1+4+16+64) = 340 nodes. Assuming a 96-byte packed node, that is 32,640 bytes, excluding child lists, allocator overhead and scatter instances.\n\nA simple scan costs O(live nodes) per update. It needs at most one distance evaluation per splittable node and one per parent with children. Comparing squared distances avoids square roots. A split creates b² nodes, and a merge deletes the whole subtree.\n\nProfiling plan: record live nodes per level, splits and merges per update, distance tests, content-generation time, deletion time and peak instance memory. Capture a stationary viewer, a constant-speed crossing and a teleport. If spikes come from content creation, cap content jobs per update before optimizing the distance scan. No performance was measured for this guide.",
+  "risks": "- **Chunks flicker at a boundary.** Cause: split and merge share a threshold. Log d and C[L-1] on each transition, then increase h.\n- **Children never merge.** Cause: the upstream-style group minimum n² exceeds b², for example n=4 with b=2 needs 16 but has 4. Other causes are an initialization marker that never clears or a missing merge distance. Print the group size and flags.\n- **Children overlap or leave the parent's bounds.** Cause: scale applied twice, or scalars that do not divide evenly. Compare the children's combined bounds with the parent's at area scale 1 and 2.\n- **Dense geometry appears late.** Cause: content lies outside the computed sphere. Radius Y shrinks with the scalar, and children inherit the parent's height, so tall content or steep terrain can escape. Draw the spheres and measure the farthest content point. Use actual content bounds or a larger buffer.\n- **Wrong splits just after creation.** Cause: world transforms are not yet propagated. Log the center used in the first test and compute it at creation.\n- **Duplicate children.** Cause: two split requests handled before the flag change applies. Assert on childCount and deduplicate requests by node ID.\n- **Double-drawn scatter.** Cause: retained parents render at full strength alongside their children. Inspect the visibility ranges or filter to leaves.\n- **Startup failure with one LOD.** Cause: upstream setup subtracts one from an unsigned maximum level of zero. Branch explicitly on K = 0.\n- **Leaked instances.** Cause: deletion covers direct children only. Compare content owners with live nodes after a merge.",
+  "fixture": "Input: identity area transform, box center (0,0,0), half extents (80,0,80), n=2, s=[1,2,4,8], D=[30,90,270,max], buffer 5, h=0.05, flat terrain.\n\n**Derived sizes.** T = (80,0,80) and B = (10,0,10). R = [7.0711, 14.1421, 28.2843, 56.5685].\n\n**Thresholds.**\n- C[0] = 30 + 14.1421 + 5 = 49.1421\n- C[1] = 90 + 28.2843 + 5 = 123.2843\n- C[2] = 270 + 56.5685 + 5 = 331.5685\n- C[3] = max\n\n**Viewer at (0,0,0), starting from 4 top nodes at (±40, ±40):**\n- Update 1: d = 56.5685 < 331.5685, so all 4 split into 16 level 2 nodes. Top node (0,0) at (-40,-40) gets children with X and Z each in {-60,-20} and coordinates 0..1.\n- Update 2: the farthest level 2 center is (60,60), d = 84.8528 < 123.2843, so all 16 split into 64 level 1 nodes.\n- Update 3: level 1 centers have |x|,|z| in {10,30,50,70}. (30,30) gives 42.4264 and splits. (10,50) gives 50.9902 and does not. Four nodes per quadrant split, so 16 nodes create 64 level 0 nodes.\n- Update 4: no change.\n\n**Expected live nodes:** level 3 = 4, level 2 = 16, level 1 = 64, level 0 = 64, total 148. The leaves are 48 level 1 and 64 level 0 nodes. Leaf area = 48*400 + 64*100 = 25,600 = 160².\n\n**Move the viewer to (500,0,0).** The nearest top centers are at distance sqrt(460²+40²) = 461.7359, above 331.5685*1.05 = 348.1469. With coarsest-first recursive merging, one update leaves exactly 4 level 3 nodes, all splittable. The next update makes no change.\n\n**Visibility ranges:**\n- L0: 0..0 to 30..31.5\n- L1: 30..31.5 to 90..94.5\n- L2: 90..94.5 to 270..283.5\n- L3: 270..283.5 to max..max",
+  "test": "These are proposed checks and have not been run. Use tolerance 0.001 for float comparisons.\n\n1. **Normal.** Run the fixture. Accept only the exact per-level counts 4/16/64/64, leaf area 25,600, unique (level, coordinate) pairs, and no structural change on update 4.\n2. **Collapse.** Move the viewer to (500,0,0). Accept 4 nodes, no orphaned content and canSplit true on all four.\n3. **Thresholds.** With B=(20,0,0), s=[1,2,4,8], D=[30,60,120,max] and buffer 5, expect C=[55,105,205,max]. With s=[1,2] and buffer 10, the threshold function alone must return [60,70,130,max]. Upstream unit tests assert both results.\n4. **Boundary.** Set a node's split distance to 50 and place the viewer exactly 50 away: no split. At 49.9: split. With h=0.05, no merge at 52.4 and a merge at 52.6.\n5. **Hysteresis regression.** Alternate the viewer between 49.9 and 50.1 for 100 updates. Accept one split and zero merges.\n6. **Scale regression.** Apply area scale (2,1,2) to the fixture box. After one split, a top node centered at world (-80,-80) must have children at X and Z in {-120,-40}, and their combined bounds must equal the parent's.\n7. **Grid regression.** Use n=4 and b=2. Every split group must still merge when the viewer leaves.\n8. **Edge states.** With no viewer, or a disabled area, the tree must stay unchanged. With K=0 and D=[max], setup must create n² nodes and never split. Duplicate split requests must create only b² children.",
+  "evidence": [
+    {
+      "path": "src/chunking/components.rs",
+      "start": 27,
+      "end": 53,
+      "symbol": "LodConfig"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 84,
+      "end": 129,
+      "symbol": "get_visibility_range"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 138,
+      "end": 144,
+      "symbol": "ChunkRootSizeDim"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 185,
+      "end": 198,
+      "symbol": "get_chunk_radius"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 294,
+      "end": 327,
+      "symbol": "ChunkSizeScalarConfig"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 360,
+      "end": 390,
+      "symbol": "from_sources"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 445,
+      "end": 490,
+      "symbol": "test_from_sources_standard_should_calc_correctly"
+    },
+    {
+      "path": "src/chunking/components.rs",
+      "start": 492,
+      "end": 532,
+      "symbol": "test_from_sources_should_fallback_when_scalars_too_short"
+    },
+    {
+      "path": "src/chunking/systems/setup.rs",
+      "start": 40,
+      "end": 63,
+      "symbol": "base_chunk_size_world"
+    },
+    {
+      "path": "src/chunking/systems/setup.rs",
+      "start": 65,
+      "end": 100,
+      "symbol": "grid_offset"
+    },
+    {
+      "path": "src/chunking/systems/split.rs",
+      "start": 9,
+      "end": 45,
+      "symbol": "split_distance"
+    },
+    {
+      "path": "src/chunking/systems/split.rs",
+      "start": 66,
+      "end": 100,
+      "symbol": "subdivision_scalar"
+    },
+    {
+      "path": "src/chunking/systems/split.rs",
+      "start": 102,
+      "end": 127,
+      "symbol": "MergeDistance"
+    },
+    {
+      "path": "src/chunking/systems/merge.rs",
+      "start": 12,
+      "end": 55,
+      "symbol": "root_size_dim"
+    },
+    {
+      "path": "src/chunking/systems/merge.rs",
+      "start": 57,
+      "end": 114,
+      "symbol": "handle_merge_check"
+    },
+    {
+      "path": "src/chunking/systems/merge.rs",
+      "start": 116,
+      "end": 147,
+      "symbol": "handle_merge"
+    }
+  ],
+  "files": [
+    "src/chunking/components.rs#L27-L53",
+    "src/chunking/components.rs#L84-L129",
+    "src/chunking/components.rs#L138-L144",
+    "src/chunking/components.rs#L185-L198",
+    "src/chunking/components.rs#L294-L327",
+    "src/chunking/components.rs#L360-L390",
+    "src/chunking/components.rs#L445-L490",
+    "src/chunking/components.rs#L492-L532",
+    "src/chunking/systems/setup.rs#L40-L63",
+    "src/chunking/systems/setup.rs#L65-L100",
+    "src/chunking/systems/split.rs#L9-L45",
+    "src/chunking/systems/split.rs#L66-L100",
+    "src/chunking/systems/split.rs#L102-L127",
+    "src/chunking/systems/merge.rs#L12-L55",
+    "src/chunking/systems/merge.rs#L57-L114",
+    "src/chunking/systems/merge.rs#L116-L147"
+  ],
+  "blobs": {
+    "src/chunking/components.rs": "7c1b117969452c29492d183f04ba72f94e7f2464",
+    "src/chunking/systems/split.rs": "02886d048780f84ef96acd6ccc1a1269af71c947",
+    "src/chunking/systems/merge.rs": "de2f0942a34af9438b69e36b6a6d0e8140e350ea",
+    "src/chunking/systems/setup.rs": "83f1cfb9b86187d501d31daaf3eda8e2cb407141"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:48:39.722Z"
+  },
+  "brief": "Elevated in-engine view of a lush, stylized meadow scattered with grass clumps, flowers and rocks. Trace thin glowing squares over the terrain: four large chunks, repeatedly quartering toward a small luminous viewpoint in the foreground, with three successive splits yielding tiny tiles nearby and broad ones far away. Add three faint distance arcs around the viewpoint to suggest the split thresholds. Keep lines bold enough to read as a thumbnail. No text, numbers, logos or interface."
+}

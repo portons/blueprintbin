@@ -1,0 +1,192 @@
+{
+  "id": "reliable-udp-transport--mas-bandwidth-reliable",
+  "technique": "reliable-udp-transport",
+  "variant": "Ack bitfield over sequence buffers",
+  "repo": "mas-bandwidth/reliable",
+  "sha": "3955f34ca8ea2c54b84b6dc1723ee829c9b27d16",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each packet carries a 16-bit sequence plus the newest received sequence and a 32-bit receipt history, and tagged ring buffers turn these into one-time send acks and duplicate or stale rejection.",
+  "needs": "An unreliable datagram send/receive path, a monotonic clock in seconds, unsigned 16/32-bit arithmetic, one endpoint object per connection (single-threaded or locked), and an application callback that accepts or rejects a payload. Fragmentation, retransmission, encryption and connection setup are not needed for this core and are not covered.",
+  "mechanism": "**Why it works.** Every outgoing packet repeats the receipt state of the last 32 sequence numbers. Losing one reply therefore usually loses no ack information, because later replies repeat it. The layer retransmits nothing. It only reports which sent sequences arrived.\n\n**Wrap-aware order (observed).** a is newer than b if a > b and a − b ≤ 32768, or a < b and b − a > 32768.\n\n**Sequence buffer (observed).**\n- The requested size is rounded up to a power of two N, so that sequence mod N stays continuous across 65535 → 0. The header documents a maximum requested size of 16384.\n- Each slot has a 32-bit tag and a fixed-size record. The tag 0xFFFFFFFF means empty. A slot holds s only if its tag equals s.\n- head starts at 0 and normally means newest + 1.\n- A sequence is stale if it is older than (head − N) mod 65536. head − N itself is accepted.\n- On insert, if s + 1 (mod 65536) is newer than head, the slots for head through s inclusive are emptied, and head becomes s + 1. If that span is N or more, all slots are emptied. The record is then tagged s.\n\n**Ack generation (observed).** ack = head − 1. For i from 0 to 31, bit i is set if ack − i is present. Bit 0 stands for ack itself. An empty buffer gives ack = 65535 and bits = 0.\n\n**Send (observed).** Take the current sequence and increment it. Build ack and bits from the received buffer. Store in the sent buffer the time, byte count (payload plus an assumed 28-byte network header) and acked = false.\n\n**Receive, unfragmented (observed).** Parse the header. Drop the packet if stale, then if already present. Call the application. Only if it accepts, scan the 32 ack bits. For each set bit i, look up ack − i in the sent buffer. If the record exists, is not yet acked and the ack list has room, append the sequence, mark it acked and take an RTT sample.\n\n**Limit of the excerpt.** The lines that record an accepted packet into the received buffer were not supplied. The public header says a rejected packet is not acked and may be processed again. So recording after acceptance is an inference. Packets sent from inside the callback do not yet ack the current packet.\n\n**Header (observed from the reader and tests).** The writer itself was not supplied.\n- Byte 0 is a prefix. Bit 0 is 0 for a regular packet. The value 1 marks a fragment.\n- The sequence follows as 16 bits, low byte first.\n- If prefix bit 5 is set, one byte d follows and ack = sequence − d. Otherwise ack follows in 2 bytes.\n- Prefix bits 1 to 4 each say that one byte of the ack bits is present, least significant first. An absent byte reads as 0xFF.\n- Length is 4 to 9 bytes. Perfect delivery with a nearby ack gives 4.",
+  "differs": "This is a transport-level ack layer that reports acked packet numbers and leaves message retransmission to the caller. Lightyear's summary shows a fixed 13-byte big-endian header whose history starts at last−1 and includes a tick. Here the header is 4 to 9 bytes, low byte first, bit 0 is the newest sequence itself, and perfect delivery compresses well. Yojimbo's summary builds message and block reliability on packet ACKs. Pick this when you want a small ack and dedup core under your own channel logic.",
+  "contract": "**Data.** Sequences are unsigned 16-bit and wrap. Ack bits are unsigned 32-bit. Times are seconds in double precision. RTT is in milliseconds. Loss is a percentage. There are no spatial coordinates.\n\n**Ownership.** An endpoint owns its next sequence, a sent buffer, a received buffer and a list of newly acked sequences. Peers keep independent sequence streams that both start at 0.\n\n**Lifetimes.** Observed: the payload handed to the callback is valid only during the call. The transmit buffer is overwritten by the next send, and the transmit callback must not send on the same endpoint. The ack list stays valid until the next receive, clear, reset or destroy.\n\n**Output.** Each sent sequence is reported at most once while its record stays in the window. Absence of an ack does not prove loss. An ack means the peer's callback accepted the packet.\n\n**Boundaries.** Records older than the sent window are silently unfindable. Reset returns sequence and both heads to 0, empties the slots and clears acks and statistics. Both ends should reset together (a proposed rule).",
+  "steps": [
+    "Write newer(a, b) using the two-branch rule above, with every operand reduced to 16 bits. Test distances 1, 32767, 32768 and 32769 in both directions.",
+    "Build the sequence buffer: round N up to a power of two, fill tags with 0xFFFFFFFF, set head = 0. Implement exists, find, would-accept (not older than head − N mod 65536), insert with range clearing, and reset.",
+    "Add ack generation: ack = head − 1 mod 65536, then test 32 tags and set bit i for ack − i.",
+    "Write the header codec. Proposed writer rule: use the one-byte difference when (sequence − ack) mod 65536 ≤ 255, and emit an ack-bit byte only when it is not 0xFF. The reader rejects short input at each stage: under 3 bytes, too few for the ack field, or too few for the flagged bytes. It also rejects prefix bit 0.",
+    "Implement send: size check, take the sequence, generate the ack fields, insert the sent record, prepend the header, transmit.",
+    "Implement receive: parse, stale test, duplicate test, callback, then on acceptance insert the received record and process the ack bits into the ack list.",
+    "Add RTT, loss, clear-acks and reset. Have the application keep its own map from sequence to packet contents, reading the next sequence before each send."
+  ],
+  "integration": "**Per tick.**\n1. Set the endpoint time.\n2. Feed all received datagrams.\n3. Read the ack list, retire the matching application data, then clear the list.\n4. Send. Send something, even if empty, when data is arriving, so that acks flow back. A heartbeat is a proposed choice. The observed send call requires a positive payload length, so include at least one byte.\n5. Refresh statistics.\n\n**Observed defaults.** Sent buffer 256, received buffer 256, ack list 256, RTT smoothing 0.0025, loss smoothing 0.1, assumed network header 28 bytes. The library defaults are described as suited to a game exchanging packets at 60 Hz.\n\n**RTT (observed).** sample = max(0, (now − send time) × 1000). If the estimate is 0 and the sample is positive, or they differ by less than 0.00001, assign the sample. Otherwise add (sample − estimate) × 0.0025.\n\n**Loss (observed).** Examine B/2 consecutive sent sequences, where B is the configured size. raw = 100 × unacked / present, smoothed by 0.1, with snapping when nearly equal. If none are present, loss is 0. The loss start sequence was not supplied. Proposed: start at head − B mod 65536, the oldest half, so that packets in flight are excluded. The bandwidth code starts there.\n\n**Fallbacks (observed).** A full ack list leaves the record unacked, so a later packet covering it can report it after a clear. A rejected payload discards that packet's acks. An invalid, stale or duplicate packet is counted and dropped.\n\n**Retransmission (proposed, outside this layer).** Keep each reliable message until any packet that carried it is acked, and resend its content in a new packet after roughly 1.25 × RTT. Never reuse a sequence number.\n\n**Tuning (proposed).** Raise RTT smoothing to about 0.1 if resend timing must react quickly. Size the sent buffer to more than send rate × worst RTT.",
+  "cost": "**Per packet.** Sending does 32 tag checks and one insert. Receiving does a constant-time stale and duplicate check plus up to 32 lookups. An insert that advances head clears the skipped slots, at most N. In-order traffic clears one.\n\n**Memory (derived).** This assumes 16-byte records after alignment and 4-byte tags. Each buffer at N = 256 takes 256 × 20 = 5,120 bytes. Two buffers take 10,240 bytes, and a 256-entry ack list adds 512 bytes. This excludes the transmit buffer, fragment reassembly, RTT history and allocator overhead. At 1,000 connections the core is about 10.8 MB.\n\n**Wire.** 4 to 9 bytes per unfragmented packet, on top of UDP/IP.\n\n**Profiling plan (not run).** Time send and receive at 0, 5 and 30% loss, with reordering, at your connection count. Record slots cleared per insert and a header-length histogram.",
+  "risks": "- **Delivered packets never acked.** The peer received more than 32 packets between replies, or replies were lost long enough for them to leave the history. Log packets received per reply sent, and reply more often.\n- **Acks stop appearing.** The ack list was not cleared, or the callback returns reject. Check list occupancy and the return value.\n- **Ack arrives but is ignored.** The record was overwritten because the sent buffer is too small for send rate × RTT. Log the ack age against N.\n- **Everything is stale after a reconnect.** One side reset its sequences and the other did not. Add a connection ID or epoch (proposed).\n- **Failures only near 65535.** Arithmetic was not truncated to 16 bits, or N does not divide 65536.\n- **Old data acked after a very long stall.** 16-bit numbers alias after 65,536 packets. Time out the connection well before that.\n- **Forged acks or sequences.** This core has no authentication. A forged far-ahead sequence moves the window. Authenticate packets before this layer.\n- **Loss reads high in one-way traffic.** No replies means no acks.",
+  "fixture": "N = 256, empty received buffer, head = 0. Accept sequences 65534, 65535, 1, 2 in that order. Sequence 0 is lost.\n\n- **65534:** the stale limit is 65280, so it is accepted. 65535 is not newer than 0, so head stays 0.\n- **65535:** s + 1 wraps to 0, so head stays 0. The packet is stored in slot 255.\n- **1:** 2 is newer than 0. Slots 0 and 1 are cleared, head = 2, and slot 1 is tagged 1.\n- **2:** head = 3.\n\n**Ack fields.** ack = 2. Offsets 0, 1, 3 and 4 (sequences 2, 1, 65535, 65534) are present. Offset 2 (sequence 0) is absent. bits = 1 + 2 + 8 + 16 = 0x0000001B.\n\n**Header.** The reply has sequence 5, so d = 3 and the short form applies. All four ack bytes differ from 0xFF. The prefix is 2 + 4 + 8 + 16 + 32 = 0x3E. With the proposed writer the wire bytes are **3E 05 00 03 1B 00 00 00**.\n\n**Peer result.** If the peer sent 65534, 65535, 0, 1 and 2 and accepts this reply, its new acks are 2, 1, 65535, 65534, in that order. 0 stays unacked.\n\n**Window check.** With head = 3, the stale limit is 65283. Sequence 65283 is accepted and 65282 is stale.",
+  "test": "These are checks to run. None has been executed here.\n\n**Normal.** Exchange small packets both ways with no loss. Every sequence except the newest unreplied ones is acked exactly once.\n\n**Loss.** Drop every second round trip in both directions. Exactly the delivered sequences are acked.\n\n**Header round trip.** Encode then decode (sequence, ack, bits) and match all three:\n- (10000, 100, 0) is 9 bytes.\n- (10000, 100, 0xFEFEFFFE) is 8 bytes.\n- (200, 100, 0xFFFEFFFF) is 5 bytes.\n- (200, 100, 0xFFFFFFFF) is 4 bytes.\n\nEvery truncation is rejected.\n\n**Boundaries.** The fixture bytes match. Inserting 0 through 256 into an empty 256 buffer gives ack 256 and bits 0xFFFFFFFF. Inserting 1, 5, 9, 11 gives ack 11 with bits 0, 2, 6 and 10 set. Drive 65,600 round trips; every value 0 to 65535 is acked.\n\n**Duplicate and stale.** Replaying a packet increments only the duplicate counter. Replaying sequence 0 after more than 256 newer packets counts as stale. Neither reaches the callback.\n\n**Overflow regression.** With an ack list of 16, send 32 packets and then one reply: 16 acks. Clear, then send another reply: the other 16.\n\n**Rejection.** When the callback refuses a packet, it is not acked, its ack bits are ignored, and a replay reaches the callback again.",
+  "evidence": [
+    {
+      "path": "reliable.c",
+      "start": 156,
+      "end": 165,
+      "symbol": "reliable_sequence_greater_than"
+    },
+    {
+      "path": "reliable.c",
+      "start": 183,
+      "end": 207,
+      "symbol": "rounded_num_entries"
+    },
+    {
+      "path": "reliable.c",
+      "start": 245,
+      "end": 258,
+      "symbol": "entry_sequence"
+    },
+    {
+      "path": "reliable.c",
+      "start": 284,
+      "end": 322,
+      "symbol": "reliable_sequence_buffer_remove_entries"
+    },
+    {
+      "path": "reliable.c",
+      "start": 324,
+      "end": 344,
+      "symbol": "reliable_sequence_buffer_insert"
+    },
+    {
+      "path": "reliable.c",
+      "start": 396,
+      "end": 400,
+      "symbol": "reliable_sequence_buffer_exists"
+    },
+    {
+      "path": "reliable.c",
+      "start": 418,
+      "end": 434,
+      "symbol": "reliable_sequence_buffer_generate_ack_bits"
+    },
+    {
+      "path": "reliable.c",
+      "start": 444,
+      "end": 449,
+      "symbol": "reliable_write_uint16"
+    },
+    {
+      "path": "reliable.c",
+      "start": 555,
+      "end": 563,
+      "symbol": "rtt_smoothing_factor"
+    },
+    {
+      "path": "reliable.c",
+      "start": 973,
+      "end": 1009,
+      "symbol": "sent_packet_data"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1072,
+      "end": 1126,
+      "symbol": "reliable_read_packet_header"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1127,
+      "end": 1143,
+      "symbol": "ack_bits"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1364,
+      "end": 1384,
+      "symbol": "reliable_sequence_buffer_test_insert"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1399,
+      "end": 1450,
+      "symbol": "ack_sequence"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1614,
+      "end": 1661,
+      "symbol": "reliable_endpoint_reset"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1775,
+      "end": 1806,
+      "symbol": "packet_loss_smoothing_factor"
+    },
+    {
+      "path": "reliable.c",
+      "start": 2564,
+      "end": 2614,
+      "symbol": "write_ack_bits"
+    },
+    {
+      "path": "reliable.c",
+      "start": 3266,
+      "end": 3278,
+      "symbol": "reliable_endpoint_clear_acks"
+    },
+    {
+      "path": "reliable.h",
+      "start": 169,
+      "end": 172,
+      "symbol": "process_packet_function"
+    },
+    {
+      "path": "reliable.h",
+      "start": 247,
+      "end": 256,
+      "symbol": "reliable_endpoint_get_acks"
+    }
+  ],
+  "files": [
+    "reliable.c#L156-L165",
+    "reliable.c#L183-L207",
+    "reliable.c#L245-L258",
+    "reliable.c#L284-L322",
+    "reliable.c#L324-L344",
+    "reliable.c#L396-L400",
+    "reliable.c#L418-L434",
+    "reliable.c#L444-L449",
+    "reliable.c#L555-L563",
+    "reliable.c#L973-L1009",
+    "reliable.c#L1072-L1126",
+    "reliable.c#L1127-L1143",
+    "reliable.c#L1364-L1384",
+    "reliable.c#L1399-L1450",
+    "reliable.c#L1614-L1661",
+    "reliable.c#L1775-L1806",
+    "reliable.c#L2564-L2614",
+    "reliable.c#L3266-L3278",
+    "reliable.h#L169-L172",
+    "reliable.h#L247-L256"
+  ],
+  "excerpted": [
+    "reliable.c"
+  ],
+  "blobs": {
+    "reliable.c": "23f62e03431e2026426a626bb03717bd68d1faf1",
+    "reliable.h": "8cbe0aeadee1a23cd3fcc65aa30bc7d37e918ce6"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:56:33.890Z"
+  },
+  "brief": "In-engine view: a game server tower sends replies across a dark canyon to one player character. Thin glowing overlay: three large capsules arc back, each trailing a short row of square receipt lights. The middle capsule shatters mid-flight, its lights scattering. The capsule behind it carries the same lit square, shifted one place along, joined to the broken one by a bright thread landing safely at the player. No text, numbers, logos or interface."
+}

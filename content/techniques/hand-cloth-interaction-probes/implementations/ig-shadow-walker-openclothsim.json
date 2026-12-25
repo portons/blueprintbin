@@ -1,0 +1,190 @@
+{
+  "id": "hand-cloth-interaction-probes--ig-shadow-walker-openclothsim",
+  "technique": "hand-cloth-interaction-probes",
+  "variant": "One-sided arm and finger probes",
+  "repo": "ig-shadow-walker/openClothSim",
+  "sha": "543e9c44d290912153a986ee0f9b77e4f91f7b5a",
+  "tech": "TypeScript / C#",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Replace lower-arm colliders with a few skeleton-driven probes that each carry an outward-from-body direction, and push nearby cloth handles only toward the body so hands never end up underneath a robe, skirt or coat.",
+  "needs": "You need:\n- A skeleton with bone names, parent indices, rest positions and per-frame scene-space joint positions.\n- Cloth made of point handles with a rest position, a pinned (held) flag and skin weights.\n- A position-based solver with substeps, which derives velocity from position change.\n- Body colliders for the torso and legs.\n- Two scale values: bind units per metre (used at setup), and scene units per metre M (used at runtime). Also unit = scene units per bind unit.\n\nThe source also reads three rig values whose construction is not in the supplied files: spacing (handle spacing), depth (extra per-handle thickness) and along (cloth length to the holding handle). Proposed substitutes: spacing = median rest edge length; depth = 0, or the distance the visible mesh protrudes beyond the handle; skip along if your solver has no tethers.",
+  "mechanism": "WHY IT WORKS. A closed collider must choose an exit side. For a thin hand, that choice can put cloth over the hand, and fingers can slip between widely spaced handles. For garments worn beneath the arm, the correct side is known: cloth lies between arm and body. Each probe is therefore a one-sided bound rather than a volume.\n\nFINDING ARMS (observed). Matching is case-insensitive substring matching.\n- Hand: hand, wrist. Finger: index, middle, mid+digit, ring, pinky, little, thumb, finger.\n- Twist bones to skip: twist, roll, share, helper.\n- Foot: foot, ankle, excluding toe, ball. Head: head, excluding top, end, tip.\n- A hand must match hand, not finger, and not twist. If a non-twist ancestor also qualifies, only the topmost is kept. The same topmost rule applies to feet and heads.\n- Lower arm = nearest non-twist ancestor of the hand; upper arm = the next one. Skip the hand if either is missing. The arm's bone set is the upper arm and all descendants.\n\nPROBES (observed). size = clamp(forearmLength / (0.25 × bindMetre), 0.4, 1.6) × bindMetre. Radii below are multiplied by size.\n- Forearm: elbow-to-wrist fractions 0.35, 0.7 and 1, with radii 0.042, 0.036 and 0.030.\n- Finger roots: the first finger-named bones met on each branch below the hand. Each root's chain follows the first child to its end.\n- Per finger: hand-to-root fraction 0.6 with radius 0.018; the second chain joint (or the root if it is alone) with radius 0.010; the last joint extrapolated by 0.6 of the vector from its parent, with radius 0.010.\n- No fingers: the wrist extrapolated by 0.17 and 0.34 of the vector from the hand's immediate parent bone to the hand, radius 0.018. That parent may be a twist bone, which the lower-arm search skips, so this vector is not always the full forearm.\n\nA five-finger arm has 18 probes; a fingerless arm has 5.\n\nBODY CORE (observed). Segments are thigh-shin and shin-foot for each leg, then hips-head last, where hips is the non-twist parent of the first thigh. With no arm or no core segment, the feature returns nothing.\n\nOUTWARD DIRECTION (observed). For each core segment, find the closest point to probe p, clamping the segment parameter to 0..1. Let r be the vector from that point to p and f its length; skip if f < 1e-9. Accumulate S += r / (f × (f/M + 0.01)^6). The nearest segment dominates, but the direction turns smoothly between segments. Use S/|S| only if |S| > 1e-9 and S·n > 0.3|S|, where n is the nearest segment's unit direction. Otherwise use n, which handles cancellation between the legs.\n\nWHICH CLOTH (observed). Exclude held handles and any handle whose skin weight on arm bones exceeds 0.2 (sleeves). If the garment covers any arm in its rest pose, the whole mask is null; the source comments say such garments keep the arm's solids. Selected handles skip solids flagged as belonging to the arms, and a triangle skips them if any corner is selected.\n\nLIMIT. The supplied files define the helper that identifies bones at or below the elbow, but not the caller that builds the solid flags or feeds matrices. That wiring is described below as a proposal. The C# file mirrors discovery, probe reading and masking; its solver was not supplied.",
+  "contract": "SETUP DATA\n- Arm: upper, lower and hand bone indices; descendant bone set; probe definitions {from, to or -1, fraction, radius in bind units}.\n- Core: ordered bone-index pairs.\n- Handle mask: one byte per handle, or null for the entire garment.\n- Arm-solid mask: one byte per collider.\n\nThese stay valid until the skeleton, skin weights or garment change. The skeleton component owns arms and core; each garment owns its masks.\n\nFRAME DATA\nSeven float32 values per probe, in stable order: scene position (3), outward direction (3), scene-space radius (1). Radius = bind radius × unit. The caller refreshes this buffer once per frame; the solver keeps its own previous-frame and current-substep copies.\n\nSPACES\nSetup geometry is in bind space. Probes, handles and bounds are in scene space. The source reads joint translation from elements 12..14 of a 16-number matrix; an engine with another layout should simply pass joint positions.\n\nOUTPUT\nHandle positions changed in place, plus a touched flag used for friction. Held handles are never moved by probes.\n\nBOUNDARIES\n- Arm push applies when -thick < out ≤ 0.15M and out is above the bowl. Exactly 0.15M is included; exactly on the bowl is not pushed.\n- Exactly 0.2 arm weight is still selected.\n- A null mask means normal collision for the entire garment.\n- Always pass probes every frame once enabled. The observed step keeps stale substep probes if they are omitted, yet still runs the arm pass.",
+  "steps": [
+    "Build the skeleton description. Create child lists, apply the name rules, skip twist bones when climbing, find arms and build the core with hips-head last. Log every selected bone. Return disabled if arms or core are empty.",
+    "Generate probe definitions from the listed fractions and radii, scaled by forearm length. Allocate three buffers of 7 × probeCount floats: current input, previous frame and substep.",
+    "Classify handles. Sum skin weights on all arm bones; select unheld handles whose sum is at most 0.2. If none are selected, return null.",
+    "Reject covering garments. For each arm let E be the elbow, L the elbow-to-wrist vector and H the first bone of the last core pair. For each selected rest handle X compute t = (X-E)·L/|L|². Keep 0 ≤ t ≤ 1.2, set Q = E+tL and D = X-Q, and keep |D| ≤ 0.45|L|. Let W = (Q-H) with its component along L removed. Count the handle as over if D·W > 0. If at least 6 handles were kept and over > 0.5 × kept, return null for the whole garment. Skip an arm with |L|² < 1e-24.",
+    "Flag colliders attached at or below each elbow: climb parents from the collider's bone, succeeding at the lower arm and failing for that arm at the upper arm. Make selected handles, and triangles with any selected corner, ignore those colliders. Keep torso and leg colliders active.",
+    "After animation each frame, calculate every probe's position, outward direction and radius. Pass the buffer with the animated cloth targets and body collider transforms.",
+    "Inside each substep interpolate the probes, solve cloth constraints, then run arm pass, body collision and a second arm pass. Derive velocity afterward and apply contact friction to touched handles.",
+    "Add debug drawing for probe spheres, outward arrows, selected handles and the bowl bound; then run the fixture and tests before tuning."
+  ],
+  "integration": "OBSERVED FRAME ORDER\n1. On the first call, reset and return.\n2. If dt ≤ 0, return; this comes before the jump check, so a jump with non-positive dt does not reset. Next, if any animated handle target moved more than 0.75M since the last frame, reset and return. Otherwise span = min(dt, 0.1 s); N = clamp(ceil(240 × span - 1e-6), 1, 8); h = span/N.\n3. For substep k, linearly interpolate animated targets, collider transforms and all seven probe values from the previous to the current frame with fraction k/N. The interpolated direction is not renormalised.\n4. Predict positions, push out of solids, then solve stretch, bend, tether and anchor constraints.\n5. Clear touched flags. Run arm pass with cap 0.01M; run solids; run arm pass with cap 0.02M. The second cap allows limited pressing into a body collider.\n6. Velocity = (position - previousPosition)/h. For touched handles, scale velocity relative to the animated target by 1 - 0.6 × friction, with friction clamped to 0..1.\n7. Store current inputs as previous.\n\nARM PASS (observed)\nFor each probe (p, d, radius) and each selected handle x, in sequence:\n- v = x - p; out = v·d\n- thick = radius + 0.012M + depth × scale\n- Skip if out ≤ -thick or out > 0.15M.\n- aside = v·v - out²\n- bound = aside / (2 × max(thick, spacing × scale)) - thick\n- If out > bound: x -= d × min(cap, out - bound), and mark touched.\n\nscale is current scene length per rig unit; the source estimates it from sampled animated edge lengths divided by rest lengths. The paraboloid is deepest at the probe and rises sideways, so influence fades without a hard radial edge. The caps are per probe per pass, not per handle: overlapping probes can add their pushes.\n\nRESET (observed)\nSet positions and previous positions to animated targets, zero velocity, and copy probes into both solver buffers. Run the arm pass with infinite cap, solids without motion history, then the 0.02M arm pass. Finally set previous positions to the corrected positions.\n\nPROPOSED MINIMAL HOST\n- Prediction: v.y -= 9.81M × h; x += v × h, with position saved first.\n- Stretch: C = |xa-xb| - restLength; with inverse masses wa and wb (0 if held), s = -C/(wa+wb); n = (xa-xb)/|xa-xb|; xa += wa × s × n; xb -= wb × s × n. Skip zero lengths or zero total weight.\n- Body: represent each torso or leg by a capsule. If a handle is closer to its axis than capsuleRadius + 0.012M, move it radially to that distance; choose a stable perpendicular if on the axis.\n- Collider assignment: build the arm-solid mask with the elbow ancestry rule once per garment.\n- Start with every observed constant unchanged. If discovery fails, use explicit bone assignments or retain ordinary arm colliders.\n- Optional hardening, not observed: normalise interpolated directions, using the current direction when length is below 1e-6.\n\nRender directly from the final handles or feed them to your existing cloth skinning.",
+  "cost": "DERIVED BUDGET, not measured.\n- Let P be probes, U selected handles, C core segments and N substeps.\n- Probe update is P × C closest-point evaluations per frame. Arm contact is 2 × P × U × N pair checks.\n- Example: two five-finger arms give P = 36. With U = 500 and a 1/60 s frame (N = 4), that is 144,000 checks per frame; at N = 8 it is 288,000. With two legs and a head, C = 5, giving 180 segment evaluations.\n- One probe buffer is 36 × 7 × 4 = 1,008 bytes. Input, previous and substep buffers total 3,024 bytes, excluding masks and index lists.\n\nPROFILING PLAN\nTime probe update, each arm pass and body collision separately. Record P, U, N, pair checks and accepted pushes. Compare fingerless and five-finger rigs, and 60 Hz and 30 Hz frames, in optimised builds; report median and 95th percentile. If contact dominates, a proposed optimisation is a conservative broad phase: with R = max(thick, spacing × scale), affected handles have aside < 2R × (0.15M + thick), and out lies between -thick and 0.15M. Confirm identical results to the full loop before enabling it.",
+  "risks": "- Arms not found or wrong chain: substring matching misread a name. For example, roll also occurs inside controller, and ring inside string. Print matched patterns and selected hand/lower/upper bones; use an explicit bone map.\n- Cloth pushed through the torso: outward direction is wrong or body collision is missing. Draw core segments and arrows; verify matrix layout and that body solids run between the arm passes.\n- Cloth jumps to the wrong side as a hand crosses the body: linearly interpolated directions may shrink or reverse. Plot direction length and frame-to-frame dot product; test the optional normalisation.\n- Sleeve collapses: arm weights were omitted or not normalised. Display each handle's arm-weight sum and check the 0.2 cutoff.\n- Closed cloak is pulled beneath the arm: rest-cover classification failed. Display kept and over counts per arm, and check that both rest poses use the same space.\n- Hand still flips cloth over itself: selected handles still collide with a lower-arm solid. Log collider ownership and any arm-solid contact on selected handles, including triangle contacts.\n- Fingers poke through: spacing, depth or units are too small. Draw the bowl and compare thick with metres; check that scene and bind scales were not swapped.\n- Visible popping: many overlapping probes add their capped pushes. Count accepted pushes per handle per pass; lower caps or limit total displacement as a separately tested change.\n- Contact appears at an old hand position: probe input was omitted or updated before animation. Compare probe positions with current joints and always supply the buffer.\n- Cloth far outside the arm is ignored: out exceeded 0.15M. Log out; after a teleport make sure reset runs. Reset does not bypass this cutoff.",
+  "fixture": "SETUP\nM = 1, scale = 1, spacing = 0.05, depth = 0. The core has one hips-head segment from (0, 0.9, 0) to (0, 1.7, 0). A palm probe is at p = (0.30, 1.0, 0) with radius 0.018. Use static handles and only the two arm passes: no gravity, links or body contact.\n\nDIRECTION\nThe segment parameter is 0.1/0.8 = 0.125, so the closest point is (0, 1, 0), r = (0.30, 0, 0) and d = (1, 0, 0).\nthick = 0.018 + 0.012 = 0.030. Bowl denominator = 2 × max(0.030, 0.05) = 0.10.\n\nHANDLE A, start (0.31, 1, 0)\n- Pass 1: out = 0.01, aside = 0, bound = -0.03, excess = 0.04. Cap 0.01 gives x = 0.30.\n- Pass 2: out = 0, excess = 0.03. Cap 0.02 gives x = 0.28.\n- Result after one paired pass: (0.28, 1, 0), touched. The next paired pass moves it by the remaining 0.01 to (0.27, 1, 0), where it stays.\n\nHANDLE B, start (0.31, 1.04, 0)\n- aside = 0.0016; bound = 0.016 - 0.03 = -0.014.\n- Pass 1: excess 0.024, capped to 0.01, giving x = 0.30.\n- Pass 2: excess 0.014, below the cap, giving x = 0.286.\n- Result: (0.286, 1.04, 0), touched.\n\nHANDLE C, start (0.46, 1, 0)\nout = 0.16 > 0.15, so it is unchanged and untouched.\n\nHANDLE D, start (0.31, 1.07, 0)\naside = 0.0049; bound = 0.049 - 0.03 = 0.019. Since 0.01 ≤ 0.019, it is unchanged and untouched.\n\nCoordinate tolerance: 1e-6.",
+  "test": "These are proposed checks; none have been executed.\n\nNORMAL\n1. Run the fixture. All positions must match within 1e-6 and touched flags must match exactly.\n2. Build two arms with five three-joint fingers each: expect 36 probes. Remove all fingers: expect 10. Insert a twist bone between elbow and wrist: the chosen lower arm must not change.\n3. Use a 0.25 m forearm: palm radius must be 0.018 m. Use 0.05 m: size clamps to 0.4 and palm radius is 0.0072 m.\n\nBOUNDARY\n4. In the fixture, put a handle just inside out = 0.15 and another just beyond it (offset 1e-4). Only the first is pushed.\n5. Arm weights of 0.19 and 0.21 must be selected and excluded respectively; a held handle is always excluded.\n6. Place a probe halfway between two equal parallel leg segments. Its direction must be finite, unit length within 1e-6, and equal to one nearest-leg direction.\n7. For cover classification use elbow (0.3, 1.2, 0), wrist (0.3, 0.95, 0) and hips (0, 1, 0). Six handles at x = 0.35 with y evenly spaced from 1.15 to 1.0 must reject the garment. The same handles at x = 0.25 must keep it. Three on each side must also keep it, because exactly half is not over.\n8. Feed one animated target jump of 0.76 m: solver velocities must be zero after reset. A 0.74 m movement must follow normal stepping.\n\nREGRESSION\n9. Start a selected handle 0.02 m outward of the palm centre. Repeated static passes must finish at out ≤ -thick + 1e-6. A symmetric nearest-exit sphere may leave it outward and must fail this check.\n10. With a flagged lower-arm solid overlapping a selected handle, prove that disabling the solid does not change that handle's result. An unselected sleeve handle must still collide.\n11. Move a hand from hip to thigh over 120 frames. Require finite positions, no selected-handle displacement above acceptedPushes × cap within an arm pass, and no lower-arm solid contacts on selected handles.\n12. Compare recorded handle positions before and after any broad-phase optimisation; maximum difference must be at most 1e-6 m.",
+  "evidence": [
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 26,
+      "end": 43,
+      "symbol": "SLEEVE"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 63,
+      "end": 81,
+      "symbol": "above"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 84,
+      "end": 127,
+      "symbol": "roots"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 129,
+      "end": 143,
+      "symbol": "thigh"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 149,
+      "end": 167,
+      "symbol": "readArms"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 172,
+      "end": 221,
+      "symbol": "least"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 227,
+      "end": 240,
+      "symbol": "underArms"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 243,
+      "end": 279,
+      "symbol": "covers"
+    },
+    {
+      "path": "threejs/src/core/arms.ts",
+      "start": 282,
+      "end": 290,
+      "symbol": "isLowerArm"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 65,
+      "end": 106,
+      "symbol": "ARM_BEYOND"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 288,
+      "end": 298,
+      "symbol": "scaleNow"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 328,
+      "end": 330,
+      "symbol": "ofArm"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 405,
+      "end": 408,
+      "symbol": "ofArm"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 499,
+      "end": 533,
+      "symbol": "keepUnderArms"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 598,
+      "end": 639,
+      "symbol": "touched"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 726,
+      "end": 750,
+      "symbol": "reset"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 752,
+      "end": 784,
+      "symbol": "jumped"
+    },
+    {
+      "path": "unity/Runtime/Core/ClothArms.cs",
+      "start": 175,
+      "end": 197,
+      "symbol": "_parents"
+    },
+    {
+      "path": "unity/Runtime/Core/ClothArms.cs",
+      "start": 246,
+      "end": 264,
+      "symbol": "Under"
+    }
+  ],
+  "files": [
+    "threejs/src/core/arms.ts#L26-L43",
+    "threejs/src/core/arms.ts#L63-L81",
+    "threejs/src/core/arms.ts#L84-L127",
+    "threejs/src/core/arms.ts#L129-L143",
+    "threejs/src/core/arms.ts#L149-L167",
+    "threejs/src/core/arms.ts#L172-L221",
+    "threejs/src/core/arms.ts#L227-L240",
+    "threejs/src/core/arms.ts#L243-L279",
+    "threejs/src/core/arms.ts#L282-L290",
+    "threejs/src/core/solver.ts#L65-L106",
+    "threejs/src/core/solver.ts#L288-L298",
+    "threejs/src/core/solver.ts#L328-L330",
+    "threejs/src/core/solver.ts#L405-L408",
+    "threejs/src/core/solver.ts#L499-L533",
+    "threejs/src/core/solver.ts#L598-L639",
+    "threejs/src/core/solver.ts#L726-L750",
+    "threejs/src/core/solver.ts#L752-L784",
+    "unity/Runtime/Core/ClothArms.cs#L175-L197",
+    "unity/Runtime/Core/ClothArms.cs#L246-L264"
+  ],
+  "blobs": {
+    "threejs/src/core/arms.ts": "e4d82be37d424859c242e17855fe0d1cd3ac5d56",
+    "threejs/src/core/solver.ts": "698d0d326d13836b55c66ceb89709d1453ee20bf",
+    "unity/Runtime/Core/ClothArms.cs": "0201a92c7ab81a84404e0591cd60b2aa5be9ec65"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The skeleton component owns the arms and core, and each garment owns its masks.",
+        "verdict": "unsupported",
+        "note": "No supplied code shows which component stores or owns these objects."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:42:54.559Z"
+  },
+  "brief": "In-engine view, close three-quarter shot: a game character in a long, flowing robe sweeps one bare arm across the front, the cloth draping cleanly between arm and torso, never over the hand or snagging fingers. Thin overlay: small spheres strung along forearm and fingertips, each with a short arrow pointing toward the body, showing one-sided pushes. Plain dark background, bold silhouette, no text, numbers, logos or interface."
+}

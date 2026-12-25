@@ -1,0 +1,213 @@
+{
+  "id": "automatic-subject-framing--pmndrs-klipp",
+  "technique": "automatic-subject-framing",
+  "variant": "Screen-space dead-zone composers",
+  "repo": "pmndrs/klipp",
+  "sha": "c8d663bcab3543d92bfc3db42905f35ee98d226b",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Three per-frame stages translate, rotate or dolly a camera so that a target, or a group, stays inside normalized screen zones, using damped correction toward the zone edge, an undamped outer limit and velocity lookahead.",
+  "needs": "Vector, quaternion and YXZ Euler math; a camera with position, unit quaternion, vertical field of view or orthographic half-height, near plane and a projection offset; target position with optional rotation and extent (sphere radius or oriented box); frame time in seconds; persistent state per composer. The supplied files call, but do not include, the damper, camera-space, extent-projection, look-rotation and orbit-bypass producer modules. Replacements for the ones you need are given here and marked PROPOSED.",
+  "mechanism": "OBSERVED, shared idea. Screen coordinates are 0 at the centre of the free viewport and ±1 at its edges. With camera-space right/up offsets r,u, view half-height H at the target's depth (already multiplied by freeHeight) and half-width W=H·aspect, screen=(r/W, u/H).\n\nPer axis, let p be screenPosition, z the zone half-size and e the target's projected half-extent, capped at z:\nerror = screen − p\nedge = error + sign(error)·e\ninside = |edge| ≤ z on both axes\nIf outside: goal = p + clamp(edge,−z,z) − sign(error)·e.\nThe camera therefore corrects only until the leading edge touches the zone. An axis already inside gets its current coordinate as goal, so it is not disturbed. An extent at least as large as the zone reduces the goal to p, so oversized targets are centred.\n\nWhen the target is inside, the composers do not freeze: they keep damping toward the last goal computed while outside. If none exists, there is no correction. After damping, the same formula runs with hardLimit as z and is applied immediately. Both composers skip that pass when both hardLimit components are ≤0; the rotation composer also skips it when the target depth is ≤1e-6.\n\nPosition composer. It never rotates. Depth is the target offset dotted with camera forward. A depth dead zone holds the dolly completely inside; outside, the goal is cameraDistance plus the error clamped to ±depthDeadZone. The camera moves forward by currentDepth − dampedDepth. H and W are then computed at the new depth (cameraDistance if depth is not positive), and lateral movement is r−goalX·W along right and u−goalY·H along up. The remembered goal is a world position whose depth component is discarded on reuse.\n\nRotation composer. It never translates. It builds a look rotation at the target, then offsets it so the target lands at the goal. Pitch, yaw and roll are damped in a frame aligned to referenceUp; yaw takes the shortest path and the roll goal is 0. When the absolute value of the quaternion dot between current and goal rotation exceeds cos(5e-6), the rotation snaps to the goal, so a dot close to −1 snaps as well. A target at depth ≤1e-6 skips the dead-zone test and is aimed at screenPosition. A separately damped look direction and distance publish a look-at point. An orbit bypass rotation is applied before damping so user orbiting is not treated as error.\n\nLookahead. Raw velocity is position change divided by dt, damped with constant smoothing/10, or smoothing/30 when raw speed is below tracked speed. Velocity×lookaheadTime is added to the target; its Y may be zeroed. The rotated targetOffset is added afterwards.\n\nGroup stage. The centre is either the middle of a box around member spheres or a weighted average. The camera is placed at centre + back·distance, where distance satisfies every member's frustum planes. Zero-weight members are excluded from the average but still affect fitting.\n\nLIMITS. Damper internals, helper bodies, field-of-view units and the sign with which the renderer consumes viewOffset are not visible. The supplied tracker file damps a follow point and is not needed for screen composition.",
+  "differs": "The existing Blender implementation solves camera fit from evaluated bounding-box corners or mesh vertices, reducing them to extrema that can be merged across animation frames and then verifying against full geometry. This implementation instead updates an interactive camera from its previous pose each frame. It adds dead zones, undamped hard limits, remembered goals, velocity lookahead and activation easing, and can satisfy framing by translation or rotation as well as group dolly. Its group stage uses spheres or oriented-box corners, not mesh vertices, and reserves a symmetric view share rather than solving arbitrary safe-rectangle edges. Pick this for responsive gameplay or interactive following where small target motion should not move the camera; pick the Blender approach for known animation samples needing geometry-tight, verified framing.",
+  "contract": "Spaces: world-space positions; camera looks along local −Z with +X right and +Y up. Distances are world units, times are seconds. maxSpeed is world units/s for position and group, degrees/s for rotation. deadZone, hardLimit and screenPosition are normalized half-view values; zone values are half-sizes.\n\nOwnership: the caller owns camera, parameters, target pose and one state object per composer; scratch storage is temporary.\n- Position state: lateral damper, depth damper, last active goal plus valid flag, predictor, primed/pending flags.\n- Rotation state: angle damper, last active rotation plus flag, published look direction and distance with dampers, predictor, activation flags.\n- Group state: current distance, orthographic size and screen position, each with a damper.\n\nOutputs: position composer writes position and tracked target; rotation composer writes quaternion and look-at point; group stage writes position, orthographicSize and viewOffset and returns whether it is still moving.\n\nBoundaries: a missing target or invalid lens leaves the camera unchanged. An activation received then stays pending until the first resolvable frame. The group stage returns without framing when no member resolves, or when radius is zero with no padding. Retargeting clears only the predictor.",
+  "steps": [
+    "Build camera helpers (PROPOSED bodies). Perspective H(depth)=depth·tan(fov/2)·freeHeight, with fov in radians inside math; orthographic H=orthographicSize·freeHeight, where orthographicSize is a half-height. W=H·aspect. For a unit screen axis a, sphere half-extent is radius; box half-extent is the sum over its three rotated half-axes h of |dot(h,a)|. Reject nonpositive or non-finite lenses.",
+    "Build a scalar damper (PROPOSED) with velocity v and a snap-next flag. For time constant T>0: w=2/T, c=current−goal clamped to ±maxSpeed·T, g=current−c, q=(v+w·c)·dt, k=exp(−w·dt); new value=g+(c+q)·k and new v=(v−w·q)·k. Return the goal exactly for T=0, on snap-next, or when error and speed are both below a small epsilon. For vectors clamp the length of c rather than each axis. reset arms snap-next; start zeroes v and clears it. For dt≤0 leave value and velocity unchanged.",
+    "Build the predictor: the first sample only stores position; later samples with dt>0 update damped velocity using smoothing/10, or smoothing/30 when slowing. Reset on activation, on target switch, and whenever lookaheadTime≤0. Produce the effective target as position + velocity·lookaheadTime + rotated targetOffset.",
+    "Write one pure zone function taking screen, p, z and raw extent per axis and returning inside plus goal, exactly as in the mechanism formulas. Define sign(0)=0. Use it for both dead zone and hard limit, and unit test it before connecting a camera.",
+    "Build the position composer: resolve depth, dolly, recompute H and W, run the dead-zone function, store or reuse the goal, damp position, then measure again and apply the hard limit directly to position. On activation skip both dead-zone tests and use screenPosition and cameraDistance as goals.",
+    "Build the rotation composer. For a goal use local direction d=normalize(goalX·W1, goalY·H1, −1), with W1,H1 at depth 1; for orthographic use x=goalX·W, y=goalY·H, and obtain z from the camera-to-target distance D. The upstream helper that does this, placeAtDistance, is not supplied; PROPOSED body: z=−sqrt(max(0,D²−x²−y²)), then normalize. Solve a level rotation with the equations under integration, damp its angles, then recheck the hard limit using the new orientation.",
+    "Build the group stage: compute the centre, loop over resolved members for required distance or size, apply limits and fit mode, damp, place the camera on the centre's view axis, then damp viewOffset toward screenPosition. Finally connect activation, priming and target-switch events."
+  ],
+  "integration": "PROPOSED order: update target transforms → apply user orbit → position composer or another body stage → rotation composer → group stage → projection and render. Run each composer once per rendered frame. Avoid making position and rotation composers both chase the same screen error; choose one as owner.\n\nPROPOSED level-rotation solution, in a frame whose Y is referenceUp. Let t be the unit direction to the target and d the unit local direction, c=−d.z:\npitch = asin(clamp(t.y/hypot(d.y,c),−1,1)) − atan2(d.y,c)\nz' = d.y·sin(pitch) − c·cos(pitch)\nyaw = atan2(t.x,t.z) − atan2(d.x,z')\nrotation = upFrame·Ry(yaw)·Rx(pitch)\nIf t is nearly parallel to up, keep the previous yaw. If the asin argument needed clamping, no level solution hits the goal exactly.\n\nOBSERVED group fitting. Define share=max(1−|screenPosition|,0.01) per axis, tanV=tan(free half-fov)·shareY and tanH=tan(free half-fov)·aspect·shareX. PROPOSED: free half-fov=atan(tan(fov/2)·freeHeight). For member offset (r,u,f) from the centre and half-angle a on an enabled axis:\nsphere distance = (radius+padding+|offset|·cos a)/sin a − f\nbox distance = max over eight corners of (|corner offset|+padding)/tan a − corner f\nTake the maximum over members and axes, then clamp to min/max distance. Orthographic size instead uses (|offset|+radius+padding)/share for spheres and (|corner offset|+padding)/share, with no radius term, for each box corner; both are additionally divided by aspect horizontally, and the maximum is finally divided by freeHeight. Ceiling mode takes the larger of the fit and the incoming distance or size; rigid mode uses the fit. In orthographic mode distance only keeps members beyond the near plane.\n\nOBSERVED defaults: cameraDistance 10; aspect and freeHeight 1; all zones, limits, padding, damping and lookaheadTime 0; lookaheadSmoothing 1; maxSpeed infinite; group mode centre, ceiling fit, both axes.\n\nPROPOSED starting tuning: deadZone (0.1,0.1), hardLimit (0.6,0.6), damping 0.25 s, lookaheadTime 0.15 s. Keep |p|+hardLimit≤1 so the zone stays on screen, and hardLimit≥deadZone on both axes.\n\nActivation: a normal cut resets dampers so the first update snaps. A primed activation skips the reset only for the position composer's lateral and depth dampers and the rotation composer's angle damper, which priming has started, so the camera pose eases from where it is; the rotation composer's look-at direction and distance dampers are reset on every activation, primed or not. An enabled hard limit still applies immediately. Apply viewOffset as a projection-centre shift, first verifying that positive x moves the group right and positive y moves it up. Use the group's moving return value to keep an on-demand renderer awake; this requires dampers that reach the goal exactly.",
+  "cost": "Position and rotation composers are O(1): at most two zone evaluations, a few basis transforms and a fixed set of dampers per update. Group framing is O(N) time with constant scratch space. In combined framing mode each box tests 8 corners and performs 4 fit divisions per corner, because distance and orthographic size are both evaluated. For 32 boxes this is 256 corners and 1,024 fit divisions, before bounds work. Computing only the active projection's quantity halves those divisions (PROPOSED optimization).\n\nDerived packed member estimate: position 3 + size 3 + rotation 4 + radius 1 + weight 1 = 12 doubles = 96 bytes, so 32 members need 3,072 bytes plus flags and object overhead.\n\nProfiling plan: time each stage separately with 1, 32 and 256 members, for spheres and boxes, in a warmed optimized build; record median and 99th percentile, plus allocations per update. Nothing has been measured here.",
+  "risks": "- Camera continues moving after the target re-enters the zone: this is the remembered-goal behaviour. Log inside, current goal and stored goal. If freezing is wanted, change it deliberately and expect abrupt stops at the edge.\n- Dead zone seems absent: the projected extent equals or exceeds the zone, or one axis is zero. Log uncapped extent. A zero axis is not disabled; it demands exact alignment on that axis whenever the other is positive.\n- Small jumps at the outer boundary: hardLimit is undamped. Compare pose before and after that pass; increase the limit or reduce damping time.\n- Damper velocity keeps pushing after a hard correction: the hard pass changes the pose without rewriting damper velocity. Plot both.\n- Overshoot when a target stops or teleports: lookahead velocity is stale or spiked. Plot raw and filtered velocity, reset on teleport, or reduce lookaheadTime.\n- Camera spins the long way or rolls: yaw was not unwrapped or angles use the wrong up frame. Log yaw difference and referenceUp.\n- User orbit feels delayed: orbit rotation was treated as composition error. Apply the same orbit delta to camera rotation, stored goal and published direction before damping.\n- Group is far away: screenPosition near ±1 drives share to 0.01. Log shares and per-member required distance.\n- Group is cropped: maxDistance won over the fit, one axis was excluded, or damping has not caught up. Compare required, clamped and current distances.\n- Perspective members cross the near plane: the near-distance result is used only by orthographic placement. Add a perspective near constraint if needed.",
+  "fixture": "Analytic examples, not executed.\n\nA. Position composer. Camera at origin with identity rotation; vertical fov 90°, aspect 2, freeHeight 1; cameraDistance 10; target (8,0,−10), sphere radius 1; p=(0,0), deadZone=(0.2,0.2), hardLimit=(0,0), damping 0, no lookahead, not activating.\nDepth=10, so no dolly. H=10, W=20. Screen x=8/20=0.4; extent x=1/20=0.05; edge=0.45, outside. Goal x=0.2−0.05=0.15. Shift=8−0.15·20=5.\nExpected camera: (5,0,0). Target centre is now at 0.15 and its leading edge at exactly 0.20.\n\nB. Same start, with proposed damper T=0.2 s, dt=0.1 s, v=0, and hardLimit=(0.3,0.3).\nw·dt=1; c=−5; q=−5; damped x=5−10·e⁻¹=1.3212. Remaining offset 6.6788 gives screen 0.33394 and edge 0.38394, beyond 0.3. Limit goal=0.25; correction=6.6788−5=1.6788.\nExpected camera x=3; leading edge=0.30.\n\nC. Rotation composer with the inputs of A. Local direction is proportional to (0.3,0,−1). Pitch=0; yaw=−(atan(0.8)−atan(0.3))=−(38.6598°−16.6992°)=−21.9606°.\nExpected target centre x=0.15; the camera turns toward +X.\n\nD. Rigid perspective group: two radius-1 spheres at x=±4, same lens, no padding. Vertical need=1/sin45°=1.4142. Horizontal half-angle=atan(2)=63.4349°; need=(1+4·0.447214)/0.894427=3.1180.\nExpected distance 3.1180. Ceiling mode with incoming distance 10 keeps 10. With screenPosition x=0.5, horizontal need becomes 5.4142.",
+  "test": "Proposed checks; none have been run. Use double precision and tolerance 1e-6 unless stated.\n1. Normal: reproduce fixtures A–D within 1e-3 for the rounded values; A must give x=5 within 1e-6.\n2. Boundary: a leading edge exactly at the zone with no stored goal must leave the pose unchanged. For arithmetic tolerance, also test 1e-5 inside and outside; only the latter creates a goal.\n3. Oversized: radius 100 in fixture A must centre the target (x shift 8).\n4. Single axis: deadZone=(0.2,0), target up offset 1, must correct vertical screen position to 0 while an inside horizontal coordinate remains unchanged.\n5. Remembered goal: leave the zone for one damped frame, return inside, and verify continued convergence to the stored lateral goal; the depth component must not be reapplied.\n6. Hard limit: over 1,000 seeded positions in front of the position composer, the capped leading edge must satisfy |edge|≤limit+1e-6 after every update.\n7. Activation: send activation with a missing target, then supply it two frames later. A normal activation snaps on that frame; a primed one with limits disabled starts from the old pose.\n8. Predictor: constant position gives zero lead. Motion at 2 units/s with lookahead 0.5 s converges to a lead of 1 unit. Retarget must produce no velocity from the old-to-new target jump.\n9. Yaw regression: 179° to −179° must move through 2°, not 358°.\n10. Group: project all sphere tangent planes or box corners after an instant rigid fit with unrestricted distance and |screenPosition|≤0.99; all must fit the reduced symmetric view. Also test empty, unresolved and zero-weight members.\n11. Frame rate: with a fixed goal and infinite maxSpeed, the proposed damper sampled at 30 and 120 Hz must agree at equal times within 1e-6 before its settling snap.",
+  "evidence": [
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 59,
+      "end": 77,
+      "symbol": "createParams"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 143,
+      "end": 163,
+      "symbol": "restingDot"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 166,
+      "end": 188,
+      "symbol": "composeRotationForScreenPoint"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 198,
+      "end": 218,
+      "symbol": "turnWithOrbit"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 221,
+      "end": 248,
+      "symbol": "turnToward"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 262,
+      "end": 298,
+      "symbol": "activationPending"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 300,
+      "end": 327,
+      "symbol": "lookAtDirectionDamper"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 329,
+      "end": 388,
+      "symbol": "insideDeadZone"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 390,
+      "end": 426,
+      "symbol": "hardLimit"
+    },
+    {
+      "path": "src/core/aim/rotationComposer.ts",
+      "start": 428,
+      "end": 437,
+      "symbol": "prime"
+    },
+    {
+      "path": "src/core/body/positionComposer.ts",
+      "start": 47,
+      "end": 66,
+      "symbol": "cameraDistance"
+    },
+    {
+      "path": "src/core/body/positionComposer.ts",
+      "start": 123,
+      "end": 156,
+      "symbol": "activationPrimed"
+    },
+    {
+      "path": "src/core/body/positionComposer.ts",
+      "start": 158,
+      "end": 195,
+      "symbol": "depthDeadZone"
+    },
+    {
+      "path": "src/core/body/positionComposer.ts",
+      "start": 197,
+      "end": 242,
+      "symbol": "lastActiveDesiredPosition"
+    },
+    {
+      "path": "src/core/body/positionComposer.ts",
+      "start": 244,
+      "end": 285,
+      "symbol": "limitExtentX"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 65,
+      "end": 84,
+      "symbol": "fitMode"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 118,
+      "end": 172,
+      "symbol": "computeAveragePosition"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 174,
+      "end": 227,
+      "symbol": "viewShare"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 229,
+      "end": 285,
+      "symbol": "requiredDistance"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 286,
+      "end": 305,
+      "symbol": "effectiveRadius"
+    },
+    {
+      "path": "src/core/extension/groupFraming.ts",
+      "start": 307,
+      "end": 347,
+      "symbol": "bodyDistance"
+    },
+    {
+      "path": "src/core/damping/predictor.ts",
+      "start": 21,
+      "end": 50,
+      "symbol": "addPosition"
+    },
+    {
+      "path": "src/core/body/tracker.ts",
+      "start": 98,
+      "end": 146,
+      "symbol": "trackTarget"
+    }
+  ],
+  "files": [
+    "src/core/aim/rotationComposer.ts#L59-L77",
+    "src/core/aim/rotationComposer.ts#L143-L163",
+    "src/core/aim/rotationComposer.ts#L166-L188",
+    "src/core/aim/rotationComposer.ts#L198-L218",
+    "src/core/aim/rotationComposer.ts#L221-L248",
+    "src/core/aim/rotationComposer.ts#L262-L298",
+    "src/core/aim/rotationComposer.ts#L300-L327",
+    "src/core/aim/rotationComposer.ts#L329-L388",
+    "src/core/aim/rotationComposer.ts#L390-L426",
+    "src/core/aim/rotationComposer.ts#L428-L437",
+    "src/core/body/positionComposer.ts#L47-L66",
+    "src/core/body/positionComposer.ts#L123-L156",
+    "src/core/body/positionComposer.ts#L158-L195",
+    "src/core/body/positionComposer.ts#L197-L242",
+    "src/core/body/positionComposer.ts#L244-L285",
+    "src/core/extension/groupFraming.ts#L65-L84",
+    "src/core/extension/groupFraming.ts#L118-L172",
+    "src/core/extension/groupFraming.ts#L174-L227",
+    "src/core/extension/groupFraming.ts#L229-L285",
+    "src/core/extension/groupFraming.ts#L286-L305",
+    "src/core/extension/groupFraming.ts#L307-L347",
+    "src/core/damping/predictor.ts#L21-L50",
+    "src/core/body/tracker.ts#L98-L146"
+  ],
+  "blobs": {
+    "src/core/aim/rotationComposer.ts": "856c57a15b4d38559802241cb849de4910b719d5",
+    "src/core/body/positionComposer.ts": "1798f34c1439bda74c1ed4220cdfdf8f00ec7160",
+    "src/core/extension/groupFraming.ts": "080df7e30e29860e0258d4d947b86ee34adc293a",
+    "src/core/body/tracker.ts": "3bdeeaed01891ab7d4239381f08e587a7d024b70",
+    "src/core/damping/predictor.ts": "91909afad8363c40cb8a16a1046423d7bd9f5684"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:36:50.347Z"
+  },
+  "brief": "In-engine third-person view of a chunky, bright character running right across a simple low-poly 3D field, large and off-centre. A thin central rectangle marks the dead zone. The character's snug bounding box pokes past its right edge, the overshooting sliver glowing amber. A faint ghost box sits just inside, touching that edge, with one short curved arrow leading back to it. A fainter outer rectangle marks the hard limit. High contrast, uncluttered background."
+}

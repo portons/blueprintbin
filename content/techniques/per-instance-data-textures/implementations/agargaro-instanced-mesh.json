@@ -1,0 +1,169 @@
+{
+  "id": "per-instance-data-textures--agargaro-instanced-mesh",
+  "technique": "per-instance-data-textures",
+  "variant": "Row-dirty partial uploads, indirect indexing",
+  "repo": "agargaro/instanced-mesh",
+  "sha": "56786de4651bf5d45d218d720bb09e95d765db93",
+  "tech": "TypeScript / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Store per-instance records in a CPU-mirrored square texture, fetch them in the vertex or fragment shader by an instance ID attribute, and re-upload only merged runs of changed rows.",
+  "needs": "Required: a GPU API with integer texel fetch, 32-bit float RGBA textures, sub-rectangle texture uploads, instanced vertex attributes with an integer format (for example WebGL2 or GL 3.3), shader source you can generate or patch, and a render hook that runs before drawing. No repository code or library is needed.",
+  "mechanism": "**Addressing (observed).** Each record takes P texels. For capacity C, the square side is S = max(P, ceil(sqrt(C/P))·P). Because S is a multiple of P, a record never wraps across rows. Each row holds S/P records, and S² / P ≥ C. Record i starts at texel j = i·P, at x = j mod S, y = j div S. On the CPU it starts at element i·P·channels. Both are linear in i, so growing the texture can copy the old array linearly even though S changes.\n\n**Indirect indexing (observed).** A per-instance uint attribute holds the logical record ID. The draw-slot number is not used as the record address. A matrix uses P = 4 RGBA float texels, combined as four matrix columns. A caller can therefore reorder or compact the ID list without moving texture data. The code that culls, sorts or fills that list is not in the supplied files.\n\n**Dirty rows (observed).** A change to record i sets flag row floor(i / (S/P)). At upload time, each maximal run of adjacent flagged rows becomes one full-width sub-upload. Runs separated by a clean row are not joined. If the number of runs is strictly greater than a limit (default unlimited), the whole texture is sent in one call. Flags are then cleared.\n\n**Upload state (observed).** Work is skipped when the texture has no pending mark and its version matches the GPU copy. A missing GPU texture or a changed width causes a full initialization. Otherwise the partial or full path runs, depending on a partial-update switch (default on). The GPU version is then recorded. The source uploads at mip level 0, x = 0, y = first row, width S, height = run length, with source offset row·S·channels in array elements. It sets and then restores the unpack flip, premultiply, alignment and color-conversion state.\n\n**Custom fields (observed).** Sizes in floats: float 1, vec2 2, vec3 3, vec4 4, mat3 9, mat4 16. Vertex and fragment schemas are merged by name, and the vertex entry wins. Fields are sorted by descending size. A field smaller than 4 goes into the first texel with room. Otherwise it starts a new texel. Then P = ceil(total/4) and channels = min(total, 4), with 3 promoted to 4. If any vertex field exists, all fields are fetched in the vertex stage and passed as flat varyings. If all fields are fragment-only, the ID is passed flat and the fragment stage fetches.\n\n**Limits of the evidence.** The files do not show the matrix writer, the color setter, how shader fragments are spliced into materials, or what sets the ID buffer's dirty flag.",
+  "contract": "**Ownership.** One object per data kind (matrices, colors, custom fields) owns a CPU typed array, the GPU texture and the row flags. It lives as long as the instanced mesh. The mesh owns the ID buffer.\n\n**Units.** Capacity and ID count records. S, x, y and P count texels. Offsets and strides count 32-bit floats. Upload rows count texel rows.\n\n**Matrices.** 16 floats, column-major, object-to-mesh-local (proposed convention). The shader applies your mesh model, view and projection afterwards.\n\n**Boundaries.** 0 ≤ ID < capacity. Capacity is a non-negative integer and must not drop below the highest ID in use + 1. S must not exceed the device's maximum texture size (proposed check; reject the request).\n\n**Sampling.** Nearest filtering, no mipmaps, no flip, no premultiply, no color-space conversion, alignment 4.\n\n**mat3 layout.** Nine consecutive floats: column 0 = texel0.rgb, column 1 = (texel0.a, texel1.rg), column 2 = (texel1.ba, texel2.r).\n\n**Output.** GPU texture contents matching the CPU array for every row marked before the upload point, plus shader locals holding the fields for the current instance.",
+  "steps": [
+    "Build the store. Compute S from C and P, allocate S·S·channels floats and an S×S float texture (RGBA32F; use R32F or RG32F only when P = 1 and the record needs 1 or 2 floats). Keep instancesPerRow = S/P, a flag array of length S, and a fullUpload flag set to true.",
+    "Add writers. write(i, offset, values) bounds-checks i, copies to array[i·P·channels + offset] and sets rowDirty[floor(i / instancesPerRow)]. Route every mutation through it so no write goes unmarked.",
+    "Add flush, called before drawing. If fullUpload is set, upload everything, then clear all flags. Otherwise scan rows 0..S−1, collect maximal dirty runs (start, count), and if the run count exceeds maxRuns send one full upload, else one sub-upload per run from element start·S·channels. Clear the flags. Restore any GPU state you changed.",
+    "Add the ID stream. Keep a uint32 array of capacity entries, fill entries 0..n−1 with the IDs to draw, upload only those n entries, and declare an integer attribute with divisor 1. Draw n instances.",
+    "Add the shader fetch. Read S with textureSize, set j = int(id)·P, x = j mod S, y = j div S, fetch texels (x+k, y) for k in 0..P−1, and decode them into a matrix or named fields.",
+    "Add the field packer and shader generator (first-fit decreasing, described under integration), then add resizing: compute the new S, copy the old array linearly, recreate the texture and flags, set fullUpload, and reallocate the ID buffer."
+  ],
+  "integration": "**Frame order (proposed).** Apply simulation writes. Resize if needed. Build the visible ID list. Upload IDs. Flush textures. Bind textures to their sampler units. Draw.\n\n**Vertex transform.** position_clip = projection · view · meshModel · M(id) · position. Transform normals with a matrix suited to non-uniform scale if you allow such scale.\n\n**Packer (observed rule with proposed corrections).** Sort by descending size. For size < 4, use the first texel whose used count + size ≤ 4. Otherwise append ceil(size/4) texels at offset = 4·texelCount. Proposed: set P to the number of texels actually allocated, not ceil(total/4), and use 4 channels whenever P > 1. The observed formula can be too small (see risks).\n\n**Component selection.** texel = floor(offset/channels); first component = offset mod channels; take size consecutive components.\n\n**Growth (observed).** When the requested ID count exceeds capacity, repeat new = old + floor(old/2) + 512 until it is large enough. Observed resizing keeps the texture if S is unchanged. The source fills newly added color slots with 1.\n\n**Values.** Observed: partial updates on, maxRuns = infinity. Proposed starting value: maxRuns = 16, then tune by profiling. Initialize matrices to identity and colors to white (proposed).\n\n**Proposed fallbacks.** Keep a separate fullUpload flag, so a full refresh cannot be lost when no rows are flagged. Recreate and fully upload after context loss. Skip the draw when n = 0.",
+  "cost": "**Memory.** S²·16 bytes on the GPU for RGBA32F, the same again on the CPU. For C = 10,000 matrices: S = ceil(sqrt(2500))·4 = 200, giving 640,000 bytes each side. One row is 3,200 bytes and holds 50 matrices. One-texel colors need S = 100, or 160,000 bytes.\n\n**Upload.** With R dirty rows, partial upload sends R·S·16 bytes in at most min(R, ceil(S/2)) calls. The flag scan is O(S). For k uniformly random record writes (duplicates allowed) over H occupied rows, expected R = H·(1 − (1 − 1/H)^k). With H = 200 and k = 100, R ≈ 79, so about 40% of rows are sent for at most 1% of records changed. Contiguous IDs for frequently changing objects reduce this.\n\n**GPU reads.** P fetches per vertex per data kind, or per fragment for fragment-fetched fields.\n\n**Profiling plan.** Record runs, rows and bytes per frame, CPU flush time, and GPU frame time. Sweep the changed fraction (0.1%, 1%, 10%, 100%), clustered against random IDs, and maxRuns in {1, 4, 16, unlimited} on each target device. Nothing here has been measured.",
+  "risks": "- **Corrupted neighbor or shader compile error:** ceil(total/4) ignores packing gaps. Fields vec3, vec3, vec2 total 8, so P = 2, but offsets are 0, 4 and 8. The vec2 lands in the next record and the shader refers to an undeclared third texel. Assert max(offset + size) ≤ P·4.\n- **A forced full refresh has no effect:** in the observed partial path, a version bump with no flagged rows uploads nothing, yet the version is recorded as current. Use an explicit fullUpload flag.\n- **Extra upload after initialization:** the observed initialization path does not clear row flags, so they are sent again later. Log runs on the second frame.\n- **Stale new colors after growth:** filling defaults on the CPU without flagging rows matters when S did not change. Flag the affected rows.\n- **Copies interfere:** the observed texture copy shares the flag array with its source. Allocate a new one.\n- **Edits not visible:** a direct texture-level write does not flag a row; the observed mesh-level setter does both. Compare a full upload with a partial one.\n- **Wrong instance drawn:** check that the ID attribute is bound as an integer, not converted to float, and that its buffer was refreshed after compaction or resize.\n- **Garbage matrices:** check column order, float texture format, nearest filtering and unpack state.\n- **Link failure:** many flat varyings, especially matrices, can exceed device limits. Count them, or pass only the ID and fetch in the fragment stage.\n- **Integer data:** the observed custom-field shader declares a float sampler. Integer textures need integer samplers and decoding.",
+  "fixture": "**Matrix store, C = 1000, P = 4.** sqrt(250) ≈ 15.81, so ceil gives 16 and S = 64. There are 16 records per row and 65,536 bytes in total. After initialization, change IDs 0, 17, 35, 200 and 999.\n\nRows are 0, 1, 2, 12 and 62. Runs are (start 0, count 3), (12, 1) and (62, 1). Source offsets row·64·4 are 0, 3072 and 15872. The payload is 5 rows × 1024 = 5120 bytes in 3 calls. With maxRuns = 3 the result is the same. With maxRuns = 2 there is one call of 65,536 bytes.\n\nID 17 has j = 68, so x = 4 and y = 1. Its CPU offset is 17·16 = 272, which equals (1·64 + 4)·4.\n\n**Field packing:** tint vec3, glow float, fade float, uvOff vec2, declared in that order. The total is 7, so P = 2 and channels = 4. Sorted order is tint, uvOff, glow, fade. Offsets are tint 0, uvOff 4, glow 3, fade 6. The decoded locations are tint = t0.rgb, glow = t0.a, uvOff = t1.rg, fade = t1.b. For ID 5 the base is 40, so the fields occupy tint 40–42, glow 43, uvOff 44–45 and fade 46.",
+  "test": "These are tests to implement; none have been run. Use a mock uploader that records (row, count, offset) and applies each call to a shadow array.\n\n**Normal.** The matrix fixture must produce exactly the stated calls, and the shadow must equal the CPU array. A second flush with no writes makes 0 calls. A GPU readback test draws each ID in a distinct color and position, with a shuffled ID list, and matches the expected pixels within 1/255.\n\n**Boundary.** C = 0 and C = 1 with P = 4 give S = 4 without failing. IDs 15 and 16 mark rows 0 and 1, merged into one run. ID 999 works and ID 1000 is rejected. All rows dirty gives one run. Alternate dirty rows give ceil(S/2) runs.\n\n**Regression.** vec3, vec3, vec2 must yield P = 3 with no write crossing a record. A forced full refresh with no flagged rows uploads S rows. Growth from 1000 preserves records 0..999 bit for bit and makes one full upload. Growth that leaves S unchanged still shows default colors on the GPU. Writing to a cloned store does not change the original's flags.\n\n**Randomized.** Run 10,000 seeded cycles of writes, resizes and flushes. Accept only if the shadow equals the CPU array after every flush.",
+  "evidence": [
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 47,
+      "end": 49,
+      "symbol": "getSquareTextureSize"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 59,
+      "end": 84,
+      "symbol": "getSquareTextureInfo"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 122,
+      "end": 135,
+      "symbol": "_elementsPerRow"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 141,
+      "end": 171,
+      "symbol": "enqueueUpdate"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 192,
+      "end": 216,
+      "symbol": "_lastWidth"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 226,
+      "end": 255,
+      "symbol": "getUpdateRowsInfo"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 257,
+      "end": 293,
+      "symbol": "texSubImage2D"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 343,
+      "end": 400,
+      "symbol": "texelsFetchGLSL"
+    },
+    {
+      "path": "src/core/utils/SquareDataTexture.ts",
+      "start": 402,
+      "end": 460,
+      "symbol": "getUniformComponents"
+    },
+    {
+      "path": "src/core/feature/Uniforms.ts",
+      "start": 49,
+      "end": 55,
+      "symbol": "setUniformAt"
+    },
+    {
+      "path": "src/core/feature/Uniforms.ts",
+      "start": 65,
+      "end": 102,
+      "symbol": "pixelsPerInstance"
+    },
+    {
+      "path": "src/core/feature/Uniforms.ts",
+      "start": 104,
+      "end": 134,
+      "symbol": "getUniformOffset"
+    },
+    {
+      "path": "src/shaders/chunks/instanced_pars_vertex.glsl",
+      "start": 1,
+      "end": 16,
+      "symbol": "getInstancedMatrix"
+    },
+    {
+      "path": "src/core/utils/GLInstancedBufferAttribute.ts",
+      "start": 54,
+      "end": 68,
+      "symbol": "bufferSubData"
+    },
+    {
+      "path": "src/core/feature/Capacity.ts",
+      "start": 26,
+      "end": 61,
+      "symbol": "colorsTexture"
+    },
+    {
+      "path": "src/core/feature/Capacity.ts",
+      "start": 94,
+      "end": 101,
+      "symbol": "newCapacity"
+    }
+  ],
+  "files": [
+    "src/core/utils/SquareDataTexture.ts#L47-L49",
+    "src/core/utils/SquareDataTexture.ts#L59-L84",
+    "src/core/utils/SquareDataTexture.ts#L122-L135",
+    "src/core/utils/SquareDataTexture.ts#L141-L171",
+    "src/core/utils/SquareDataTexture.ts#L192-L216",
+    "src/core/utils/SquareDataTexture.ts#L226-L255",
+    "src/core/utils/SquareDataTexture.ts#L257-L293",
+    "src/core/utils/SquareDataTexture.ts#L343-L400",
+    "src/core/utils/SquareDataTexture.ts#L402-L460",
+    "src/core/feature/Uniforms.ts#L49-L55",
+    "src/core/feature/Uniforms.ts#L65-L102",
+    "src/core/feature/Uniforms.ts#L104-L134",
+    "src/shaders/chunks/instanced_pars_vertex.glsl#L1-L16",
+    "src/core/utils/GLInstancedBufferAttribute.ts#L54-L68",
+    "src/core/feature/Capacity.ts#L26-L61",
+    "src/core/feature/Capacity.ts#L94-L101"
+  ],
+  "blobs": {
+    "src/core/utils/SquareDataTexture.ts": "20b0516852a49c6cc5215e2d2f65b98dc8babfbb",
+    "src/core/feature/Uniforms.ts": "d9da9aa3b9ca4ddc7832bfb48695584448c63281",
+    "src/shaders/chunks/instanced_pars_vertex.glsl": "77f0ecf2d5c415e0e8862f942d8c27cca5b2b7b6",
+    "src/core/utils/GLInstancedBufferAttribute.ts": "481166338629c17208360fe5cd7cdd13ac2787fa",
+    "src/core/feature/Capacity.ts": "8699c4c7ba27c6112ca8d0037f9f6bbabccac271"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Sampling uses nearest filtering with no mipmaps, no flip, no premultiply, no color-space conversion and alignment 4.",
+        "verdict": "unsupported",
+        "note": "The lines pass the texture's own unpack properties but never show their values or any filter or mipmap settings."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:15:57.021Z"
+  },
+  "brief": "In-engine three-quarter view of a dense field of identical grey drones, with a few scattered ones tilted and glowing amber. Above them floats a thin square grid of tiny cells, mostly faint, with one full-width band of two adjacent rows lit amber. Fine crossing lines link each amber drone to its own four-cell block inside that band, while a soft upward-pointing sheet of light feeds only that strip. Dark backdrop, no text, numbers, logos or interface."
+}

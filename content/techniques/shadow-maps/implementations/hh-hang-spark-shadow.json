@@ -1,0 +1,131 @@
+{
+  "id": "shadow-maps--hh-hang-spark-shadow",
+  "technique": "shadow-maps",
+  "variant": "per-Gaussian centre shadow sampling",
+  "repo": "hh-hang/spark-shadow",
+  "sha": "87acb5734b261a5a42d728dd60a94f3e9b59ab92",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each Gaussian tests a light depth map once, at its centre, with a 3×3 comparison kernel, and scales its RGB before normal blending, so no proxy receiver meshes are needed.",
+  "needs": "You need:\n- A splat renderer with a per-Gaussian stage (compute, transform feedback or CPU) that runs before sorting and blending and can read world-space centre and colour.\n- A depth texture readable in that stage, with nearest filtering.\n- Light world position, a view-projection matrix for directional and spot lights, and near and far planes.\n- A way to render Gaussians into that depth map.\n\nThe supplied files call the splat depth-geometry and depth-material helpers but do not include them. The caster pass below is therefore a proposal.",
+  "mechanism": "**Observed.** Visibility is evaluated once per Gaussian, so the whole footprint gets one value. Shadow edges therefore follow splat granularity. The 3×3 comparison average turns a binary test into ten levels (0/9 to 9/9). The modifier is appended after the splat's existing world-space modifiers. It multiplies RGB only and leaves alpha unchanged.\n\nLet v = centre − lightPosition. Work happens only if intensity > 0 and either distance ≤ 0 or |v| < distance. Directional lights pass distance = 0.\n\n**Directional and spot.** Compute clip = M·(centre,1) and p = clip.xyz/clip.w·0.5+0.5. Require clip.w > 0 and every component of p strictly inside (0,1); otherwise occlusion is 0. For x,y in {−1,0,1}, sample at p.xy + (x,y)·texel·radius, clamped to [0,1], with texel = 1/mapSize. A tap is occluded when p.z + bias ≥ storedDepth; equality counts. Average the nine taps.\n\nFor spots, multiply by a cone weight using c = dot(v/max(|v|,1e-6), lightDirection), outer = cos(angle) and inner = cos(angle·(1−penumbra)). If inner > outer the weight is smoothstep(outer,inner,c). Otherwise it is 1 when c ≥ outer, else 0.\n\n**Point.** Let major = max(|vx|,|vy|,|vz|). Return 0 if major ≤ near or major ≥ far. The face is chosen by largest magnitude, with ties going to X, then Y. Faces 0–5 are +X, −X, +Y, −Y, +Z, −Z. A positive component selects the positive face. Face coordinates (s,t), before the mapping 0.5·(s,t)+0.5, are these, each divided by that face's absolute major component:\n- +X (−z,−y); −X (z,−y)\n- +Y (x,z); −Y (x,−z)\n- +Z (x,−y); −Z (−x,−y)\n\nThe tangent axes (right, up) are:\n- X faces: (0,0,−sign vx), (0,−1,0)\n- Y faces: (1,0,0), (0,0,sign vy)\n- Z faces: (sign vz,0,0), (0,−1,0)\n\nEach tap uses direction q = v/major + 2·radius·(right·x·texel.x + up·y·texel.y). The factor 2 is there because a face spans [−1,1]. q is classified again, so a tap may cross onto a neighbouring face. For that face's axis a, let z = max(|v[a]|,1e-6), taken from the original v and not from q. The receiver depth is f/(f−n)·(1−n/z), and the same bias comparison applies.\n\nThe atlas is 3×2 tiles: column = face mod 3, row = floor(face/3). The face UV is clamped to [texel/2, 1−texel/2] to stop bleeding between tiles. Then atlasUV = (tile+uv)/(3,2).\n\n**Final.** rgb ← rgb·(1 − intensity·occlusion).",
+  "differs": "The listed Filament and TheRealMJP entries centre on atlas allocation, cascade fitting and filterable moment maps. This one shades each Gaussian, not each pixel: a single centre lookup with a binary 3×3 depth comparison and no moments, mips or cascades, plus a fixed 3×2 point-light atlas. Choose it for cheap, cacheable shadows on splats; choose the others when shadow edges must be finer than splat size or need wide filtering.",
+  "contract": "**Spaces and units.** Centre and light position are in world space, and near, far and light distance are in world units. Stored and compared depth is normalized [0,1] with 0 nearest (reversed Z is disabled for the pass). Bias is in that nonlinear depth unit, not world units. Radius is in shadow texels.\n\n**Map.** The map is one w×h depth tile, or 3w×2h for point lights. Both dimensions must fit the GPU texture limit. Sampling is nearest, at level 0. It is cleared to the far value.\n\n**Face cameras.** Each has 90° field of view and aspect 1. Forward is the face axis. Up is −Y for the ±X and ±Z faces, +Z for +Y, and −Z for −Y. Far is light.distance, or the existing shadow-camera far if distance is 0. Row 0 is the bottom viewport row (GL convention).\n\n**Ownership and lifetime.** One manager per light owns the depth target and the per-object caster proxies. It gives each receiver its own parameter block referencing the shared map. Removing an object detaches only the added modifier and frees the proxy. Disposal frees the target. After context loss, mark the map dirty.\n\n**Output.** The output is the same Gaussian with RGB attenuated. Receive-shadow off sets intensity to 0. Cast-shadow off on an object hides its caster. Cast-shadow off on the light sets intensity to 0.\n\n**Restrictions in the source.** Splats must be initialized before registration, and covariance splat mode is rejected.",
+  "steps": [
+    "Allocate the depth target, sized w×h or 3w×2h. Expose it to the per-Gaussian stage with nearest filtering. Save and restore renderer state around the shadow pass: target, viewport conventions, clear colour, auto-clear, XR and reversed-depth mode.",
+    "(Proposed, because the source helper is unavailable.) Render each caster Gaussian as an instanced quad covering its projected covariance ellipse in the light view. Discard fragments where opacity·exp(−r²/2) < 0.35, with r in standard deviations. Write the centre's depth across the whole quad. Support perspective and orthographic light projections.",
+    "Point lights: clear the whole atlas once, then render the scene six times with the face cameras, setting the matching tile viewport each time. Other lights render once.",
+    "Add the per-Gaussian modifier: the range gate, then either the projected path or the cube-face path, then the cone weight for spots, then the RGB multiply.",
+    "Add invalidation. Re-render depth only when the light casts shadows and something is dirty. Re-run Gaussian generation for a receiver when its shading inputs change or the map was re-rendered."
+  ],
+  "integration": "**Observed update order per frame, before the main render:**\n1. Validate the map size.\n2. Update the light's world position and direction, and the shadow camera.\n3. Form M. For point lights M is the +X face matrix. The point shader does not use it, but it detects light movement.\n4. Synchronize casters: source data, transform, layers and visibility.\n5. If the light casts shadows and the state is dirty, render depth.\n6. Push parameters to receivers, bumping a receiver's version if anything changed.\n\n**Dirty triggers:**\n- Target resize.\n- Change in M or the camera layers.\n- Caster data, transform, layers or visibility change, or removal.\n- Change of the alpha threshold.\n- Explicit invalidation or context restore.\n- Every update for paged or level-of-detail splats.\n\n**Regeneration triggers:** depth re-rendered, or a change in intensity, bias, radius, cone or distance.\n\n**Values.** The initial uniforms are intensity 0, bias 0, radius 1, planes (0.1,100), cone (−1,−1) and distance 0. Each update replaces intensity, bias and radius with the light's shadow settings. The caster alpha threshold defaults to 0.35 and must be in (0,1].\n\n**Fallbacks.** If a caster has no depth source, or is paged without a pager, hide its proxy. Points outside the frustum or range stay unshadowed.\n\n**Proposed tuning.** With flat centre depth, a Gaussian compares against its own depth, and bias 0 counts equality as shadow. Start with bias −0.002 and make it more negative until self-darkening stops. Stop before contact shadows detach. Start with radius 1.",
+  "cost": "**Derived, not measured.** Each regenerated, gated Gaussian does 9 depth fetches. The point path also does 10 face classifications (one for the centre and nine for taps). One million receivers therefore cost at most 9 million fetches per regeneration, and nothing extra while versions are unchanged.\n\n**Memory.** The source target has a colour attachment plus a 32-bit integer-type depth texture. Assuming 4 bytes each per texel:\n- A 1024² directional or spot map is about 8 MiB.\n- A point atlas at 1024 per face (3072×2048) is about 48 MiB.\n\nA depth-only target (proposed) would roughly halve this.\n\n**Caster cost.** It depends on the caster count, the covered pixels and 1 or 6 passes, and is dominated by overdraw.\n\n**Profiling plan.** Time the depth pass and Gaussian regeneration separately with GPU timers. Sweep splat count, map size and light type. Compare a static scene with a moving light.",
+  "risks": "- **Uniformly darkened lit splats:** self-comparison. Check the sign of bias and display storedDepth − receiverDepth.\n- **Blocky or popping shadows:** one sample per large Gaussian, or a centre crossing an occluder. Reduce splat size; a larger radius only softens map-space edges.\n- **Seams on point lights:** tap depth on a neighbouring face uses the centre's component on that axis, which is an approximation. There is also no tile gutter. Colour-code the face index and verify the face cameras against the UV table.\n- **Mirrored point shadows:** wrong up vector or tile row orientation.\n- **Stale shadows:** data changed without invalidation. Log the dirty and version triggers.\n- **Holes or solid blobs in casters:** the alpha threshold is too high or too low.\n- **Shadows that ignore deformation:** the proposed caster pass must apply the same centre modifications as the receiver. Whether the source's caster pass does so is unknown.",
+  "fixture": "**Point light** at the origin with n = 0.5, f = 10, w = h = 8, radius 1, bias −0.001, intensity 0.6 and distance 0. The centre is (4, 0.5, −0.5) with RGB (0.5, 0.4, 1.0).\n\n1. major = 4, so the face is +X.\n2. (s,t) = (0.125, −0.125), giving face UV (0.5625, 0.4375) and atlas UV (0.1875, 0.21875).\n3. Taps fall at u = 0.4375, 0.5625, 0.6875 (texel columns 3, 4, 5) and v = 0.3125, 0.4375, 0.5625 (rows 2, 3, 4).\n4. Receiver depth = (10/9.5)·(1−0.5/4) = 0.921053. With bias it is 0.920053.\n5. Fill face-0 columns 0–3 with an occluder at x = 2, depth (10/9.5)·0.75 = 0.789474. Everything else is 1.0.\n\nOnly column 3 occludes, so occlusion = 3/9. The factor is 1 − 0.6/3 = 0.8. The expected RGB is **(0.4, 0.32, 0.8)**.",
+  "test": "These are tests to run; none have been executed here. Accept colour errors up to 1e-4 unless stated.\n\n**Normal**\n- The fixture gives (0.4, 0.32, 0.8).\n- With the map all 1.0, RGB is unchanged.\n- With the map all 0, RGB is multiplied by 0.4.\n\n**Boundary**\n- major = n or major = f gives no shadow.\n- |v| = distance, with distance > 0, gives no shadow.\n- clip.w ≤ 0, or any p component equal to 0 or 1, gives no shadow.\n- In a CPU reference, p.z + bias = stored depth counts as occluded.\n- v = (1,1,0) selects +X.\n- A spot with c below outer is unshadowed. With penumbra 0 the edge is a hard step.\n- Point taps near a tile edge never read another tile except through reclassification.\n\n**Regression**\n- For all six faces, place a small caster halfway to a receiver, off-centre in both tangent directions. The shadow must appear without mirroring.\n- A static frame triggers no depth re-render and no regeneration (except paged or level-of-detail data).\n- Toggling receive-shadow restores the original colour exactly.\n- Removing an object restores its modifier list.",
+  "evidence": [
+    {
+      "path": "src/ShadowModifier.ts",
+      "start": 5,
+      "end": 20,
+      "symbol": "sparkShadowPointUV"
+    },
+    {
+      "path": "src/ShadowModifier.ts",
+      "start": 22,
+      "end": 53,
+      "symbol": "sparkShadowPoint"
+    },
+    {
+      "path": "src/ShadowModifier.ts",
+      "start": 57,
+      "end": 70,
+      "symbol": "createShadowModifier"
+    },
+    {
+      "path": "src/ShadowModifier.ts",
+      "start": 71,
+      "end": 110,
+      "symbol": "fromLight"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 9,
+      "end": 18,
+      "symbol": "pointUps"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 38,
+      "end": 46,
+      "symbol": "alphaThreshold"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 90,
+      "end": 98,
+      "symbol": "worldModifiers"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 155,
+      "end": 189,
+      "symbol": "targetWidth"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 191,
+      "end": 238,
+      "symbol": "geometryDirty"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 297,
+      "end": 331,
+      "symbol": "updateShading"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 363,
+      "end": 389,
+      "symbol": "setReversed"
+    }
+  ],
+  "files": [
+    "src/ShadowModifier.ts#L5-L20",
+    "src/ShadowModifier.ts#L22-L53",
+    "src/ShadowModifier.ts#L57-L70",
+    "src/ShadowModifier.ts#L71-L110",
+    "src/SparkShadow.ts#L9-L18",
+    "src/SparkShadow.ts#L38-L46",
+    "src/SparkShadow.ts#L90-L98",
+    "src/SparkShadow.ts#L155-L189",
+    "src/SparkShadow.ts#L191-L238",
+    "src/SparkShadow.ts#L297-L331",
+    "src/SparkShadow.ts#L363-L389"
+  ],
+  "blobs": {
+    "src/ShadowModifier.ts": "9d0cc8f2823ea20e5124d320fa1187fdd9289283",
+    "src/SparkShadow.ts": "e0cb7a8ff8415d168c82d96015e53e833db8ff7a"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Row 0 of the atlas is the bottom viewport row under the GL convention.",
+        "verdict": "unsupported",
+        "note": "The lines place row r at y offset r times height but do not show which edge the viewport origin is on."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:42:04.761Z"
+  },
+  "brief": "In-engine view: a sunlit stone floor covered in soft, overlapping Gaussian splats, with one dark pillar casting a shadow across it. The shadow's edge is visibly scalloped, each splat wholly one shade, stepping from lit to dim. Thin overlay: a few splat centres marked by dots, with fine rays running toward the light; blocked rays stop at the pillar. One centre shows a tiny three-by-three sampling grid."
+}

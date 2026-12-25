@@ -1,0 +1,225 @@
+{
+  "id": "packet-replay-protection--mas-bandwidth-netcode",
+  "technique": "packet-replay-protection",
+  "variant": "Sequence-indexed sliding window buffer",
+  "repo": "mas-bandwidth/netcode",
+  "sha": "1ec37c13e78a3bcae6f8d97778c344ffc27aedd9",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Reject duplicate or too-old datagrams with a 256-slot table of full 64-bit sequence numbers, queried before authentication and changed only after authentication succeeds.",
+  "needs": "You need:\n- Unsigned 64-bit integers and a fixed array per connection direction.\n- A sender that gives every packet a unique, increasing 64-bit sequence under one session key. Resends must also get a new number.\n- An authenticated decrypt (AEAD) that binds the sequence, for example as its nonce. Without it, an attacker can rewrite the sequence and defeat the window.\n- Fresh keys for each session, plus connect and disconnect hooks that can reset the state.\n\nNo clock, sorting or heap allocation is required. The mechanism can be unit tested without cryptography by using an \"auth succeeded\" boolean.",
+  "mechanism": "OBSERVED STATE. Let N = 256, S = the incoming sequence, M = the highest committed sequence, R[i] = the full sequence stored in slot i, and EMPTY = 2^64-1. Reset sets M = 0 and every R[i] = EMPTY. The sentinel is what separates \"sequence 0 was received\" from \"nothing was received\", since M is 0 in both cases.\n\nOBSERVED QUERY (read-only). The tests run in this order:\n1. S = EMPTY: reject, because the value is reserved.\n2. M >= N and S <= M-N: reject as too old.\n3. i = S mod N. If R[i] = EMPTY: not received.\n4. R[i] >= S: reject. Otherwise: not received.\n\nOBSERVED COMMIT. EMPTY is ignored. Otherwise M = max(M, S), then R[S mod N] = S unconditionally. Commit does not repeat the query, so callers must query first.\n\nWHY IT WORKS (derived). Once M >= N-1, the live window is [M-255, M]: 256 consecutive integers, one per residue modulo 256. Two different live sequences therefore never share a slot. If a slot holds a smaller value of the same residue, that value is at least 256 older, so it is stale and can be overwritten. Storing full sequences instead of bits means advancing never has to clear skipped slots, even after a large jump. If a slot held a larger value of the same residue, S would already have failed the age test, so in a consistent state the >= test acts as an equality test.\n\nThe age test subtracts from M only after confirming M >= N. The alternative S+N <= M wraps near 2^64 and falsely rejects valid high sequences; the repository has a regression test for this.\n\nOBSERVED RECEIVE TRANSITION. The packet reader validates the header, decodes the sequence and refuses EMPTY for every encrypted packet, even with no window supplied. It then queries the window, decrypts, and commits only if decryption succeeded. A forged packet with a huge sequence therefore cannot move M and lock out genuine traffic. The early query also avoids decryption work for replays. Commit happens before payload-size checks and packet allocation, so an authenticated packet that later fails either step has still consumed its sequence.\n\nOBSERVED SCOPE. Replay checks apply to packet types numbered 4 and above: keep-alive (4), payload (5) and disconnect (6). Request, denied, challenge and response packets bypass the window. The server supplies a window only when the source address maps to a connected client. The client drops packets from any address other than its server before reading them.",
+  "contract": "STATE. One record per receiving direction per connection: M (u64) and R (256 u64 values). Units are packet sequence numbers, not bytes, ticks or seconds. There are no spatial coordinates; the only index space is S mod 256, in 0..255.\n\nOPERATIONS\n- reset(state): empties the window.\n- alreadyReceived(state, S) -> boolean: true means reject. It never changes state.\n- commit(state, S): no result. Precondition: the query returned false and the packet authenticated.\n\nOWNERS AND LIFETIME (observed). The client owns one record, reset at creation and before each connection attempt. The server owns one per client slot, reset at server creation and when a networked client is disconnected. State must not outlive its session keys.\n\nBOUNDARIES\n- Valid sequences are 0 through 2^64-2; 2^64-1 is always rejected.\n- With M >= 256, S = M-256 is too old, while S = M-255 is eligible.\n- With M < 256, no sequence is too old.\n- There is no upper limit on forward jumps.\n- Sequence wraparound is unsupported.\n\nOUTPUT. The window filters only. It does not reorder, acknowledge, retransmit or detect loss, and accepted packets may be out of order.\n\nCONCURRENCY (proposed). Use a single writer per record. The supplied window functions contain no locking.",
+  "steps": [
+    "Define the constants N = 256 and EMPTY = the maximum u64. Create a record holding M and N u64 slots. Implement reset by setting M to 0 and every slot to EMPTY. Verify that sequence 0 is reported as not received after reset.",
+    "Implement the read-only query in this order: reserved value, guarded age test, empty slot, stored value >= S. Do the modulo in unsigned 64-bit arithmetic, then narrow the 0..255 result to an index. Never compute S+N.",
+    "Implement commit: return on EMPTY, raise M only if S is larger, then store S at S mod N. Do not clear skipped slots. Document or assert that the query must have returned false.",
+    "Build the receive path: match the source to a connection, validate lengths and type, decode the sequence, refuse EMPTY, query, authenticate and decrypt, commit, validate the body, then deliver. Every failure before commit must leave the record unchanged.",
+    "Attach one record to each connection's receive direction. Reset it whenever a session begins or ends, together with installing or destroying keys. Never share it between peers or directions.",
+    "On the sender, keep one u64 counter per session and direction. Use its value for a packet, then increment it, for all protected packet types. End the session or rekey before the reserved value.",
+    "Add counters for too-old, duplicate, reserved and authentication-failed drops, then run the fixture and the tests below."
+  ],
+  "integration": "UPDATE ORDER for each datagram:\n1. Find the connection by source address; drop the packet if unknown.\n2. Parse and bounds-check the header. Observed wire format: the prefix byte's low 4 bits hold the type and its high 4 bits hold the sequence byte count (1..8). The sequence follows, least significant byte first. An unrelated engine may use a fixed 8-byte field instead.\n3. If S = EMPTY, drop.\n4. For protected types, if alreadyReceived(S), drop.\n5. Authenticate and decrypt using S. On failure, drop without committing.\n6. commit(S).\n7. Validate the body and pass it to gameplay or a receive queue, along with S if ordering matters.\n\nDECISION RULE: reject if S = EMPTY, or (M >= N and S <= M-N), or (R[S mod N] != EMPTY and R[S mod N] >= S). Otherwise continue to authentication.\n\nOBSERVED VALUES: N = 256; M starts at 0; slots start at EMPTY. Client and per-client server sequences start at 0 and increment once per packet sent. The server's challenge and denied packets use a separate counter starting at 2^63. Those types bypass the window, so they cannot push M into the high range.\n\nPROPOSED TUNING. Keep N = 256 initially. The greatest tolerated lateness is N-1 packets behind the newest. At a constant P packets per second, that is about (N-1)/P seconds: 4.25 s at 60 packets/s, or 0.255 s at 1000 packets/s. To tolerate D seconds of reordering, choose N >= ceil(P*D)+1. Count all types sharing the counter, and allow for bursts. A power of two lets modulo become a mask, but the algorithm does not need it.\n\nPROPOSED CONCURRENCY. If decryption runs on workers, two copies can both pass the early query. Return results to the connection owner, then query again and commit as one indivisible step before delivery.\n\nFALLBACK. Drop rejected packets silently apart from a rate-limited debug counter. Do not disconnect on a single duplicate, because networks can duplicate datagrams. Reliable messaging belongs above this layer and must resend content under a new packet sequence. If the window record is missing for a connected peer, fail closed (proposed).",
+  "cost": "MEMORY (derived). 8 + 256*8 = 2056 bytes per receive direction, assuming 8-byte integers and no extra padding. For 64 connections, a server needs 64*2056 = 131,584 bytes (128.5 KiB).\n\nTIME (derived). A query is O(1): at most one slot, a few comparisons, one subtraction and one modulo. A commit is O(1): one comparison, up to two u64 writes and one modulo. Reset is O(N), writing 2056 bytes. Forward jumps cost the same as single steps. No allocation is needed.\n\nALTERNATIVE (proposed). A 256-bit bitmap plus M needs 40 bytes, but must shift or clear bits as it advances.\n\nPROFILING PLAN. No performance was measured here. In an optimized build, time query plus commit over at least 1,000,000 pre-generated sequences for four cases: in-order, shuffled within 200, all duplicates, and random forward jumps. Repeat with one record and with your maximum connection count to expose cache misses. Separately time the full receive path with decryption, and report median and 99th percentile. Consider a bitmap only if window cache misses are a meaningful share of receive time.",
+  "risks": "- Genuine traffic stops after a forged packet. Cause: commit ran before authentication. Check: log M around a failed decrypt; it must not change.\n- A replay is accepted after an old packet arrives. Cause: commit was called without the query, overwriting a newer slot. Example: commit 300, then wrongly commit 44; slot 44 now holds 44 and 300 looks new. Check: assert in debug builds that the query is false immediately before commit.\n- The first packet is rejected. Cause: slots were initialized to 0 instead of EMPTY. Check: inspect slot 0 after reset.\n- High sequences are rejected as old. Cause: overflow in S+N, signed integers or truncation. Check: run the near-maximum test.\n- All packets fail after reconnecting. Cause: M survived from the previous session while the sender restarted at 0. Check: log reset and key-install events together.\n- Old-session packets are accepted after reset. Cause: keys were reused. The window alone cannot protect across resets; use fresh session keys.\n- Valid packets are dropped as too old under load. Cause: reordering or burst lag of at least N packets. Check: histogram M-S for too-old drops, then enlarge N or reduce queue reordering.\n- Duplicates are occasionally delivered with threaded decryption. Cause: query and commit are not atomic. Check: submit two copies concurrently many times.\n- A malformed authenticated packet cannot be retried with the same sequence. Cause: commit precedes body validation, as observed. Resend under a new sequence.\n- A handshake packet can be replayed. Cause: those types are outside this window. They need their own challenge or token protection.",
+  "fixture": "N = 256, starting from reset: M = 0, all slots EMPTY. \"Auth\" is a supplied boolean, true unless stated.\n\n1. S=0: slot 0 empty. ACCEPT; M=0, R[0]=0.\n2. S=0: R[0]=0 >= 0. REJECT duplicate.\n3. S=300: index 300-256=44, empty. ACCEPT; M=300, R[44]=300.\n4. S=44: cutoff 300-256=44; 44<=44. REJECT too old.\n5. S=45: 45>44; slot 45 empty. ACCEPT; M stays 300, R[45]=45.\n6. S=45: R[45]=45 >= 45. REJECT duplicate.\n7. S=301 with auth=false: index 45; 45<301, so the query passes, but authentication fails. DROP; M=300 and R[45]=45 are unchanged.\n8. S=301 with auth=true: the query passes again. ACCEPT; M=301, R[45]=301.\n9. S=45: cutoff 301-256=45; 45<=45. REJECT too old.\n10. S=256: 256>45; index 0; R[0]=0<256. ACCEPT out of order; M stays 301, R[0]=256.\n11. S=18446744073709551615: REJECT reserved.\n\nExact outcome: delivered order is [0, 300, 45, 301, 256]. There are 5 accepts, 5 window rejects (2 duplicate, 2 too old, 1 reserved) and 1 authentication failure. Final M=301, R[0]=256, R[44]=300, R[45]=301, and the other 253 slots are EMPTY.",
+  "test": "These checks are proposed and were not executed here. The supplied source contains tests for several of the same behaviours; only their code was read.\n\nNORMAL\n- Run the fixture. Every decision, the delivered order and the final state must match exactly.\n- From reset, query then commit 0..1023. Every query must be false before its commit. Afterwards every value 0..1023 must query true, and 1280 must query false.\n\nBOUNDARY\n- Commit only 300. Expect 44 true, 45 false, 300 true and 301 false.\n- Commit only 255. Expect 0 false, because M<256 disables the age test. Then commit 256 and expect 0 true.\n- Let X = 2^64-1. From reset, X-256 must query false; commit it. X-1 must query false; commit it. Then X-1 and X-257 must query true.\n- Commit 10, then attempt to commit X. M must remain 10, X must query true and 11 must query false.\n\nREGRESSION\n- Corrupt an authentication tag at S=1000. The packet must be dropped with M and all slots byte-identical to before. The untouched packet at S=1000 must then be accepted once, and its second copy rejected.\n- Send an authenticated packet from a wrong address with S=1000000. The client window must be unchanged, and S=1 from the real server must be accepted.\n- Reconnect with new keys. New S=0 must be accepted, and a captured old-session datagram must fail authentication.\n- Property test: with a fixed random seed, generate 100,000 sequences around a moving head, including duplicates, jumps and delays up to 600. Compare with a reference holding M and the set of all accepted values, where a value is accepted if it is not reserved, not in the set, and either M<256 or S>M-256. Require zero mismatches.\n- If threaded, submit the same valid packet from two workers 10,000 times with a fresh sequence each round. Require exactly one delivery per round.",
+  "evidence": [
+    {
+      "path": "netcode.c",
+      "start": 49,
+      "end": 49,
+      "symbol": "NETCODE_REPLAY_PROTECTION_BUFFER_SIZE"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1507,
+      "end": 1514,
+      "symbol": "NETCODE_CONNECTION_KEEP_ALIVE_PACKET"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1927,
+      "end": 1938,
+      "symbol": "netcode_replay_protection_reset"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1940,
+      "end": 1965,
+      "symbol": "netcode_replay_protection_already_received"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1967,
+      "end": 1980,
+      "symbol": "netcode_replay_protection_advance_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2136,
+      "end": 2194,
+      "symbol": "sequence_bytes"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2218,
+      "end": 2246,
+      "symbol": "netcode_decrypt_aead"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2352,
+      "end": 2372,
+      "symbol": "decrypted_bytes"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3167,
+      "end": 3183,
+      "symbol": "netcode_replay_protection_reset"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3221,
+      "end": 3236,
+      "symbol": "netcode_client_reset_before_next_connect"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3445,
+      "end": 3453,
+      "symbol": "netcode_client_process_packet"
+    },
+    {
+      "path": "netcode.c",
+      "start": 3636,
+      "end": 3641,
+      "symbol": "netcode_write_packet"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4612,
+      "end": 4627,
+      "symbol": "client_replay_protection"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4709,
+      "end": 4732,
+      "symbol": "global_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4756,
+      "end": 4769,
+      "symbol": "client_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4820,
+      "end": 4843,
+      "symbol": "netcode_replay_protection_reset"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5190,
+      "end": 5195,
+      "symbol": "client_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5462,
+      "end": 5498,
+      "symbol": "client_replay_protection"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8379,
+      "end": 8422,
+      "symbol": "test_replay_protection"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8424,
+      "end": 8466,
+      "symbol": "most_recent_sequence"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8499,
+      "end": 8539,
+      "symbol": "netcode_read_packet"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8541,
+      "end": 8560,
+      "symbol": "UINT64_MAX"
+    },
+    {
+      "path": "netcode.c",
+      "start": 8849,
+      "end": 8877,
+      "symbol": "other_address"
+    },
+    {
+      "path": "netcode.c",
+      "start": 12809,
+      "end": 12849,
+      "symbol": "second_connect_token"
+    }
+  ],
+  "files": [
+    "netcode.c#L49-L49",
+    "netcode.c#L1507-L1514",
+    "netcode.c#L1927-L1938",
+    "netcode.c#L1940-L1965",
+    "netcode.c#L1967-L1980",
+    "netcode.c#L2136-L2194",
+    "netcode.c#L2218-L2246",
+    "netcode.c#L2352-L2372",
+    "netcode.c#L3167-L3183",
+    "netcode.c#L3221-L3236",
+    "netcode.c#L3445-L3453",
+    "netcode.c#L3636-L3641",
+    "netcode.c#L4612-L4627",
+    "netcode.c#L4709-L4732",
+    "netcode.c#L4756-L4769",
+    "netcode.c#L4820-L4843",
+    "netcode.c#L5190-L5195",
+    "netcode.c#L5462-L5498",
+    "netcode.c#L8379-L8422",
+    "netcode.c#L8424-L8466",
+    "netcode.c#L8499-L8539",
+    "netcode.c#L8541-L8560",
+    "netcode.c#L8849-L8877",
+    "netcode.c#L12809-L12849"
+  ],
+  "excerpted": [
+    "netcode.c"
+  ],
+  "blobs": {
+    "netcode.c": "caba575a2a8778ef653481d3741e58ef2d70a2d8"
+  },
+  "verify": {
+    "score": 0.957,
+    "supported": 22,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The client record is reset before each connection attempt.",
+        "verdict": "unsupported",
+        "note": "The lines show the reset inside reset_before_next_connect and one call from reset_connection_data, but not the connect or server-retry call sites."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:47:42.804Z"
+  },
+  "brief": "In-engine, three-quarter view of one armoured multiplayer game avatar, receiving glowing packet gems over a network beam. Around it, a thin overlay ring of chunky slots forms a sliding window: recent slots filled, the oldest dimming. A fresh cyan gem drops neatly into the leading slot. Its red-tinted identical twin, replayed, hits an already filled slot and ricochets away along a broken arc. Dark background, strong silhouettes; no text, numbers, logos or interface."
+}

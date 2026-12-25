@@ -1,0 +1,132 @@
+{
+  "id": "voxel-meshing--cgerikj-binary-greedy-meshing",
+  "technique": "voxel-meshing",
+  "variant": "Binary bitmask greedy meshing",
+  "repo": "cgerikj/binary-greedy-meshing",
+  "sha": "af8c688ed3af63e98f9631c05774f30e1350a021",
+  "tech": "C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Cull hidden faces for a whole 64-bit voxel column with a few bit operations, then greedily merge same-type visible faces into 8-byte quads with two scan strategies.",
+  "needs": "You need:\n- 64-bit unsigned integers and a count-trailing-zeros operation.\n- A dense chunk of 8-bit voxel types: 62³ interior cells plus a one-cell border copied from neighbouring chunks (64³ total).\n- A 64×64 array of 64-bit opacity columns that agrees with the types.\n- A growable array of 64-bit words.\n- A renderer that can expand one packed quad into two triangles.\n\nThe observed file does not build the opacity columns and contains no vertex shader. Those parts below are derived or proposed.",
+  "mechanism": "**Why it works.** If bit z of a column says \"cell is opaque\", one AND-NOT against a neighbouring column (or against the same column shifted by one bit) finds every visible face in that direction at once. Merging then only visits set bits.\n\n**Layout.** Padded coordinates run 0..63; interior coordinates run 0..61 (padded minus 1). The voxel index is y·4096 + x·64 + z, so z varies fastest. Column index y·64 + x holds opacity, with bit z for padded z. This column convention follows from how the mesher indexes both arrays.\n\n**Culling.** For each interior column, C is the column with bits 0 and 63 cleared. N(dx,dy) is a neighbouring column.\n\n| Face | Direction | Mask | Mask address (row, word) | Bit meaning |\n|---|---|---|---|---|\n| 0 | +y | (C AND NOT N(0,+1)) >> 1 | y−1, x−1 | interior z |\n| 1 | −y | (C AND NOT N(0,−1)) >> 1 | y−1, x−1 | interior z |\n| 2 | +x | (C AND NOT N(+1,0)) >> 1 | x−1, y−1 | interior z |\n| 3 | −x | (C AND NOT N(−1,0)) >> 1 | x−1, y−1 | interior z |\n| 4 | +z | C AND NOT (column >> 1) | y−1, x−1 | padded z, 1..62 |\n| 5 | −z | C AND NOT (column << 1) | y−1, x−1 | padded z, 1..62 |\n\nThe word address is face·3844 + row·62 + word. In faces 4 and 5 the shifted operand is the uncleared column, so the z border still hides faces.\n\n**Merging faces 0–3.** Each layer (y for faces 0/1, x for 2/3) is scanned row by row along the other horizontal axis, called \"forward\" (x for 0/1, y for 2/3). Bits run along z. A per-bit counter F holds how many earlier rows a run has absorbed. For the lowest remaining bit:\n1. If the next row has that bit and the same type, increment F, drop the bit, and continue.\n2. Otherwise widen toward higher bits while each bit is still pending, has the same F and the same type. Zero the absorbed counters.\n3. Emit length F+1 by the widened width, reset F, and drop the covered bits.\n\n**Merging faces 4–5.** The visible bits lie across different depth planes, so the outer loop is y (\"forward\") and the inner loop is x (\"right\"). Each z bit is its own plane. F is stored per (x, z), and a right counter R per z. For each set bit, in this priority order:\n1. If R=0 and the same (x,z) in the next y row is visible with the same type, increment F.\n2. Else if x+1 in this row is visible, has the same type, and its F equals the current F, zero the current F and increment R. The neighbour already holds the matching length.\n3. Else emit width R+1 (x) by length F+1 (y), then zero both.\n\nA widened run (R>0) never extends further in y. This is greedy, not a minimum-rectangle solution.",
+  "differs": "The listed godot_voxel entry extracts a smooth isosurface from corner samples using case tables, interpolated vertices, normals and transition cells. This mesher instead treats each cell as an opaque or empty cube, emits only axis-aligned rectangles, and merges them by type into 8-byte records. Pick it for blocky worlds where compact output and simple bit operations matter. Pick the other approach for smooth terrain or level-of-detail transitions, which this file does not handle.",
+  "contract": "**Inputs.**\n- `voxels`: 262,144 bytes, read-only. The byte is the type.\n- Opacity: 4,096 words, read-only. Only opacity decides visibility; type only limits merging. A cell whose opacity bit is clear gets no faces, even if its type is nonzero.\n\n**Caller-owned scratch.**\n- Face masks: 23,064 words, fully overwritten on each call.\n- F: 3,844 bytes. Faces 0–3 use the first 62 entries.\n- R: 62 bytes.\n\nF and R must be zero on entry. The observed function does not clear them; its merge logic consumes them back to zero.\n\n**Vertex storage.** A caller-owned growable array plus a capacity value. The array size must equal that capacity, and capacity must be at least 1. Capacity doubles when the write index reaches capacity−6.\n\n**Packed quad.** From the low bit:\n\n| Field | Bit offset | Width used |\n|---|---|---|\n| x | 0 | 6 |\n| y | 6 | 6 |\n| z | 12 | 6 |\n| w | 18 | 6 |\n| h | 24 | 6 |\n| type | 32 | 8 |\n\nCoordinates are chunk-local interior lattice units (0..62). Sizes are 1..62 voxels.\n\n**Anchors and extents.** x0, y0, z0 are the minimum interior cell of the rectangle; x, y or z alone is the layer.\n\n| Face | Anchor | w | h |\n|---|---|---|---|\n| 0 | (x0, y+1, z0) | x extent | z extent |\n| 1 | (x0+w, y, z0) | x extent | z extent |\n| 2 | (x+1, y0+w, z0) | y extent | z extent |\n| 3 | (x, y0, z0) | y extent | z extent |\n| 4 | (x0+w, y0, z+1) | x extent | y extent |\n| 5 | (x0, y0, z) | x extent | y extent |\n\n**Output.** Quads are grouped in face order 0..5, with a begin index and length for each face. The face id is not packed. The observed total count is the number of quads plus one, so use the sum of the six lengths.",
+  "steps": [
+    "Build the chunk input. Fill the 64³ type array, including the six neighbour borders. Proposed: for each cell with nonzero type, set bit z of column y·64+x. Keep both arrays updated together.",
+    "Allocate the scratch and output buffers once per worker thread. Zero F and R. Proposed: start vertex size and capacity at 16,384.",
+    "Cull. Loop padded y and x over 1..62, form C, and write the six masks using the table in the mechanism. Verify them against a naive six-neighbour test before writing any merging code.",
+    "Merge faces 0–3. Loop face, layer, then forward row. Copy the current mask word, peek at the next row (zero past row 61), and apply the three-step rule by repeatedly taking the lowest set bit. Start the width at 1 for every emitted quad.",
+    "Merge faces 4–5. Loop face, y, then x. Peek at the y+1 and x+1 words (zero past the edge). Process each set bit with the forward, right, emit priority. Index types at padded z = bit, and counters at bit−1.",
+    "Pack each quad with the anchor rules and record the per-face begin and length.",
+    "Expand quads in the renderer and draw each face range with its face id."
+  ],
+  "integration": "**Update order (proposed).**\n1. Apply voxel edits to types and opacity.\n2. Refresh the borders of affected neighbouring chunks.\n3. Remesh each dirty chunk in full.\n4. Upload the quads, then swap them in together with the six ranges.\n\n**Decision rules (observed).**\n- A face is visible iff the cell is opaque and its neighbour in that direction is not.\n- Two faces merge only with the same direction, plane and type.\n- Counters start at 0. There are no tunable thresholds.\n\n**Fallbacks (proposed).**\n- Treat an unloaded neighbour as empty to avoid holes, then remesh when it arrives. Treating it as solid hides boundary faces.\n- Skip drawing when all six lengths are zero.\n- Report a quad count equal to the sum of the lengths, not the observed count plus one.\n\n**Vertex expansion (proposed, derived from the anchors).** The direction W of the w edge per face 0..5 is +x, −x, −y, +y, −x, +x. The direction H of the h edge is +z, +z, +z, +z, +y, +y. With anchor P, emit triangles (P, P+hH, P+wW) and (P+wW, P+hH, P+wW+hH). This is counter-clockwise seen from outside in a right-handed frame. Flip the order if your engine uses the opposite convention. Add the chunk origin, which advances in steps of 62 cells. Take the normal from the face id and the material from the type.\n\nFor repeating textures, derive UVs from world position so merged quads tile.",
+  "cost": "These are derived budgets, not measurements.\n\n**Memory per worker.**\n\n| Buffer | Bytes |\n|---|---|\n| Types | 262,144 |\n| Opacity | 32,768 |\n| Face masks | 184,512 |\n| F and R | 3,906 |\n\nEach quad is 8 bytes.\n\n**Work.** Culling covers 3,844 columns and writes 23,064 masks. Merging reads those masks plus one iteration per visible face. Each iteration does about one type read, plus up to two neighbour comparisons in faces 4–5 or a widening scan in faces 0–3. Type reads at 4,096-byte strides may miss cache.\n\n**Worst case.** A 3D checkerboard has 119,164 opaque interior cells and therefore 714,984 unmergeable quads, about 5.72 MB. An array that doubles can reserve more than that.\n\n**Profiling plan.** Time culling, the 0–3 merge and the 4–5 merge separately. Use empty, solid, terrain, random-type and checkerboard chunks. Record visible faces, quads, resize count and cache misses.",
+  "risks": "| Symptom | Likely cause | Diagnostic or fix |\n|---|---|---|\n| Faces missing or ghost quads on the second chunk | F or R not zeroed, or left dirty by an aborted pass | Assert both are all zero before and after each call |\n| Wrong materials or odd merges | Opacity and type indexing disagree, or x and y swapped | Set one off-diagonal voxel and check every mask |\n| Seams or extra walls at chunk edges | Stale borders | Compare border cells with the neighbour's interior |\n| One garbage or zero quad drawn | Using the total count that is one too large | Sum the face lengths |\n| Crash on the first quad | Capacity 0, or array smaller than capacity | Assert size equals capacity and is at least 1 |\n| Some faces back-face culled | Wrong W direction, or the anchor offset ignored | Render one voxel and check all six windings |\n| Transparent blocks absent | They have no opacity bit | Mesh them in a separate, proposed pass |\n| T-junction pinholes | Greedy rectangles of different sizes meet | Inspect in wireframe; accept, or use conservative rasterisation |",
+  "fixture": "**Input.** A type-5 box at interior x=0..1, y=0, z=0..2. Everything else is empty.\n\n**Setup.**\n- Type indices set to 5: 4161, 4162, 4163, 4225, 4226, 4227.\n- Columns 65 and 66 both equal 14 (bits 1..3).\n\n**Nonzero masks (word index: value).**\n- Face 0: 0:7, 1:7.\n- Face 1: 3844:7, 3845:7.\n- Face 2: 7750:7.\n- Face 3: 11532:7.\n- Face 4: 15376:8, 15377:8, since 14 AND NOT 7 = 8.\n- Face 5: 19220:2, 19221:2, since 14 AND NOT 28 = 2.\n\n**Merging.**\n- Face 0: row x=0 sets F=1 for bits 0..2. Row x=1 widens bit 0 to width 3 and emits length 2 by 3.\n- Face 4: at x=0, R for z bit 3 becomes 1. At x=1 the quad is emitted with width 2 and length 1.\n\n**Expected output.** One quad per face, in order. Each has type 5.\n\n| Face | x, y, z, w, h | Packed value |\n|---|---|---|\n| 0 | 0,1,0,2,3 | 0x0000000503080040 |\n| 1 | 2,0,0,2,3 | 0x0000000503080002 |\n| 2 | 2,1,0,1,3 | 0x0000000503040042 |\n| 3 | 0,0,0,1,3 | 0x0000000503040000 |\n| 4 | 2,0,3,2,1 | 0x0000000501083002 |\n| 5 | 0,0,0,2,1 | 0x0000000501080000 |\n\nFace begins are 0..5 and every length is 1. A faithful copy of the observed total would report 7; the proposed corrected total is 6.",
+  "test": "These are checks to run; none has been executed here.\n\n**Normal.**\n- Run the fixture and require the six exact words.\n- For seeded random chunks with 1 to 4 types, expand every quad into unit faces. The set must equal a brute-force visible-face set, with no duplicates and matching types.\n\n**Boundary.**\n- An empty chunk gives 0 quads.\n- A solid interior with an empty border gives 6 quads of 62×62.\n- A solid interior with a solid border gives 0.\n- Single voxels at interior 0 and 61 on each axis give 6 quads each.\n- A checkerboard gives 714,984 quads with no out-of-bounds access under an address sanitiser.\n\n**Regression.**\n- Mesh A, then B, then A with shared buffers. Both A outputs must be identical.\n- F and R must be zero after every call.\n- Two adjacent voxels of different types must not merge and must not show the shared internal face.\n- Starting capacities of 1, 7 and 16,384 must give identical quads.\n- Every triangle normal must match its face direction.",
+  "evidence": [
+    {
+      "path": "src/mesher.h",
+      "start": 46,
+      "end": 65,
+      "symbol": "MeshData"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 67,
+      "end": 73,
+      "symbol": "voxels"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 84,
+      "end": 88,
+      "symbol": "getAxisIndex"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 90,
+      "end": 99,
+      "symbol": "insertQuad"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 101,
+      "end": 105,
+      "symbol": "getQuad"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 116,
+      "end": 134,
+      "symbol": "columnBits"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 137,
+      "end": 158,
+      "symbol": "bitsNext"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 160,
+      "end": 184,
+      "symbol": "forwardMergedRef"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 186,
+      "end": 206,
+      "symbol": "faceVertexBegin"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 209,
+      "end": 249,
+      "symbol": "rightMergedRef"
+    },
+    {
+      "path": "src/mesher.h",
+      "start": 251,
+      "end": 274,
+      "symbol": "vertexCount"
+    }
+  ],
+  "files": [
+    "src/mesher.h#L46-L65",
+    "src/mesher.h#L67-L73",
+    "src/mesher.h#L84-L88",
+    "src/mesher.h#L90-L99",
+    "src/mesher.h#L101-L105",
+    "src/mesher.h#L116-L134",
+    "src/mesher.h#L137-L158",
+    "src/mesher.h#L160-L184",
+    "src/mesher.h#L186-L206",
+    "src/mesher.h#L209-L249",
+    "src/mesher.h#L251-L274"
+  ],
+  "blobs": {
+    "src/mesher.h": "ddf67114f0880ac3a8432fb7b8bb26743c193f85"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The vertex array size must equal the capacity value.",
+        "verdict": "unsupported",
+        "note": "The lines require the array to be large enough for unresized writes, but nothing shows that a larger array would fail."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:38:21.161Z"
+  },
+  "brief": "A voxel terraced hill seen in-engine at three-quarter view, filling the frame. Its left half shows countless small cube faces outlined by thin glowing lines; its right half shows the same surfaces fused into a few large coloured rectangles, merging only within one block type. A thin vertical sweep divides them. Beside one cliff, a small column of lit and dark cells casts aligned ticks onto exposed faces, revealing bitmask culling. Clean dark background, no text or interface."
+}

@@ -1,0 +1,299 @@
+{
+  "id": "particle-bytecode-virtual-machine--nem0-lumixengine",
+  "technique": "particle-bytecode-virtual-machine",
+  "variant": "Compiled scripts on SIMD streams",
+  "repo": "nem0/LumixEngine",
+  "sha": "b4490031ca9b5e39463a2d86599fec187c60eaff",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compile particle scripts into emit, update and output bytecode, run it over structure-of-arrays streams in 1024-particle chunks, and drop to a per-particle interpreter for conditionals, kills and child emission.",
+  "needs": "Required: 4-wide float SIMD (load, store, splat, add, sub, mul, div, min, max, compare, and/or, sign-bit mask); a 16-byte-aligned reallocating allocator; a random generator; a job system with an atomic counter, a mutex and a blocking run-on-all-workers call; a GPU upload buffer.\n\nA script front end is optional at first, because bytecode can be assembled by hand. The supplied compiler file is partial: the full IR lowering, constant folding and register allocator are not visible. The bodies of the SIMD, page-allocator and job functions are not supplied either, so their semantics here are inferred from names and call sites.",
+  "mechanism": "OBSERVED\n\n**Programs.** Each emitter stores one byte blob laid out as update, emit, output. The emit offset equals the update size; the output offset equals update size + emit size. Compilation order is: parse the block, build IR, reorder it, fold twice, allocate registers, write bytecode, then patch block sizes. Sizes are patched last because optimization changes instruction lengths.\n\n**Two interpreters share the bytecode.**\n- The chunk interpreter decodes an instruction once and applies it to every 4-float group in the chunk. This amortizes dispatch and reads contiguous streams. Channels and registers advance one group per iteration. Literals, system values and globals are splatted once and use step 0.\n- The scalar interpreter handles one particle. It runs emit programs and the bodies of conditionals.\n\n**Conditionals.** The chunk interpreter takes a sign mask from each condition group.\n- CMP runs its body in the scalar interpreter only for true lanes and skips groups whose mask is zero.\n- CMP_ELSE chooses the true or false body for each lane.\n- Vector comparisons are consumed as lane masks. Scalar LT, GT, AND and OR yield 1 or 0, while scalar NOT yields all-one bits. The scalar test is \"not equal to zero\".\n\n**Kill.** KILL sets a result flag; the scalar body continues to its END. The caller copies the chunk's last live particle over the dead one and records a kill count for the chunk. After all workers finish, a serial pass fills holes in low chunks from the tail chunk and subtracts total kills from the particle count.\n\n**Child emission.** EMIT runs a nested sub-program that writes a temporary payload. It then appends emitter index, payload length and payload to a shared stream under a mutex. The stream is drained after compaction, so channel arrays are never reallocated while workers use them. Each non-ribbon event spawns the destination emitter's init_emit_count particles.\n\n**Ribbons.** Every ribbon owns max_ribbon_length consecutive slots in each channel, with that length rounded up to a multiple of 4. A new point increases length until full, then increases offset, overwriting the oldest point.\n\n**Hazards visible in the source; do not reproduce them.**\n1. Vector register access is chunk-local, but conditional bodies index registers with the absolute particle index. Vector RAND into a register also adds the absolute group offset.\n2. Swap-kill happens while the chunk is still being scanned. If the moved particle is also due to die, its copy survives and a live particle can be lost. A later kill block in the same chunk overwrites the earlier count.\n3. CMP_ELSE sends padding lanes past the end to the false body.\n4. Scalar END checks the else-skip stack before the nesting counter, so a true CMP nested in a true CMP_ELSE branch consumes the outer skip too early.\n5. Ribbon events are written with the ribbon index after the payload but read with it before the payload. The conditional path also never copies the ribbon index into the scalar context.\n6. Ribbon chunks set their end to start + full ribbon length, even for later 1024-point chunks. Their kill counter is null.",
+  "contract": "**Observed representation**\n- Operand: 8-bit type, 8-bit index, 32-bit float value. With normal C++ alignment this is 8 bytes. Types are none, channel, system value, output, register, literal, global and error.\n- Opcode: 8 bits. Block lengths: unsigned 16 bits. EMIT target: unsigned 32 bits.\n- RAND stores two raw floats after its destination.\n- Limits: 16 channels and 16 registers.\n- System values: 0 time delta, 1 total time, 2 emit index, 3 ribbon index, 4–6 entity position x, y, z. Position is narrowed from double to float.\n\n**Ownership and lifetime**\n- The resource owns immutable bytecode and metadata. The instance owns channels, count, capacity, timer, emit index, ribbons and globals.\n- Registers are scratch for one chunk invocation.\n- Events live until the end of that emitter's update.\n\n**Boundaries**\n- Channel index is the absolute particle index i. Proposed register index is i − from, where from is the chunk start.\n- Capacity is a multiple of 4, so vector operations may write padding lanes. Padding must never kill or emit.\n- Particle order is not stable. Parallel event order and random draws are not deterministic unless you add ordering.\n\n**Output**\n- Interleaved floats: component c of particle i is at out[i × outputCount + c]. Allocate roundUp4(N) × outputCount × 4 bytes.\n- The VM attaches no coordinate space to channels. Proposed: store positions relative to the emitter and let the vertex shader apply the entity transform. World-space scripts can add entity position at spawn, subject to float precision.\n- Time is in the caller's dt unit; proposed seconds.",
+  "steps": [
+    "Define the format. Implement the opcode and 8-byte operand encoding, reading fields with unaligned-safe copies. Start with END, MOV, ADD, SUB, MUL, LT, GT, AND, OR, NOT, RAND, KILL, CMP, CMP_ELSE and EMIT. Write an assembler and a recursive walker that consumes exactly one block through its END. Every block length includes that END.",
+    "Validate at load. Check program offsets, opcodes, operand types, channel and output indexes, emitter targets and block ends. Require at most 16 registers including emit inputs. Reject KILL or EMIT outside a conditional in update programs, reject both in output programs, and reject KILL in ribbons.",
+    "Build storage. Allocate one aligned float array per scalar channel. When needed > capacity, set capacity to roundUp4(max(16, needed, floor(1.5 × oldCapacity))). For ribbons allocate maxRibbons × roundUp4(maxRibbonLength) floats per channel once.",
+    "Write the scalar interpreter with one explicit control stack. A true CMP pushes a frame with skip 0; a false CMP skips its body. A true CMP_ELSE pushes a frame with skip = falseSize; a false one skips trueSize and pushes skip 0. END pops a frame and advances by its skip, or returns when the stack is empty. EMIT recursively runs its sub-program with a separate zeroed payload and a new control stack, sharing the instruction cursor.",
+    "Write the chunk interpreter. For each operand compute a base pointer and a step of 1 or 0, then loop over ceil((to − from) / 4) groups. Scatter output destinations by outputCount. For conditionals loop only over real particles, using absolute channel indexes and chunk-local register indexes.",
+    "Add deferred kills. Give each chunk a 1024-bit dead mask. A killed scalar body sets its bit; later conditional blocks skip dead particles. After the chunk program ends, compact all channels in that chunk once and store the final dead count.",
+    "Add scheduling and cross-chunk compaction. Workers claim ranges with an atomic add of 1024. Join all workers, fill holes from tail chunks, reduce the particle count, then drain child events.",
+    "Add output and ribbons. Run the output program with the same chunk code into the upload buffer. Implement ribbon rings and clamp every ribbon chunk to its remaining length.",
+    "Add the script front end. Parse expressions into a tree, split float2–float4 values into scalar components, generate IR, fold constants, allocate registers by live range, emit bytecode and finally patch block sizes from the inside out. Report an error if more than 16 registers are live or a block exceeds 65535 bytes."
+  ],
+  "integration": "**Observed frame order**\n1. Write entity position, dt and the current total time T into system values.\n2. If T = 0, run initial spawns: ribbon emitters create their initial ribbons, and non-ribbon emitters with no emit inputs create init_emit_count particles.\n3. Set T = T + dt.\n4. For each emitter in array order: timed spawn, chunk update, join, compact, drain child events.\n5. Report completion if every count is zero and autodestroy is enabled.\n\nOutput filling is a separate function; its renderer call site is not supplied. Proposed: call it after update and before drawing, then draw N instances using outputCount as the stride.\n\n**Timed emission**, when rate > 0: timer += dt; d = 1 / rate; n = floor(timer / d); spawn n; timer −= n × d. During spawn k, starting from 0, total time reads T + k × d; it is restored afterward. New particles are updated in the same frame. Emit inputs are loaded into registers 0..inputCount−1 before every spawn, and compiler temporaries start after them.\n\n**Movement emission**, when the setting is > 0: spawn one particle, or one point per ribbon, if squaredDistance(current, lastEmitPoint) > setting. The setting is therefore compared as a squared distance. Proposed: expose a normal distance D and compare with D². Initialize lastEmitPoint to the starting position; the supplied files show no initializer.\n\n**Chunk compaction (proposed).** Within a chunk, move the last live entry into the first dead slot until no dead slot precedes a live one. Swap whole particles across all channels.\n\n**Cross-chunk compaction (observed rule).** Let C be chunk size, N the old count, K[j] the kills in chunk j, h = 0 and t = last chunk. While h ≠ t:\n- If K[h] = 0, increment h.\n- Otherwise live = min(C, N − C × t) − K[t], and destination = C × h + C − K[h].\n- If live ≤ K[h], copy all live entries from C × t, subtract live from K[h], and decrement t.\n- Otherwise copy the last K[h] live entries from C × t + live − K[h], add K[h] to K[t], and increment h.\n\nSave total kills before this loop, then set N = N − total.\n\n**Ribbons.** For ribbon r with maximum length L, the newest slot is r × L + ((offset + length − 1) mod L). Draw logical point p, from 0 to length − 1, at r × L + ((offset + p) mod L). Proposed update range: from = r × L + s and to = from + min(C, length − s), for s = 0, C, 2C and so on.\n\n**Child events.** Proposed record order for both writer and reader: emitter index, ribbon index or sentinel, payload count, payload. A child emitter later in the array updates its new particles this frame; an earlier one updates them next frame. For stable ordering, collect events per chunk and drain by chunk index.\n\n**Values.** Observed: C = 1024; inline execution at N ≤ 4096; workers above that. Proposed starting policy: keep both, and make C configurable to a multiple of 4 for tests.\n\n**Fallbacks (proposed).** On invalid bytecode or allocation failure, disable the emitter and log once. On dt ≤ 0, skip simulation; otherwise an initial burst can repeat while T remains 0. Cap timed spawns per frame and define whether excess time is retained or discarded.",
+  "cost": "These are derived budgets, not measurements.\n\n- **Channels:** capacity × channelCount × 4 bytes. For 100,000 particles and 8 channels: 3,200,000 bytes.\n- **Registers:** 1024 × 4 = 4096 bytes each. At 16 registers, 65,536 bytes per active worker. Size this explicitly; the upstream page size is not shown.\n- **Dispatch:** 100,000 particles form 98 chunks. A 20-instruction straight-line program needs 1,960 decodes instead of 2,000,000 per-particle decodes, plus 25,000 × 20 = 500,000 four-wide operations.\n- **Output:** 100,000 × 8 components × 4 bytes = 3,200,000 bytes.\n- **Conditionals:** cost grows with taken particles × body instructions, because bodies are scalar. An if/else body runs for every particle.\n\nProfile emission, vector instructions, scalar bodies, event-lock waiting, compaction and output separately. Test N = 1,024, 4,096, 4,097 and 100,000 with 0%, 10% and 100% taken conditions. Sweep chunk size and the parallel threshold on target hardware, recording median and 95th-percentile time.",
+  "risks": "- **Corruption begins after particle 1023:** absolute indexes are being used for chunk-local registers. Assert register index < C and compare against C ≥ N.\n- **A live particle vanishes or a dead one returns:** compaction occurred during the condition scan. Attach unique IDs and compare survivors with a scalar reference.\n- **Kill totals are too low:** a second kill block replaced the first count. Derive the count from the final dead mask.\n- **Extra child spawns when N is not a multiple of 4:** padding lanes ran an else body. Log event source indexes and assert each is < N.\n- **Nested if/else executes garbage:** END used the wrong control frame. Trace cursor, frame depth and block end.\n- **Conditions work in scalar code but fail in SIMD:** scalar truth 1.0 has a clear sign bit. Keep mask and numeric booleans distinct, or convert before taking the mask.\n- **Ribbon events hit random ribbons or have bad payloads:** writer and reader field orders differ. Round-trip one event with distinctive values.\n- **Long ribbons update twice or touch neighbours:** the chunk end was not clamped. Count writes per slot.\n- **Crash on unaligned reads:** operands follow a one-byte opcode. Decode by byte copy.\n- **Replays differ:** workers share random state or event order. Use a seed based on emitter, particle ID and instruction, and sort events.",
+  "fixture": "Use test chunk size C = 4, N = 6 and dt = 0.25. Channels are x, vx and life.\n\n**Input**\n- x = [0, 1, 2, 3, 4, 5]\n- vx = 4 for all particles\n- life = [1, 0.125, 0.5, 0.75, 0.125, 2]\n\n**Update program**\n1. SUB life = life − dt\n2. MUL r0 = vx × dt\n3. ADD x = x + r0\n4. LT r1 = life < 0\n5. CMP r1 with body KILL, END\n6. END\n\n**Encoding.** Each of the first four instructions uses 1 + 3 × 8 = 25 bytes, ending at byte 100. CMP starts at 100, and its length field occupies bytes 109–110 with value 2. KILL is at 111, the body END at 112 and the program END at 113. Total: 114 bytes.\n\n**After arithmetic**\n- r0 = 1 for every particle\n- x = [1, 2, 3, 4, 5, 6]\n- life = [0.75, −0.125, 0.25, 0.5, −0.125, 1.75]\n- Dead absolute indexes: 1 and 4\n\n**Chunk compaction**\n- Chunk 0: slot 3 fills slot 1, giving live x = [1, 4, 3], K[0] = 1.\n- Chunk 1: slot 5 fills slot 4, giving live x = [6], K[1] = 1.\n\n**Cross-chunk compaction.** The tail has live = min(4, 6 − 4) − 1 = 1. Destination = 0 + 4 − 1 = 3, so x = 6 moves from slot 4 to slot 3. N = 6 − 2 = 4.\n\n**Exact result**\n- x = [1, 4, 3, 6]\n- life = [0.75, 0.5, 0.25, 1.75]\n- Output program (x, life) = [1, 0.75, 4, 0.5, 3, 0.25, 6, 1.75]; 4 × 2 × 4 = 32 bytes.",
+  "test": "These are proposed checks; none have been executed.\n\n1. **Normal:** run the fixture. Require 114 bytecode bytes, two kills and exact output values.\n2. **Vector/scalar parity:** run arithmetic programs through both interpreters with finite random inputs, avoiding zero divisors. Require identical results for MOV and comparisons after boolean normalization, and absolute error ≤ 1e-5 × max(1, |reference|) for arithmetic.\n3. **Boundaries:** use N = 0, 1, 3, 4, 5, 1023, 1024, 1025, 4096 and 4097. Each real particle must update once; no event may come from an index ≥ N. Place guard values after every register and output allocation and require them unchanged.\n4. **Kill regression:** with IDs [A, B, C, D], kill A and D in one chunk. Survivors must be exactly {B, C}. Repeat with two separate kill blocks, all dead, none dead and an empty tail chunk.\n5. **Control flow:** test all four truth combinations of a CMP nested in the true side of a CMP_ELSE, followed by a marker instruction. Each path must execute its expected body and the marker exactly once.\n6. **Emission:** with rate 10, dt 0.25, timer 0 and T = 0 before the frame, require two timed spawns at 0.25 and 0.35 and a remaining timer of 0.05, all within 1e-6. Set the initial burst to 0.\n7. **Ribbon ring:** with L = 4, append emit indexes 0 through 5. Require offset 2, length 4, physical slots [4, 5, 2, 3] and logical order [2, 3, 4, 5].\n8. **Long ribbon:** with length 1500, require ranges of 1024 and 476 points and one update per point.\n9. **Events:** emit payload [7, 9] to ribbon 3. The decoded emitter, ribbon, count and payload must match exactly.\n10. **Threading:** compare survivor-ID multisets for one and many workers over 1,000 seeded updates. They must match when random values are keyed by particle ID.",
+  "evidence": [
+    {
+      "path": "src/renderer/particle_system.h",
+      "start": 72,
+      "end": 90,
+      "symbol": "DataStream"
+    },
+    {
+      "path": "src/renderer/particle_system.h",
+      "start": 92,
+      "end": 122,
+      "symbol": "InstructionType"
+    },
+    {
+      "path": "src/renderer/particle_system.h",
+      "start": 156,
+      "end": 167,
+      "symbol": "ParticleSystemValues"
+    },
+    {
+      "path": "src/renderer/particle_system.h",
+      "start": 181,
+      "end": 207,
+      "symbol": "channels"
+    },
+    {
+      "path": "src/renderer/particle_system.h",
+      "start": 230,
+      "end": 246,
+      "symbol": "RunningContext"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 186,
+      "end": 191,
+      "symbol": "max_ribbon_length"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 341,
+      "end": 356,
+      "symbol": "ensureCapacity"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 386,
+      "end": 409,
+      "symbol": "max_len"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 411,
+      "end": 452,
+      "symbol": "emit_registers_count"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 477,
+      "end": 487,
+      "symbol": "getStream"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 571,
+      "end": 608,
+      "symbol": "readArgs"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 610,
+      "end": 644,
+      "symbol": "run2"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 726,
+      "end": 740,
+      "symbol": "end_counter"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 857,
+      "end": 886,
+      "symbol": "getConstValue"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 942,
+      "end": 957,
+      "symbol": "setValue"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 958,
+      "end": 1010,
+      "symbol": "skip_stack"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1015,
+      "end": 1050,
+      "symbol": "ChunkProcessorContext"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1052,
+      "end": 1068,
+      "symbol": "stepf4"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1078,
+      "end": 1122,
+      "symbol": "false_block_ip"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1125,
+      "end": 1179,
+      "symbol": "kill_counter"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1342,
+      "end": 1374,
+      "symbol": "range_from"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1385,
+      "end": 1411,
+      "symbol": "emit_move_dist"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1431,
+      "end": 1462,
+      "symbol": "ribbon_length"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1475,
+      "end": 1524,
+      "symbol": "runOnWorkers"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1526,
+      "end": 1564,
+      "symbol": "tail_count"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1566,
+      "end": 1580,
+      "symbol": "init_emit_count"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1605,
+      "end": 1626,
+      "symbol": "emitRibbons"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1628,
+      "end": 1664,
+      "symbol": "m_total_time"
+    },
+    {
+      "path": "src/renderer/particle_system.cpp",
+      "start": 1667,
+      "end": 1694,
+      "symbol": "fillInstanceData"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 1727,
+      "end": 1781,
+      "symbol": "forEachDataStreamInBytecode"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 1784,
+      "end": 1815,
+      "symbol": "patchBlockSizes"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 1903,
+      "end": 1957,
+      "symbol": "compileBytecode"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 1959,
+      "end": 1963,
+      "symbol": "optimizeIR"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 2986,
+      "end": 3032,
+      "symbol": "num_immutables"
+    },
+    {
+      "path": "src/renderer/editor/particle_script_compiler.h",
+      "start": 3250,
+      "end": 3280,
+      "symbol": "m_output"
+    }
+  ],
+  "files": [
+    "src/renderer/particle_system.h#L72-L90",
+    "src/renderer/particle_system.h#L92-L122",
+    "src/renderer/particle_system.h#L156-L167",
+    "src/renderer/particle_system.h#L181-L207",
+    "src/renderer/particle_system.h#L230-L246",
+    "src/renderer/particle_system.cpp#L186-L191",
+    "src/renderer/particle_system.cpp#L341-L356",
+    "src/renderer/particle_system.cpp#L386-L409",
+    "src/renderer/particle_system.cpp#L411-L452",
+    "src/renderer/particle_system.cpp#L477-L487",
+    "src/renderer/particle_system.cpp#L571-L608",
+    "src/renderer/particle_system.cpp#L610-L644",
+    "src/renderer/particle_system.cpp#L726-L740",
+    "src/renderer/particle_system.cpp#L857-L886",
+    "src/renderer/particle_system.cpp#L942-L957",
+    "src/renderer/particle_system.cpp#L958-L1010",
+    "src/renderer/particle_system.cpp#L1015-L1050",
+    "src/renderer/particle_system.cpp#L1052-L1068",
+    "src/renderer/particle_system.cpp#L1078-L1122",
+    "src/renderer/particle_system.cpp#L1125-L1179",
+    "src/renderer/particle_system.cpp#L1342-L1374",
+    "src/renderer/particle_system.cpp#L1385-L1411",
+    "src/renderer/particle_system.cpp#L1431-L1462",
+    "src/renderer/particle_system.cpp#L1475-L1524",
+    "src/renderer/particle_system.cpp#L1526-L1564",
+    "src/renderer/particle_system.cpp#L1566-L1580",
+    "src/renderer/particle_system.cpp#L1605-L1626",
+    "src/renderer/particle_system.cpp#L1628-L1664",
+    "src/renderer/particle_system.cpp#L1667-L1694",
+    "src/renderer/editor/particle_script_compiler.h#L1727-L1781",
+    "src/renderer/editor/particle_script_compiler.h#L1784-L1815",
+    "src/renderer/editor/particle_script_compiler.h#L1903-L1957",
+    "src/renderer/editor/particle_script_compiler.h#L1959-L1963",
+    "src/renderer/editor/particle_script_compiler.h#L2986-L3032",
+    "src/renderer/editor/particle_script_compiler.h#L3250-L3280"
+  ],
+  "excerpted": [
+    "src/renderer/editor/particle_script_compiler.h"
+  ],
+  "blobs": {
+    "src/renderer/particle_system.cpp": "c4eea29a7736612a84f85c39018596786b3ecf23",
+    "src/renderer/editor/particle_script_compiler.h": "c0892fb236979d79b5dfc2e674d8df536b8875d8",
+    "src/renderer/particle_system.h": "9b97d820cb20f08704e48948709908de97a75ead"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:27:38.684Z"
+  },
+  "brief": "In-engine 3D view: one bright fountain of sparks arcing from a stone brazier against a dark scene. Thin cyan overlay: a short strip of blank instruction blocks, one block glowing, fans four straight lines to four enlarged neighbouring sparks boxed together, showing one instruction driving four particles at once. Faint matching boxes group other sparks in fours. In the main box, only one spark passes a condition, turning amber and bursting into tiny child sparks."
+}

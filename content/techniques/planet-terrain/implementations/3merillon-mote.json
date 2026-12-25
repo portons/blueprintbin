@@ -1,0 +1,256 @@
+{
+  "id": "planet-terrain--3merillon-mote",
+  "technique": "planet-terrain",
+  "variant": "GPU-driven density brick octree",
+  "repo": "3merillon/mote",
+  "sha": "3e4bf52c18e40f9cafe2e410666ef82bb8c74f64",
+  "tech": "WGSL / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compute passes rank, split, build, open and retire families of eight 16³-cell density bricks, deriving each child field by exact cubic B-spline refinement of its parent plus one new octave of detail.",
+  "needs": "You need compute shaders with storage buffers, 32-bit atomics, workgroup barriers and indirect dispatch. You also need f16 pack/unpack, a deterministic integer hash, a camera with a predicted near-future position, and a renderer that can polygonise or splat a density brick. A CPU version can run the same passes as sequential loops.\n\nSeveral helpers are called by the supplied files but not defined there: too_large, slope_allows, octave, steepness, altitude, cell_size, corner_of, bearing, in_sight, the stone functions, and the drawing shader. The substitutes given here are marked PROPOSED.",
+  "mechanism": "**Why it works.** A brick stores control weights of a cubic B-spline, not samples of a surface. Subdividing such a spline reproduces the same continuous function on a lattice twice as fine. Without added detail, a child therefore represents exactly its parent's surface, before f16 rounding. A new family can appear looking like its parent and then slide to its own shape.\n\n**Refinement (observed).** A brick has 16 cells per axis and SIDE = 19 weights per axis, at local lattice positions −1..17. Values are signed distances in units of the brick's own cell, positive outside. Octant bits x, y, z select a parent offset of 0 or 8 weights per axis, and an 11³ parent block is loaded.\n- On each axis, a child weight on a parent point uses (1,6,1)/8. One halfway between two parent points uses (1,1)/2.\n- The result is multiplied by 2, because child cells are half as long.\n- Final values are clamped to ±60 and stored as f16, two per 32-bit word.\n\n**Detail gate (observed).** NEAR = 4 parent cells.\n- At level 14 and above, a brick is busy only if some loaded weight is below +4 and some weight is above −4. Within a busy brick, only weights with |value| < 8 child cells get detail.\n- Below level 14, every non-root brick is busy and every weight gets detail, whatever its value.\n- The brick test and the weight test agree. If every parent weight is ≥ 4, every refined child weight is ≥ 8, and likewise on the negative side.\n\nThe octave is gradient noise with an 8-cell period and seed 200 + level. It has quintic fade and 6-bit gradient codes, and it is keyed to absolute lattice coordinates (first lattice point 2·at − 1). Neighbouring bricks therefore compute the same detail for shared weights.\n\n**Kernels (observed).** A workgroup has 192 threads, and a brick has 361 rows of 19 weights. Threads 0..179 each make two rows. Thread 180 makes the last row and then writes the padding half-word. The remaining threads make no rows. A split-in-two variant gives each of two groups up to 182 rows. Routing sends a brick to a smaller-memory kernel when it has a source, is at level ≥ 18, needs no rock ledges and has no stones joining the ground at that level. All others use the full kernel.\n\n**Roots (observed).** There are 64 roots in a 4×4×4 block. A root weight is twice the sphere distance at its point minus the mean at its six neighbours, which counteracts spline smoothing. The shader rearranges this around an integer squared radius to avoid cancellation.\n\n**Selection (observed).** Let q be how many times too large a brick's cells look.\n- q is evaluated at the eye, at the predicted eye position and halfway between. Need is the largest result, after slope adjustment, × 1.05.\n- Out-of-view need is multiplied by a factor that falls from 1 to 0.55 between distances b and 2.2b, where b = clamp(6·deep, 10, 25). Ground beyond 2.2b that has been unseen for more than 40 clock units may also be reduced by a skyline estimate.\n- An unsplit brick with a nonzero child mask, above the deepest level, asks for children when need > max(1, keep).\n\n**Fields (observed).** A splitting brick's field is rebuilt from its parent's, usually into temporary space, and is used to build its children that frame. It is kept persistently at split time only near a walker. If a grandparent field was released, it is rebuilt first, once per family. A brick with grandchildren does not release its field.",
+  "differs": "Tailfin composites streamed height and colour tiles into three fixed-size flat windows around an aircraft. Planet-Generator builds cube-sphere patches as displaced meshes, with radially lowered borders. This implementation instead refines a sparse volumetric octree of density bricks: compute passes choose, build and retire them, and the CPU only records the passes. Children inherit the parent's spline surface and blend toward new detail, so level transitions are continuous in the field rather than relying on snapped windows or border dips. Density can also represent overhangs and merged stones, which a single height cannot. The price is a multi-gigabyte default store, many ordered GPU passes and careful pool accounting. Pick it for orbit-to-ground procedural worlds on capable GPUs. Pick tailfin's approach for real map data, or the patch quadtree for simpler height-only planets.",
+  "contract": "**Observed representation**\n- Node: integer brick coordinate `at`, level, parent, family index, field slot, state flags with a child-worth mask from bit 8, birth time in seconds, slide in 0..1, and `kin` (low byte: which children are open; next byte: which children have children).\n- Family f owns nodes 8f..8f+7. Child coordinate = 2·at + octant bits, with x as bit 0.\n- Families 0..7 hold the roots (nodes 0..63). The free stack holds indices FAMILIES−1 down to 8, so family 8 is handed out first.\n- Separate stacks hold free fields and free chunks of 64 splats.\n- The GPU owns all of these. The CPU records the passes and reads back 48 bytes of counters for statistics.\n\n**Lifetime (observed).** A family lives from acceptance until retirement. Fields of children being built sit in per-frame slots behind the persistent pool.\n\n**Derived layout.** 19³ = 6,859 weights, plus one padding half, is 3,430 words or 13,720 bytes per field. Weight index = x + 19(y + 19z).\n\n**PROPOSED coordinates.** Choose a root cell H0 in metres and define h(L) = H0/2^L, with brick origin = at·16·h(L). This is consistent with the observed halving and coordinate doubling, but it is this guide's definition. Keep absolute lattice coordinates as integers and subtract the eye before converting to float.\n\n**PROPOSED output.** Draw a node when it is built, not open, and every ancestor is open. Corner values at positions 0..16 come from applying (1,4,1)/6 on each axis to the weights. This is why the one-weight margin is needed.",
+  "steps": [
+    "Allocate the pools. Create nodes, plans, control counters, a free-family stack and job lists. Reserve families 0..7 for 64 roots at coordinates −2..1 per axis (PROPOSED origin), and push the remaining indices so that 8 pops first. PROPOSED simplification: give every node its own field slot, which removes temporary slots, field release and field rebuilding.",
+    "Build the roots. For lattice point g, let f(g) = |g| − R/H0 in cells, with R < 32·H0 so the sphere fits. Store w = 2f(g) − mean of f at the six axis neighbours. Use f64 on the CPU, or an integer-squared-radius form on the GPU. Clamp to ±60 and round to f16.",
+    "Implement refinement. For child index c (0..18) and parent offset o (0 or 8), use parents o+floor(c/2)+{0,1,2} with (1,6,1)/8 when c is odd, or +{0,1} with (1,1)/2 when c is even. Apply this on three axes and multiply by 2. Verify it with detail disabled before continuing.",
+    "Add detail. PROPOSED: add A·N(G/8), with G the absolute child-lattice integer coordinate, A = 0.6 cells, and N gradient noise bounded to about ±1 and seeded by level. Apply the observed gates: ungated below level 14; at 14 and above, the brick test at 4 parent cells and the weight test at 8 child cells.",
+    "Compute the worth mask. PROPOSED: child o is worth building when its 11³ parent block has some weight < 4 and some weight > −4. Mark unworthy children as built and empty, with a zero mask, so they never split.",
+    "Implement choose, govern, retire and accept as separate passes with storage barriers. Each node writes one plan word, govern turns the histogram into a cutoff, and accept pops families and writes jobs.",
+    "Build in dependency order: any missing ancestor fields, then fields of splitting bricks, then children, then their drawable geometry. Drive the group counts from GPU-written indirect arguments.",
+    "Commit last. Write the open and hidden flags and each parent's kin bits only after all of the family's geometry exists, then draw."
+  ],
+  "integration": "**Observed frame order**\n1. Skyline accumulation, choose, govern, retire, accept, resolve, order. The first frame runs init and order instead.\n2. Rebuild released fields, then build split-brick fields, then child fields.\n3. Cells, splats, pages, then commit.\n\n**PROPOSED ratio.** q = h(L) / (max(d, 0.01 m)·θ·strain). Here d is the distance from the eye to the brick's box and θ is the target angular cell size in radians; start at 0.003. Set the slope factor to 1. A child's box is never nearer than its parent's, so child q ≤ half of parent q. A child with q > 1 then has a parent with q ≥ 2, beyond the slide's end.\n\n**Slide (observed).** With parent ratio q:\n- a = clamp((q−1)/0.82, 0, 1) and far = a²(3−2a)\n- grown = clamp(age·max(q,1)/0.16, 0, 1)\n- slide = min(far, grown), set to 1 when above 0.995. Roots always use 1.\n\n**Opening (observed).** `now` is the current-eye ratio without the 1.05 lead.\n- A closed brick with children opens when now > 1, need ≥ keep, slide ≥ 0.999, and it is a root or its parent is open.\n- An open brick stays open while now ≥ 0.97, slide ≥ 0.999 and (it is seen now or need ≥ keep). It also stays open while any child is open.\n- Commit may open a family built this frame if the brick was ready and its parent's plan is open.\n\n**Priority (observed).** bucket = min(63, floor(6·log2(need)) + (24 if in view)). Serve buckets from 63 down. The last bucket reached is served partially, through an atomic ticket count.\n\n**Governor (observed).** keep starts at 0.2 and strain at 1. Let room = the smallest free fraction among the pools, all = requests, seen = requests in buckets ≥ 24, dropping = unwanted families. Then free_after = room + (dropping − all)/FAMILIES, and short means room < 0.03.\n- If free_after < 0.10 or short: keep = max(keep, min(2.0 if short else 0.9, keep + 0.05)).\n- If free_after > 0.18 and room > 0.14: above 0.9, keep = max(0.9, 0.98·keep); otherwise keep = max(0.15, keep − 0.01).\n- If short, seen > dropping and keep ≥ 1.99: strain = min(4, 1.008·strain).\n- If all = 0 and room > 0.08: strain = max(1, 0.997·strain).\n- Splits are capped by free families, half the free fields and free chunks/64. The configured pace becomes max(32, pace/2) when room < 0.04 and either keep < 1.99 or dropping > 32.\n\nFor ground in view or closer than 2.2b, the per-brick keep is capped at 0.9.\n\n**Retirement (observed).** Drop a family only if its owner is closed, was closed last frame, has need < keep and has no grandchildren. Cancel if any child asked for children this frame.\n\n**PROPOSED drawing and fallback.** Form corner values as (1−slide)·refined-parent + slide·own, then run surface nets or marching cubes. Hide remaining triangulation gaps with short skirts. If no family is free, keep drawing the parent. PROPOSED toy settings: 1,024 families and a pace of 32 splits per frame.",
+  "cost": "**Derived from observed capacities**\n- The base room is 57,344 families, 24,576 fields and 983,040 chunks. It is doubled by default, subject to device limits.\n- At double size there are 114,688 families (917,504 nodes). At 13,720 bytes each, 49,152 persistent fields take 674,365,440 bytes.\n- Temporary slots (384·9 = 3,456) add 47,416,320 bytes.\n- Two 8-byte splat arrays over 125,829,120 splats take 2,013,265,920 bytes. A source comment describes the whole store as 3 GB.\n- With at most 384 splits, a frame can build 3,072 children, or 21,070,848 weights. Up to 384 split fields and 768 rebuilt fields add 7,901,568 weights.\n- A direct 3D stencil reads at most 27 parents per weight. Reusing partial results along a row reduces this.\n\n**PROPOSED toy budget.** One field for each of 1,024·8 nodes takes 112,394,240 bytes, before geometry.\n\n**Profiling plan.** Timestamp choose, refinement, geometry, commit and draw separately. Record splits, busy-brick share, room, keep, strain and queue length. Test at rest, in steady flight, in a fast turn and with a deliberately small pool. No timings were measured for this guide.",
+  "risks": "- **Steps at brick faces.** Detail is keyed to local coordinates, or gates differ between neighbours. Compare the f16 bits of shared weights, first with detail off and then on.\n- **Surface shrinks or grows by a factor of two per level.** The ×2 unit conversion is missing or applied twice. Test a linear ramp.\n- **Family pops when opening.** The slide starts above 0, or the parent blend is wrong. Log parent q, age and slide at the first drawn frame.\n- **Cracks between coarse and fine leaves.** A brick stayed open after its own slide began to reverse, or the polygonisations differ. Check slide ≥ 0.999 on open bricks. Exact spline refinement does not make triangle meshes match.\n- **Two bricks share a slot.** Release and allocation raced, or a family retired while its child was splitting. Audit that every index is either free or owned exactly once.\n- **Requests never finish.** The cutoff was overwritten by an empty bucket, or keep exceeds need. Dump the histogram, cutoff and ticket count.\n- **Detail oscillates at rest.** Pending drops or requests were left out of free_after, or hysteresis was removed. Plot room, keep and strain together.\n- **Coarse roots are noisy.** Large nearly equal radii were subtracted in f32. Compare against f64.\n- **Missing ground.** The worth mask is too strict for the detail amplitude, or children were opened before their geometry existed. Disable culling, then check pass order and barriers.",
+  "fixture": "**Refinement.** Use octant 0, detail off, and parent weight P(i,j,k) = i − 3 in parent cells.\n- Child lattice x = 4 lies on parent 2, whose neighbours hold −2, −1, 0. Result: 2·(−2 + 6·(−1) + 0)/8 = −2.\n- Child x = 5 lies between parents 2 and 3. Result: 2·(−1 + 0)/2 = −1.\n- Expected everywhere: child value = x − 6, so −7 at x = −1 and 11 at x = 17.\n\n**Impulse.** Set one parent weight at (2,2,2) to 1 and all others to 0. Child (4,4,4) = 2·0.75³ = 0.84375, and child (3,3,3) = 2·0.5³ = 0.25.\n\n**Coordinates.** Splitting at = (3,−2,5) for octant 5 gives child (7,−4,11). An arithmetic shift right by one recovers the parent, and the low bits recover octant 5.\n\n**Slide.** With q = 1.6 and age 1 s, a = 0.6/0.82 = 30/41. far = 56700/68921 ≈ 0.822681 and grown = 1, so slide ≈ 0.822681. With age 0.05 s, grown = 0.05·1.6/0.16 = 0.5, so slide = 0.5.\n\n**Governor.** Take totals of 100 families, 100 fields and 6,400 chunks, half of each free. Pace is 8, dropping is 0 and keep is 0.2.\n- Five in-view requests have need 2.1: floor(6·log2 2.1) = 6, so the bucket is 30.\n- Ten out-of-view requests have need 8: bucket 18.\n- Spare = min(50, 25, 50) = 25, so the budget is 8.\n- Bucket 30 is served fully (5). Bucket 18 becomes the cutoff with 3 tickets. Waiting = 7.\n- free_after = 0.5 − 15/100 = 0.35, so keep becomes 0.19. Strain stays 1.",
+  "test": "These are proposed checks; none were run for this guide.\n\n**Normal**\n1. Run every fixture. Dyadic refinement values must match exactly, and slide values within 1e-6 in f64.\n2. With detail off, evaluate parent and child splines at 1,000 random shared world points. After unit conversion, the difference must stay within a bound computed from the f16 spacing of the contributing weights.\n3. Use a random parent lattice wider than one brick and compare neighbouring children at all shared lattice positions. Accept only identical stored bits.\n\n**Boundary**\n1. At level 14, set all loaded parent weights to exactly 4. No weight may change from detail. At level 13 with the same input, detail must be evaluated for all 6,859 weights.\n2. Row accounting: 361 rows written once each, and one zero padding half.\n3. Pop the first free family after init and expect 8. Families 0..7 must never appear in the stack.\n4. With zero free families, expect no accepted splits, no negative counter and the parent still drawn.\n5. now = 0.98 keeps a seen, fully slid open brick open. now = 0.96 closes it unless a child is open.\n\n**Regression**\n1. Replay a fixed camera path. After each frame, assert that each slot has one owner or is free, open non-root nodes have open parents, and no drawn family lacks finished geometry.\n2. Stop the camera with ample pools. The queue must reach zero, and the open set must stay unchanged for 300 further frames.\n3. Submit a lone request in a low bucket. It must be accepted when the budget is at least 1.",
+  "evidence": [
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 34,
+      "end": 42,
+      "symbol": "SEEN_FIRST"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 58,
+      "end": 69,
+      "symbol": "octant_of"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 75,
+      "end": 96,
+      "symbol": "root_families"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 146,
+      "end": 153,
+      "symbol": "slide_of"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 155,
+      "end": 173,
+      "symbol": "half_way"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 174,
+      "end": 233,
+      "symbol": "was_open"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 234,
+      "end": 254,
+      "symbol": "PLAN_LET_GO"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 256,
+      "end": 315,
+      "symbol": "free_after"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 323,
+      "end": 346,
+      "symbol": "retire"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 348,
+      "end": 390,
+      "symbol": "accept"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 392,
+      "end": 414,
+      "symbol": "resolve"
+    },
+    {
+      "path": "src/shaders/choose.wgsl",
+      "start": 418,
+      "end": 446,
+      "symbol": "PLAN_READY"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 78,
+      "end": 99,
+      "symbol": "slope_of"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 108,
+      "end": 121,
+      "symbol": "sides_"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 134,
+      "end": 162,
+      "symbol": "busy"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 166,
+      "end": 195,
+      "symbol": "row_of"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 197,
+      "end": 217,
+      "symbol": "root_at"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 219,
+      "end": 244,
+      "symbol": "parent_step"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 246,
+      "end": 258,
+      "symbol": "own_begin"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 263,
+      "end": 305,
+      "symbol": "ground_row"
+    },
+    {
+      "path": "src/shaders/refine.wgsl",
+      "start": 308,
+      "end": 340,
+      "symbol": "rough_row"
+    },
+    {
+      "path": "src/shaders/refine-core.wgsl",
+      "start": 4,
+      "end": 12,
+      "symbol": "NEAR"
+    },
+    {
+      "path": "src/shaders/refine-core.wgsl",
+      "start": 23,
+      "end": 40,
+      "symbol": "across"
+    },
+    {
+      "path": "src/shaders/refine-plain.wgsl",
+      "start": 21,
+      "end": 44,
+      "symbol": "route"
+    },
+    {
+      "path": "src/world/ground.ts",
+      "start": 23,
+      "end": 47,
+      "symbol": "ROOM_SHARE"
+    },
+    {
+      "path": "src/world/ground.ts",
+      "start": 72,
+      "end": 117,
+      "symbol": "nodeCount"
+    },
+    {
+      "path": "src/world/ground.ts",
+      "start": 204,
+      "end": 239,
+      "symbol": "routedRefine"
+    },
+    {
+      "path": "src/world/ground.ts",
+      "start": 241,
+      "end": 286,
+      "symbol": "kidsGather"
+    },
+    {
+      "path": "src/world/ground.ts",
+      "start": 287,
+      "end": 297,
+      "symbol": "hear"
+    }
+  ],
+  "files": [
+    "src/shaders/choose.wgsl#L34-L42",
+    "src/shaders/choose.wgsl#L58-L69",
+    "src/shaders/choose.wgsl#L75-L96",
+    "src/shaders/choose.wgsl#L146-L153",
+    "src/shaders/choose.wgsl#L155-L173",
+    "src/shaders/choose.wgsl#L174-L233",
+    "src/shaders/choose.wgsl#L234-L254",
+    "src/shaders/choose.wgsl#L256-L315",
+    "src/shaders/choose.wgsl#L323-L346",
+    "src/shaders/choose.wgsl#L348-L390",
+    "src/shaders/choose.wgsl#L392-L414",
+    "src/shaders/choose.wgsl#L418-L446",
+    "src/shaders/refine.wgsl#L78-L99",
+    "src/shaders/refine.wgsl#L108-L121",
+    "src/shaders/refine.wgsl#L134-L162",
+    "src/shaders/refine.wgsl#L166-L195",
+    "src/shaders/refine.wgsl#L197-L217",
+    "src/shaders/refine.wgsl#L219-L244",
+    "src/shaders/refine.wgsl#L246-L258",
+    "src/shaders/refine.wgsl#L263-L305",
+    "src/shaders/refine.wgsl#L308-L340",
+    "src/shaders/refine-core.wgsl#L4-L12",
+    "src/shaders/refine-core.wgsl#L23-L40",
+    "src/shaders/refine-plain.wgsl#L21-L44",
+    "src/world/ground.ts#L23-L47",
+    "src/world/ground.ts#L72-L117",
+    "src/world/ground.ts#L204-L239",
+    "src/world/ground.ts#L241-L286",
+    "src/world/ground.ts#L287-L297"
+  ],
+  "blobs": {
+    "src/shaders/choose.wgsl": "471ec8fc1283275c7822ece39c611d4827cebdd0",
+    "src/shaders/refine.wgsl": "19352077e28dc1ed6d8384425d80e4bd9b0b3346",
+    "src/shaders/refine-plain.wgsl": "58a92164f84027d8e0f4c556a5f8e6d617df5127",
+    "src/shaders/refine-core.wgsl": "82a4138bf3165e53484e0bcbf82a5e8771ff978d",
+    "src/world/ground.ts": "d687354cb0562004ac07906880fe0f23c5556016"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 12,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:57:53.597Z"
+  },
+  "brief": "In-engine view of a small planet rendered as soft Gaussian splats, curved horizon against black space, one craggy mountain range in the foreground. Overlay thin pale wireframe cubes hugging only the ground: huge toward the horizon, repeatedly splitting into eight smaller cubes toward the near peak. Inside each smaller generation, the rock gains crisper ridges and finer splats. Cubes never fill empty sky or deep interior. No text, numbers, logos or interface."
+}

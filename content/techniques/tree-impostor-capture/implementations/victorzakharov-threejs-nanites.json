@@ -1,0 +1,184 @@
+{
+  "id": "tree-impostor-capture--victorzakharov-threejs-nanites",
+  "technique": "tree-impostor-capture",
+  "variant": "Multi-elevation relit atlas with dithering",
+  "repo": "VictorZakharov/threejs-nanites",
+  "sha": "33a38f68916bf9975ffa3769e3bf8c62aa86f4e5",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake each tree from 0°, 30°, 60° and 90° elevation into albedo and normal atlases, then draw distant trees as relit quads that blend two elevations and cross-fade with geometry through a complementary dither.",
+  "needs": "- Offscreen rendering to two RGBA colour targets with depth, 4x MSAA and mip generation. Half float is preferred.\n- Pixel readback of the albedo atlas.\n- Shader derivatives, explicit-LOD sampling, flat varyings and instancing. Indirect draws are optional.\n- Tree meshes with base at y=0, trunk on the Y axis, unlit albedo, normals and leaf alpha.\n- Per-tree position, uniform scale, yaw, type and a stable integer id.\n- A geometry renderer that can discard by the same screen dither.\n- Temporal antialiasing (TAA) for the stochastic alpha path. Without it, use the cut-out path.\n\nThe supplied files import but do not show the DAG cut, dither functions, per-tree switch size, FADE_HI, MIN_PX, mip bias, instance culling and look functions. Substitutes below are marked PROPOSED.",
+  "mechanism": "**Why it works.** Trees are roughly symmetric about the trunk, so elevation matters more than azimuth. Four elevation pictures avoid both edge-on slivers and a side/top-only blend. Storing albedo and normals lets runtime lighting apply to the card.\n\n**Observed bake**\n- Tiles are 256×512 px. With n views in total, tile t = k·n + view, where k is the elevation index. Rows = ceil(4n·256/8192) and cols = ceil(4n/rows).\n- Both targets use 4 samples, mipmaps, trilinear filtering and depth. They are half float, or 8-bit as an option.\n- For full-detail radius r = max(|x|,|z|) and height h, frame width is F = 1.04·max(2r, h/2) and frame height is 2F (metres).\n- The orthographic camera spans F×2F. It sits at (0, F+200 sin e, 200 cos e), looks at (0, F, 0), has up (0, cos e, −sin e) and depth range 0–400.\n- Leaves with adjusted alpha below 0.5 are discarded. Surviving fragments write alpha 1, so the MSAA resolve yields coverage and coverage-premultiplied colour.\n- Normals are stored tree-local. Tone mapping is off and the clear is transparent black.\n- The mesh is optionally a coarse LOD cut with error input treeHeight/cutPx, so the picture resembles the geometry it replaces. Frame size always comes from full detail.\n- Types may have several azimuth views; the default is one.\n\n**Observed coverage repair.** A worker measures T, the fraction of base texels with alpha > 0.35, for each tile. It box-filters each mip and takes q, the alpha at sorted index min(count−1, floor((1−T)·count)). It stores S = min(8, 0.35/max(q, 0.001)). Level 0 uses 1. There are 9 levels.\n\n**Observed runtime**\n- Elevation E = asin(dir.y) in degrees, with dir pointing from quad centre to viewer. At most two adjacent tiles have weight, and each transition spans ±7.5° around 15°, 45° and 75°.\n- Quad scale by elevation is 1, 0.9, 0.8, 0.8 for the camera and 1, 1.05, 1.45, 1.5 for shadows. Types flagged solid use 1 on screen.\n- Half of the non-solid trees are mirrored by hash.\n- Default alpha is stochastic: filtered coverage × 0.9 (1 for solid types) is compared with a screen dither. The alternative is a 0.35 cut using S.\n- **In dither mode S does not decide visibility.** It still weights colour and normals. Shadow casters always use S and the 0.35 cut.\n- A per-type coverage factor, mixed from side to top by E/90, punches tree-stable holes in mip-sized cells.\n- Impostors survive the LOD fade where dither ≥ geometry share. Comments call this the other half of the geometry's fade; the geometry code is not supplied.\n- An alpha-only depth prepass precedes the lit pass, which uses equal-depth testing and no depth writes.\n\n**Limits.** With 8-bit targets the bake packs normals as 0.5n+0.5, but the supplied quad shader shows no matching unpack. The per-tree switch size is a call taking the tree id and a type value; its formula is unseen.",
+  "differs": "The existing entries use grids of view directions, up to 12×12, and several store depth for parallax or ray hits. This one normally bakes only four elevations with one azimuth, stores no depth, and blends at most two tiles. It spends its effort on matching geometry at the switch: coarse-LOD baking, elevation-dependent quad size, coverage holes, colour gains and distance thinning. Like cosmo_tree_gen it repairs mip coverage, but per tile, and default visibility uses dithered coverage instead of that repair.\n\nPick it for very large forests of roughly symmetric trees viewed from ground to overhead, especially with TAA. Prefer a directional grid or depth-based version for asymmetric models, close viewing, parallax or accurate intersections. Extra azimuth views help asymmetry but switch abruptly.",
+  "contract": "**Spaces.** Y is up, in metres. Tree-local origin is the trunk base. The quad pivot is base + (0, F·s, 0), where s is tree scale.\n\n**Albedo atlas.** RGB is unlit colour × coverage; A is coverage in 0–1. Divide RGB by max(A, 0.001) before use.\n\n**Normal atlas.** XYZ is the tree-local normal in −1..1, resolved with coverage. Alpha is not needed at runtime because the summed vector is normalised.\n\n**Per type.** F, 2F, first view, view count, side and top coverage factors, side and top RGB gains, solid flag.\n\n**Scale table.** 4n×9 floats, indexed tile·9 + level.\n\n**Per tree.** Base position and scale; cos/sin yaw and type; stable id.\n\n**Lifetime.** The atlas, size arrays and scale table are allocated before baking (sizes 1×2, scales 1) and filled in place, so shaders can compile early. The renderer owns them until the tree types change. The view's visible list is rebuilt each frame.\n\n**Boundaries.** E clamps to 0–90° in effect: views from below use the side tile. Skipped types get no tiles or empty ones. Tiles have no padding in the supplied code.\n\n**Output.** A lit opaque or alpha-tested surface with depth, plus a separate shadow-caster quad facing the sun.",
+  "steps": [
+    "Allocate. Compute rows and cols from the total view count, create the two targets, and fill per-type arrays with placeholder sizes and the scale table with 1. Check that both atlas dimensions fit the device limit.",
+    "Bake. Save renderer state, disable tone mapping and clear both targets once to transparent black. For every type, view and elevation, set viewport and scissor to the tile, clear depth, and render albedo then normals with the specified orthographic camera. For azimuth view v of c, turn the mesh by −2πv/c about Y. Restore state, resolve, and generate mips after all tiles are complete.",
+    "Repair coverage. Read back the albedo alpha, process each tile independently on a worker, calculate S for levels 1–8, validate the table length, then upload it. Until it arrives keep S=1.",
+    "Build the quad. Use 4 vertices and 6 indices per instance. In the vertex stage compute direction, elevation pair, blend, size, mirroring, fade share and thinning. Pass everything except corner UV and shadow lookup position as flat values.",
+    "Shade. Choose one explicit LOD, sample only tiles with positive weight, and decide alpha first. For surviving pixels, un-premultiply and combine albedo, reconstruct the world normal, and run the engine's normal lighting, shadow and fog.",
+    "Connect the LOD switch. Compute the same projected height and threshold in the instance pass and the quad shader. List both representations inside the fade band and give them complementary dither tests.",
+    "Add shadows and the prepass. Draw sun-facing quads with the shadow size table and cut-out alpha. Then add an alpha-only camera depth pass that reuses identical position and alpha functions.",
+    "Calibrate per type. Compare geometry and impostor at the switch from several elevations, adjusting coverage factors before colour gains."
+  ],
+  "integration": "**Update order.** Startup: allocate → bake → mips → readback and scales → enable impostors. Each frame: camera → LOD classification and visible lists → shadow quads → geometry → impostor prepass → lit impostors → TAA. The source draws impostors in a second phase, after occlusion. PROPOSED fallback: draw coarse geometry until the bake is ready.\n\n**Elevation (observed).** With ss as clamped smoothstep:\n- j = clamp(round((E−15)/30), 0, 2)\n- b = ss(7.5, 22.5, E−30j); weights w0 = 1−b, w1 = b; tiles j and j+1\n- g = mix(G[j], G[j+1], b)\n\n**Quad (observed).** right = normalize((d.z+0.0001, 0, −d.x)), up = d × right. Width is F·s·g and height is 2F·s·g, centred on the pivot. Flip atlas V if your render targets need it.\n\n**Azimuth (observed, multi-view types).** Undo tree yaw on d, take turn = atan2(x, z)/2π, and use first + mod(floor(turn·c+0.5), c).\n\n**Fade (observed form).** H is tree height in pixels: height·s·P/distance to mid-height. P is pixels per metre at 1 m. Geometry share f = ss(Hs, Hs·K, H). The impostor passes when D ≥ f, so geometry should pass when D < f. PROPOSED: P = viewportHeight/(2 tan(fovY/2)), K = 1.25, Hs = typePx·(0.9+0.2·hash(id)), typePx = 18. List geometry when H > Hs and an impostor when H < Hs·K. Tune these by eye.\n\n**Thinning (observed).** Let W be quad width in pixels and C = mix(side, top, E/90).\n- u = ss from W=8 (0) to W=4 (1); p = mix(1, min(C,1), u)\n- h = 0.8·hash+0.1; k = clamp((p−h)/0.2+0.5, 0, 1)\n- Drop the tree if k=0; otherwise coverage becomes C/p·k. Keep C above 0.\n- If W < M, keep the tree when an independent hash < (W/M)², and enlarge it by M/W. M is unseen; PROPOSED 2 px.\n\n**Alpha (observed).** LOD = clamp(log2(max(|∂texel/∂x|, |∂texel/∂y|))+bias, 0, 7.999). PROPOSED bias is 0. Let m_i = min(1, 2w_i).\n- Dither: max(A0·m0, A1·m1)·0.9 > D2, where D2 is a second dither value.\n- Cut: min(1, max(a0, a1)) against 0.35, with a_i = A_i·S_i·m_i. S is interpolated between levels.\n- Both also need hash(treeSeed, floor(texel/2^round(LOD))) < coverage and D ≥ f.\n\nPROPOSED: D and D2 are decorrelated blue-noise values in [0,1), animated only when TAA is active.\n\n**Colour (observed).** albedo = Σ(RGB_i/A_i·a_i)/Σa_i. Gain mixes side to top by tile elevation/90 with the same weights. Per-tree tint is applied at runtime. The source adds 0.12× colour as emissive; treat this as optional.\n\n**Normal (observed).** For tile elevation e and stored n: U = n.y cos e − n.z sin e, V = n.y sin e + n.z cos e. Sum a_i·(right·mirror·n.x + up·U + d·V), then normalise. PROPOSED for byte targets: subtract 0.5·A and double before use, because the resolve premultiplies the packed value over a zero clear.\n\n**Shadow receiving (observed).** Offset the lookup position toward the sun by half of (width + height), which avoids the tree's own caster quad.",
+  "cost": "**Derived memory, assuming 9 single-view types.** There are 36 tiles in 18×2, giving a 4608×1024 atlas.\n- RGBA16F base level: 36 MiB per atlas. With mips it is about 48 MiB, so about 96 MiB for both.\n- 4x MSAA colour adds 144 MiB per target while allocated, plus depth. Release or share these attachments after baking if the engine allows it.\n- RGBA8 halves the colour figures.\n- Raw albedo readback is 36 MiB before row padding. The scale table is 324 floats.\n\n**Bake work.** 9×4×2 = 72 view renders, normally with one bark and one leaf draw each.\n\n**Runtime work.** 4 vertices and 2 triangles per quad per pass. A lit fragment takes 1–2 albedo and 1–2 normal samples; the prepass repeats the albedo samples.\n\n**Profiling plan (not run).** Time the bake, readback and worker separately. At a fixed camera, record GPU time for prepass, lit and shadow draws against listed quads and covered pixels. Repeat at ground level, 45° and overhead, with the prepass on and off and with 1× and 0.5× resolution. If time follows quad count, raise M; if it follows pixels, inspect overdraw and lighting.",
+  "risks": "- **Forest thins with distance (cut mode or shadows):** scales are missing or indexed by type instead of tile. Display S and the chosen LOD.\n- **Dither mode ignores scale edits:** expected, since visibility uses filtered alpha. Adjust the coverage factor instead.\n- **Dark leaf edges:** premultiplied RGB was not divided by alpha. Output the unlit albedo.\n- **Holes or double density at the switch:** geometry and impostor use different H, threshold or dither. Draw the two masks in contrasting colours.\n- **Lighting is reversed on some trees:** mirroring changed UVs but not the normal's X. Force mirroring on and view world normals.\n- **Neighbouring trees bleed at tile edges:** there is no padding and high mips shrink tiles to 1×2 texels. PROPOSED: clamp UVs by half a texel at the coarser sampled level.\n- **Asymmetric model shows the wrong side:** single-view types ignore yaw. Give them several azimuth views.\n- **Crowns look noisy:** stochastic alpha is running without TAA. Use cut mode.\n- **Lit pixels vanish after adding the prepass:** position or alpha differs between passes, so equal depth fails. Share the code and disable the prepass to confirm.\n- **Impostors self-shadow:** the receiver offset is missing. Visualise the shifted lookup position.\n- **Canopy clips:** the 1.04 margin and trunk-centred frame do not fit an offset or tilted model. View every raw tile.",
+  "fixture": "**Input.** r=3 m, h=10 m, s=1, E=40°, P=1000, both distances 500 m, C=1, non-solid. PROPOSED Hs=18 and K=1.25.\n\n**Size.** F = 1.04·max(6,5) = 6.24 m; frame height is 12.48 m.\n\n**Tiles.** j = round(25/30) = 1. b = ss(7.5, 22.5, 10) = 0.074074. Use the 30° and 60° tiles. g = mix(0.9, 0.8, b) = 0.892593. Quad width is 5.569778 m, or 11.1396 px, so there is no thinning.\n\n**Fade.** H=20 px and f = ss(18, 22.5, 20) = 0.417010. At D=0.30 the geometry draws; at D=0.60 the impostor may draw.\n\n**Alpha.** Samples are RGBA0=(0.10,0.20,0.05,0.5) and RGBA1=(0.24,0.40,0.08,0.8), with S=1. m0=1 and m1=0.148148, so a0=0.5 and a1=0.118519. Dither coverage is 0.9·0.5 = 0.45: D2=0.40 passes, D2=0.46 fails.\n\n**Colour.** The un-premultiplied values are (0.2,0.4,0.1) and (0.3,0.5,0.1). The weighted result before gain and tint is (0.219162, 0.419162, 0.1).\n\n**Thinning case.** W=6, C=0.5, hash=0.8 gives u=0.5, p=0.75, h=0.74, k=0.55 and coverage 0.366667.\n\n**Atlas case.** With 9 types, elevation index 2 and type 4 give tile 22, column 4, row 1 and pixel origin (1024, 512).",
+  "test": "These checks are proposed and have not been executed.\n\n**Normal**\n1. Reproduce every fixture value within 1e-5, and integer tile results exactly.\n2. Bake an upright vertical-normal test surface. With d=(0,0.5,0.866025), e=30° and n=(0,1,0), the reconstructed normal must be (0,1,0) within 1e-5.\n3. For mip alphas {0,0.1,0.25,0.6} and T=0.5, require q=0.25 and S=1.4. Then test the threshold tie: a strict > comparison rejects the scaled 0.35 texel, while ≥ accepts it. Document the chosen rule.\n\n**Boundary**\n4. Sweep E from −10° to 90° in 0.1° steps. Weights must be finite, sum to 1, and stay continuous across 30° and 60°, where the tile pair changes.\n5. At E=15°, 45° and 75°, both weights must equal 0.5.\n6. An empty tile must give finite scales of at most 8 and no visible pixels.\n7. At exactly overhead, basis vectors must remain finite and unit length within 1e-5.\n\n**Regression**\n8. For 1024 evenly spaced D values and f in {0, 0.25, 0.5, 1}, exactly one LOD mask must pass each time.\n9. Render each type at H just below and above the fade band from 0°, 30°, 45° and 90°. PROPOSED acceptance: mean covered area within 5% and mean linear luminance within 0.03 over 64 dither frames.\n10. Compare prepass on and off with frozen dither. PROPOSED acceptance: at most 0.05% of pixels differ.",
+  "evidence": [
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 73,
+      "end": 101,
+      "symbol": "createAtlas"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 110,
+      "end": 125,
+      "symbol": "ELEVATIONS"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 146,
+      "end": 172,
+      "symbol": "dagCut"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 190,
+      "end": 213,
+      "symbol": "cutout"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 215,
+      "end": 247,
+      "symbol": "OrthographicCamera"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas.ts",
+      "start": 269,
+      "end": 291,
+      "symbol": "impostorCoverage"
+    },
+    {
+      "path": "src/nanite-lib/impostors/atlas-coverage-worker.ts",
+      "start": 31,
+      "end": 55,
+      "symbol": "scales"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 45,
+      "end": 77,
+      "symbol": "impostorShare"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 80,
+      "end": 92,
+      "symbol": "keepShare"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 111,
+      "end": 135,
+      "symbol": "impostorView"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 167,
+      "end": 212,
+      "symbol": "switchPx"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 213,
+      "end": 228,
+      "symbol": "vShadowPos"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 232,
+      "end": 267,
+      "symbol": "plainAlpha"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 284,
+      "end": 333,
+      "symbol": "alphaOf"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 334,
+      "end": 362,
+      "symbol": "nWorld"
+    },
+    {
+      "path": "src/nanite-lib/gpu/billboards.ts",
+      "start": 371,
+      "end": 397,
+      "symbol": "buildImpostorShadowMesh"
+    },
+    {
+      "path": "src/nanite-lib/gpu/impostor-prepass.ts",
+      "start": 15,
+      "end": 32,
+      "symbol": "impostorPrepass"
+    }
+  ],
+  "files": [
+    "src/nanite-lib/impostors/atlas.ts#L73-L101",
+    "src/nanite-lib/impostors/atlas.ts#L110-L125",
+    "src/nanite-lib/impostors/atlas.ts#L146-L172",
+    "src/nanite-lib/impostors/atlas.ts#L190-L213",
+    "src/nanite-lib/impostors/atlas.ts#L215-L247",
+    "src/nanite-lib/impostors/atlas.ts#L269-L291",
+    "src/nanite-lib/impostors/atlas-coverage-worker.ts#L31-L55",
+    "src/nanite-lib/gpu/billboards.ts#L45-L77",
+    "src/nanite-lib/gpu/billboards.ts#L80-L92",
+    "src/nanite-lib/gpu/billboards.ts#L111-L135",
+    "src/nanite-lib/gpu/billboards.ts#L167-L212",
+    "src/nanite-lib/gpu/billboards.ts#L213-L228",
+    "src/nanite-lib/gpu/billboards.ts#L232-L267",
+    "src/nanite-lib/gpu/billboards.ts#L284-L333",
+    "src/nanite-lib/gpu/billboards.ts#L334-L362",
+    "src/nanite-lib/gpu/billboards.ts#L371-L397",
+    "src/nanite-lib/gpu/impostor-prepass.ts#L15-L32"
+  ],
+  "blobs": {
+    "src/nanite-lib/impostors/atlas.ts": "405323f0f5e0ef8a965d4af93ebb752ee5337003",
+    "src/nanite-lib/impostors/atlas-coverage-worker.ts": "58855c1c8c775cf6e07ecdf5421240044a4a6ab1",
+    "src/nanite-lib/gpu/billboards.ts": "1acf630f55e8dd31104666efb1fddf9dcd45432b",
+    "src/nanite-lib/gpu/impostor-prepass.ts": "246556f959c8d8378b2480a677d5c051dbeaca56"
+  },
+  "verify": {
+    "score": 0.929,
+    "supported": 26,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The renderer owns the atlas, size arrays and scale table until the tree types change.",
+        "verdict": "unsupported",
+        "note": "No supplied line shows ownership or disposal tied to a change of tree types."
+      },
+      {
+        "section": "integration",
+        "claim": "The per-frame order is camera, LOD classification, shadow quads, geometry, impostor prepass, lit impostors, then TAA.",
+        "verdict": "unsupported",
+        "note": "The supplied lines show the prepass and phase 2 ordering but not this full frame sequence."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:54:16.554Z"
+  },
+  "brief": "In-engine view of one broadleaf tree from the forest, large and sunlit, on a dark, plain ground. A thin cyan quarter-arc rises from ground level to directly overhead, carrying four tall 1:2 capture frames at 0°, 30°, 60° and 90°, each facing the trunk and holding that view of the same tree: side profile through to top-down crown. Fine sightlines join frames to tree. Between two neighbouring frames, their pictures break into an interleaved dither."
+}

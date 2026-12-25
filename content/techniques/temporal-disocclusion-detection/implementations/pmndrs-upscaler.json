@@ -1,0 +1,132 @@
+{
+  "id": "temporal-disocclusion-detection--pmndrs-upscaler",
+  "technique": "temporal-disocclusion-detection",
+  "variant": "Reprojected depth clip with dilation",
+  "repo": "pmndrs/upscaler",
+  "sha": "eb9324936b0b36e2f69a0bf9568e45be07b1958d",
+  "tech": "TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Two compute passes dilate depth and motion, scatter current depth to previous-frame positions with an atomic minimum, then gather that footprint to write a per-pixel disocclusion mask for rejecting temporal history.",
+  "needs": "Required inputs:\n- Scene depth at render size W×H, either hardware depth or linear view distance.\n- Motion vectors at the same size, convertible to UV delta = currentUV − previousUV.\n- Near and far planes, projection type and depth direction (standard or reversed).\n- A reset flag for camera cuts.\n\nRequired GPU features: compute shaders, storage textures, 32-bit integer atomic minimum on a storage buffer, and float/uint bit reinterpretation.\n\nNot in the supplied files: the linearization helper, the constants layout, buffer allocation and initialization, pass scheduling, and the resolve that consumes the mask. This guide gives proposed replacements for each.",
+  "mechanism": "**Correction to the scope hint.** Production does not compare against last frame's depth. It compares current depths with other current depths, after both are moved to their previous screen positions. A separate bench-only shader does the cross-frame comparison.\n\n**Why it works.** Suppose a background pixel is visible now, but a nearer surface also maps to the same previous position. The nearer surface hid the background last frame, so the history there belongs to the wrong surface. Every depth in the comparison comes from the current frame, so a camera moving along its view axis does not create a false depth gap. Source comments report that the older cross-frame form rejected a frontal wall during a dolly-out.\n\n**Pass A, observed (reconstruct).** For each pixel:\n1. Search the 3×3 neighborhood, with coordinates clamped to the image, for the nearest and farthest depth. Reversed depth flips both comparisons. Comparisons are strict, so the center wins ties.\n2. Convert both to positive view distance. Let z = nearest and relief R = max(farthest − nearest, 0).\n3. Read motion at the nearest texel, not the center, and multiply by the motion scale to get UV delta m.\n4. Store z, and store (m, R).\n5. Compute q = ((pixel + 0.5)/size − m)·size − 0.5, base = floor(q), f = fract(q).\n6. For each of the four bilinear taps with weight above 6.1e-4 and inside the image, apply an atomic minimum of z's bit pattern. Non-negative floats sort in the same order as their unsigned bits, so this keeps the nearest depth. Weights only decide participation; depth is never blended.\n\n**Pass B, observed (depth clip).** It rebuilds the same footprint from the stored motion and reads the completed scatter. For tap depth t:\n- g = z − t\n- if g ≤ 0, confidence c = 1\n- otherwise T = max(1.37e-5 · length(size/2) · max(z,t), R) and c = clamp(T / max(g, 1e-7), 0, 1)\n\nDisocclusion D = clamp(1 − max(c), 0, 1). One matching tap is therefore enough to keep history, and full rejection needs every voting tap to be covered by a nearer surface. R stops an ordinary slope from reading as a separate surface.\n\n**Self-coverage.** Each pixel also scattered into its own in-bounds taps. Those slots therefore hold z or something nearer, provided both passes compute the same footprint.\n\n**Jitter.** Both sides use the same motion-only reprojection, so production adds no jitter delta. The cross-frame variant does need one.",
+  "contract": "**Coordinates.** Pixel centers are at integer + 0.5. UV spans 0..1 across the render image, and buffer index = y·W + x. The formulas need UV and pixel y to run in the same direction.\n\n**Observed resources, all at render size**\n| Resource | Format | Content |\n|---|---|---|\n| Scene velocity | RGBA16F | NDC delta in xy |\n| Dilated depth | R32F | positive view distance, scene units |\n| Dilated motion | RGBA16F | UV delta in xy, relief in z (scene units), w = 0 |\n| Reconstructed depth ×2 | u32 per pixel | float bits; empty = 0x7f800000 (+infinity) |\n| Mask | RGBA8 unorm | r = D; g = b = 0; a = 1 |\n\n**Ownership.** Pass A writes dilated depth, dilated motion and the current scatter buffer. Pass B reads them, writes the mask, and empties the other scatter buffer for the next frame. No reconstructed depth carries information between frames; the pair exists only to avoid a separate clear dispatch.\n\n**Boundaries.**\n- Dilation clamps coordinates.\n- Scatter discards out-of-image taps.\n- Gather clamps taps to the image.\n- A previous UV strictly below 0 or above 1 outputs D = 1. Exactly 0 or 1 is accepted.\n- An empty slot counts as farther than any surface, so c = 1.\n- If no tap votes, D = 0.\n- Reset forces D = 1 for every pixel. It triggers from a constant flag or a signal texel whose red value exceeds 0.5.\n\n**Linear-depth input, observed.** The sign bit is dropped, so either sign convention works. Zero, infinity and NaN become the far distance. Smaller is always nearer, whatever the reversed-depth flag says.",
+  "steps": [
+    "Allocate the resources in the contract. Proposed: fill BOTH scatter buffers with 0x7f800000 at creation and after every resize, because a zero-filled buffer means depth 0 and would look like an occluder everywhere.",
+    "Build depth and motion conversion. Produce positive view distance using the formulas in integration, and UV delta as current minus previous. Check one moving object by hand: an object that moved right by 2 pixels must have m.x = +2/W.",
+    "Write Pass A's dilation. Scan the clamped 3×3 neighborhood, track nearest depth with its coordinate and farthest depth, read motion at the nearest coordinate, then store z, m and relief.",
+    "Write Pass A's scatter. Compute q, base and fractions; form weights (1-fx)(1-fy), fx(1-fy), (1-fx)fy and fx·fy for offsets (0,0), (1,0), (0,1) and (1,1). Skip weights at or below 6.1e-4 and out-of-image taps, then atomically minimize the float bits of max(z,0).",
+    "Insert a storage write-to-read barrier. All Pass A writes must finish before any Pass B invocation reads, because any pixel can scatter into any slot.",
+    "Write Pass B. First set this pixel's slot in the other buffer to 0x7f800000, before any early exit. Then output D = 1 for an off-screen previous UV; otherwise gather the taps, compute confidences, keep the maximum and store 1 minus it. Apply reset at the store.",
+    "Swap the two scatter buffer roles after the frame, connect the mask to the temporal resolve, and add debug views for z, m, relief, the scatter buffer and D."
+  ],
+  "integration": "**Frame order**\n1. Render depth and motion.\n2. Pass A scatters into buffer[i].\n3. Barrier.\n4. Pass B reads buffer[i] and empties buffer[1−i].\n5. Barrier, then the temporal resolve reads the mask.\n6. Set i = 1 − i.\n\n**Observed constants:** weight floor 6.1e-4; separation constant 1.37e-5; difference floor 1e-7; reset threshold 0.5; workgroup 8×8; dilation radius 1 texel. Keep the weight floor identical in both passes.\n\n**Proposed linearization**, for depth d in 0..1, near n and far f:\n- Perspective, standard: z = n·f / (f − d·(f−n))\n- Perspective, reversed: z = n·f / (n + d·(f−n))\n- Orthographic, standard: z = n + d·(f−n)\n- Orthographic, reversed: z = f − d·(f−n)\n\nAn infinite far plane needs its own formula plus a finite background distance.\n\n**Proposed motion scale.** For an NDC delta (current − previous) with y up and UV y down, use (0.5, −0.5). Negate it if the engine stores previous − current.\n\n**Proposed footprint safeguard.** Pass A scatters with full-precision m, while Pass B reads m back from a 16-bit float texture. If your scale or source adds precision, the footprints can differ. Round m to half precision before scattering, or store motion as 32-bit float.\n\n**Proposed empty-slot safeguard.** Test the integer bits against 0x7f800000 and assign c = 1 directly, rather than relying on infinity arithmetic in shader compilers that assume finite floats.\n\n**Proposed connection to resolve.** Let a be the resolve's normal history weight in 0..1:\n- effective history weight h = a·(1 − D)\n- output = h·history + (1 − h)·current\n\nIf the resolve stores accumulated sample count N, use N' = N·(1 − D). For a different output resolution, sample the mask at the matching render UV. Start with nearest sampling; bilinear softens the rejection edge. The upstream resolve is not in the supplied files, so this is not a description of it.\n\n**Fallbacks (proposed).** On the first frame, resize, camera cut or missing motion, set reset. Without 32-bit atomics, a cross-frame comparison is possible: keep last frame's dilated depth, add (currentJitter − previousJitter)/size to previous UV, and predict the point's previous view depth from the camera transform. The bench camera variant does this, and its comments say object motion in depth still causes false disocclusion.\n\n**Tuning order.** Begin with the observed constants and maximum vote. Validate motion sign and linearization before changing any tolerance. The repository's bench variants also cover a weighted-mean vote, a different tolerance scale and a receding-plane check; its comments say none were adopted.",
+  "cost": "**Derived per-pixel upper bounds, not measurements**\n- Pass A: 9 depth loads, 1 motion load, 2 texture stores, up to 4 atomic minimums.\n- Pass B: 3 texture loads (depth, motion, reset signal), up to 4 buffer reads, 1 buffer write, 1 mask store.\n\n**Memory.** 4 (R32F) + 8 (RGBA16F) + 4 (RGBA8) + 2×4 (scatter pair) = 24 bytes per pixel, excluding inputs, alignment and driver overhead.\n\n**At 1280×720:** 921,600 pixels, so 22,118,400 bytes (about 21.1 MiB), at most 3,686,400 atomic operations, and 160×90 = 14,400 workgroups per pass.\n\nZero-fraction motion touches one slot per pixel; general subpixel motion touches four.\n\n**Profiling plan.** Put GPU timestamps around each pass separately. Capture a static view, a half-pixel diagonal pan, and a scene where many pixels converge on a few slots, which exposes atomic contention. Report median and 95th percentile after warm-up at two or more resolutions. Record the GPU, driver and resolution with each result.",
+  "risks": "- **Everything is rejected on early frames.** Likely a scatter buffer was zero-filled. Dump it before Pass A; every slot should be 0x7f800000.\n- **Old silhouettes persist in the mask.** The next buffer was not emptied, the clear came after an early return, or the roles were not swapped. Log buffer identities for three frames. Dynamic resolution can also leave slots uncleared when size grows, so refill both buffers on a size change.\n- **The mask appears on the leading edge or doubles in width.** Motion sign, y direction or scale is wrong. Test a pure 2-pixel horizontal move, then a vertical one.\n- **Flickering or tile-shaped noise.** The barrier is missing, or the passes were merged. Check resource transitions and confirm Pass B is a separate dispatch.\n- **Isolated speckles during subpixel motion.** Scatter and gather footprints disagree. Output base and fraction from both passes and compare.\n- **Distant slopes are rejected.** Relief is missing, was computed from nonlinear depth, or was lost in storage. Inspect the z channel. Half floats stop at 65,504, so very large scene units can overflow relief.\n- **Real disocclusion is missed near an edge.** This can follow from the algorithm. Large relief raises tolerance, one matching tap preserves history, and a background pixel beside a foreground edge inherits foreground depth and motion. View D beside z and relief before tuning. Resolve-side color clipping is a proposed second defense.\n- **Thin false-rejection band beside a moving object.** Dilation also enlarges the occluder's previous footprint by one texel. The fixture shows this at column 1.\n- **Transparent or animated surfaces ghost.** They may lack correct depth or motion. This mask cannot detect that; supply separate reactive handling.",
+  "fixture": "**Input.** W = 8, H = 1, linear depth, reset off, both buffers initially +infinity. Background depth is 10 with zero motion. A foreground object at depth 2 now covers columns 4–5 and moved right 2 pixels, so its m = (2/8, 0) = (0.25, 0).\n\n**Dilation**\n| Column | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |\n|---|---|---|---|---|---|---|---|---|\n| z | 10 | 10 | 10 | 2 | 2 | 2 | 2 | 10 |\n| m.x | 0 | 0 | 0 | .25 | .25 | .25 | .25 | 0 |\n| R | 0 | 0 | 0 | 8 | 8 | 8 | 8 | 0 |\n\n**Scatter.** Column 3 gives q.x = (3.5/8 − 0.25)·8 − 0.5 = 1, with zero fraction. Columns 3–6 therefore write depth 2 to slots 1–4. Columns 0, 1, 2 and 7 write depth 10 to themselves. After the minimum:\n\n[10, 2, 2, 2, 2, +inf, +inf, 10]\n\n**Depth clip for columns 1 and 2**\n- g = 10 − 2 = 8\n- length(size/2) = sqrt(4² + 0.5²) = 4.031129\n- T = max(1.37e-5 · 4.031129 · 10, 0) = 5.52265e-4\n- c = 5.52265e-4 / 8 = 6.9033e-5\n- D = 0.999931, stored as 255\n\nAll other columns read their own depth, so g = 0 and D = 0.\n\n**Expected 8-bit mask:** [0, 255, 255, 0, 0, 0, 0, 0]\n\nThe undilated object previously covered columns 2–3. Column 1 is conservatively rejected, while column 3 is not rejected because dilation gave it foreground motion. This is the expected result of the rules, not a perfect geometric mask.\n\n**Partial-confidence check.** With z = 10, a single voting tap t = 9.5, R = 0.4 and the same size: g = 0.5, T = 0.4, c = 0.8, D = 0.2, stored as 51.",
+  "test": "These are proposed checks; none were executed for this guide. Unless stated, allow 1e-5 absolute error before quantization and ±1 code in the 8-bit mask.\n\n**Normal**\n1. Run the fixture. Dilated values, scatter slots and mask must match the tables.\n2. Static 16×16 plane at depth 10, zero motion: D = 0 everywhere.\n3. Static horizontal ramp, depth 10 + 0.1x: interior z = 10 + 0.1(x−1), R = 0.2, D = 0.\n4. Evaluate the partial-confidence case directly: D = 0.2.\n\n**Boundary**\n1. Previous UV exactly 0 or 1 must not take the off-screen path. Values of −0.001 and 1.001 must give D = 1.\n2. Four taps containing three occluders and one matching surface: D = 0, provided the matching tap's weight exceeds 6.1e-4. At or below that weight it must not vote.\n3. Empty footprint slots: D = 0 without NaN.\n4. Linear input 0, NaN and infinity become far; −5 becomes 5.\n5. Encode one scene in standard and reversed depth: masks must agree within one code.\n6. Reset on: every mask texel is 255, and every slot of the next buffer is still 0x7f800000.\n\n**Regression**\n1. Frontal wall, camera dollies out from distance 9.7 to 10 with correct motion. On-screen reprojections must give D = 0. A cross-frame comparison sees a false 0.3 gap here.\n2. Run the fixture, then two static background-only frames at depth 10. Both must give an all-zero mask, proving the ping-pong clear works.\n3. Repeat the fixture 100 times from fresh buffers. Mask bytes must be identical, which exposes missing synchronization.\n4. Apply uniform half-pixel motion to a flat wall. Compare footprints from both passes; voting coordinates must match for every in-bounds tap, and D must be 0 for on-screen reprojections.",
+  "evidence": [
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 14,
+      "end": 22,
+      "symbol": "DEPTH_TAP_WEIGHT_FLOOR"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 24,
+      "end": 55,
+      "symbol": "localRelief"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 57,
+      "end": 79,
+      "symbol": "atomicMin"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 82,
+      "end": 114,
+      "symbol": "DEPTH_CLIP_SHADER"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 136,
+      "end": 169,
+      "symbol": "loadViewDepth"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 196,
+      "end": 241,
+      "symbol": "nextReconstructedDepth"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 243,
+      "end": 263,
+      "symbol": "samplePosition"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstruct.ts",
+      "start": 264,
+      "end": 298,
+      "symbol": "surfaceConfidence"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstructVariants.ts",
+      "start": 4,
+      "end": 23,
+      "symbol": "_crossFrameReconstruct"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstructVariants.ts",
+      "start": 138,
+      "end": 170,
+      "symbol": "jitterPrev"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstructVariants.ts",
+      "start": 203,
+      "end": 221,
+      "symbol": "previousViewDepth"
+    },
+    {
+      "path": "packages/core/src/shaders/reconstructVariants.ts",
+      "start": 344,
+      "end": 367,
+      "symbol": "DepthClipVariantOptions"
+    }
+  ],
+  "files": [
+    "packages/core/src/shaders/reconstruct.ts#L14-L22",
+    "packages/core/src/shaders/reconstruct.ts#L24-L55",
+    "packages/core/src/shaders/reconstruct.ts#L57-L79",
+    "packages/core/src/shaders/reconstruct.ts#L82-L114",
+    "packages/core/src/shaders/reconstruct.ts#L136-L169",
+    "packages/core/src/shaders/reconstruct.ts#L196-L241",
+    "packages/core/src/shaders/reconstruct.ts#L243-L263",
+    "packages/core/src/shaders/reconstruct.ts#L264-L298",
+    "packages/core/src/shaders/reconstructVariants.ts#L4-L23",
+    "packages/core/src/shaders/reconstructVariants.ts#L138-L170",
+    "packages/core/src/shaders/reconstructVariants.ts#L203-L221",
+    "packages/core/src/shaders/reconstructVariants.ts#L344-L367"
+  ],
+  "blobs": {
+    "packages/core/src/shaders/reconstruct.ts": "426eb348b2c169dbe0f2aa59c310003b1c172745",
+    "packages/core/src/shaders/reconstructVariants.ts": "5ae0555ad92a3d392508ed7f1a24c090cd3dbc84"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:19:19.018Z"
+  },
+  "brief": "In-engine three.js view: one glossy torus knot, large and crisply upscaled, sweeping rightward before a softly patterned wall. Thin overlay: a dashed outline marks its previous position, with two short arrows leading to its current one. Fill only the newly revealed wall slivers, inside the old silhouette but outside the new, with solid bright pale amber, showing where stale history is rejected. Dark, uncluttered framing; bold shapes readable at thumbnail size. No text, numbers, logos or interface. Any highlighted region is a soft, semi-transparent pale amber, never a saturated colour."
+}

@@ -1,0 +1,134 @@
+{
+  "id": "cloth-proxy-mesh-skinning--ig-shadow-walker-openclothsim",
+  "technique": "cloth-proxy-mesh-skinning",
+  "variant": "Smooth handle-net surface binding",
+  "repo": "ig-shadow-walker/openClothSim",
+  "sha": "543e9c44d290912153a986ee0f9b77e4f91f7b5a",
+  "tech": "TypeScript / C# / C",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bind each render vertex at rest to up to three triangles of a sparse simulated handle net, then rebuild its position and normal every frame from the deformed triangles, using weighted handle matrices where no triangle is near.",
+  "needs": "Required inputs:\n- N handle rest positions, and an undirected edge list joining handles.\n- A positive net spacing S, in the same length unit as the positions.\n- M render-vertex rest positions in the same rest space, with optional unit rest normals.\n- For each vertex: one owner handle, plus four nearby handle indices with non-negative weights.\n- Each frame: current handle positions, one rest-to-scene 4x4 matrix per handle (used only by the fallback), and a scene-to-draw 4x4 matrix.\n\nYou also need dot and cross products and small dense arrays.\n\nLimit of the source: the supplied files consume the owner, neighbours, weights, spacing and handle matrices but do not show how they are made. The recipes for them under integration are proposals.",
+  "mechanism": "All of this is observed in the TypeScript file; the C# and C++ files implement the same formulas.\n\n**Why it works.** A vertex keeps fixed affine coordinates on a triangle plus a height along its normal. Moving the triangle's corners therefore moves the vertex continuously, without estimating a rotation per handle. Every bound triangle reproduces the vertex exactly at rest, so any blend whose weights sum to 1 also does. Rigid motion is preserved for the same reason.\n\n**Net triangles.** Take every handle triple a<b<c whose three pairs are all linked. Reject it if any corner angle is below 18 degrees (corner cosine above cos 18°). A side no longer than 1e-12 gives cosine 1, which also rejects.\n\n**Triangle frame.** For corners A, B, C:\n- U = B−A, V = C−A, K = U×V, D = |K|, n = K/D, t = U/|U|, b = n×t.\n- The frame F has columns t, b, n.\n- The size is s = sqrt(D), the square root of twice the area, so it is a length.\n\n**Placement at rest.** For vertex P:\n- p = P−A, d = p·n, q = p−d·n.\n- uu = U·U, uv = U·V, vv = V·V, qu = q·U, qv = q·V, det = uu·vv − uv².\n- u = (vv·qu − uv·qv)/det, v = (uu·qv − uv·qu)/det, w = 1−u−v.\n- outside = max(0, −u, −v, −w)·s.\n\nOutside is a scaled barycentric excess, not true Euclidean edge distance.\n\n**Selection.** Candidates are only the triangles touching the owner handle or a neighbour with positive weight, each visited once.\n- Discard a candidate if outside > 0.75·S.\n- score = outside + 0.35·|d|; lower is better.\n- Scores within 1e-6·S count as tied, and the first found stays first.\n- Keep at most three. The raw share is 1/(score + 0.25·S)², then normalise the shares.\n- Store u, v and the dimensionless height h = d/s.\n\n**Per frame.** Recompute A, U, V, n and s from current handles. The position is the share-weighted sum of A + u·U + v·V + h·s·n. Height thus scales with the square root of the area ratio. The normal is the share-weighted sum of F_now·transpose(F_rest)·N_rest, then transformed and normalised.\n\n**Winding.** Index order fixes each triangle's winding, so adjacent normals may point opposite ways. This is harmless: signed height and rest frame use the same order as the current frame.",
+  "contract": "**Persistent binding (built once, owned by the draw object)**\n- Triangle index triples, and nine rest-frame numbers per triangle.\n- Per vertex, three slots of {triangle index or −1, u, v, h, share}. Slots fill from the first. A −1 in the first slot means fallback; a later −1 ends the list.\n\n**Borrowed data.** The source keeps references to the rig and rest vertices, so they must outlive the object and stay unchanged. Topology or rest-shape changes require a rebuild.\n\n**Per-frame scratch.** Current A, U, V, scaled normal s·n, and the rest-to-current rotation for each triangle.\n\n**Spaces.** Binding happens in rest space. Current handles and handle matrices produce scene space. The final matrix maps scene to draw space. Matrices are column-major with column vectors and translation in elements 12–14.\n\n**Output.** M positions and, if rest normals were supplied, M unit normals, overwritten on every update. The source also reports a count of triangle-bound vertices in TypeScript.\n\n**Boundaries**\n- outside exactly equal to 0.75·S is accepted.\n- D below 1e-20 rejects placement. In the per-frame frame calculation it gives identity axes and size 0, so height vanishes and the normal may jump.\n- |det| below 1e-30 also rejects placement.\n- No usable triangle in the entire net: creation returns null, and the caller must draw another way.\n- A zero blended normal stays zero, because its divisor is replaced by 1.",
+  "steps": [
+    "Validate input: finite positions, S > 0, indices in range, and fallback weights summing to 1. Deduplicate undirected edges; the TypeScript version does this through sets, while the C# and C++ adjacency lists do not.",
+    "Build adjacency. Enumerate a<b<c with all three links present, apply the 18-degree corner test, and store the triples. Add each triangle's index to the incident list of all three handles.",
+    "For each triangle, compute and store the rest frame F_rest and size s. If no triangles exist, select whole-mesh fallback drawing.",
+    "For each vertex, collect the triangles incident to its owner and positively weighted neighbours, deduplicated. Compute u, v, d and outside, reject beyond 0.75*S, and insert by score with the 1e-6*S tie rule.",
+    "Keep the best three, convert d to h = d/s, compute and normalise the shares, and write the slots. Leave the first slot at -1 if nothing qualified.",
+    "Each frame, after the simulation finishes, loop once over triangles to cache A, U, V, s*n and, when normals are needed, R = F_now * transpose(F_rest).",
+    "Loop over vertices. Blend the triangle reconstructions, or blend handle matrices for fallback vertices. Apply the scene-to-draw matrix and normalise the normal.",
+    "Upload the positions and normals with the original render index buffer, UVs and materials, then refresh the culling bounds."
+  ],
+  "integration": "**Update order.** Simulation and collision → final handle positions (interpolated if you render between ticks) → handle matrices → triangle cache → vertex loop → bounds and GPU upload → draw. Use the same handle snapshot for positions and matrices.\n\n**Observed tuned values**\n- maximum triangles 3\n- minimum corner angle 18°\n- acceptance 0.75·S\n- height penalty 0.35\n- share softening 0.25·S\n- tie tolerance 1e-6·S\n\nAt zero height, a triangle at the acceptance limit has 1/16 the raw share of one containing the vertex: (0.25/1.0)².\n\n**Observed fallback.** With handle matrix H_k and weight w_k > 0:\n- position = Σ w_k·H_k·(P_rest, 1)\n- normal = Σ w_k·linear(H_k)·N_rest\n\nThe weights are not renormalised here, so the caller must supply a unit sum.\n\n**Final transform (observed).** Positions use the full matrix. Normals use its linear part and are then normalised. That is correct for rotation and uniform scale only. *Proposed:* use the inverse transpose if your draw matrix has non-uniform scale.\n\n**Proposed substitutes for missing inputs (not observed)**\n- S: mean rest edge length.\n- Owner: the nearest handle in rest space.\n- Neighbours: the four nearest handles, with raw weight 1/(distance + 0.01·S)², normalised. Pad missing entries with weight 0. For layered garments, choose neighbours by surface connectivity so that front and back do not bind to each other.\n- H_k for a first version: translation by current_k − rest_k. This is adequate for translating straps but not for rotation. Upgrade by fitting a rotation R_k to the linked edges and setting translation to current_k − R_k·rest_k.\n- Null result: run the fallback formula for every vertex.\n\n**Proposed GPU port.** Put triangle cache data in a storage buffer and the three slots in vertex attributes. The supplied versions are CPU loops.",
+  "cost": "**Memory, derived from the TypeScript array types**\n- Binding per vertex: 12 bytes of indices + 36 of coordinates + 12 of shares = 60 bytes.\n- With normals: 12 bytes for the copied rest normal and 24 of output, for 96 bytes in total. Caller-owned rest positions are extra.\n- Per triangle: 12 bytes of indices + 72 rest frame + 24 corner + 48 sides + 24 scaled normal + 72 rotation = 252 bytes. The rest size array is used only while binding, so it is not part of the drawing budget.\n\nExample with M = 20,000 and T = 400: 1.92 MB for vertices and 100.8 kB for triangles.\n\n**Arithmetic per vertex with three slots and normals**\n- Blending: about 72 multiplies and 63 adds.\n- Final transform and normalisation: 21 multiplies, 17 adds, 1 square root and 3 divisions.\n- Total: 93 multiplies and 80 adds, or about 1.86M multiplies and 1.6M adds per frame at M = 20,000. The triangle pass is additional.\n\nWork scales as O(T + 3M) per frame. Binding scales with M times the incident triangles tested.\n\n**Profiling plan.** No timings were measured. Time binding, triangle pass, vertex pass and upload separately in a release build. Test M at 5k, 20k and 80k with T fixed, then vary T with M fixed. Record median and 95th percentile over at least 300 frames after warm-up, and confirm no per-frame allocation.",
+  "risks": "- **Rest pose does not match the original mesh.** Likely mixed rest spaces, unnormalised shares, or height not divided by rest size. Set current handles to rest and the draw matrix to identity, then print per-slot reconstructions; each should equal P.\n- **Mesh collapses to the origin or shrinks.** Fallback weights are zero or do not sum to 1. Colour fallback vertices and display their weight sum.\n- **Creases or steps between neighbouring vertices.** Their triangle sets differ because of the top-three limit, the hard cutoff or missing candidates. Colour by triangle index and inspect shares. Selection is fixed at build time, so it cannot itself cause temporal popping.\n- **Front layer follows the back.** Neighbour lists cross layers. Draw lines from vertices to their bound triangles.\n- **Thickness swells or shrinks.** Height scales with sqrt(area ratio). Plot current s over rest s. Fixed thickness, d·n, is a possible design change, not observed behaviour.\n- **Normals flicker.** A current triangle is almost collinear. Log the minimum D and corner angle. The 18-degree filter checks only the rest shape.\n- **Lighting is wrong under shear or non-uniform scale.** Normals are rotated by frames, not recomputed from the deformed surface. Compare with normals from the output mesh.\n- **A strap appears faceted or twisted.** It has no nearby triangles and uses the fallback. Check the handle rotations.\n- **Ports disagree on a net with repeated edges.** Duplicate links can create duplicate triangles in list-based versions. Deduplicate first.\n- **Drawn cloth penetrates the body.** This stage performs no collision. Check handle clearance and rendered offset separately.",
+  "fixture": "Use S = 1 and an identity draw matrix.\n\n**Rest handles:** 0=(0,0,0), 1=(1,0,0), 2=(0,1,0), 3=(1,1,0).\n**Edges:** 0-1, 0-2, 1-2, 1-3, 2-3.\n**Vertex:** P=(0.25,0.25,0.1), normal (0,0,1), owner 0, neighbours [0,1,2,3], weights [0.4,0.25,0.25,0.1].\n\n**Binding**\n\nTriangle T0 = (0,1,2):\n- n=(0,0,1), s=1, u=0.25, v=0.25, d=0.1, outside=0\n- score=0.035\n- raw share=1/0.285²=12.311480\n\nTriangle T1 = (1,2,3):\n- U=(−1,1,0), V=(0,1,0), n=(0,0,−1), s=1\n- u=0.75, v=−0.5, w=0.75, d=−0.1, outside=0.5\n- score=0.535\n- raw share=1/0.785²=1.622784\n\nNormalised shares are 0.883540 and 0.116460. The heights h are 0.1 and −0.1.\n\n**Case A: rest.** Output is (0.25,0.25,0.1), normal (0,0,1).\n\n**Case B: handle 3 moves to (1,1,1)**\n- T0 still gives (0.25,0.25,0.1).\n- For T1, V=(0,1,1), K=(1,1,−1), D=1.732051, s=1.316074 and s·n=(0.759836,0.759836,−0.759836).\n- T1 gives (1,0,0) + 0.75(−1,1,0) − 0.5(0,1,1) − 0.1·s·n = (0.174016,0.174016,−0.424016).\n- Blended position: **(0.241151, 0.241151, 0.038973)**, within 2e-6 per component.\n\n**Case C: rotation and scale.** Map every handle (x,y,z) to 2·(x,−z,y).\n- T0 has corners (0,0,0), (2,0,0), (0,0,2), so n=(0,−1,0) and s=2.\n- T0 gives 0.25(2,0,0) + 0.25(0,0,2) + 0.1·2·(0,−1,0) = (0.5,−0.2,0.5). T1 gives the same point.\n- Output: **(0.5,−0.2,0.5)**, normal **(0,−1,0)**.",
+  "test": "These are checks to implement; none were executed here. Use float outputs and an absolute tolerance of 1e-5 at unit scale unless stated.\n\n**Normal**\n1. Run fixture cases A, B and C. Every position and normal must match.\n2. Build a flat 10×10 handle grid with one diagonal per cell and 1,000 seeded random vertices with |height| ≤ 0.2·S. At rest, every triangle-bound vertex must reproduce its input.\n3. Apply one random rotation and translation to all handles. Bound vertices must equal the same transform of their rest positions, and normals must equal the rotated rest normals.\n\n**Boundary**\n4. Use only handles 0, 1, 2 and their three edges. A vertex at (−0.75,0.25,0) has outside=0.75 and must bind. One at (−0.76,0.25,0) must use fallback.\n5. With that second vertex, set every handle matrix to translation (0,0,1), with weights summing to 1. Expect (−0.76,0.25,1).\n6. Isosceles triangles with a 17° apex must be rejected; those with a 19° apex must be accepted.\n7. A two-handle strap must return the no-triangle result and select the caller's fallback without crashing.\n8. Collapse all current corners of a bound triangle to one point. Outputs must remain finite, and that triangle's height contribution must be zero.\n\n**Regression**\n9. For every bound vertex, the shares must sum to 1 within 1e-6, with one to three valid slots and no repeated triangle.\n10. Duplicate or reverse input edges. After deduplication, the triangle set must be unchanged.\n11. Omit normals. Positions must be bit-identical to the run with normals, and no normal output should exist.\n12. Update twice with identical input. Outputs must be bit-identical, proving accumulators are reset.",
+  "evidence": [
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 14,
+      "end": 34,
+      "symbol": "NEAR_WITHIN"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 37,
+      "end": 68,
+      "symbol": "netTriangles"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 70,
+      "end": 91,
+      "symbol": "restSize"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 93,
+      "end": 146,
+      "symbol": "shares"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 148,
+      "end": 195,
+      "symbol": "lift"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 196,
+      "end": 223,
+      "symbol": "handleMatrices"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 224,
+      "end": 262,
+      "symbol": "position"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 265,
+      "end": 304,
+      "symbol": "frameOf"
+    },
+    {
+      "path": "threejs/src/core/draw.ts",
+      "start": 306,
+      "end": 344,
+      "symbol": "placeOn"
+    },
+    {
+      "path": "unity/Runtime/Core/SmoothDraw.cs",
+      "start": 132,
+      "end": 170,
+      "symbol": "NetTriangles"
+    },
+    {
+      "path": "unreal/OpenClothSim/Source/OpenClothSim/Public/Core/SmoothDraw.h",
+      "start": 135,
+      "end": 172,
+      "symbol": "NetTriangles"
+    },
+    {
+      "path": "unreal/OpenClothSim/Source/OpenClothSim/Public/Core/SmoothDraw.h",
+      "start": 25,
+      "end": 49,
+      "symbol": "_restFrame"
+    }
+  ],
+  "files": [
+    "threejs/src/core/draw.ts#L14-L34",
+    "threejs/src/core/draw.ts#L37-L68",
+    "threejs/src/core/draw.ts#L70-L91",
+    "threejs/src/core/draw.ts#L93-L146",
+    "threejs/src/core/draw.ts#L148-L195",
+    "threejs/src/core/draw.ts#L196-L223",
+    "threejs/src/core/draw.ts#L224-L262",
+    "threejs/src/core/draw.ts#L265-L304",
+    "threejs/src/core/draw.ts#L306-L344",
+    "unity/Runtime/Core/SmoothDraw.cs#L132-L170",
+    "unreal/OpenClothSim/Source/OpenClothSim/Public/Core/SmoothDraw.h#L135-L172",
+    "unreal/OpenClothSim/Source/OpenClothSim/Public/Core/SmoothDraw.h#L25-L49"
+  ],
+  "blobs": {
+    "threejs/src/core/draw.ts": "90f7d715af7bf909622bd5b804af591f6651f5a5",
+    "unity/Runtime/Core/SmoothDraw.cs": "27ebafec1069d4116c6001ec92f0ca23e279dd7c",
+    "unreal/OpenClothSim/Source/OpenClothSim/Public/Core/SmoothDraw.h": "4257d32957a791426629d44ca06bf84f704b9911"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:42:44.159Z"
+  },
+  "brief": "A game character's long flared cape swinging mid-stride, seen from behind in a three-quarter in-engine view on a plain dark backdrop. Over one half, thin glowing lines trace a coarse net of handle points joined into triangles. At one enlarged triangle, a single cloth vertex floats just above it on a fine perpendicular stem, its footpoint tied to the three corners, showing the fabric riding the net."
+}

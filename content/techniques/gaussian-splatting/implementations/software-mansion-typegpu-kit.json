@@ -1,0 +1,240 @@
+{
+  "id": "gaussian-splatting--software-mansion-typegpu-kit",
+  "technique": "gaussian-splatting",
+  "variant": "Streamed multi-LOD WebGPU splats",
+  "repo": "software-mansion/typegpu-kit",
+  "sha": "9b93630bb871d5a82ae16047c3bafc47757b8185",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Decode splat captures into compact GPU records, stream octree-leaf detail levels into a paged pool under a splat budget, then project, depth-sort and blend all active splats as screen-space ellipses.",
+  "needs": "Compute shaders with writable storage buffers, indirect instanced drawing, half-float/snorm packing, and premultiplied-alpha blending. A stable GPU radix or counting sort for 16-bit keys (the repository's sorter is not supplied). A camera giving a view-projection matrix with clip depth in 0..w, an eye position and corner rays. For streaming: asynchronous file loading, an image decoder that preserves exact bytes (no colour conversion or alpha premultiplication), and notification that a frame's commands were submitted. Knowledge of quaternions in xyzw order. A CPU reference implementation is useful for tests.",
+  "mechanism": "OBSERVED\n\nWhy it works. A 3D Gaussian under a locally linear projection is a 2D Gaussian, so each splat becomes one quad. Alpha blending is order-dependent, so all clouds in a group share one projected array and one back-to-front sort. Streaming replaces only the block table; decoded data stays in place.\n\nDecoding. PLY scales are exponentiated, opacity passes through a sigmoid unless an opacity_linear property exists, and base colour is 0.5+0.28209479*dc. Y-down sources are turned 180° about X: position becomes (x,−y,−z) and quaternion (x,y,z,w) becomes (w,−z,y,−x). SPZ v2/v3 uses 24-bit fixed-point positions, scale exp(byte/16−10) and colour 0.5+0.28209479*(byte/255−0.5)/0.15. SOG v2/v3 is decoded on the GPU: 16-bit normalized log positions l are interpolated between the metadata minimum and maximum, then position=sign(l)*(exp(|l|)−1); scale, colour and SH use 256-entry codebooks.\n\nProjection. Let R0, R1, R3 be view-projection rows, W and H the viewport in pixels, and (x,y) clip.xy/clip.w clamped to ±1.3 for the derivative only. The pixel Jacobian rows are Jx=(R0.xyz−x*R3.xyz)*W/(2w) and Jy=(R1.xyz−y*R3.xyz)*H/(2w). Vector a has components scale_k*dot(Jx, rotation column k); b uses Jy. Then c00=a·a, c01=a·b, c11=b·b, and D=|a×b|², which avoids cancellation on thin splats. A filter f of 0.1 px² (antialiased) or 0.3 px² (otherwise) is added to both diagonals. D' = D+f(c00+c11)+f². Antialiased clouds multiply opacity by sqrt(D/D').\n\nProfile. The Gaussian is shifted to reach zero at sqrt(8) sigma: E=exp(−4), profile=(exp(−s²/2)−E)/(1−E). Opacity above 1 widens a flat core instead of clipping. The quad stops where alpha reaches 1/255.\n\nOrdering. Perspective depth is encoded logarithmically between near and far; orthographic depth linearly. Keys 0..65534 run far to near, and 65535 means culled. Every slot is rewritten each time, preventing stale keys.\n\nColour. Degree 1–3 SH is evaluated along the negated result of a camera 'towards' helper, rotated into cloud space. File-loaded colour is clamped and converted from sRGB to linear after SH is added.\n\nStreaming. Leaves reference (file, offset, count) per level; level 0 is finest. A refinement step's score is min(radius,20)/distance, halved per finer level and multiplied by 1.35 when its file is resident. Greedy passes repeat because once one leaf pays for a file, others use it at no page cost. Fades use transmittance, so matching incoming and outgoing levels multiply back to the original transmittance.\n\nLIMITS. The files call but do not supply the sorter, camera helpers, pass compositor, frame-settlement logic, type definitions, default settings, SH range constant or SH flip table. Sort stability and pass blend state are therefore not established.",
+  "differs": "Unlike mote, which bakes splats from a density field, this one displays captured clouds and manages prebuilt detail levels. Brush assigns splats to tiles and supports a backward pass; this draws hardware-blended quads and shows no training path. Spark also shares one order across objects, but reads keys back and sorts them on the CPU; here projection, sorting and indirect count stay on the GPU, using 16-bit logarithmic keys rather than optional 32-bit ones. It also adds paged streaming, a splat budget, file-aware refinement and transmittance fades. The trade-offs are coarser depth keys, projection work across all reserved slots and extra pool headroom. Choose it for large pre-tiled captures in a compute-capable renderer; choose Brush for optimization or Spark when CPU sorting is preferable.",
+  "contract": "OBSERVED\n- Packed splat: 10 32-bit words, 40 bytes: position xyz, linear standard deviations xyz (cloud units), quaternion as four snorm16, then RGB and opacity as four half floats.\n- SH: per splat, 3*(3, 8 or 15) bytes for degree 1, 2 or 3, padded to whole words. The GPU SOG decode fills the padding with 128; the CPU paths write only coefficient bytes into a zero-filled array, so their padding is 0. Encoding: floor(sign(v)*sqrt(min(|v|/L,1))*127+128.5). Decoding: q=(byte−128)/127, v=q*|q|*L.\n- Projected splat: clip-space centre, depth, sigma radius, two half-float axes, half-float linear RGB plus peak alpha, world position, core. These fields total 48 bytes if tightly packed (derived).\n- Active block: first physical slot, count (at most 256), level, shown fraction; 16 bytes. Blocks never cross a 4096-splat page.\n- Spaces: cloud → world by p'=q*(p*size)+position; world → clip; ellipse covariance in pixels²; output axes in clip units. SH direction is in cloud space.\n- Boundaries: skip clip.w≤1e-6, clip.z<0, clip.z>clip.w, alpha≤1/255, or an ellipse box wholly outside the view. A leaf's coarsest level is always retained once loaded.\n- Output: premultiplied linear colour and alpha; back-to-front composition. The depth-only path writes a cutout ellipse and does not sort.\n- Owners: clouds made with create or stream own their source buffers and free them on destroy; clouds made with from borrow the table rows, and their destroy does not free them. A group owns projection, key and draw buffers and must be destroyed before its members.\n\nPROPOSED: L is missing from the source. Choose one shared constant from your data (start at L=2), and record the clipped-coefficient fraction. Reject non-finite records.",
+  "steps": [
+    "Decode and pack. Read one format first, preferably binary little-endian PLY. Apply exp, sigmoid and dc conversion, normalize quaternions, apply the 180° X turn, and write the 40-byte record. PLY rot_0 is w, so reorder to xyzw. Quantize SH after multiplying by the flip signs. Signs derived from the basis below are: degree 1 (−,−,+), degree 2 (−,+,+,−,+), degree 3 (−,+,−,−,+,−,+).",
+    "Build projection. For every reserved slot, first write key 65535. For live slots, read the splat, transform it, compute the filtered covariance and eigen-axes, cull, evaluate SH, write the projected record, then write the depth key.",
+    "Sort and draw. Produce indices ordered by ascending 16-bit key, dropping 65535, and write the survivor count to an indirect draw of 4-vertex strips. The vertex stage fetches order[instance]; the fragment stage evaluates the plateau Gaussian and outputs premultiplied colour.",
+    "Add several clouds. Assign each cloud a contiguous slot offset. Project all into the same buffers, then run one sort and one draw. Verify interleaving before adding streaming.",
+    "Add the page pool. Split storage into 4096-splat pages with a free list. Parse leaves, find each leaf's coarsest valid level, mark those files permanent, and decode one arrived file per frame through a logical-to-physical page table.",
+    "Add selection. Cull leaves against five planes (four sides and near), score refinements, and greedily choose levels under both splat and page limits. Load permanent files first, then wanted files by descending score.",
+    "Add transitions. Draw the wanted level, otherwise a coarser resident level, otherwise a finer one that fits. Emit current blocks first and outgoing blocks only when a whole range fits. Rebuild the block table while anything fades.",
+    "Add lifetime handling. Mark pages resident only after submission succeeds; otherwise return the pages and requeue the unit. Abort loads on destruction and defer freeing while a decode is pending."
+  ],
+  "integration": "OBSERVED order: streaming update → projection for every member → sort → visible-count dispatch → indirect draw. Projection runs per colour-pass description because viewport and depth convention differ.\n\nEllipse. A=c00+f, C=c11+f, m=(A+C)/2, d=(A−C)/2, r=sqrt(d²+c01²). λ1=m+r and λ2=D'/λ1, with denominators floored at 1e-12. Major axis is normalize(d+r,c01) if d≥0, otherwise normalize(c01,r−d); use (1,0) when r<1e-10. Minor is perpendicular.\n\nProfile. o is compensated opacity, peak P=min(o,1), t=clamp(o−1,0,0.5625), and core k=max(0,sqrt(0.28986718+0.62504992t)−0.53839315). For threshold h=1/255, tail T=sqrt(−2 ln(E+(1−E)h/P)), radius ρ=sqrt(8)*k+(1−k)T. Clip half-axis=axis*sqrt(λ)*ρ*2/(W,H), components capped at ±60000. With corner c in ±1 and g=c*ρ, discard |g|²>8; s=max(0,|g|−sqrt(8)k)/(1−k); alpha=P*(exp(−s²/2)−E)/(1−E); discard below 1/255.\n\nKey. For perspective, write clip.z=α*clip.w+β using the matrix rows. S=α for normal depth or 1−α for reversed. near=|β/S|; q=clamp((S−1)/S−5e-7, 2^-24, 0.5); nearness=clamp(1−log2(w/near)/(−log2 q),0,1). For orthographic, use 1−z, or z when reversed. key=floor(nearness*65534).\n\nSH, direction (x,y,z), coefficients in order. Degree 1, C=0.48860251: −Cy, Cz, −Cx. Degree 2: 1.09254843xy, −1.09254843yz, 0.31539157(2z²−x²−y²), −1.09254843xz, 0.54627422(x²−y²). Degree 3: −0.59004359y(3x²−y²), 2.89061144xyz, −0.45704580y(4z²−x²−y²), 0.37317633z(2z²−3x²−3y²), −0.45704580x(4z²−x²−y²), 1.44530572z(x²−y²), −0.59004359x(x²−3y²). Add to base colour, clamp at zero, then convert display-encoded colour.\n\nSelection. Distance is max(boxDistance+0.25*leafRadius,0.25), in cloud units with the eye inverse-transformed. Start with every in-view leaf at its coarsest level. Sort steps by descending score; accept a finer step if total splats stay within budget and files within page room; repeat until none succeeds. First solve with unlimited pages; if the result exceeds the page cap, redo with that cap. Out-of-view leaves remain coarsest and are outside the budget. Reselect only when view planes, eye, transform or budget change.\n\nFade. A new pair starts at shown=0.01 and rises by dt/0.32 s, using 1/60 s if dt is zero. Reversal starts from max(0.01,1−shown). For shown<0.999, u=smoothstep(shown), base=min(o,0.995), and opacity=1−(1−base)^u+max(o−0.995,0)*u. Outgoing blocks use 1−shown. Depth-only drawing instead scales opacity linearly.\n\nLoading. At most 4 units are fetching or awaiting decode. Failed loads retry after min(0.25*2^(n−1),30) seconds and are reported at failure 3. Eviction is least recently used, excluding permanent and pinned files. If a wanted unit still lacks pages, evict files no selected leaf references and retry next frame.\n\nPROPOSED: use direction normalize(splatWorld−eye) for SH, a two-pass stable 8-bit radix sort, blend factors one and one-minus-source-alpha, depth testing on, and colour-pass depth writes off. Initial size, splat scale, opacity and intensity are 1, position is zero and rotation identity. Feed drawn, resident and loading counts to diagnostics.",
+  "cost": "DERIVED, not measured. Projection visits every reserved slot, not only visible ones: ceil(capacity/256) workgroups per cloud and colour view. Rejected slots mainly cost a key write. Sorting is linear in reserved slots per pass; fragment cost follows total quad coverage.\n\nObserved streaming capacity is 256*(ceil((1.25*budget+coarsestCount)/256)+4*leaves+4). Assume budget 1,000,000, 50,000 coarsest splats, 200 leaves, degree 1 (12 SH bytes), largest file 16 pages, the budget term dominating pool size, and tight 48-byte projected records.\n- Blocks: 5079+804=5883; slots: 1,506,048.\n- Projected: 72,290,304 bytes; keys: 6,024,192; block table: 94,128.\n- Pool: 16+ceil(2,000,000/4096)=505 pages, 2,068,480 splats. Packed: 82,739,200 bytes; SH: 24,821,760.\n- Total: 185,969,584 bytes, excluding sorter scratch, a separate order buffer, staging textures and decoded images.\n\nProfile projection, sort, draw and decode with separate GPU timestamps. Sweep budget, viewport and SH degree independently. Record CPU selection time against leaf count, visible fraction, overdraw, upload bytes and frames containing a decode. Many tiny leaves inflate block slack, so also report average block occupancy.",
+  "risks": "- Flicker or ghost splats: stale keys. Confirm that every slot, including inactive ones, is reset before early exits.\n- Dark or inside-out blending: reversed order or double alpha multiplication. Draw two overlapping coloured splats and inspect keys and blend factors.\n- Mirrored highlights: positions were flipped without SH signs, or view direction is reversed. Compare degree-1 colour from opposite sides.\n- Needles near the eye: derivative position was not clamped. Log clip.w, axes and unclamped clip position.\n- Thin splats vanish: the determinant was computed by subtraction. Compare it with the cross-product form.\n- Overbright distant splats: opacity compensation is missing. Compare integrated alpha while moving away.\n- LOD holes: outgoing data was evicted or the block table overflowed. Log pinned files, free pages and emitted blocks.\n- Selection stalls coarse: files exceed page room. Files load whole, so inspect total file pages rather than leaf ranges.\n- Page corruption: residency was published before submission, or freed pages were overwritten while still referenced. Tag pages with a file identifier in debug builds.\n- Popping order among nearby splats: 16-bit quantization creates equal keys. Count duplicates and check sort stability.\n- Shadow fades differ from colour: observed depth-only fading is linear, while colour uses transmittance.",
+  "fixture": "Projection case. Viewport 200×200, eye at the origin looking along −Z, clip.x=x, clip.y=y, clip.w=−z. Near=1, far=100, normal depth. Splat position (0,0,−10), scales (0.2,0.1,0.1), identity rotation, opacity 0.8, antialiasing on, SH degree 0.\n1. w=10; a=(2,0,0) and b=(0,1,0) pixels. c00=4, c11=1, c01=0, D=4.\n2. With f=0.1: diagonals 4.1 and 1.1, D'=4.51. Sigmas are 2.024846 and 1.048809 px.\n3. Compensation sqrt(4/4.51)=0.941763; opacity 0.753411; core approximately 0.\n4. Radius is 2.74005 sigma. Pixel half-axes are 5.54818 and 2.87379; clip half-axes are 0.0554818 and 0.0287379.\n5. α=100/99 and β=−100/99, so recovered near is 1. Nearness is about 0.5000054; key=32767.\nExpected: one centred horizontal ellipse, peak alpha 0.753411, visible count 1. Allow 1e-4 relative error before half-float packing and ±1 key.\n\nSelection case. Two visible leaves, A and B, each have a 100-splat coarse level and a 400-splat fine level in non-resident files. Pages are ample; budget is 600. Radii are 2; box distances are 3.5 and 4.5. Scores are 2/4=0.5 and 2/5=0.4. Start at 200 splats; refining A gives 500; refining B would give 800. Expected: A fine, B coarse, total 500.\n\nFade case. Opacity 0.8, shown 0.5: opacity=1−sqrt(0.2)=0.552786 for each level. Two coincident levels combine to 1−(1−0.552786)²=0.8.",
+  "test": "These are proposed checks and have not been executed.\n- Normal: reproduce all three fixtures on CPU and GPU. Accept 1e-4 relative float error before packing, ±1 key, and exact LOD choices and counts.\n- Ordering: submit 1000 fixed-seed splats at distinct quantized depths across two clouds. GPU order must match a CPU far-to-near sort, with no culled index present.\n- Boundary: test w=1e-6, z just outside both clip planes, opacity 1/255, zero active blocks, and counts 255, 256, 257, 4095, 4096 and 4097. No out-of-range access is allowed; block counts must equal the sum of runs split at both 256 and page boundaries.\n- Profile: at |g|=sqrt(8), alpha must be zero within 1e-6. At opacity 1.5625, core must be 0.262517±1e-5.\n- SH: round-trip coefficients −L, 0 and L; zero must encode as 128. Rotating direction and coefficients together by 180° about X must preserve colour within quantization error.\n- Streaming regression: replay a fixed camera path with seeded load delays, one discarded submission and one failed file. A leaf that has a resident level must never lose all draws, every page must have at most one owner, and a still camera must settle to a constant block table.\n- Fade regression: reverse at shown=0.3; the next stored shown value must be 0.7 within 1e-6.\n- Lifetime: destroy during fetch and during decode. All pages and images must be released once, with no later writes.",
+  "evidence": [
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 238,
+      "end": 250,
+      "symbol": "plateauCore"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 256,
+      "end": 271,
+      "symbol": "nearnessOf"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 285,
+      "end": 335,
+      "symbol": "projectEllipse"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 350,
+      "end": 397,
+      "symbol": "coeffAt"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 459,
+      "end": 471,
+      "symbol": "pixelOf"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 565,
+      "end": 577,
+      "symbol": "dispatchWorkgroups"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 655,
+      "end": 713,
+      "symbol": "CULLED_KEY"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 716,
+      "end": 756,
+      "symbol": "AXIS_CAP"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 799,
+      "end": 840,
+      "symbol": "profileRadius"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 946,
+      "end": 965,
+      "symbol": "splatsBuf"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 967,
+      "end": 1003,
+      "symbol": "destroy"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats.ts",
+      "start": 1087,
+      "end": 1105,
+      "symbol": "group"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 134,
+      "end": 170,
+      "symbol": "logPos"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 172,
+      "end": 210,
+      "symbol": "byteSlot"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 454,
+      "end": 486,
+      "symbol": "maxBlocks"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 571,
+      "end": 595,
+      "symbol": "freePool"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 626,
+      "end": 659,
+      "symbol": "retryAt"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 661,
+      "end": 697,
+      "symbol": "eachBlock"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 733,
+      "end": 784,
+      "symbol": "refine"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 837,
+      "end": 880,
+      "symbol": "leafShown"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 884,
+      "end": 941,
+      "symbol": "fadeBudget"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/stream.ts",
+      "start": 952,
+      "end": 1006,
+      "symbol": "reservePages"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/readers.ts",
+      "start": 35,
+      "end": 40,
+      "symbol": "quantizeSh"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/readers.ts",
+      "start": 110,
+      "end": 146,
+      "symbol": "shBytes"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/readers.ts",
+      "start": 301,
+      "end": 337,
+      "symbol": "sigmoid"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/readers.ts",
+      "start": 422,
+      "end": 470,
+      "symbol": "posScale"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/splats/readers.ts",
+      "start": 700,
+      "end": 735,
+      "symbol": "readLod"
+    }
+  ],
+  "files": [
+    "packages/typegpu-kit/src/render/splats.ts#L238-L250",
+    "packages/typegpu-kit/src/render/splats.ts#L256-L271",
+    "packages/typegpu-kit/src/render/splats.ts#L285-L335",
+    "packages/typegpu-kit/src/render/splats.ts#L350-L397",
+    "packages/typegpu-kit/src/render/splats.ts#L459-L471",
+    "packages/typegpu-kit/src/render/splats.ts#L565-L577",
+    "packages/typegpu-kit/src/render/splats.ts#L655-L713",
+    "packages/typegpu-kit/src/render/splats.ts#L716-L756",
+    "packages/typegpu-kit/src/render/splats.ts#L799-L840",
+    "packages/typegpu-kit/src/render/splats.ts#L946-L965",
+    "packages/typegpu-kit/src/render/splats.ts#L967-L1003",
+    "packages/typegpu-kit/src/render/splats.ts#L1087-L1105",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L134-L170",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L172-L210",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L454-L486",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L571-L595",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L626-L659",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L661-L697",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L733-L784",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L837-L880",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L884-L941",
+    "packages/typegpu-kit/src/render/splats/stream.ts#L952-L1006",
+    "packages/typegpu-kit/src/render/splats/readers.ts#L35-L40",
+    "packages/typegpu-kit/src/render/splats/readers.ts#L110-L146",
+    "packages/typegpu-kit/src/render/splats/readers.ts#L301-L337",
+    "packages/typegpu-kit/src/render/splats/readers.ts#L422-L470",
+    "packages/typegpu-kit/src/render/splats/readers.ts#L700-L735"
+  ],
+  "blobs": {
+    "packages/typegpu-kit/src/render/splats.ts": "2b3ce19f9a48809c8200ceed6914856f29b33565",
+    "packages/typegpu-kit/src/render/splats/stream.ts": "fd446dc9b2352594873cff0de64060e13d042f87",
+    "packages/typegpu-kit/src/render/splats/readers.ts": "1bef1ec7173fdbdacdf5284b26ab67f7f063aa88"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:23:55.236Z"
+  },
+  "brief": "A sunlit, mossy stone lantern captured as Gaussian splats, filling the frame in a three-quarter in-engine view against a dark backdrop. Its right side is crisp and solid. Leftward, it loosens into fewer, larger, soft-edged translucent ellipses, showing coarse-to-fine streaming levels. A thin white overlay outlines a few ellipses with their two axes and draws faint sightlines from a small wireframe camera, ordering them far to near."
+}

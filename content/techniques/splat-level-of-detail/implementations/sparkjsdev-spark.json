@@ -1,0 +1,138 @@
+{
+  "id": "splat-level-of-detail--sparkjsdev-spark",
+  "technique": "splat-level-of-detail",
+  "variant": "budgeted screen-size tree traversal",
+  "repo": "sparkjsdev/spark",
+  "sha": "71fa92749a8036ba8ff9d067a2e629b222645add",
+  "tech": "Rust / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A max-priority frontier shared by all objects repeatedly splits the node with the largest foveated angular size until a detail floor or splat budget stops it, keeping a parent whenever its children are not resident.",
+  "needs": "You need:\n- A prebuilt tree per object in which each node is a drawable stand-in for its subtree and its children have contiguous logical indices (tree construction is not covered).\n- A max-heap.\n- A per-object camera position and forward vector in object space.\n- A node pool divided into pages of 65536 nodes.\n- A loader that reports page loads and evictions.\n\nNo GPU features are needed for the traversal itself.",
+  "mechanism": "**Score (observed).** Let d = node center minus camera origin, r = max(|d|, 1e-6) and s = node size. The score is (s / r) × lodScale × foveation. s and r are in object units, so s / r is an angle-like ratio. The sources do not say whether size is a radius or a diameter.\n\n**Foveation.** Let f be the unit forward vector.\n- If d·f ≤ 0, foveation is behindFoveate.\n- Otherwise let c = (d·f) / r, c0 = cos(coneFov0 / 2) and c1 = cos(coneFov / 2).\n  - If c ≥ c0, the value is 1.\n  - Else if c ≥ c1, interpolate from coneFoveate at c1 to 1 at c0.\n  - Else interpolate from behindFoveate at c = 0 to coneFoveate at c1.\n\nIn the standard traversal, angles are full angles in degrees, clamped to 0–180. A value of 0 or less gives cosine 1, and c1 is then limited to at most c0.\n\n**Refinement.** Every object's root enters one heap, so all objects compete for one budget. The count starts at the number of roots and tracks emitted nodes plus frontier nodes. Look at the top node without removing it:\n1. If its score is at or below the floor, stop.\n2. If it is a leaf, pop and emit it.\n3. If count − 1 + childCount exceeds the budget, stop the whole traversal. Smaller families further down the heap are not tried.\n4. Otherwise pop it and record the chunks that hold its children.\n5. If a required chunk is not resident, emit the parent and leave the count unchanged.\n6. Otherwise score every child. Emit those at or below the floor and push the rest. Set the count to count − 1 + childCount.\n\nAt the end, everything left in the heap is emitted. The result is therefore a cut through each tree: a node is replaced by all of its children or kept.\n\n**Residency.** Child links are logical indices: chunk = index >> 16, offset = index & 65535. A per-tree table maps chunk to physical page, with 0xFFFFFFFF meaning absent. Child count is a 16-bit value (at most 65535), so a family spans at most two chunks. Testing the first and last chunk is therefore enough.\n\nThe source also defines an unused four-way heap and unused residency helpers; the standard path uses the standard binary heap. A second \"dynamic\" traversal mode exists and is not covered here.",
+  "contract": "**Node input.** Each node is four 32-bit words (16 bytes):\n- Word 0: center x (low half) and center y (high half), both float16.\n- Word 1: center z (low half) and size (high half), float16.\n- Word 2: child count in the low half. The high half is not read.\n- Word 3: logical index of the first child.\n\nA child count of 0 marks a leaf.\n\n**Trees and ownership.**\n- The traversal side owns the node pool and both page tables.\n- Fully loaded trees start with identity page/chunk maps.\n- Paged objects share one node pool, but each has its own page tables.\n- Data lives until the tree is disposed.\n\n**Indices.** Frontier and output entries are physical indices: (page << 16) | offset. Child links stay logical. The root is at offset 0 of the page holding chunk 0. A root page of 0xFFFFFFFF is treated as page 0.\n\n**View input.** A column-major 4×4 view-to-object matrix. The origin is elements 12–14. Forward is the negated, normalized elements 8–10.\n\n**Output.**\n- Per object: the lod tree ID, a valid count, and physical indices in a buffer padded up to a multiple of 16384. Only the first count entries are meaningful. Do not rely on their order.\n- A deduplicated list of (tree ID, chunk) pairs in discovery order. It always includes chunk 0 for each tree.\n- The smallest score seen at the top of the heap, returned as pixelLimit. It is infinity if there are no objects.\n\n**Boundaries.**\n- Roots are accepted even if their number exceeds the budget.\n- A score equal to the floor is not refined.\n- Equal scores are ordered by object index, then node index, larger first.",
+  "steps": [
+    "Build node storage. Decode the 16-byte records into center, size, child count and child start (16 bytes per node in memory with float16 fields). Keep a chunk-to-page table and its inverse for each tree.",
+    "Implement page updates. For a load of count nodes, compute pages = ceil(count / 65536). Set both map entries for each consecutive page/chunk pair, then copy the nodes starting at the physical page base. For an eviction, set the affected entries in both maps to 0xFFFFFFFF. Proposed: always process an eviction before reusing a page, or clear the old owner's entry on load; a load alone does not clear a previous chunk's entry.",
+    "Implement the score function with the foveation rules in the mechanism section. Unit-test each angular region before adding the heap.",
+    "Implement the traversal. Push all roots, record chunk 0, then run the six-rule loop. Drain the heap, group indices by object and report the chunk list.",
+    "Add the frame driver: compute floor and budget, decide whether to re-traverse, apply page updates first, traverse, publish indices, then issue chunk requests."
+  ],
+  "integration": "**Floor (observed).**\n- Perspective: tanY = 1 / projection element 5, and floor = 2 × tanY / render height in pixels.\n- Orthographic: the smaller of world units per pixel in x and y, after zoom.\n- Either value is multiplied by lodRenderScale (default 1). Other camera types give 0.\n- The score still divides by distance under an orthographic camera, while that floor does not. Proposed: for orthographic views, score as s × lodScale × foveation with no distance division.\n\n**Budget (observed).** Base count times lodSplatScale (default 1). Default base counts are 500k (Oculus), 750k (Vision Pro), 1M (Android), 1.5M (iOS) and 2.5M otherwise.\n\n**Foveation defaults.** coneFov0 90°, coneFov 120°, coneFoveate 0.4, behindFoveate 0.2. Per-mesh values override the renderer values.\n\n**When to re-traverse (observed).** A persistent dirty flag is set by any of these:\n- The budget changed since the last traversal.\n- The floor changed by more than 1e-5 × floor.\n- max(0, 1 − move/1.0) × max(0, 1 − (1 − quaternionDot)/0.01) falls below 0.999, where move is in world units since the last traversal.\n- The LoD mesh list changed length, or a different mesh occupies some position.\n- A tree was initialized, or page updates were applied.\n\nThe version test is narrower than \"a version changed\". Each driver call stores mesh.version + 1, and the next call sets the flag only if the current version is strictly greater than that stored value. A single increment between calls does not trigger it; an increase of at least 2 does. The stored value is rewritten on every call, so repeated single steps never accumulate into a trigger.\n\nProposed: unless your engine has a specific reason for that slack, store the revision itself and compare for inequality. Make sure that publishing LoD results does not bump the revision and cause a loop.\n\n**Order (observed).**\n1. The driver updates the mesh list and queues uninitialized trees.\n2. It tries to take the worker exclusively.\n3. It initializes trees, applies page loads and evictions, then traverses if dirty.\n4. It publishes indices.\n5. It requests chunks.\n\nRequest priority is each paged object's chunk 0, nearest object first, followed by the other reported chunks in discovery order.\n\n**Fallbacks (observed).**\n- Missing children keep the parent visible.\n- A paged mesh with no resident root is left out of traversal.\n- Evicting the root also clears that mesh's drawn indices.\n\n**Connecting the output.** Draw exactly the first count indices from each object's buffer by fetching node attributes at those physical indices. Grow the index buffer only when the padded size increases.",
+  "cost": "**Assumptions.** N is the final cut size, I the number of objects and b a uniform branching factor. All nodes are resident and above the floor.\n\n**Operations.**\n- Expansions are about (N − I)/(b − 1).\n- Score evaluations are about I + b × expansions.\n- Heap work is O(evaluations × log frontier).\n- With N = 2.5M, b = 4 and few objects: about 0.83M expansions and 3.33M evaluations. At log2 of about 21, that is on the order of 70M comparison levels per traversal.\n\n**Memory.**\n- A 12-byte heap entry gives up to about 30 MB at 2.5M entries.\n- 8-byte output pairs add about 20 MB, plus per-object copies and padded index buffers.\n- A 256-page pool of 16-byte nodes is 16,777,216 nodes, or 256 MiB. The observed desktop default is 256 pages (96 on iOS, 128 on other mobile).\n\n**Profiling plan.**\n- Time scoring, heap operations, regrouping and transfer separately.\n- Sweep N, b and object count.\n- Log expansions, evaluations, peak frontier and missing-chunk parents.\n- Run the traversal off the render thread, as the source does.",
+  "risks": "**Count far below budget.** The top family did not fit and the loop stopped. The shortfall from this is at most childCount − 2. A larger gap means the floor or missing chunks stopped refinement. Log the stop reason.\n\n**Count above budget.** There are more roots than budget. Cap or cull objects first.\n\n**Object stays coarse.** Its child chunk is absent. Check that the chunk appears in the request list and that the maps were updated.\n\n**Garbage or another object's splats.** A page was reused while a stale chunk entry remained. Assert that both maps are inverses after each update.\n\n**Detail does not update after a content edit.** The revision rose by only one under the observed test. Log the current and stored versions.\n\n**Constant re-traversal when the camera is still.** A quaternion sign flip makes the dot negative. Proposed: use its absolute value.\n\n**Detail pops behind the camera.** behindFoveate is low or the forward vector has the wrong sign. Visualize the foveation factor.\n\n**Crash on bad data.** Proposed: validate child ranges, root presence and page bounds when loading.",
+  "fixture": "**Setup.** One object with an identity view-to-object matrix, so the origin is 0 and forward is (0,0,−1). Render height is 1000 and tanY is 0.5, so floor = 0.001. lodScale is 1, the foveation values are the defaults and the budget is 4. All nodes are in chunk 0 / page 0.\n\n**Nodes** (center z, size, child count, child start):\n- n0: −10, 8, 2, 1\n- n1: −10, 4, 3, 3\n- n2: +10, 4, 0, 0\n- n3: −10, 0.005, 0, 0\n- n4: −10, 1, 2, 6\n- n5: −10, 2, 0, 0\n- n6, n7: any resident leaves\n\nx and y are 0. The n0 words are 0x00000000, 0x4800C900, 0x00000002, 0x00000001.\n\n**Trace.**\n1. n0 scores 0.8. The new count is 2. Push n1 (0.4) and n2 (4/10 × 0.2 = about 0.08).\n2. n1: the new count is 2 − 1 + 3 = 4, which fits. n3 scores about 0.0005 and is emitted directly. Push n4 (0.1) and n5 (0.2).\n3. n5 is a leaf and is emitted.\n4. n4 would give 4 − 1 + 2 = 5 > 4, so stop.\n5. Drain n4 and n2.\n\n**Expected.** The index set is {2, 3, 4, 5}, count 4, leaf count 1, pixelLimit about 0.1, chunk list [(tree, 0)], padded buffer length 16384.\n\n**Residency variant.** Set n1's child start to 65536 and leave chunk 1 absent. n1 is emitted in place of its children and n2 is emitted as a leaf. The index set is {1, 2}, the chunk list is chunk 0 then chunk 1, and pixelLimit is about 0.08.",
+  "test": "These are tests to write; none were executed for this guide.\n\n**Normal.** Run the fixture and compare index sets, counts and chunk lists exactly. Compare scores with 1e-4 relative tolerance.\n\n**Boundaries.**\n- Budget 1 returns only the root.\n- A score equal to the floor is not split.\n- A family that exactly fills the budget is split.\n- A family spanning two chunks with either one absent keeps the parent.\n- Three roots with budget 1 return three nodes.\n- Check foveation at c = c0, c = c1 and c = 0: expect 1, coneFoveate and behindFoveate.\n\n**Cut invariant.** On random trees, every root-to-leaf path crosses exactly one emitted node. The count stays within max(budget, roots).\n\n**Residency regression.** Load, evict and reload a chunk into a different page. Child scores and output must be unchanged apart from the page bits.\n\n**Dirty-flag regression.** With a still camera and unchanged mesh list:\n- Observed behavior: a +1 version step does not set the flag, and a +2 step does.\n- If you adopt the proposed inequality rule: +1 must set it, and a following call with no change must not.",
+  "evidence": [
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 205,
+      "end": 218,
+      "symbol": "child_start"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 294,
+      "end": 317,
+      "symbol": "chunk_to_page"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 446,
+      "end": 453,
+      "symbol": "cone_dot0"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 464,
+      "end": 501,
+      "symbol": "new_num_splats"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 503,
+      "end": 540,
+      "symbol": "first_chunk"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 542,
+      "end": 578,
+      "symbol": "frontier_size"
+    },
+    {
+      "path": "rust/spark-rs/src/lod_tree.rs",
+      "start": 600,
+      "end": 628,
+      "symbol": "compute_pixel_scale"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1248,
+      "end": 1288,
+      "symbol": "pixelScaleLimit"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1301,
+      "end": 1354,
+      "symbol": "lodDirty"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1448,
+      "end": 1499,
+      "symbol": "consumeLodTreeUpdates"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1603,
+      "end": 1617,
+      "symbol": "rootPage"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1682,
+      "end": 1701,
+      "symbol": "fetchPriority"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 561,
+      "end": 568,
+      "symbol": "coneFoveate"
+    }
+  ],
+  "files": [
+    "rust/spark-rs/src/lod_tree.rs#L205-L218",
+    "rust/spark-rs/src/lod_tree.rs#L294-L317",
+    "rust/spark-rs/src/lod_tree.rs#L446-L453",
+    "rust/spark-rs/src/lod_tree.rs#L464-L501",
+    "rust/spark-rs/src/lod_tree.rs#L503-L540",
+    "rust/spark-rs/src/lod_tree.rs#L542-L578",
+    "rust/spark-rs/src/lod_tree.rs#L600-L628",
+    "src/SparkRenderer.ts#L1248-L1288",
+    "src/SparkRenderer.ts#L1301-L1354",
+    "src/SparkRenderer.ts#L1448-L1499",
+    "src/SparkRenderer.ts#L1603-L1617",
+    "src/SparkRenderer.ts#L1682-L1701",
+    "src/SparkRenderer.ts#L561-L568"
+  ],
+  "blobs": {
+    "rust/spark-rs/src/lod_tree.rs": "4f4e153c592d218816b5a7cb75c2c7788b90f6ae",
+    "src/worker.ts": "9d179788489abda4386a2d6e68c7b63b5d9fd4e6",
+    "src/SparkRenderer.ts": "f916bbac80c4165870edc01e3a94428322099f26"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:01:55.327Z"
+  },
+  "brief": "In-engine side view of one long, mossy stone dragon built from Gaussian splats, against a plain dark background. A thin overlay shows a second camera and its narrow view cone striking the head. Inside the cone, splats are tiny and crisp; toward the tail, curling behind that camera, they become large, soft ellipsoids. Beside the boundary, one outlined coarse splat branches through hairlines into its smaller children, showing detail being spent where the viewer looks."
+}

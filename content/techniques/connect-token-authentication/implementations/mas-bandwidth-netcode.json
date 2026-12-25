@@ -1,0 +1,197 @@
+{
+  "id": "connect-token-authentication--mas-bandwidth-netcode",
+  "technique": "connect-token-authentication",
+  "variant": "Encrypted backend-issued single-use tokens",
+  "repo": "mas-bandwidth/netcode",
+  "sha": "1ec37c13e78a3bcae6f8d97778c344ffc27aedd9",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A backend seals client identity, session keys and allowed servers into an AEAD token, and each game server authenticates it and keeps a bounded history so it starts at most one session on that server.",
+  "needs": "- An XChaCha20-Poly1305 IETF AEAD (32-byte key, 24-byte nonce, 16-byte tag), available offline.\n- A cryptographically secure random generator and a secure memory wipe.\n- A 32-byte secret shared by the backend and game servers, and a 64-bit protocol ID.\n- Synchronized Unix-second clocks, plus a non-decreasing server time in seconds.\n- An authenticated, confidential channel from backend to client (proposed; it carries session keys).\n- A later handshake proving the client holds those keys.",
+  "mechanism": "**Observed issuance.** Each token gets two fresh 32-byte keys (client-to-server and server-to-client) and a random 24-byte nonce. The private section holds, in order: u64 client ID, u32 timeout in seconds, u32 address count (1..32), the addresses, both keys, and 256 bytes of user data. An address is a u8 type, then 4 bytes (type 1, IPv4) or eight u16 (type 2, IPv6), then a u16 port. The rest is zero-padded.\n\nThe plaintext region is 1008 bytes, and the tag makes it 1024. The associated data (AAD) is 29 bytes: a 13-byte version string (\"NETCODE 1.03\" plus NUL), u64 protocol ID and u64 expiry. Changing any of them, the ciphertext or the nonce fails authentication. Expiry is creation time plus the lifetime; a negative lifetime gives the maximum u64.\n\nThe backend puts internal server addresses in the private section and public ones in the client-readable section. The client also gets both session keys there.\n\n**Observed admission.** Before decrypting, the server rejects a wrong version or protocol ID, `expiry <= now`, and `expiry <= floor`. It then decrypts, parses, and requires its own address in the list. It rejects an already-connected source address or client ID.\n\n**Single use.** The 16-byte tag identifies the token in server memory. A first sighting creates a PENDING entry holding tag, source address, 8-byte client salt, creation time and expiry. A retransmission is admitted only with the same address and salt, inside the timeout. The entry becomes CONSUMED when the client gets a slot, or sends a disconnect before completing. A consumed entry admits nothing. A full history of unexpired entries refuses new tokens rather than evicting.\n\n**Restart protection.** History is wiped on stop. At start, `floor = now + max_lifetime` (default 30 s), so tokens that could predate the start are refused. This assumes the backend never issues longer lifetimes. A maximum-u64 expiry bypasses the floor.\n\n**Scope limit.** History is per server. A token listing several servers can be tried on each; one test shows a full server denying it and another accepting it. Global single use needs shared state, which is not shown.\n\n**Not shown here.** Token history search and insertion code is omitted; tests show only its behavior. The encryption mapping setup and packet-key derivation inputs are also incomplete.",
+  "contract": "**Request datagram (observed order), 1086 bytes:** u8 type 0, version[13], u64 protocol ID, u64 expiry, nonce[24], private[1024], client_salt[8]. The salt is outside the token's AEAD.\n\n**Byte order:** the integer helpers are not shown. Proposed: little-endian everywhere, IPv6 words included.\n\n**Units:** expiry, floor and `now` are Unix seconds. Entry age uses server time in seconds. Addresses are transport endpoints, so there are no spatial coordinates.\n\n**Ownership and lifetime:** the backend and servers own the long-term key. The server owns the history, up to token expiry or server stop. The observed capacity is 256 × 8 = 2048 entries. Decrypted token structures are wiped on the rejection paths shown. Access is single-threaded.\n\n**Output:** ignore, deny (server full), or proceed to challenge with client ID, user data, timeout and keys. Admission here does not yet give a slot.",
+  "steps": [
+    "Build a bounds-checked serializer and parser for the private layout. Reject a count outside 1..32, an unknown address type, or truncation. The largest case (32 IPv6 entries) uses 944 of 1008 bytes.",
+    "Build the backend issuer. Generate two keys and a nonce, serialize and zero-pad, build the 29-byte AAD, then encrypt 1008 bytes into 1024. Give the client the public addresses, keys, nonce, expiry and ciphertext, and wipe temporaries.",
+    "Build the request reader. Check length, type, version, protocol ID, expiry and restart floor, in that order, then authenticate, and only then parse. Proposed: require exactly 1086 bytes.",
+    "Build the history with FREE, PENDING and CONSUMED states and results REFUSED and FULL. Test it alone with injected clocks.",
+    "Wire admission: server address allowlist, duplicate address and ID checks, history, capacity, then challenge.",
+    "Consume the entry on slot installation or pre-connection disconnect. Reset history on stop and recompute the floor on every start."
+  ],
+  "integration": "**Order per request (observed):** header checks → decrypt → parse → server allowlist → connected address → connected ID → history find-or-add → capacity → connection mapping → challenge. Because history precedes capacity, a denied-full request still leaves a PENDING entry.\n\n**History rules.** For a matching tag, admit only if `state == PENDING`, the address and salt are equal, and `timeout <= 0 or created + timeout >= server_time`. Never refresh `created`. Otherwise return REFUSED.\n\n**Insertion (proposed).** If no tag matches, take any entry that is FREE or has `entry.expiry <= now`. If none exists, return FULL. Search all entries for a match before choosing a reusable one.\n\n**Consume.** Store the entry index and tag with the pending connection. At consume time, mark the entry only if its tag still equals the stored tag, because the slot may have been reused.\n\n**Pending connection.** It must expire no later than the token. A test checks this; the implementation is omitted. Proposed: `deadline = server_time + min(handshake_timeout, expiry - now)`, using only the second term when the timeout is not positive.\n\n**Response binding (observed).** The challenge carries client ID and user data in a 300-byte sealed token, with the connect token's tag as AAD. Its key is regenerated at each start, and it uses a sequence-based nonce. Require proof of the session keys before assigning a slot. Never reuse an AEAD key and nonce pair.\n\n**Values.** Lifetime 30 s is the observed default; tests use a 15 s timeout. Set the server's maximum lifetime equal to the backend's. Proposed: forbid non-expiring tokens in production, since each one holds a history entry until restart.\n\n**Fallback.** Every failure except server-full is silent; log a reason locally.",
+  "cost": "**Per request:** at most one AEAD open over 1008 ciphertext bytes, a tag and 29 AAD bytes, plus parsing of up to 32 addresses. Early header rejects skip decryption.\n\n**History (proposed linear scan):** up to 2048 tag comparisons. At about 72 bytes per entry (assumed 8-byte alignment), memory is 147,456 bytes (144 KiB).\n\n**Throughput bound:** with 2048 entries living at most 30 s, sustained admission of distinct tokens is about 2048 / 30 ≈ 68 per second per server. Consumed and abandoned tokens both count.\n\n**Profiling plan:** time decrypt, parse and scan separately. Test with an empty and a full history, with valid, bad-tag and expired floods. Record peak occupancy and FULL count. Nothing here has been measured.",
+  "risks": "- **All tokens fail to decrypt:** key, protocol ID, byte order or AAD mismatch. Compare the AAD bytes on both sides without logging keys.\n- **Fresh tokens ignored after restart:** this is expected in the start second. If it lasts longer, compare clocks and the configured maximum lifetime.\n- **Old tokens accepted after restart:** the backend lifetime exceeds the server maximum, clocks are skewed, or tokens never expire.\n- **Lost challenge and the client cannot retry:** the salt or source address changed (for example NAT rebinding), or the timeout passed. Issue a new token.\n- **New players rejected while slots are free:** history is full. Check occupancy and issuance rate.\n- **One token used on two servers:** history is local. Issue one server per token or add shared atomic consumption.\n- **Captured request replayed first from another address (inference):** it can claim the PENDING entry and block the real client. It should not get a slot without the session keys.\n- **Keys leak:** rotate the long-term key and check wiping and logging.",
+  "fixture": "**Input:** protocol ID 0x1122334455667788, server started at Unix second 1000, maximum lifetime 30, one IPv4 address 127.0.0.1:40000, timeout 30.\n\n**Sizes:** used plaintext = 8 + 4 + 4 + 7 + 32 + 32 + 256 = 343 bytes. Zero padding to 1008 is 665 bytes, followed by the 16-byte tag. The request is 1 + 13 + 8 + 8 + 24 + 1024 + 8 = 1086 bytes.\n\n**Floor:** 1000 + 30 = 1030. A token issued at 1000 expires at 1030 and is refused. One issued at 1001 expires at 1031 and passes at `now = 1001`.\n\n**AAD for the second token (proposed little-endian):** `4E 45 54 43 4F 44 45 20 31 2E 30 33 00`, `88 77 66 55 44 33 22 11`, `07 04 00 00 00 00 00 00`.\n\n**History:** first seen from address A with salt S at server time 100.0, giving PENDING.\n- A and S at 130.0 is admitted, since 100 + 30 >= 130.\n- A and S at 130.1 is refused.\n- A different salt or address is refused.\n- After consume, A and S at 110.0 is refused.",
+  "test": "These are checks to run; none have been executed here.\n- **Round trip:** issue, open and parse; all fields match, for IPv4, IPv6 and 32 addresses.\n- **Tamper:** flip one bit in ciphertext, tag, nonce, version, protocol ID and expiry in turn. Every case is rejected and creates no history entry.\n- **Boundaries:** `expiry == now` and `expiry == floor` are rejected; one greater passes. Counts 0 and 33 fail. Timeout <= 0 disables the pending age limit.\n- **Retry:** drop the first challenge; the identical retransmission completes. A changed salt does not.\n- **Replay regression:** after connect and disconnect, the same token is refused from every address. Repeat for a disconnect before completion.\n- **Full history:** fill 2048 unexpired entries. The next token gets FULL and earlier consumed tokens stay refused. At `now == expiry`, an entry can be reused.\n- **Restart regression:** a token used before restart is rejected afterwards, including after a same-second restart.\n- **Capacity:** a full server returns deny and assigns no slot.\n\nAccept only if every listed outcome is exact and memory sanitizers report nothing.",
+  "evidence": [
+    {
+      "path": "netcode.c",
+      "start": 1247,
+      "end": 1304,
+      "symbol": "netcode_write_connect_token_private"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1355,
+      "end": 1410,
+      "symbol": "netcode_read_connect_token_private"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1143,
+      "end": 1155,
+      "symbol": "crypto_aead_xchacha20poly1305_ietf_decrypt"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1345,
+      "end": 1353,
+      "symbol": "additional_data"
+    },
+    {
+      "path": "netcode.c",
+      "start": 6056,
+      "end": 6092,
+      "symbol": "netcode_generate_nonce"
+    },
+    {
+      "path": "netcode.c",
+      "start": 1758,
+      "end": 1772,
+      "symbol": "NETCODE_CONNECTION_REQUEST_PACKET"
+    },
+    {
+      "path": "netcode.c",
+      "start": 2057,
+      "end": 2095,
+      "symbol": "min_connect_token_expire_timestamp"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4268,
+      "end": 4285,
+      "symbol": "netcode_connect_token_entry_t"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4378,
+      "end": 4396,
+      "symbol": "netcode_connect_token_entries_consume"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4965,
+      "end": 5008,
+      "symbol": "netcode_connect_token_entries_find_or_add"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5010,
+      "end": 5047,
+      "symbol": "NETCODE_CONNECT_TOKEN_HISTORY_FULL"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5120,
+      "end": 5133,
+      "symbol": "netcode_encrypt_challenge_token"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5205,
+      "end": 5215,
+      "symbol": "netcode_connect_token_entries_consume"
+    },
+    {
+      "path": "netcode.c",
+      "start": 5394,
+      "end": 5406,
+      "symbol": "netcode_encryption_manager_remove_encryption_mapping"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4678,
+      "end": 4686,
+      "symbol": "min_connect_token_expire_timestamp"
+    },
+    {
+      "path": "netcode.c",
+      "start": 4906,
+      "end": 4916,
+      "symbol": "netcode_connect_token_entries_reset"
+    },
+    {
+      "path": "netcode.c",
+      "start": 11728,
+      "end": 11767,
+      "symbol": "netcode_connect_token_entries_find_or_add"
+    },
+    {
+      "path": "netcode.c",
+      "start": 11769,
+      "end": 11800,
+      "symbol": "NETCODE_CONNECT_TOKEN_HISTORY_FULL"
+    },
+    {
+      "path": "netcode.c",
+      "start": 12114,
+      "end": 12126,
+      "symbol": "netcode_encryption_manager_find_encryption_mapping"
+    },
+    {
+      "path": "netcode.c",
+      "start": 13264,
+      "end": 13308,
+      "symbol": "num_challenges_from_server2"
+    },
+    {
+      "path": "netcode.h",
+      "start": 90,
+      "end": 95,
+      "symbol": "NETCODE_DEFAULT_MAX_CONNECT_TOKEN_LIFETIME"
+    }
+  ],
+  "files": [
+    "netcode.c#L1247-L1304",
+    "netcode.c#L1355-L1410",
+    "netcode.c#L1143-L1155",
+    "netcode.c#L1345-L1353",
+    "netcode.c#L6056-L6092",
+    "netcode.c#L1758-L1772",
+    "netcode.c#L2057-L2095",
+    "netcode.c#L4268-L4285",
+    "netcode.c#L4378-L4396",
+    "netcode.c#L4965-L5008",
+    "netcode.c#L5010-L5047",
+    "netcode.c#L5120-L5133",
+    "netcode.c#L5205-L5215",
+    "netcode.c#L5394-L5406",
+    "netcode.c#L4678-L4686",
+    "netcode.c#L4906-L4916",
+    "netcode.c#L11728-L11767",
+    "netcode.c#L11769-L11800",
+    "netcode.c#L12114-L12126",
+    "netcode.c#L13264-L13308",
+    "netcode.h#L90-L95"
+  ],
+  "excerpted": [
+    "netcode.c"
+  ],
+  "blobs": {
+    "netcode.c": "caba575a2a8778ef653481d3741e58ef2d70a2d8",
+    "netcode.h": "24439bf37494679b70e5e5ddf04b9382c66b10c1"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:49:19.310Z"
+  },
+  "brief": "In-engine view of a sci-fi server airlock, dark and uncluttered. One armored player steps through the open gate holding a faceted crystal key. Behind, an identical player offers an identical crystal but meets a sealed energy barrier. Thin cyan overlay lines copy the first crystal's facet pattern into a small memory socket beside the gate. A second line from the duplicate reaches that filled socket and breaks off in amber. Bold silhouettes, readable small."
+}

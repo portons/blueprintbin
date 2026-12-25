@@ -1,0 +1,281 @@
+{
+  "id": "dynamic-bvh-broad-phase--avianphysics-avian",
+  "technique": "dynamic-bvh-broad-phase",
+  "variant": "Per-body-type BVHs with async optimisation",
+  "repo": "avianphysics/avian",
+  "sha": "85e38751db4028363d02c683a8905da41f4edbaf",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Keep four BVHs of margin-enlarged collider boxes, refit only escaped proxies, query only moved proxies for new pairs, and restore tree quality in a job that overlaps the narrow phase and solver.",
+  "needs": "You need:\n- World-space AABB computation for each shape, and body pose and velocity.\n- A persistent contact graph keyed by unordered collider pair.\n- Collision layers and stable integer slots.\n- Optionally, a worker pool with a joinable task, a mutex and an atomic flag.\n\nUpstream delegates BVH internals to an external library (obvhs) that was not supplied. The supplied files also omit the enlarged-box helper, the margin formula, the contact tolerance value, the numeric order of tree types and the full system-set ordering. Replacements for all of these are marked PROPOSED.",
+  "mechanism": "OBSERVED unless marked otherwise.\n\n**Why it works.** A leaf stores a box larger than the collider's tight box. While the tight box stays inside, neither the tree nor the pair set needs updating. When it escapes, the proxy is \"moved\": its leaf gets a new enlarged box and its ancestors are refitted. Refitting keeps queries conservative but lets topology quality decay. Optimisation changes topology, not leaf boxes, so it can run later on a copy.\n\n**Trees.** There are separate dynamic, kinematic, static and standalone (no body) trees. Each owns a BVH, stable proxy slots, a moved-proxy list and reusable workspace. A proxy key combines slot ID and tree type.\n\n**Tight box.** growth = contactTolerance + collisionMargin, where contactTolerance = lengthUnit × configured tolerance. A body with speculative CCD instead uses a swept box:\n- offset = colliderPosition − bodyPosition − centreOfMass\n- pointVelocity = v + ω × offset\n- movement = pointVelocity × dt, clamped to the CCD maximum distance\n- the end rotation advances by ω × dt\n\nThe pre-step pass for manually moved colliders does not sweep.\n\n**Enlargement.** Dynamic and kinematic proxies use a cached margin derived from bounding radius and length unit, recomputed when the shape changes. In the pre-step pass, static and standalone proxies use contactTolerance as the extra margin.\n\n**Parallel marking.** Workers set bit slotID in a thread-local bit vector for that tree. The vectors are ORed together, then scanned in 64-bit blocks: ID = blockIndex × 64 + trailingZeroCount. Tree mutation is therefore serial.\n\n**Refit choice.** r = movedCount / max(proxyCount, 1). The threshold is 0.06 if children are ordered after parents, otherwise 0.30. Below it, each leaf is resized with an upward refit. At or above it, all leaf boxes are written and the whole tree is refitted once.\n\n**Two moved sets.** A global ordered set drives pair queries. A per-tree list drives optimisation. Both are cleared after solver finalisation, immediately before the post-step AABB update refills them. That movement, plus later spawns and manual moves, is consumed by the next step.\n\n**Optimisation choice.** q = treeMovedCount / proxyCount. Adaptive mode picks reinsertion for q < 0.15, partial rebuild for 0.15 ≤ q < 0.45, and full rebuild otherwise. q = 0 is skipped unless full rebuild was selected. Reinsertion passes only moved leaves, with one iteration. Partial rebuild flags paths from moved leaves.\n\n**Concurrency.** By default the BVH is cloned; in-place mode moves it out, leaving the live tree empty. One task processes all jobs in order. At the finish point the main thread tries every job too, and an atomic swap ensures each runs once. If the main thread ran them all, the task is dropped; otherwise the main thread blocks on it. Only the BVH and workspace are copied back, never proxies or the moved list.\n\n**Pair search.** Each moved proxy queries the trees with its stored enlarged box, then applies filters. Results are gathered per chunk and inserted into the contact graph serially.",
+  "contract": "**Observed data**\n- Proxy: collider ID, optional body ID, layers, and flags for sensor, body disabled, custom filter, modify contacts and contact events.\n- Moved list: dense IDs plus a sparse index with a sentinel, giving constant-time insert, membership and swap-remove. Removal can reorder entries.\n\n**PROPOSED data**\n- Node: min and max (3 × f32 each), left, right, parent, primitive (u32 each); 40 bytes. INVALID = 0xFFFFFFFF.\n- Tree: root, node array, free list, proxyToNode[slot], childrenAfterParents flag.\n- Tree type values: Dynamic 0, Kinematic 1, Static 2, Standalone 3.\n\n**Units and space.** All boxes share one world space and length unit; velocity is length/s, ω is rad/s, dt is seconds. In 2D, set z bounds to 0.\n\n**Boundaries (PROPOSED).** Overlap and containment are inclusive on every axis. Reject non-finite boxes before insertion. An empty tree returns no results; a single leaf is its own root.\n\n**Ownership.** The physics world owns the trees. A job exclusively owns its BVH copy until joined. Proxy keys live from insertion to removal; clear or replace the collider's stored key whenever it leaves or changes tree.\n\n**Output.** New candidate pairs with both collider IDs, both optional body IDs and combined flags. These are AABB candidates, not confirmed contacts. This stage does not remove old pairs; the contact system must do that.",
+  "steps": [
+    "PROPOSED BVH core. Implement union, inclusive overlap and surface area A = 2(dx·dy + dy·dz + dz·dx). To insert a leaf, choose the sibling s minimising A(union(s, leaf)) plus the sum over ancestors a of s of [A(union(a, leaf)) − A(a)]; create a joint parent and refit upward. To remove, replace the leaf's parent with its sibling and refit upward. Handle empty, root-leaf and two-leaf trees. Clear childrenAfterParents after either edit.",
+    "Build four trees with stable slots and both moved sets. Adding a proxy inserts its leaf, stores its key on the collider and marks it in both sets. Removing deletes it from the slots, the BVH and both sets, then invalidates the key. A body-type change is remove then add. If the tree is unchanged, overwrite the proxy, resize its leaf and mark it moved.",
+    "Implement tight and enlarged boxes. The supplied files only call the enlarged-box helper with the tight box and a margin and read back a moved flag; its internals are not shown. PROPOSED rule for it: if the enlarged box contains the tight box, do nothing; otherwise set enlarged = tight expanded by margin on every side and report moved. Run this over awake dynamic and kinematic bodies after the solver, and over externally changed colliders before the next step.",
+    "Collect escaped slots in per-worker bit vectors sized to slot capacity, clear them before each pass, and OR them together. Apply the 0.06 / 0.30 rule. For a full refit, scan nodes from high to low index if childrenAfterParents is true; otherwise use an explicit post-order traversal. Record each moved slot in both sets.",
+    "PROPOSED optimisers. Reinsertion: for each moved leaf, remove its node and reinsert it using the sibling cost. Full rebuild: recursively split leaves at the median centroid on the widest centroid axis, breaking ties by slot ID, and emit parents before children. Partial rebuild: flag moved leaves and all their ancestors, take the flagged leaves plus the topmost unflagged subtrees as indivisible clusters, and median-build a new top over them. Rebuild parent links and proxyToNode in every case, and set childrenAfterParents only when it is verified true.",
+    "Implement moved-proxy queries with an explicit stack, using the decision table in integration. Keep worker outputs separate, then merge and insert into the contact graph serially.",
+    "Get correct results with synchronous optimisation first. Then clone each selected BVH into a job holding a mode and an atomic claimed flag, and submit one task that visits all jobs. At the join, let the main thread claim unstarted jobs, wait for any claimed by the worker, and swap back the BVHs and workspaces."
+  ],
+  "integration": "**Step order.** Items 1, 5 and 6 are observed as stages. The exact placement of 2–4 is PROPOSED, because the supplied files name those sets without showing their full order.\n1. Update externally moved colliders and refit all four trees.\n2. Query moved proxies and add pairs to the contact graph.\n3. Begin optimisation.\n4. Run the narrow phase and solver, then join and install the optimised BVHs.\n5. After solver finalisation, clear both moved sets.\n6. Update awake dynamic and kinematic boxes, refit, and leave the new moved sets for the next step.\n\nThe join must precede item 6. Otherwise the installed BVH overwrites newer leaf boxes.\n\n**Pair rules (observed).** For moved proxy P with type Tp and slot Ip:\n1. Query dynamic, kinematic and standalone trees. Query the static tree only if Tp is not Static or P is a sensor.\n2. For each hit Q with type Tq and slot Iq, skip P itself.\n3. Let later = (Tq < Tp) or (Tq = Tp and Iq < Ip). Skip if later is true, Q is globally moved and P is not a sensor. Q's own query emits that pair.\n4. Skip if layers do not interact, both have the same existing body, the pair is already in the graph, or a joint between their bodies disables collision.\n5. If either proxy has the custom-filter flag, call the filter and skip on rejection.\n6. Emit (P, Q).\n\nContact events and contact modification are enabled if either proxy requests them. Constraints are generated only if neither proxy is a sensor or has a disabled body.\n\nSensors bypass rule 3, so two moved proxies can emit the same pair twice in one batch. Rule 4 sees only the graph as it was before the batch. Make graph insertion idempotent.\n\n**Observed defaults.** Refit thresholds 0.06 and 0.30; optimisation thresholds 0.15 and 0.45; in-place false; background task true where supported, false on wasm or unknown OS targets.\n\n**PROPOSED starting values.** contactTolerance = 0.005 × lengthUnit; dynamic margin = min(0.1 × lengthUnit, 0.125 × boundingRadius). Tune the margin against moved ratio and false-pair count.\n\n**Fallbacks.** Without threads, optimise synchronously. PROPOSED: skip trees with zero proxies before dividing; upstream's floating-point 0/0 falls through the comparisons to full rebuild. PROPOSED: queue adds, removals and type changes while a job is in flight and apply them after the join.\n\n**Spatial queries.** With cloning, they can use the old live BVH during the step. With in-place mode, finish all tree queries before optimisation starts and forbid them until the join.",
+  "cost": "**Derived, not measured.** For N proxies in one PROPOSED tree:\n- Nodes: 2N − 1 at 40 bytes. Proxy-to-node map: 4N bytes.\n- For N = 10,000: 799,960 + 40,000 = 839,960 bytes, excluding proxies, capacity slack and workspace. Cloning temporarily adds the same amount.\n- One bit vector: ceil(10,000 / 64) × 8 = 1,256 bytes, per participating thread per tree, plus one global.\n\n**Work.** With M moved proxies and tree height h, leaf-wise refit is O(M·h) and full refit is O(N). A query costs its visited nodes plus candidates, and is O(N) at worst. A median rebuild is O(N log N) with linear-time selection. Cloning is O(N) even when M = 1.\n\n**Profiling plan.** Time AABB update, refit, clone, task run, join wait, query and graph insertion separately. Record N, M, tree height, visited nodes, candidates and emitted pairs. Sweep N over 1,000, 10,000 and 100,000, and M/N over 0.01, 0.06, 0.15, 0.30, 0.45 and 1. Compare clone, in-place and synchronous modes on the target hardware. Treat the upstream thresholds as starting points, since a different BVH implementation can move the crossovers.",
+  "risks": "- **Pairs vanish after optimisation:** stale proxyToNode entries, or a join placed after the post-step refit. Verify every live slot maps to a leaf with that slot, and compare leaf boxes with the enlarged boxes after the join.\n- **Deleted colliders reappear or new ones vanish:** the tree was edited while a job held a copy. Log structural edits between begin and join, and defer them.\n- **Queries return nothing mid-step:** in-place mode moved the BVH out. Assert that no query runs while it is detached.\n- **Duplicate pairs:** sensor queries bypass suppression, or graph insertion is not idempotent. Log both keys and flags per emission.\n- **Missing static sensor pair:** by the observed rule, a moved static non-sensor does not query the static tree, so an unmoved static sensor there is not found. If you need this pair, allow that query and retain only sensor hits.\n- **Refit gives undersized parents:** childrenAfterParents was left true after an edit. Check that each parent contains both children.\n- **Moved ratio stays high:** the margin is too small or the tight box is changing unnecessarily. Plot escapes per collider.\n- **Too many candidates:** the margin or CCD sweep is too large. Compare enlarged-box hits with tight-box overlaps.\n- **Stale filter flags:** the supplied hook-change handler updates only the custom-filter flag, not contact modification. In a new engine, refresh both.",
+  "fixture": "**Input.** Unit cubes with half-extent 0.5 and y = z = 0. Fixture values: contactTolerance = 0.01, collisionMargin = 0, cached size-relative margin = 0.1 for every collider. Dynamic D0–D3 are at x = 0, 3, 6, 9. Static non-sensor S0 is at x = 1.65. Each has its own body, all layers interact, the contact graph is empty, and moved sets are cleared after setup.\n\n**Initial x-intervals**\n- D0 tight [−0.51, 0.51], enlarged [−0.61, 0.61]\n- D1 enlarged [2.39, 3.61]\n- D3 enlarged [8.39, 9.61]\n- S0 tight [1.14, 2.16], enlarged on add by the cached margin 0.1, like any other collider, to [1.04, 2.26]\n\n**Move A: D0 to x = 0.08.** Tight becomes [−0.43, 0.59], still inside [−0.61, 0.61]. Expected: no moved proxy, no tree write, no query.\n\n**Move B: D0 to x = 0.70.** Tight becomes [0.19, 1.21]. Since 1.21 > 0.61, it escapes; enlarged becomes [0.09, 1.31].\n- Moved ratio = 1/4 = 0.25.\n- Refit: with ordered children, 0.25 ≥ 0.06, so full refit. With unordered children, 0.25 < 0.30, so leaf-wise refit. Both give a dynamic root x-interval of [0.09, 9.61].\n- Optimisation: 0.15 ≤ 0.25 < 0.45, so partial rebuild.\n- D0 against S0: 0.09 ≤ 2.26 and 1.04 ≤ 1.31, so they overlap. D0 against D1: 1.31 < 2.39, so they do not.\n\nExpected output is exactly one pair, {D0, S0}. If S0 is also marked moved, S0's query suppresses D0 because Dynamic 0 < Static 2, while D0's query emits, so the total is still one. With that pair already in the graph, the result is zero new pairs.",
+  "test": "These are proposed checks; none has been run here. The one upstream test in the supplied update file checks that removing a static body moves its collider's key and proxy to the standalone tree.\n\n**Normal**\n- Run the fixture and require the stated intervals (absolute error ≤ 1e-5), modes and pair count.\n- With a fixed random seed, simulate 1,000 non-sensor boxes for 500 steps with adds, removals and type changes. Each step, brute-force all enlarged-box pairs that involve a moved proxy, apply the same filters, and require set equality with BVH output before graph insertion.\n\n**Boundary**\n- Test 0, 1 and 2 proxies: no crash and valid links.\n- Boxes touching exactly on a face must overlap; a tight box equal to its enlarged box must not count as moved.\n- Optimisation ratios of exactly 0.15 and 0.45 must select partial and full rebuild. Refit ratios of exactly 0.06 (ordered) and 0.30 (unordered) must select full refit. Use the same float precision for ratio and threshold.\n- Slots 63, 64 and 127 must survive the bit-vector round trip.\n\n**Regression**\n- After every refit, optimisation and join: each live slot appears in exactly one leaf, proxyToNode agrees, each parent contains its children, and leaf boxes are unchanged by optimisation.\n- Run synchronous, cloned and in-place modes on the same input, comparing sorted pair sets; require equality.\n- Force three schedules: worker claims all jobs, main thread claims all, and mixed. Each job must run exactly once and the join must finish.\n- Move a body type from static to dynamic: the old slot is absent, the new key resolves to the same collider, and the collider is in the moved set.\n- Mark two overlapping sensors moved: the graph must hold exactly one edge.",
+  "evidence": [
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 59,
+      "end": 66,
+      "symbol": "clear_moved_proxies"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 95,
+      "end": 112,
+      "symbol": "from_bounding_radius"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 252,
+      "end": 287,
+      "symbol": "new_tree_type"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 369,
+      "end": 378,
+      "symbol": "CUSTOM_FILTER"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 475,
+      "end": 503,
+      "symbol": "resize_proxy_aabb"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 523,
+      "end": 529,
+      "symbol": "PLACEHOLDER"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 537,
+      "end": 596,
+      "symbol": "MovedProxies"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 662,
+      "end": 681,
+      "symbol": "combine_thread_local"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 769,
+      "end": 817,
+      "symbol": "clamp_length_max"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 819,
+      "end": 852,
+      "symbol": "thread_local_bit_vec"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 928,
+      "end": 961,
+      "symbol": "contact_tolerance"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 1003,
+      "end": 1054,
+      "symbol": "full_refit_threshold"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 1057,
+      "end": 1097,
+      "symbol": "trailing_zeros"
+    },
+    {
+      "path": "src/collider_tree/update.rs",
+      "start": 1110,
+      "end": 1158,
+      "symbol": "removing_rigid_body_updates_proxy_key"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 76,
+      "end": 87,
+      "symbol": "optimize_in_place"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 137,
+      "end": 168,
+      "symbol": "partial_rebuild_threshold"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 185,
+      "end": 201,
+      "symbol": "try_run"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 237,
+      "end": 293,
+      "symbol": "moved_ratio"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 298,
+      "end": 324,
+      "symbol": "optimize_candidates"
+    },
+    {
+      "path": "src/collider_tree/optimization.rs",
+      "start": 328,
+      "end": 365,
+      "symbol": "claimed_all"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 23,
+      "end": 35,
+      "symbol": "ColliderTree"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 42,
+      "end": 98,
+      "symbol": "PROXY_NOT_PRESENT"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 111,
+      "end": 143,
+      "symbol": "ColliderTreeProxyFlags"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 220,
+      "end": 250,
+      "symbol": "insert_primitive"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 318,
+      "end": 352,
+      "symbol": "resize_node"
+    },
+    {
+      "path": "src/collider_tree/tree.rs",
+      "start": 354,
+      "end": 403,
+      "symbol": "compute_rebuild_path_flags"
+    },
+    {
+      "path": "src/collision/broad_phase/bvh_broad_phase.rs",
+      "start": 67,
+      "end": 105,
+      "symbol": "par_splat_map"
+    },
+    {
+      "path": "src/collision/broad_phase/bvh_broad_phase.rs",
+      "start": 107,
+      "end": 159,
+      "symbol": "standalone_tree"
+    },
+    {
+      "path": "src/collision/broad_phase/bvh_broad_phase.rs",
+      "start": 167,
+      "end": 204,
+      "symbol": "GENERATE_CONSTRAINTS"
+    },
+    {
+      "path": "src/collision/broad_phase/bvh_broad_phase.rs",
+      "start": 225,
+      "end": 283,
+      "symbol": "proxy1_greater"
+    },
+    {
+      "path": "src/collision/broad_phase/bvh_broad_phase.rs",
+      "start": 285,
+      "end": 298,
+      "symbol": "filter_pairs"
+    }
+  ],
+  "files": [
+    "src/collider_tree/update.rs#L59-L66",
+    "src/collider_tree/update.rs#L95-L112",
+    "src/collider_tree/update.rs#L252-L287",
+    "src/collider_tree/update.rs#L369-L378",
+    "src/collider_tree/update.rs#L475-L503",
+    "src/collider_tree/update.rs#L523-L529",
+    "src/collider_tree/update.rs#L537-L596",
+    "src/collider_tree/update.rs#L662-L681",
+    "src/collider_tree/update.rs#L769-L817",
+    "src/collider_tree/update.rs#L819-L852",
+    "src/collider_tree/update.rs#L928-L961",
+    "src/collider_tree/update.rs#L1003-L1054",
+    "src/collider_tree/update.rs#L1057-L1097",
+    "src/collider_tree/update.rs#L1110-L1158",
+    "src/collider_tree/optimization.rs#L76-L87",
+    "src/collider_tree/optimization.rs#L137-L168",
+    "src/collider_tree/optimization.rs#L185-L201",
+    "src/collider_tree/optimization.rs#L237-L293",
+    "src/collider_tree/optimization.rs#L298-L324",
+    "src/collider_tree/optimization.rs#L328-L365",
+    "src/collider_tree/tree.rs#L23-L35",
+    "src/collider_tree/tree.rs#L42-L98",
+    "src/collider_tree/tree.rs#L111-L143",
+    "src/collider_tree/tree.rs#L220-L250",
+    "src/collider_tree/tree.rs#L318-L352",
+    "src/collider_tree/tree.rs#L354-L403",
+    "src/collision/broad_phase/bvh_broad_phase.rs#L67-L105",
+    "src/collision/broad_phase/bvh_broad_phase.rs#L107-L159",
+    "src/collision/broad_phase/bvh_broad_phase.rs#L167-L204",
+    "src/collision/broad_phase/bvh_broad_phase.rs#L225-L283",
+    "src/collision/broad_phase/bvh_broad_phase.rs#L285-L298"
+  ],
+  "blobs": {
+    "src/collider_tree/update.rs": "fab02f34a75572b6b9177a9ed1f0933f1221e004",
+    "src/collider_tree/optimization.rs": "1a7f4ac48cff9e84531ec40cc2fc2e0353fc0e93",
+    "src/collider_tree/tree.rs": "ce352445a5c3bac812c52ff807853bf9533f798e",
+    "src/collision/broad_phase/bvh_broad_phase.rs": "e103c72ca2c9a44e242541d10eb238fb4d3b323d",
+    "src/collider_tree/obvhs_ext.rs": "d786665ac95c072c511c4119d524356cf9fabc79"
+  },
+  "verify": {
+    "score": 0.92,
+    "supported": 23,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Optimisation changes tree topology but not leaf boxes.",
+        "verdict": "unsupported",
+        "note": "The optimiser implementations are in the external obvhs library, which is not among the supplied lines."
+      },
+      {
+        "section": "fixture",
+        "claim": "Moving D0 to x = 0.08 keeps its tight box inside the enlarged box, so no proxy is marked moved.",
+        "verdict": "unsupported",
+        "note": "The outcome depends on the enlarged-box update's containment rule, whose implementation is not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:29:03.007Z"
+  },
+  "brief": "In-engine 3D view: one bright tumbling crate flying off a small, muted stack of rigid bodies. Thin overlay: the crate's tight wireframe box has just poked through its roomier old box (faded, dashed), and a fresh enlarged box snaps around it in vivid amber. Two nested parent boxes stretch upward to enclose it, linked by fine lines. Resting bodies keep dim, unchanged boxes. Large shapes, dark background, no text, numbers, logos or interface."
+}

@@ -1,0 +1,282 @@
+{
+  "id": "path-tracing--lampmaker-shadytracer",
+  "technique": "path-tracing",
+  "variant": "Wavefront SDF tracer, photometric units",
+  "repo": "lampmaker/ShadyTracer",
+  "sha": "3cca824be81626aec642fc2b46fd1afdd9926d91",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "March rays through a code-defined distance field in resumable GPU queues, answer scene questions in a separate surface pass, shade with layered GGX lobes and MIS light sampling, and accumulate unclipped luminance-scaled RGB with a per-pixel error estimate.",
+  "needs": "- Compute shaders with storage buffers, indirect dispatch, u32 atomics with compare-exchange, and float/u32 bit casts.\n- A conservative scene function: position → signed distance, with optional unit outward normal and material. An overestimating field breaks marching.\n- A deterministic per-invocation random generator.\n- Scene lengths in metres (proposed), environment and emitters in cd/m² as linear Rec.709 RGB, and an exposure-derived display-white luminance.\n- Working knowledge of Monte Carlo estimators and GGX.\n\nNo BVH, triangle mesh or hardware ray tracing is required. The minimal build below covers opaque and transmissive surfaces, a sun/sky environment and optional area lights. Photon tracing, photon maps, haze, lenses, coatings and dispersion are extensions and are left out.",
+  "mechanism": "**Observed: wavefront.** Two ray buffers alternate as input and output. A small kernel turns the live count into ceil(count / workgroup size) groups. March advances each ray a bounded number of steps; a comment gives 32. It then does one of two things:\n- Resolved rays (hit, escaped or exhausted) go to the shade queue.\n- Unfinished rays go to the other ray buffer and resume next iteration.\n\nShort and long rays therefore do not hold one long shader invocation together. The flip kernel toggles the read side, clears the shade count, and clears the new output's ray and shadow counts.\n\nAt each march point e = |distance|. The ray hits when e < tolerance; otherwise it moves e·stepscale. It escapes when dot(p,d) > 0 and |p|² > envRadius². Accumulated path length is deliberately not the escape test, because it carries across bounces. On the last pass, survivors are marked exhausted and sent to shade, so radiance already gathered is not lost.\n\nA surface kernel between march and shade asks the scene for the normal, material and medium beyond. It uses the field's own normal or three differences. Shade therefore contains no scene geometry code. It can still contain the environment code.\n\n**Observed: lobes.** With metallic m, transmission T and haze H, the BSDF is:\nf = m·f_metal + (1−m)[f_coat + T(1−H)f_trans + (1−T(1−H))f_base].\n- α = roughness². Below 0.001 the lobe is a delta: sampled, never evaluated.\n- Smith Λ = ½(−1 + √(1 + (αx²wx² + αy²wy²)/wz²)), G1 = 1/(1+Λ), G2 = 1/(1+Λo+Λi).\n- The dielectric interface uses exact unpolarised Fresnel with η = n_incident/n_beyond. It is 1 under total internal reflection.\n- Metal uses Schlick with F0 = colour, times 1 + F0(1/E1 − 1).\n- Opaque diffuse is base(1−Ec(o))(1−Ec(i)) / (π(1−Ec_avg)). Ec is the coat's own directional albedo, so the base receives what the coat did not reflect.\n\nVisible-normal sampling makes the reflected weight F·G2/G1(o), which needs no clamp. A rough interface draws its facet before choosing reflection or refraction, using r = Fh/(Fh + (1−Fh)·trans). Choosing by the macro-angle Fresnel would omit valid transmission past the critical angle.\n\nAlbedo tables are integrated once from the same GGX functions, using 32×32 samples per entry and the warp u.y = 1−(1−v)² with weight 2(1−v).\n\n**Observed: lights.** One random number selects a face light, a discovered emitter or the environment, and is rescaled between choices. Each density includes its selection probability. For a face or environment sample, the shadow ray carries β·f·|cos|·Le·w/p. For a discovered-emitter sample Le is left at 1, so the ray carries β·f·|cos|·w/p, and the occlusion kernel multiplies in the emission of whatever the ray hits. The bounce ray stores the matching environment weight and BSDF density. Delta events keep weight 1.\n\n**Observed: units.** Environment code returns cd/m². The framebuffer holds float bits, added by compare-exchange, so bright suns and dim contributions share one range. NaN, infinity and negative luminance are refused and counted. A single negative channel is allowed, because an out-of-gamut light may have one.\n\n**Limits of the supplied source.** Some parts are absent or cut:\n- the occlusion kernel body and the camera-ray generator;\n- the body of the MIS weight function (a comment calls it the power heuristic);\n- light-pick helpers, the tolerance formula and the host loop;\n- the code setting the coat pick probability and the final density expression.\n\nReplacements for these are marked as proposed.",
+  "differs": "The Godot entry bakes triangle lightmaps, tinybvh covers triangle-BVH construction, and the two SamG-Coder entries trace voxel bricks, one with a hardware micromap path as well. This implementation has no triangle hierarchy in its supplied path: it marches code-defined distance functions through resumable GPU queues. Its depth lies elsewhere, in separate scene and shading kernels, albedo-coupled GGX layers, MIS light sampling, and cd/m² accumulation with an error estimate. The trade-off is repeated field evaluation, which grows with scene complexity, and reliance on a conservative distance bound. Pick it for procedural or CSG scenes, optics and lighting studies needing physical units. Prefer the BVH or voxel approaches for large mesh or foliage worlds.",
+  "contract": "**Ray (proposed 96 bytes).** Position (m), unit direction, accumulated radiance (cd/m² RGB), throughput β (dimensionless RGB), pixel index, state, march steps, bounces, refractive index, leg length (m), tmax (m), environment MIS weight, previous BSDF pdf (sr⁻¹), flags.\n\n**Shade item.** A copy of the ray and hit distance, plus normal, material and next-medium index. The surface pass writes it, shade reads it, and the next flip invalidates it.\n\n**Material.** Base colour [0,1], roughness [0,1], metallic, transmission, specular (0.5 = physical interface, 0 = no coat), IOR, and emission (cd/m²).\n\n**Spaces.** Distances, hits and lights are in world space. BSDF directions are in a local orthonormal frame (s, t, n) with +z as the normal n; because t = s × n, s × t = −n, so the frame is left-handed. Both view and light directions point away from the surface.\n\n**Units.** f is sr⁻¹, solid-angle pdfs are sr⁻¹, solid angle is sr. ∫L cosθ dω is lux per colour channel when RGB is scaled so that Y = 0.2126R + 0.7152G + 0.0722B is cd/m². A uniform sun disc of illuminance E at normal incidence has luminance E/Ω.\n\n**Per-pixel storage.** The frame holds three float-bit words plus a finished-path count. Accumulation holds three float-bit words plus a running count, equal to the previous count capped at the window, plus one; this is not the window's effective sample count. Moments hold luminance variance V and squared-weight sum S. An optional light-tracing splat buffer has the frame's stride.\n\n**Lifetime.** Queues and frame contributions last one sample. Accumulation and moments last until a camera, scene or light change. Albedo tables last until the BSDF functions or table layout change.\n\n**Boundaries.** All geometry must lie inside envRadius. Reject zero directions and non-finite distances. Refraction with no real solution carries zero weight. Output is linear signed RGB in cd/m²; apply exposure, gamut clipping and transfer once, at display.",
+  "steps": [
+    "Build and test the distance field on the CPU first. Sphere: |p|−r. Box: q=|p|−b, distance = length(max(q,0)) + min(max component of q, 0). Union is min, intersection is max, subtraction is max(a,−b). Return an analytic normal where cheap and mark it absent otherwise. Guard normalisation at centres and axes.",
+    "Allocate two ray queues, one shade queue, two shadow queues, counters, frame, accumulation and moments. Implement atomic append with a bounds check. Create indirect-argument kernels that use (count + 63)/64 in integer division, with the shadow count first clamped to its capacity.",
+    "Generate one jittered camera ray per pixel into queue 0. Set β=1, radiance=0, index=1, environment weight=1, previous pdf=−1 and state=active. Set count0 to the number of rays, all other counts to 0, and read side to 0. Seed random numbers from sample, queue index and march-step count.",
+    "Write the resumable march kernel. For up to 32 evaluations: evaluate the field, test limits, escape and hit, append any resolved ray to shade, otherwise advance. Save an unfinished ray to the opposite queue. On the last pass, mark it exhausted and append it to shade instead.",
+    "Write the surface kernel for active hits only. Use the supplied normal or central differences, then turn the shading normal toward the viewer and record whether the ray is inside. Fetch the material. For a transmissive surface, find the index beyond by evaluating the scene a small offset across the surface. Store the answers beside the hit.",
+    "Implement GGX D, Λ, G1, G2, visible-normal sampling and exact Fresnel as pure functions. Run a one-time kernel to integrate Ec[ior][roughness][mu] and E1[roughness][mu], then compute Ec_avg = 2∫E·mu dmu. Start with isotropic tables of 16×32×32 and 32×32.",
+    "Construct one lobe description per hit and pass it to three functions: evaluate, density and sample. Add metal, coat and diffuse first and verify the white furnace. Then add delta and rough refraction. Give every nonzero lobe a nonzero selection probability.",
+    "In shade, add escaped environment light, handle emitters, queue one light sample, then sample one bounce. Proposed, because the supplied lines do not show this code: when a path ends, deposit its radiance and add one to the pixel's path count, which resolve divides by. Append living paths to the opposite ray queue with a new leg length and step count.",
+    "Write the occlusion kernel using the same distance function. Resume long shadow rays through their own two queues. Deposit only when the ray escapes (environment sample) or reaches tmax (face sample); a surface found earlier deposits nothing.",
+    "After all passes and shadow rounds finish, run one resolve invocation per pixel. Exchange frame words to zero, form the sample mean, update accumulation and moments, then display. Expose the refused, flushed, dropped-shadow and cut-shadow counters."
+  ],
+  "integration": "**Proposed frame order**\n1. On reset, set the history window to 0. Otherwise use min(samples so far, limit).\n2. Generate camera rays and initialise counters.\n3. Repeat for the pass budget: prepare march args → march → prepare shade args → surface → shade → prepare occlusion args → occlude the shadow read side → flip.\n4. Run extra occlusion/shadow-flip rounds until the shadow queue is empty or its step limit is reached.\n5. Resolve, then display.\n\nA shadow ray written by shade goes to the write side and is traced on the next iteration. The observed renderer skips light sampling on the last pass, and the bounce then uses weight 1.\n\n**Values**\n\n| Value | Setting | Status |\n|---|---|---|\n| Occlusion steps per dispatch | 32 | observed |\n| Delta threshold on α | 0.001 | observed |\n| Glossy limit for the photon split | α ≥ 0.05 | stated in a source comment; not needed here |\n| Contribution cutoff | 1e-7, or 1e-9 for discovered emitters | observed |\n| Workgroup | 64 | proposed |\n| Hit tolerance ε | max(1e-4 m, 4·float spacing at \\|p\\|) | proposed |\n| Ray-origin offset | 20ε | proposed |\n| Step scale | 0.9 | proposed |\n| Step limit per leg / bounces | 512 / 12 | proposed |\n| Pass budget | 64 | proposed, tune with the flushed counter |\n\n**Lobe rules**\n- coatK = mix(2·specular, 1, T) for haze 0 and no tint.\n- Coat reflectance is F = min(coatK·Fresnel, 1).\n- Coat pick ps (proposed) is the largest channel of F at the view angle. When T < 1, cap it at 0.95.\n- Diffuse pick is pd = (1−ps)(1−T). Pick metal with probability m, else diffuse with (1−m)pd, else the interface.\n- Glossy interface weight: F·(G2/G1)/((1−pd)r).\n- Rough refraction weight: T(1−F)·tint·(G2/G1)/((1−pd)(1−r)).\n- For a delta interface, reflect with weight F/ps, or refract with weight (1−F)·tint/(1−ps) for T=1. For partial T, choose the refraction branch with probability (1−ps)T and give it the same weight. If a branch's probability is 0, never select it.\n- Cosine-sampled diffuse weight (derived): base(1−T)(1−Ec(o))(1−Ec(i)) / ((1−Ec_avg)·pd).\n- Reflection density (derived), with one common r for the drawn half vector: [m + (1−m)(1−pd)r]·G1(o)D/(4oz) + (1−m)pd·iz/π.\n\nThis convention carries basic radiance through interfaces, so do not add an n² factor to refraction weights. Divide emission met inside a medium by n². In the minimal build, treat all transmission as unavailable to light sampling and keep its MIS weight at 1.\n\n**Light rules**\nProposed environment density above the surface:\npE = s·[inside sun cone]/Ω + (1−s)/(2π), with s = 0.5 when a sun exists and 0 otherwise.\nSample the cone with q = u·(1−cosθs), cosθ = 1−q, sinθ = √(q(2−q)). Test membership with a positive dot product and |L×S|² ≤ sin²θs. This avoids comparing nearly equal cosines.\n\nFor a rectangle light of area A, p = pick·distance²/(A·cos_light). Set tmax just short of the light. If face-light picking has probability fs, multiply pE by 1−fs.\n\nProposed power heuristic: w(a,b) = a²/(a²+b²).\n- Light sample: w(pLight, pBSDF).\n- Escaped bounce: w(pBSDF, pE).\n- Hit light face: w(pBSDF, that face's area density converted to solid angle).\n- Camera rays, deltas and directions light sampling cannot propose: 1.\n\n**Deposit and resolve**\nRefuse non-finite RGB and negative Y. The optional clamp for indirect light only is:\ncap = max(clampSetting, 1)·displayWhite; if Y > cap, scale RGB by cap/Y.\nA directly visible source is exempt. Leave the clamp off for reference images, since it is biased.\n\nLet x = frameSum/pathCount + splat, k = min(oldCount, window), c = k+1, w = 1/c. Compute d from the old mean, with d = 0 when k = 0:\n- mean ← (mean·k + x)/c\n- V ← (1−w)(V + w·d²)\n- S ← (1−w)²S + w²\n\nFor S < 1, standard error = √(S·V/(1−S)). For S = 1 report \"unknown\", not zero.\n\n**Fallbacks.** If a float-bit atomic deposit is unavailable, sort contributions by pixel and reduce them. If the shadow queue overflows, count the drop and split the sample into smaller batches. A clamped dispatch is safe but loses light.",
+  "cost": "**Tables, derived from the observed sizes**\n- Isotropic: 16·32·32 + 16·32 + 32·32 = 17,920 floats = 71,680 bytes.\n- Full anisotropic set: 1,136,128 floats = 4,544,512 bytes (about 4.33 MiB).\n- The full build evaluates 1,131,520 entries × 1,024 samples, about 1.16 billion sampled reflections, once. The isotropic subset is 17,408 entries, about 17.8 million samples.\n\n**Image at 1920×1080.** Frame, accumulation and splat take 16 bytes each and moments take 8. That is 56 bytes/pixel, or 116,121,600 bytes. Without splats it is 40 bytes/pixel.\n\n**Queues, using the proposed 96-byte ray.** Two ray and two shadow queues cost 384 bytes per slot. A batch of 1,048,576 slots uses 384 MiB, plus shade items. Split images into batches when a buffer exceeds the device's binding limit.\n\n**Work.** March makes at most 32 distance evaluations per live ray per pass. A field of K primitives without culling therefore costs at most 32K primitive evaluations. Difference normals and medium queries add more. Shading adds one bounce and at most one light sample per hit.\n\n**Profiling plan.** Timestamp every kernel separately and log input rays, shaded hits and shadow rays per pass. Plot march time against rays × evaluations, not pixels. Test open, enclosed and glass scenes. Compare pass budgets by flushed rays and by error at equal time. An optional observed step cache stores empty balls in a grid; add it only after distance evaluation is shown to dominate. No timings were measured for this guide.",
+  "risks": "- **Holes or tunnelling:** the distance overestimates, often after non-uniform scaling or warping. Sample random points and compare with a brute-force nearest surface; lower the step scale.\n- **Speckled self-shadowing:** origin offset is not larger than the tolerance. Display the first shadow distance and compare it with ε.\n- **Dark corridors or glass:** paths or shadow rays run out. Inspect flushed and cut-shadow counters, then raise budgets.\n- **GPU stall growing every pass:** an over-capacity append count drives an unclamped dispatch. Assert processed count ≤ capacity.\n- **Light from the previous sample:** resolve returned before clearing all frame words. Exchange every word first.\n- **Double-bright sun:** one strategy is unweighted, or cone tests differ. Render light-only, BSDF-only and MIS images; their means must agree.\n- **Glass casts a plain black shadow with no transmitted sun:** transmitted rays were weighted against a light strategy that cannot reach them. Force weight 1 there.\n- **White material darkens:** tables and lobe use different roughness, IOR or clamping. Run the furnace and print Ec, E1 and the lobe weights.\n- **Rough glass loses light:** reflection was chosen by macro-angle Fresnel. Choose after drawing the facet.\n- **Hue shifts in highlights:** channels were clamped separately. Clamp luminance with one scale.\n- **Whole scene turns flat and dark:** the firefly cap is an absolute low luminance. Tie it to display white.\n- **NaN survives detection:** the compiler assumed finite math. Test the exponent bits.\n- **Error reads zero after reset:** S = 1 has no variance information. Report it as unknown.",
+  "fixture": "**A. March.** Plane z=0, origin (0,0,2), direction (0,0,−1), step scale 0.9, ε=0.001 m. Successive distances are 2, 0.2, 0.02, 0.002, 0.0002. The fifth evaluation hits after 4 moves, with travel 1.9998 m.\n\n**B. MIS and units.** Lambert floor: base 0.5, specular 0, metallic 0, transmission 0, uniform environment 100 cd/m², no sun, no occluder. Both strategies happen to propose cosθ=0.5.\n- f = 0.5/π = 0.159155 sr⁻¹.\n- pLight = 1/(2π) = 0.159155; pBSDF = 0.5/π = 0.159155. Both weights are 0.5.\n- Light contribution = 0.159155·0.5·100·0.5/0.159155 = 25 cd/m².\n- Bounce contribution = β 0.5·100·0.5 = 25 cd/m².\n- Total for this pair = 50 cd/m², also the exact converged answer. Other random pairs may differ individually.\n\n**C. GGX.** α=(0.25,0.25), view o=(0,0,1), random pair (0,0.5).\n- Half vector ≈ (0.242536, 0, 0.970143).\n- Reflected direction ≈ (0.470588, 0, 0.882353).\n- D ≈ 1.437368, reflection pdf = D/4 ≈ 0.359342 sr⁻¹.\n- Λ(i) ≈ 0.004425, so G2/G1(o) ≈ 0.995595.\n- Dielectric Fresnel at normal incidence from air into IOR 1.5 = 0.04.\n\n**D. Resolve.** Sample 1 has two paths summing to 100 cd/m² and splat 10, so x=60. Sample 2 is x=40, with a window of at least 1. All values are grey, so luminance equals each channel.\n- After sample 1: mean 60, V=0, S=1, error unknown.\n- Sample 2: w=0.5, d=−20, mean=50, V=0.5(0+0.5·400)=100, S=0.25+0.25=0.5.\n- Standard error = √(0.5·100/0.5) = 10 cd/m².\n\n**E. Queue and clamp.** 65 rays at workgroup 64 dispatch 2 groups. Display white 1,000 cd/m² with clamp 4 gives cap 4,000; an indirect grey contribution of 8,000 becomes 4,000, while a direct one stays 8,000.",
+  "test": "These are acceptance checks to run; none was executed for this guide.\n\n**Normal**\n1. Reproduce fixtures A–E. Require exact integers and relative error below 1e-4 for floats.\n2. Render the uniform-environment floor for 4,096 samples with light-only, BSDF-only and MIS. Each mean must be 50 cd/m² within 3 measured standard errors.\n3. Histogram one million sampled reflections at oz = 0.2, 0.6 and 1 with α = 0.04, 0.25 and 1. Compare bin counts with the integrated pdf, merging bins with expected count below 5. Investigate any chi-square p-value below 0.001 and repeat with a fresh seed.\n\n**Boundary**\n1. Fresnel must be 1 past the critical angle. Delta roughness must return zero evaluation and density.\n2. Queue counts 0, 1, 64 and 65 must dispatch 0, 1, 1 and 2 groups.\n3. Fill a shadow queue past capacity: no out-of-bounds access, dispatch limited to capacity, and drops counted.\n4. Deposit NaN, infinity and negative-Y colour: buffer unchanged, refusal count 3. Deposit a colour with one negative channel but positive Y: values preserved.\n5. Set the window to 0 with old mean 1e20: the new sample replaces it with V=0 and S=1.\n\n**Regression**\n1. White furnace at 100 cd/m²: opaque dielectric and white metal, roughness 0.1, 0.3, 0.5 and 0.8, isotropic, energy tables on. Proposed acceptance: mean within 0.5% plus 3 standard errors, bounce cap high enough that raising it changes nothing measurable.\n2. Repeat with rough glass spheres; compare against a high-bounce reference and confirm transmission exists past the macro critical angle.\n3. Move the camera and change light intensity. No old-frame light may remain after one reset sample.\n4. Halve the march steps per dispatch while doubling the pass budget. With no flushed or cut rays in either run, means must agree within 3 combined standard errors.",
+  "evidence": [
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 56,
+      "end": 59,
+      "symbol": "OCCLUDE_STEPS"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 67,
+      "end": 108,
+      "symbol": "scStep"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 202,
+      "end": 245,
+      "symbol": "badDeposit"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 251,
+      "end": 272,
+      "symbol": "groups_for"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 294,
+      "end": 317,
+      "symbol": "shadowcap"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 358,
+      "end": 387,
+      "symbol": "prog_flip"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 414,
+      "end": 461,
+      "symbol": "prog_resolve"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 463,
+      "end": 494,
+      "symbol": "moments"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 913,
+      "end": 947,
+      "symbol": "RAY_ESCAPED"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 949,
+      "end": 976,
+      "symbol": "lastpass"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 1014,
+      "end": 1064,
+      "symbol": "prog_surface"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 1292,
+      "end": 1326,
+      "symbol": "skyLuminance"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 13,
+      "end": 20,
+      "symbol": "mtlOrthonormalBasis"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 36,
+      "end": 73,
+      "symbol": "interfaceReflectP"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 164,
+      "end": 219,
+      "symbol": "makeLobes"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 296,
+      "end": 317,
+      "symbol": "lobesEval"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 347,
+      "end": 356,
+      "symbol": "interfaceReflectP"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 450,
+      "end": 509,
+      "symbol": "lobesSample"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 510,
+      "end": 521,
+      "symbol": "transTint"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 1221,
+      "end": 1278,
+      "symbol": "lightFaceShare"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 1279,
+      "end": 1333,
+      "symbol": "misWeight"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 1384,
+      "end": 1421,
+      "symbol": "prevPdf"
+    },
+    {
+      "path": "lib/pathtracer/core/microfacet.js",
+      "start": 39,
+      "end": 70,
+      "symbol": "ALPHA_MIN"
+    },
+    {
+      "path": "lib/pathtracer/core/microfacet.js",
+      "start": 76,
+      "end": 122,
+      "symbol": "mfSampleVNDF"
+    },
+    {
+      "path": "lib/pathtracer/core/microfacet.js",
+      "start": 123,
+      "end": 138,
+      "symbol": "fresnelDielectric"
+    },
+    {
+      "path": "lib/pathtracer/core/microfacet.js",
+      "start": 277,
+      "end": 315,
+      "symbol": "MF_SQRT_SAMPLES"
+    },
+    {
+      "path": "lib/pathtracer/core/microfacet.js",
+      "start": 317,
+      "end": 347,
+      "symbol": "prog_mf_lut_avg"
+    },
+    {
+      "path": "lib/pathtracer/core/sdf.js",
+      "start": 82,
+      "end": 93,
+      "symbol": "inSunDisc"
+    },
+    {
+      "path": "lib/pathtracer/core/sdf.js",
+      "start": 130,
+      "end": 146,
+      "symbol": "sampleSunCone"
+    },
+    {
+      "path": "lib/pathtracer/core/sdf.js",
+      "start": 197,
+      "end": 223,
+      "symbol": "envRadiance"
+    },
+    {
+      "path": "lib/pathtracer/core/sdf.js",
+      "start": 273,
+      "end": 281,
+      "symbol": "opSubtraction"
+    }
+  ],
+  "files": [
+    "lib/pathtracer/core/wavefront.js#L56-L59",
+    "lib/pathtracer/core/wavefront.js#L67-L108",
+    "lib/pathtracer/core/wavefront.js#L202-L245",
+    "lib/pathtracer/core/wavefront.js#L251-L272",
+    "lib/pathtracer/core/wavefront.js#L294-L317",
+    "lib/pathtracer/core/wavefront.js#L358-L387",
+    "lib/pathtracer/core/wavefront.js#L414-L461",
+    "lib/pathtracer/core/wavefront.js#L463-L494",
+    "lib/pathtracer/core/wavefront.js#L913-L947",
+    "lib/pathtracer/core/wavefront.js#L949-L976",
+    "lib/pathtracer/core/wavefront.js#L1014-L1064",
+    "lib/pathtracer/core/wavefront.js#L1292-L1326",
+    "lib/pathtracer/core/materials_pbr.js#L13-L20",
+    "lib/pathtracer/core/materials_pbr.js#L36-L73",
+    "lib/pathtracer/core/materials_pbr.js#L164-L219",
+    "lib/pathtracer/core/materials_pbr.js#L296-L317",
+    "lib/pathtracer/core/materials_pbr.js#L347-L356",
+    "lib/pathtracer/core/materials_pbr.js#L450-L509",
+    "lib/pathtracer/core/materials_pbr.js#L510-L521",
+    "lib/pathtracer/core/materials_pbr.js#L1221-L1278",
+    "lib/pathtracer/core/materials_pbr.js#L1279-L1333",
+    "lib/pathtracer/core/materials_pbr.js#L1384-L1421",
+    "lib/pathtracer/core/microfacet.js#L39-L70",
+    "lib/pathtracer/core/microfacet.js#L76-L122",
+    "lib/pathtracer/core/microfacet.js#L123-L138",
+    "lib/pathtracer/core/microfacet.js#L277-L315",
+    "lib/pathtracer/core/microfacet.js#L317-L347",
+    "lib/pathtracer/core/sdf.js#L82-L93",
+    "lib/pathtracer/core/sdf.js#L130-L146",
+    "lib/pathtracer/core/sdf.js#L197-L223",
+    "lib/pathtracer/core/sdf.js#L273-L281"
+  ],
+  "excerpted": [
+    "lib/pathtracer/core/wavefront.js",
+    "lib/pathtracer/core/materials_pbr.js"
+  ],
+  "blobs": {
+    "lib/pathtracer/core/wavefront.js": "38eef35db5f59606ea327c215b82b3421c7e084f",
+    "lib/pathtracer/core/materials_pbr.js": "944d2b8db96b4361b6d8461aef6efabb2f15ab79",
+    "lib/pathtracer/core/microfacet.js": "b562dc0664936cafb500823d698ccbf2fd306f09",
+    "lib/pathtracer/core/sdf.js": "98c5a1b58b90d39872c7eb56279c12b42cb65774"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "For a rectangle light of area A, the solid-angle density is pick·distance²/(A·cos_light).",
+        "verdict": "unsupported",
+        "note": "The body of lightFaceDensity is not among the supplied lines."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:57:00.886Z"
+  },
+  "brief": "In-engine view: one large glass LED collimator lens on a dark optics bench, throwing a warm beam and caustics onto a screen. Thin overlay: three rays step toward the lens as chains of touching distance circles that shrink near glass. Two hit quickly, ending in bright dots. The grazing third uses up a fixed run of cyan circles, then resumes in amber circles, showing unfinished rays carried into the next pass. No text, numbers, logos or interface."
+}

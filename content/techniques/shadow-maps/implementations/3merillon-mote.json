@@ -1,0 +1,247 @@
+{
+  "id": "shadow-maps--3merillon-mote",
+  "technique": "shadow-maps",
+  "variant": "amortized nested ground charts",
+  "repo": "3merillon/mote",
+  "sha": "3e4bf52c18e40f9cafe2e410666ef82bb8c74f64",
+  "tech": "WGSL / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Splat ground bricks into world-snapped, doubling-size sun height charts, redraw only the neediest few each frame, cross-fade redraws, and combine every chart's filtered occlusion per receiver.",
+  "needs": "Compute shaders with 32-bit atomic max and indirect dispatch; layered depth textures with linear comparison sampling; a layered four-channel float texture; CPU double precision for world positions. Scene input: ground split into bricks, each with a bounding centre and reach, splat spacing, count, mean normal axis, normal spread and a refinement hierarchy, plus a position and unit normal per splat. Order splats so that any prefix is a usable coarse subset (a requirement inferred from prefix thinning). Per-frame input: eye position, unit direction to the sun, distance to nearest ground, and a counter of bricks built.\n\nNot supplied: the shader that turns the height store into depth and tile extrema, the shared frame/brick declarations (including CHUNK and the global splat radius factor F.radius, called R below), and the final shading call. Replacements for these are marked Proposed.",
+  "mechanism": "OBSERVED. Chart level L has half-edge H=0.5·2^L metres, edge E=2H and texel E/2048. Up to 20 consecutive levels start at a moving level `from`. A chart is an orthographic height field seen from the sun. Larger stored height is nearer the sun, so a comparison returning 1 when receiver < stored measures occlusion.\n\nBrick assignment. Only built, unopened bricks whose parent is open (or absent) are used. A chart holds a brick if |brickCentre−chartMiddle|+reach ≤ share·H. The brick goes into due charts around the smallest fitting level. A hollow chart skips it only when the next finer chart holds it at share 0.55 and the current chart holds it at share 0.275. Bricks too coarse for small charts go to the first level where their splats fit a 48-texel radius limit. Fully refined bricks facing away are culled when dot(sunAxis,brickAxis) < −spread.\n\nThinning. With t=spacing/texel, the kept count is ceil(min(d·t²,1)·count), clamped to 1..count. The density factor d is 1, except on sun charts with H<768 m, where d=mix(1,1.45,smoothstep(0.45,0.75,spread)).\n\nSplatting. Each disc is rasterized as a leaning ellipse with a per-texel height and written by atomic maximum. On near charts, narrow discs are widened to close pinholes. The word holds an 8-bit drawing number above a 24-bit height, so stale content loses without a clear.\n\nScheduling. A chart stays put until redrawn. Need combines eye displacement, sun displacement and age. Normally two sun charts are drawn, at most six. A redraw goes into a spare layer while the old one is kept for a fade.\n\nLookup. Every held chart covering the receiver is tested, and the maximum occlusion wins, because each brick normally lives in only one or two charts. A chart is less certain about close casters near its rim and inside its hole. There it still answers for distant casters. Old and new sets are each reduced by maximum before blending, instead of blending chart by chart.\n\nPenumbra width comes from the interpolated highest height in the surrounding tiles minus receiver height. This is a conservative height bound, not a per-pixel blocker average.",
+  "differs": "Filament fits cascades to camera slices and packs mixed light types into an atlas. This implementation serves one sun with eye-centred charts that persist across frames, redraws a budgeted few, and cross-fades them. Spark Shadow's Gaussian splats write tilted conditional depth and its receivers get one nine-tap value per splat; here opaque terrain discs use atomic maximum and receivers get a cubic-plus-ring filter whose width follows caster height. TheRealMJP's moment approach stores filterable depth statistics; this keeps ordinary depth plus tile extrema for early exits. The price is substantial memory, intricate hole and handoff rules, and a conservative penumbra estimate. Pick it for very large splatted terrain with a slowly moving sun; choose the others for local lights, translucent splats or prefiltered shadows.",
+  "contract": "OBSERVED. Chart record: level, hole flag, middle, aim point, eye position when drawn, right/up/towards axes, sun direction it was drawn for, and draw turn. The CPU scheduler owns records, current and previous layer indices, and fade progress.\n\nCoordinates: right×up=towards, where towards points at the sun. For eye-relative position rel in metres, p=(rel·right, rel·up, rel·towards)/E + bias, where bias is (eye−middle) projected on those axes over E, plus 0.5. Valid xy is [0,1]; height uses the same unit, chart edges.\n\nGPU data:\n- Depth: 2048², 16-bit unorm, 36 layers (20 charts plus 16 spare). Cleared to 0, meaning no caster.\n- Tiles: 256² RGBA16F, one per 8×8 texels, storing height−0.5. As the lookup reads them: x/y are highest/lowest including neighbouring tiles; z/w are highest/lowest in the tile itself.\n- Work heights: six 2048² u32 rooms.\n- Lookup row per chart and per predecessor: axes over E, biases, packed drift, packed finer-chart ball, layer.\n\nBoundaries: outside xy, or biased height ≥1, gives zero occlusion. Drawn height is clamped to 0.0001..0.99999. Output is a scalar: 1 means full sun, 0 means fully shadowed. A layer may not be reused while either the current chart or a fading predecessor occupies it.",
+  "steps": [
+    "Build the data model. Create chart records, 20 current slots indexed by level mod 20, 20 predecessor slots, a 36-layer depth array, tile array and six height rooms. Give each room a drawing number from 1 to 255; on wrap, clear that room and restart at 1. Verify the coordinate transform on the CPU first.",
+    "Implement brick selection. For each eligible brick, compute guess=ceil(log2((|rel|+reach)/0.5)); test due levels from max(guess−1,from) to guess+2, below from+20. Apply the hold and hole tests. Also test fit=ceil(log2(max(R·spacing·2048/48,1))) when it lies beyond max(guess+2,from−1). Emit (brick, chart, chunk, count) batches after thinning with the density factor. Then write the indirect dispatch size as x=256, y=ceil(batches/256), z=1.",
+    "Implement disc splatting. Let f=max(n·towards,0.025), near=1−smoothstep(512,1024,H), and thin=near·s, where s rises smoothly from 0 at t=1 to 1 at t=0.45. Reject when n·towards < mix(0.02,−0.06,near). In texels, r0=min(R·max(spacing,texel)/texel,48), and r is the same with texel enlarged by mix(1,1.25,thin) inside the maximum, never below r0. Let lean=−(n·right,n·up)/f, and inward=f/max(f,min(mix(0.92,1.18,thin)·near/max(r,1),1)). For texel-centre offset o, rise=o·lean; slope=rise·inward if rise>0, else rise. Accept |o|²+slope² ≤ r². Clamp rise below by −r0·sqrt(1−f²), and above by the smaller of that magnitude and sqrt(max(0,r0²−|o|²)). Atomically maximize height p.z+rise/2048.",
+    "Resolve each drawn room. Proposed: a word whose top byte matches the current drawing number yields its low 24 bits/16777215; any other word yields 0. Write this to the chart's depth layer, reduce 8×8 blocks to min/max, then expand over the 3×3 tile neighbourhood to fill the four tile channels. Round maxima up and minima down so early exits stay conservative.",
+    "Implement the scheduler: smallest-level hysteresis, sun lead, need scoring, layer allocation, world-grid snapping and fades, using the rules in integration. Initially redraw all charts at once to obtain a reference, then enable the budget.",
+    "Implement single-chart lookup in this order: bounds, bias, tile rejection, certainty, distant-caster start, drift shift, local-tile exit, filter. Then implement the old/new combination across all held charts and connect the scalar to direct sunlight."
+  ],
+  "integration": "UPDATE ORDER. OBSERVED: plan and upload records → clear work counters and worn rooms → select bricks → finalize indirect size → splat → one depth pass per due sun chart → tile extrema → tile neighbourhood. Proposed: shade after this.\n\nSMALLEST LEVEL (observed). wish=log2(max(nearest,0.001)/0.5)+1 and off=wish−from. Change when off<−1.1, off>1.3, or off>0.9 with the next chart fully faded in. The target is round(wish) clamped to 0..22, normally reached one level per frame.\n\nSUN MOTION (observed). step=sun−previousSun. Count frames without a step. Reset swing to zero if that count exceeds 20, if |step|>0.05, or if the forced-refresh value `hurry` is positive; otherwise swing=0.75·swing+0.25·step. Let turning=|swing|. The drag value q approaches clamp((turning−0.0005)/0.0007,0,1), rising at most 1/8 and falling at most 1/32 per frame. Draw charts for normalize(sun+swing·lead/turning), with lead=max(0.0036(1+q),min(0.018,1.5·turning)); when turning is zero use the sun itself.\n\nNEED (observed). A missing chart scores 1000−level. Otherwise pressing=10·stray/H+turned. Stray is the eye's distance from the segment joining the eye position at drawing time to the aim point. With s the distance between the current sun vector and the chart's drawn sun vector:\n- Moving sun: turned=s/(0.0024(1+q)) if the sun has passed the drawn direction along swing, else 0.\n- Still sun: turned=min(s/0.0012,1.1), uncapped when s>0.02.\naged=age·(1+hurry)/span, where age is the number of frames since the chart was drawn. need=pressing+min(aged,2) when hurry is zero. The ordinary span is 30 frames, or 200 after more than 60 settled frames; newly arriving ground uses other spans. When hurry is positive, need=pressing+aged: the age term is multiplied by (1+hurry) and also loses its cap of 2. After the smallest level steps up, the new smallest chart gets pressing 500 to fill its middle.\n\nConsider need≥0.99. Skip a fading chart while turned<1.7 and the eye is within 0.18H of its aim point, but speed its fade if necessary. Take the neediest. Visit the rest by pressing: each needs at least 1.0, a bar that rises 0.2 per accepted chart, unless its eye displacement exceeds 0.16H. Stop at six and top up to two from remaining candidates. Draw fine to coarse.\n\nPLACEMENT (observed). course=0.75·course+0.25·eyeStep, zeroed under hurry. Remove only its component upward from the world centre; sideways and downward motion stay. Aim at eye+course′·min(45,0.06H/|course′|), using no lead when course′ is zero. Snap all three chart axes to texel multiples measured from an anchor, renewed when the eye is over 5000 m away.\n\nFADE (observed). Default is 8 frames; age-only redraws use 16 if more than four spare layers remain. Under a moving sun use round(0.75·0.006(1+q)/turning), clamped to 1..48. Keep a predecessor only if the sun moved less than 0.02 and a spare layer exists. If little of the current drawing is visible, the existing predecessor may stay while the current layer is overwritten. Without a layer, low-pressure redraws wait; urgent ones appear at once.\n\nRECEIVER BIAS (observed). p is the chart position, n the unit normal expressed in chart axes, and cell the ground spacing in metres. z=max(p.z+own·max(1.6/2048,2.5·cell/E)/max(n.z,0.025),0.00005). own is 1 except in a hollow chart coarser than fit(cell); there own=smoothstep(0.048125,0.130625,|p−0.5|). fit(cell) is the build-stage fit formula with cell as spacing.\n\nCERTAINTY (observed). For radius r in half-edges:\n- r>0.8: 1−smoothstep(0.8,0.92,r). If the next chart is flagged apart, use at least 0.01·(1−smoothstep(0.92,1,r)).\n- Otherwise: smoothstep(0.31,0.38,r) when treated as hollow, else 1.\nThe main lookup uses r=|2((p.xy,z)−0.5)| with biased z, and treats a chart as hollow only under the same hollow-and-coarser condition.\n\nIf certainty is zero, only casters beyond an exit height count. With v=2((p.xy,z)−0.5) and |v|<0.5, exit=z+0.5·max(0,sqrt(max(0,0.38²−|v.xy|²))−v.z), shortened if the finer chart's actual ball is smaller. Toward the rim, the exit is where the sun ray enters the next chart's hole (radius 0.6 in this chart's half-edges), but no sooner than this chart's 0.92 ball. A distance of 2 effectively disables it.\n\nFILTER (observed). high is the linearly sampled neighbourhood maximum. solar=clamp(0.00465·max(0,high−z)·2048,0,9.6) texels, and reach=max(solar,1.58). Shift xy by drift·height, each component capped at 12 texels; height is high−z, blended by q toward a three-position caster search. Drift is the current sun's right/up components divided by max(sun·towards,0.5), and fades out over magnitudes 0.018 to 0.022.\n\nThe full filter combines a 4×4 cubic B-spline lookup, done with four bilinear comparisons, with eight ring comparisons. w=mix(0.74,0.90,smoothstep(0.8,2.2,solar)); occlusion=cubic(1−w)+ringMean·w. Comparison height follows the receiver plane, with slope reach limited to 1.5 texels, or 9 above level 10. Never compare below the exit height.\n\nPARTIAL CERTAINTY (observed). In the full filter only, if main certainty lies strictly between 0 and 1, multiply positive occlusion by a freshly computed factor. This second calculation uses the original unbiased p and always treats the chart as hollow. When the relevant neighbour is flagged apart, divide by the larger of the neighbour's and its own certainty. The result is at least clamp(50·(high−z−exitDistance)+0.5,0,1), with exitDistance also evaluated from the unbiased position. The under-12-tap path omits this factor.\n\nCOMBINE (observed). N and O are maxima over current and previous charts. For each chart, D=|new−old|. Sum A=ΣD·progress and B=ΣD. Free sun is 1−mix(O,N,A/B); if B≤0.0001 return 1−N. If places may be covered by neither set, first weight the new and old shares by min(1,20·certainty) of each set.\n\nPROPOSED minimal choices: 64 splats per batch, R tuned until flat ground has no holes, 6 to 8 levels, the 12-comparison filter only, and full redraw as fallback if batch capacity overflows. Multiply only direct sunlight by the output.",
+  "cost": "Derived from observed formats, excluding driver padding and the separate overhead charts:\n- Depth: 36·2048²·2 B = 288 MiB\n- Tiles: 36·256²·8 B = 18 MiB\n- Height rooms: 6·2048²·4 B = 96 MiB\n- Intermediate tiles: 6·256²·4 B = 1.5 MiB\n- Batch list: at least 2^19·8 B = 4 MiB\nTotal is about 407.5 MiB.\n\nA normal two-chart refresh resolves 8,388,608 texels; six charts resolve 25,165,824. Splat cost adds the covered texels of all selected discs. A full lookup costs at most 12 filter comparisons per chart drawing, plus row and tile reads and optional motion probes. A fading chart may need two lookups.\n\nProposed smaller setup: 8 levels plus 4 spare layers at 1024² 16-bit is 24 MiB of depth. Replace 2048 consistently and retune the texel-based limits.\n\nProfile selection, splatting, resolve, tile reduction and shading separately. Record due charts, batches, splats, texels visited, charts tested per pixel, early exits and fading charts. Test still, walking, fast-flight and sun-drag cases, reporting median and worst frames. No timings were measured for this guide.",
+  "risks": "- Pinholes of light on cliffs: over-thinning or sub-texel discs. Show kept count, the density factor and projected minor width.\n- Shadows flash between frames: batch overflow drops different bricks. Compare requested batches with capacity; the source also discards overflow, so size for the worst case.\n- Edges crawl as the eye moves: middle not snapped, or the grid origin follows the eye. Log middle/texel remainders relative to the anchor.\n- Rings of missing shadow between levels: hole and overlap rules disagree, or middles have separated. Colour pixels by certainty and by finer-chart ball.\n- Half-lit flash during redraw: each chart was blended before taking the maximum. Display N, O and the blend share.\n- Self-shadowing after refinement: bias ignores ground spacing. Plot both bias terms.\n- Old silhouettes reappear: drawing-number wrap without clearing. Force a wrap in a test.\n- Shadows jump while the sun is dragged: stale drift or swing not reset. Log pause count, step length, swing and lead.\n- Penumbra too wide beside a tall object: the neighbourhood maximum overestimates the actual blocker. Compare it with a brute-force blocker search; this is an inherent approximation.\n- Partial-certainty differences between quality modes: the low-tap path returns before that multiplier.",
+  "fixture": "Use a floating-point CPU reference with one non-hollow level-3 chart and no drift or predecessor. H=4 m and E=8 m. Set right=(1,0,0), up=(0,1,0), towards=(0,0,1). Receiver, eye and chart middle coincide, so p=(0.5,0.5,0.5). The normal is (0,0,1) and cell=0.001 m.\n\nColumns below 1024 store height 0.75, a caster 2 m above the receiver. All other columns store 0.5.\n\nBias: max(1.6/2048, 2.5·0.001/8)=max(0.00078125,0.0003125), so z=0.50078125. Neighbourhood maximum is 0.75.\nsolar=0.00465·0.24921875·2048=2.37336 texels, so w=0.90.\n\nThe receiver sits on a column boundary, so the cubic weights split evenly: cubic=0.5.\n\nFor ring direction x and radius share s, bilinear coverage is clamp(0.5−x·s·2.37336,0,1). The eight (x,s) pairs are (1,0.3429972), (−0.7373667,0.4850713), (0.0874193,0.5940885), (0.6084466,0.6859943), (−0.9847157,0.7669650), (0.8437466,0.8401681), (−0.2595856,0.9074852), (−0.4609271,0.9701425). Their y components do not affect this vertical edge.\nCoverages: 0, 1, 0.37674, 0, 1, 0, 1, 1. Sum 4.37674.\n\nOcclusion=0.1·0.5+0.9·4.37674/8=0.54238. Expected free sun: 0.45762, tolerance 0.0001 in the reference.\n\nHandoff example: one chart with old occlusion 0.25, new 0.75 and progress 0.25. D=0.5, A=0.125, B=0.5. Result occlusion=0.375, free sun=0.625 exactly.\n\nThinning example: count=100, spacing/texel=0.5, spread=0.6. On a near sun chart, d=1.225 and the kept count is ceil(30.625)=31. With H≥768 m it is 25.",
+  "test": "These are proposed checks; none was executed.\n\nNormal:\n1. Reproduce the three fixture results. The lookup must be within 0.0001 on the CPU; allow 0.01 on the GPU for depth and filter precision.\n2. An empty chart returns 1. A uniform caster over the full filter footprint, well above the exit height, returns 0.\n\nBoundary:\n3. p.x slightly below 0 or above 1 contributes no occlusion. Biased z≥1 contributes none.\n4. For a hollow chart treated as coarser, certainty at r=0.31, 0.345, 0.38, 0.80, 0.86 and 0.92 is 0, 0.5, 1, 1, 0.5 and 0 with no apart flag, within 0.000001.\n5. From zero swing, a 0.001 step gives magnitude 0.00025. Twenty still frames do not trigger the pause reset; the twenty-first does. A step of 0.051 or positive hurry zeroes swing immediately.\n6. Purely upward flight gives no placement lead. Downward flight keeps its lead, bounded by 45 frames of course and 0.06H.\n\nRegression:\n7. Move the eye by sub-texel amounts without a redraw; world-space shadow edges must stay fixed within floating-point tolerance. After redraws, middle offsets from the anchor remain integer texel multiples on all three axes.\n8. Run 256 drawings in one room, the last one empty. No earlier silhouette may survive.\n9. During a two-chart handoff where a caster moves from one chart to the other at equal occlusion, the combined value stays constant at every progress value.\n10. Never exceed six sun redraws per frame, never share an occupied layer, and record zero batch overflow over a repeatable flight and sun drag.\n11. Verify partial certainty with a biased height different from the unbiased one: the branch decision uses the former and the multiplier the latter.",
+  "evidence": [
+    {
+      "path": "src/shaders/chart.wgsl",
+      "start": 15,
+      "end": 29,
+      "symbol": "SUN_CHARTS"
+    },
+    {
+      "path": "src/shaders/chart.wgsl",
+      "start": 59,
+      "end": 78,
+      "symbol": "HELD_BY_NEXT"
+    },
+    {
+      "path": "src/shaders/chart.wgsl",
+      "start": 79,
+      "end": 87,
+      "symbol": "pack_height"
+    },
+    {
+      "path": "src/shaders/chart-cut.wgsl",
+      "start": 16,
+      "end": 39,
+      "symbol": "dense"
+    },
+    {
+      "path": "src/shaders/chart-cut.wgsl",
+      "start": 43,
+      "end": 93,
+      "symbol": "guess"
+    },
+    {
+      "path": "src/shaders/chart-splat.wgsl",
+      "start": 40,
+      "end": 63,
+      "symbol": "min_minor"
+    },
+    {
+      "path": "src/shaders/chart-splat.wgsl",
+      "start": 73,
+      "end": 93,
+      "symbol": "atomicMax"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 23,
+      "end": 55,
+      "symbol": "HIGHEST"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 99,
+      "end": 113,
+      "symbol": "driftOf"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 123,
+      "end": 139,
+      "symbol": "ballOf"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 175,
+      "end": 186,
+      "symbol": "lookedUp"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 289,
+      "end": 308,
+      "symbol": "depth16unorm"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 358,
+      "end": 412,
+      "symbol": "wish"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 417,
+      "end": 434,
+      "symbol": "lead"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 501,
+      "end": 509,
+      "symbol": "worn"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 519,
+      "end": 560,
+      "symbol": "aged"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 561,
+      "end": 581,
+      "symbol": "chosen"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 584,
+      "end": 628,
+      "symbol": "goesOn"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 632,
+      "end": 654,
+      "symbol": "freeSlot"
+    },
+    {
+      "path": "src/gpu/charts.ts",
+      "start": 656,
+      "end": 698,
+      "symbol": "dispatchWorkgroupsIndirect"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 19,
+      "end": 56,
+      "symbol": "sun_free_of"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 61,
+      "end": 81,
+      "symbol": "sure_beside"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 122,
+      "end": 149,
+      "symbol": "cubic_shut"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 162,
+      "end": 191,
+      "symbol": "not_its_own"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 199,
+      "end": 237,
+      "symbol": "caster"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 241,
+      "end": 298,
+      "symbol": "shut_in"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 300,
+      "end": 339,
+      "symbol": "w_ring"
+    },
+    {
+      "path": "src/shaders/sun.wgsl",
+      "start": 345,
+      "end": 365,
+      "symbol": "how_much"
+    }
+  ],
+  "files": [
+    "src/shaders/chart.wgsl#L15-L29",
+    "src/shaders/chart.wgsl#L59-L78",
+    "src/shaders/chart.wgsl#L79-L87",
+    "src/shaders/chart-cut.wgsl#L16-L39",
+    "src/shaders/chart-cut.wgsl#L43-L93",
+    "src/shaders/chart-splat.wgsl#L40-L63",
+    "src/shaders/chart-splat.wgsl#L73-L93",
+    "src/gpu/charts.ts#L23-L55",
+    "src/gpu/charts.ts#L99-L113",
+    "src/gpu/charts.ts#L123-L139",
+    "src/gpu/charts.ts#L175-L186",
+    "src/gpu/charts.ts#L289-L308",
+    "src/gpu/charts.ts#L358-L412",
+    "src/gpu/charts.ts#L417-L434",
+    "src/gpu/charts.ts#L501-L509",
+    "src/gpu/charts.ts#L519-L560",
+    "src/gpu/charts.ts#L561-L581",
+    "src/gpu/charts.ts#L584-L628",
+    "src/gpu/charts.ts#L632-L654",
+    "src/gpu/charts.ts#L656-L698",
+    "src/shaders/sun.wgsl#L19-L56",
+    "src/shaders/sun.wgsl#L61-L81",
+    "src/shaders/sun.wgsl#L122-L149",
+    "src/shaders/sun.wgsl#L162-L191",
+    "src/shaders/sun.wgsl#L199-L237",
+    "src/shaders/sun.wgsl#L241-L298",
+    "src/shaders/sun.wgsl#L300-L339",
+    "src/shaders/sun.wgsl#L345-L365"
+  ],
+  "blobs": {
+    "src/shaders/sun.wgsl": "f697cade2119f62fcd4555a10e087d0764b517e3",
+    "src/shaders/chart.wgsl": "188aa02371033ce04d2da9f79ba08eb9368177ee",
+    "src/shaders/chart-splat.wgsl": "c1c752e7e02ce598f6d920704069527bbf75cf3d",
+    "src/shaders/chart-cut.wgsl": "c055fd431091e33c9ec52ec77962ba1e5d823fa9",
+    "src/gpu/charts.ts": "17e2c33554d9dba7b6d41a011e3528c503a5b5aa"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 13,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:17:38.672Z"
+  },
+  "brief": "High three-quarter in-engine view of one tall rock arch on rolling ground, built from soft Gaussian splats. Low warm sun throws a long, bold shadow toward the viewer, sharp at the base and softening with distance. Thin cyan overlay: three nested ground squares, each twice the width of the last, with grids coarsening outward. The shadow crosses every boundary seamlessly. A few fine parallel sun rays graze the arch. No text, numbers, logos or interface."
+}

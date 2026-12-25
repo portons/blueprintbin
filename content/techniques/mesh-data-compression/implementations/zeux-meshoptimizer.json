@@ -1,0 +1,280 @@
+{
+  "id": "mesh-data-compression--zeux-meshoptimizer",
+  "technique": "mesh-data-compression",
+  "variant": "SIMD byte-delta and edge-FIFO codecs",
+  "repo": "zeux/meshoptimizer",
+  "sha": "67a14bf4845963b35b67f857234ab3baf62260d9",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build two lossless mesh codecs: vertex buffers split into per-byte delta planes packed in 16-value groups that decode branch-light with SIMD shuffles, and triangle lists coded as about one byte per triangle using recent-edge and recent-vertex FIFOs.",
+  "needs": "Unsigned 8/16/32/64-bit wraparound arithmetic, little-endian component assembly, and byte buffers with explicit lengths. Vertex stride must be a multiple of 4 in 4..256; triangle index count must be a multiple of 3. The caller stores element count, stride and encoded byte size beside each stream, because none of them is in the stream. Optional for speed: a 16-byte table shuffle (SSSE3 pshufb, NEON tbl, WASM swizzle). Compression relies on locality, so order triangles and then vertices for cache/fetch reuse beforehand; that optimizer is outside the supplied files. A general-purpose compressor may follow but is not required.",
+  "mechanism": "OBSERVED, VERTEX CODEC (version 1).\nVertices are cut into blocks of B = min(256, floor(8192/stride) rounded down to a multiple of 16). Each 4-byte column of the vertex is a channel with one delta mode for the whole stream:\n- Mode 0: four independent u8 values, d = zigzag(v-p).\n- Mode 1: two u16 values, d = zigzag(v-p).\n- Mode 2: one u32, d = rotl(v xor p, r), with r in 0..7.\nHere p is the same field in the previous vertex. The predictor carries across blocks and starts as vertex 0, so the first delta is zero. Zigzag maps small signed deltas to small unsigned ones: 0,-1,1,-2 become 0,1,2,3.\n\nThe bytes of d are stored as four separate planes per channel. Smooth data therefore yields planes with many zero or small bytes. Each plane is zero-padded to a multiple of 16 and has a 2-bit control:\n- 0: groups may use widths {0,1,2,4}.\n- 1: groups may use widths {1,2,4,8}.\n- 2: plane is all zero, no payload.\n- 3: raw plane, exactly n bytes, where n is the block's vertex count.\n\nFor controls 0 and 1, each 16-byte group has a 2-bit width selector. Width b in {1,2,4} stores 16 fixed fields of b bits, then exceptions. The sentinel is S = 2^b-1: any value >= S stores S in its field and its full byte is appended in value order. Size is 2b + count(value >= S) bytes. Width 0 costs 0 and is legal only if all 16 values are zero; width 8 costs 16.\n\nThis suits SIMD because field expansion is fixed. Comparing fields with S gives a 16-bit mask. For each half, a 256-entry table maps the mask to shuffle indices: a set lane gets its rank among set lanes, a clear lane gets 0x80, which shuffles in zero. The second half's indices are offset by popcount(first half). One shuffle scatters the exceptions, and a blend keeps the inline fields. The cursor advances by 2b + popcount(mask). Four planes are then byte-transposed to restore 4-byte deltas, un-zigzagged or rotated, and accumulated serially.\n\nOBSERVED, INDEX CODEC (version 1).\nEncoder and decoder maintain identical state: a 16-entry directed-edge FIFO, a 16-entry vertex FIFO, next (the next never-seen index) and last (base for explicit deltas). Adjacent triangles share an edge with opposite direction, so each triangle pushes its edges reversed; a neighbour then matches directly and only its third vertex needs coding. The code byte holds edge age in the high nibble and the third-vertex rule in the low nibble. High nibble 15 marks a triangle with no usable edge.\n\nA sibling index-sequence codec handles non-triangle streams with two alternating delta baselines. The vertex-filter file provides separate in-place transforms (octahedral, quaternion, exponent, colour) that run after vertex decoding; they are not part of either bitstream.",
+  "contract": "OBSERVED VERTEX STREAM: byte 0xA0|version; blocks; tail.\n- Version 1 block: stride/4 control bytes (byte plane j of channel c uses bits 2j..2j+1 of byte c), then plane payloads in byte-offset order.\n- Coded plane: ceil(groups/4) selector bytes, lowest bits first, followed by group payloads.\n- 2-bit and 4-bit fields are packed first value in the most significant bits. 1-bit fields are the reverse: value i is bit i of its byte.\n- Tail: zero padding, then vertex 0 (stride bytes), then stride/4 channel bytes. The tail's total size is max(24, stride + stride/4). Channel byte = mode | (r<<4).\n- Version 0: no control or channel bytes, widths {0,2,4,8}, mode 0 only, tail max(32, stride).\n\nOBSERVED INDEX STREAM: byte 0xE0|version; one code byte per triangle; variable data; 16-byte auxiliary table. The table is read from the stream. Emit these hex values: 00 76 87 56 67 78 A9 86 65 89 68 98 01 69 00 00. Only entries 0..13 are referenced.\n- Varint: 7 payload bits per byte, least significant first, high bit means continue, at most 5 bytes.\n- Explicit index: varint(zigzag32(index-last)), then last=index.\n\nOUTPUT: vertices are bit-exact and tightly packed at the stride. Triangles keep their order and winding, but their three corners may be cyclically rotated. Index output is u16 or u32; u16 truncates, so the caller must ensure indices fit.\nOWNERSHIP: the caller owns input and output. FIFOs, predictor and scratch live for one call only. Data is opaque integers; no coordinate space or physical unit is involved.\nERRORS: encoders return 0 when out of space. Decoders return 0 for success, -1 for wrong header or version, -2 for truncated or invalid data, -3 when the cursor does not end exactly at the tail.",
+  "steps": [
+    "Write scalar primitives: zigzag/unzigzag for u8, u16 and u32; rotl32 that is safe at 0; bounded varint; and group measure/pack/unpack for widths 0,1,2,4,8. Unit-test each width with values below, equal to and above its sentinel.",
+    "Build the vertex encoder with all channels in mode 0. Emit the header, copy vertex 0 into the predictor, split into blocks, compute four delta planes per channel, zero-pad to 16, choose controls and group widths, and write payloads. Then set the predictor to the block's last vertex. Finish with the padded tail.",
+    "Build the scalar vertex decoder. Locate the tail from the end of the buffer, load the predictor and channel bytes, decode the planes, invert the delta mode, and write each field at vertex*stride + channel offset. Require at least 24 readable bytes before every group and the exact final cursor position.",
+    "Add encoder mode selection: compare modes 0 and 1 by packed size; at the higher effort level also estimate r and compare mode 2. The decoder already handles all three, so only the encoder changes.",
+    "Build the index codec: two ring buffers filled with 0xFFFFFFFF, next=0, last=0. Implement the edge-hit path, then the edge-miss path, then reset. Log (code, next, last, both offsets) per triangle on both sides and require identical logs.",
+    "Add the SIMD group decoder behind the same interface. Precompute the 256x8 rank-shuffle table and 256 popcounts, expand fields, compare, shuffle exceptions, blend and advance. Then add the 4-plane transpose and 16-vertex delta accumulation. Keep scalar as fallback and compare outputs byte for byte.",
+    "Fuzz both decoders with truncated and mutated input under a memory checker, then connect them to asset loading."
+  ],
+  "integration": "OBSERVED VERTEX DECISIONS\nControl, in order: all padded groups zero -> 2. Effort level 0 -> 1. Otherwise E0 = selectorBytes + sum min(size0,size1,size2,size4) and E1 = selectorBytes + sum min(size1,size2,size4,size8), with size0 infinite for a nonzero group. If E0<n or E1<n, choose 0 when E0<E1, else 1. Otherwise choose 3.\nGroup width: start from the last entry of the control's width list and scan the other three in ascending order. Replace on strictly smaller size. On a tie, replace only if the candidate equals the previous group's width and the current best is not 8.\nChannel mode: the default effort is 2. Below 2, or with at most one vertex, all channels use mode 0. Level 2 compares modes 0 and 1; level 3 and above adds mode 2. The estimate samples every third block, sums the minimum of widths 1/2/4/8 over all groups, and keeps the lower-numbered mode on ties. For r, OR together the XOR deltas of each 16-vertex run, rotate by 0..7, cost each byte as 0 bits (zero), 2 (<=3), 4 (<=15) or 8, and take the first minimum.\nDecode: v = unzigzag(d)+p for modes 0/1, or rotl(d,(32-r)&31) xor p for mode 2; then p=v.\n\nOBSERVED INDEX DECISIONS (version 1)\nFIFO age 0 is the newest entry. For triangle (a,b,c), scan ages 0..15 testing ab, bc, ca at each age.\nEdge hit with age e<15: rotate so the matched edge is ab. Let f be the vertex-FIFO age of c. Low nibble:\n- f, if 1<=f<=12.\n- else 0 if c==next, then next++.\n- else 13 if c==last-1, or 14 if c==last+1; set last=c.\n- else 15, plus an explicit index.\nAge 0 is deliberately not representable, since nibble 0 means next. Emit (e<<4)|nibble. Push c to the vertex FIFO only for nibbles 0, 13, 14, 15. Push edges (c,b), then (a,c).\nEdge miss: rotate so that b or c equal to next becomes a. If the result is exactly (0,1,2) and next>0, reset: next=0 and the encoder clears its vertex FIFO. Look up FIFO ages of b and c before any push. A=0 if a==next (next++), else 15. For b and then c: age+1 if age is 0..13; else 0 if equal to next (next++); else 15. Let aux=(B<<4)|C.\n- If A=0, aux is in table entries 0..13 and there is no reset: emit 0xF0|tableIndex.\n- Otherwise emit 0xFE when A=0 or 0xFF when A=15, then the aux byte.\nWrite explicit indices for a, b, c in that order. Push a always; push b and c only when their code is 0 or 15. Push edges (b,a), (c,b), (a,c).\nDecoder: a separately stored aux of 0 means next=0 before reading the vertices. For the miss path, resolve b and c from the FIFO before pushing.\nVersion 0 uses FIFO nibbles 1..14 on edge hits and has no 13/14 deltas or reset.\n\nPROPOSED INTEGRATION (not in source)\nOrder at load: validate metadata; allocate output; decode indices; check every index < vertexCount, because the index decoder does not; decode vertices to cached memory; apply any inverse attribute filter; upload. On any nonzero result discard the whole output, since it may be partly written. Start with version 1 and effort 2. Select SIMD once at startup and fall back to scalar when the shuffle feature is missing. If you do not need compatibility with existing streams, change the header magic to avoid confusion.",
+  "cost": "DERIVED, not measured.\nVertex decode is linear in vertexCount*stride. Scratch is 1024 bytes for four planes plus 8192 bytes for one output block and a 256-byte predictor. SIMD tables take 256*8+256 = 2304 bytes.\nVertex output bound: 1 + blocks*(stride/4 + stride*(ceil(B/64)+B)) + max(32, stride*5/4). For stride 16 and B=256 this is 4164 bytes per block against 4096 raw, about 1.7% before header and tail.\nA group reads at most 24 bytes (8 fixed + 16 exceptions), which explains the read limit and minimum version 1 tail.\nIndex state is 16*8 + 16*4 = 192 bytes. Decode does constant work per triangle. Encode scans at most 16 edges with 3 comparisons each, plus up to two 16-entry vertex scans. Index bound: 1 + T*(2+3g) + 16, where T is triangle count, g=ceil((k+1)/7), and k is the bits needed for vertexCount (minimum 1). The per-triangle extra data never exceeds 1+3*5 = 16 bytes.\nPROFILING PLAN: use real meshes at strides 12, 16, 32 and 64. Record decoded bytes per second, encoded bits per vertex and triangle, control and width histograms, and time split among group unpack, delta and copy. Warm caches, repeat, report medians, and compare scalar with SIMD on each target CPU. Measure cached and write-combined destinations separately.",
+  "risks": "- First 16 values correct, then corruption: wrong exception count or cursor advance. Log width, mask, popcount and cursor per group against scalar.\n- Only 1-bit groups wrong: bit order. They are least-significant-first, unlike widths 2 and 4.\n- Values equal to S wrong: the exception test must be >=, not >.\n- Corruption begins at a block boundary: the predictor was reset, or taken from a padded row. Use the last real vertex.\n- 16-bit attributes wrong only when a carry occurs: mode 1 was accumulated per byte. Add in u16 lanes.\n- Mode 2 wrong except at r=0: inverse rotation or shift-by-32 error. Test r=0 and r=7.\n- Triangles right for a while, then random: FIFO desynchronisation. Compare per-triangle logs; check conditional pushes, push order and the age-0 exclusion.\n- A mesh comparison fails although rendering looks right: corners were cyclically rotated. Canonicalize rotation before comparing, never winding. If the first corner matters (flat-shading provoking vertex), use the sequence codec instead.\n- Out-of-bounds reads near the end: a missing 24-byte group check, 16-byte triangle check, or tail. SIMD raw-plane reads may copy the aligned count but must advance by the real count.\n- Successful decode but GPU fault: corrupt indices can be structurally valid. Add a range check and an external checksum.\n- Poor ratio: check vertex/triangle order, noisy float mantissas and mode histograms before altering the format.",
+  "fixture": "VERTEX, version 1, default effort. n=16, stride=4. Byte 0 of vertices 0..14 is 0,1,...,14; vertex 15 has 100. Bytes 1..3 are always 0.\nB = min(256, 2048) = 256, so there is one block. Byte-0 deltas are 0, then fourteen +1, then +86. Zigzag gives 0, fourteen 2s, 172 (0xAC).\nGroup sizes: width 1 = 2+15 = 17; width 2 = 4+1 = 5; width 4 = 8+1 = 9; width 8 = 16. Width 0 is illegal. E0=E1=1+5=6, below 16 and tied, so control 1; width 2 has selector 1 in {1,2,4,8}.\nPlanes 1..3 are zero, control 2. Control byte = 1 + (2<<2) + (2<<4) + (2<<6) = 169 = 0xA9. Modes 0 and 1 tie, so the channel byte is 0.\nFields are 0,2,2,2 | 2,2,2,2 | 2,2,2,2 | 2,2,2,3, giving 2A AA AA AB, then exception AC.\nExact stream: A1 A9 01 2A AA AA AB AC, then 24 zero bytes (19 padding, 4 first vertex, 1 channel). Total 32 bytes for 64 raw bytes. Decoding must return 0 and the original 64 bytes.\n\nINDEX, version 1. Input triangles (0,1,2), (2,1,3), (2,3,100).\n1. No edge hit; all three equal next in turn. aux=00 is table entry 0, so code F0. next=3. Edges pushed: (1,0),(2,1),(0,2).\n2. Edge (2,1) has age 1; c=3 equals next, nibble 0, code 10. next=4. Edges pushed: (3,1),(2,3).\n3. Edge (2,3) has age 0; c=100 is neither in the FIFO, next nor last+/-1, so code 0F. Delta 100-0 zigzags to 200, varint C8 01. last=100.\nExact stream: E1 F0 10 0F C8 01, then the 16 table bytes. Total 22 bytes. Decoded output is 0,1,2,2,1,3,2,3,100 with no rotation in this case.",
+  "test": "These are proposed checks; none was executed here.\nNORMAL\n- Both fixtures: encoded bytes match exactly and decoding succeeds.\n- Seeded vertex data (smooth ramps, constants, random bytes, float bit patterns) for strides 4, 12, 16, 48, 256: byte-identical round trip and size <= bound.\n- Shuffled and strip-ordered triangle lists: after rotating each triangle so its smallest index is first, input and output match in order and winding.\nBOUNDARY\n- Empty vertex input at stride 4: 25 bytes (A1 plus 24 zeros). Empty index input: 17 bytes (E1 plus table).\n- One zero vertex at stride 4: A1 AA plus 24 zeros, 26 bytes.\n- Vertex counts 1, 15, 16, 17, 255, 256, 257 at stride 16; also 159, 160, 161 at stride 48, where B=160.\n- Force all modes, r 0..7, controls 0..3 and widths 0/1/2/4/8.\n- Indices 0 and 0xFFFFFFFE with u32 output; explicit deltas must survive wraparound.\nREGRESSION\n- Triangles (0,1,2),(0,1,2) encode as E1 F0 FE 00 plus table, 20 bytes. This checks reset.\n- SIMD and scalar output are identical for all 65,536 exception masks at widths 1, 2 and 4.\n- Every proper prefix of each fixture must fail without reading out of bounds. Appending a byte must also not touch memory outside the buffer.\n- Wrong magic or version returns -1. Mutation fuzzing: a clean error or in-bounds output, zero memory-checker findings. Mutated input can decode successfully, so do not require an error for every changed bit.",
+  "evidence": [
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 123,
+      "end": 164,
+      "symbol": "kVertexBlockSizeBytes"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 190,
+      "end": 215,
+      "symbol": "encodeBytesGroupMeasure"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 217,
+      "end": 268,
+      "symbol": "encodeBytesGroup"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 270,
+      "end": 328,
+      "symbol": "encodeBytes"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 330,
+      "end": 370,
+      "symbol": "encodeDeltas4"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 372,
+      "end": 418,
+      "symbol": "estimateRotate"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 420,
+      "end": 473,
+      "symbol": "estimateChannel"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 484,
+      "end": 520,
+      "symbol": "estimateControl"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 522,
+      "end": 580,
+      "symbol": "encodeVertexBlock"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 686,
+      "end": 716,
+      "symbol": "decodeDeltas4"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 743,
+      "end": 797,
+      "symbol": "ctrl_byte"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 801,
+      "end": 827,
+      "symbol": "kDecodeBytesGroupShuffle"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 879,
+      "end": 909,
+      "symbol": "npops"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1386,
+      "end": 1442,
+      "symbol": "decodeBytesSimd"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1475,
+      "end": 1528,
+      "symbol": "transpose8"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1555,
+      "end": 1612,
+      "symbol": "vertex_count_aligned"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1655,
+      "end": 1710,
+      "symbol": "tail_size_pad"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1770,
+      "end": 1790,
+      "symbol": "meshopt_encodeVertexBufferBound"
+    },
+    {
+      "path": "src/vertexcodec.cpp",
+      "start": 1839,
+      "end": 1889,
+      "symbol": "tail_size_min"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 13,
+      "end": 64,
+      "symbol": "kCodeAuxEncodingTable"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 66,
+      "end": 119,
+      "symbol": "pushVertexFifo"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 121,
+      "end": 135,
+      "symbol": "encodeIndex"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 170,
+      "end": 206,
+      "symbol": "meshopt_encodeIndexBuffer"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 208,
+      "end": 253,
+      "symbol": "getEdgeFifo"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 254,
+      "end": 296,
+      "symbol": "codeauxindex"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 298,
+      "end": 347,
+      "symbol": "codeaux_table"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 349,
+      "end": 363,
+      "symbol": "meshopt_encodeIndexBufferBound"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 389,
+      "end": 429,
+      "symbol": "meshopt_decodeIndexBuffer"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 431,
+      "end": 488,
+      "symbol": "codetri"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 489,
+      "end": 527,
+      "symbol": "feb0"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 528,
+      "end": 580,
+      "symbol": "data_safe_end"
+    },
+    {
+      "path": "src/indexcodec.cpp",
+      "start": 583,
+      "end": 636,
+      "symbol": "meshopt_encodeIndexSequence"
+    },
+    {
+      "path": "src/vertexfilter.cpp",
+      "start": 1191,
+      "end": 1235,
+      "symbol": "meshopt_decodeFilterExp"
+    }
+  ],
+  "files": [
+    "src/vertexcodec.cpp#L123-L164",
+    "src/vertexcodec.cpp#L190-L215",
+    "src/vertexcodec.cpp#L217-L268",
+    "src/vertexcodec.cpp#L270-L328",
+    "src/vertexcodec.cpp#L330-L370",
+    "src/vertexcodec.cpp#L372-L418",
+    "src/vertexcodec.cpp#L420-L473",
+    "src/vertexcodec.cpp#L484-L520",
+    "src/vertexcodec.cpp#L522-L580",
+    "src/vertexcodec.cpp#L686-L716",
+    "src/vertexcodec.cpp#L743-L797",
+    "src/vertexcodec.cpp#L801-L827",
+    "src/vertexcodec.cpp#L879-L909",
+    "src/vertexcodec.cpp#L1386-L1442",
+    "src/vertexcodec.cpp#L1475-L1528",
+    "src/vertexcodec.cpp#L1555-L1612",
+    "src/vertexcodec.cpp#L1655-L1710",
+    "src/vertexcodec.cpp#L1770-L1790",
+    "src/vertexcodec.cpp#L1839-L1889",
+    "src/indexcodec.cpp#L13-L64",
+    "src/indexcodec.cpp#L66-L119",
+    "src/indexcodec.cpp#L121-L135",
+    "src/indexcodec.cpp#L170-L206",
+    "src/indexcodec.cpp#L208-L253",
+    "src/indexcodec.cpp#L254-L296",
+    "src/indexcodec.cpp#L298-L347",
+    "src/indexcodec.cpp#L349-L363",
+    "src/indexcodec.cpp#L389-L429",
+    "src/indexcodec.cpp#L431-L488",
+    "src/indexcodec.cpp#L489-L527",
+    "src/indexcodec.cpp#L528-L580",
+    "src/indexcodec.cpp#L583-L636",
+    "src/vertexfilter.cpp#L1191-L1235"
+  ],
+  "blobs": {
+    "src/vertexcodec.cpp": "10e1820d54d34a29455f64e70a3e4a0470829d8a",
+    "src/indexcodec.cpp": "3bfbc606fd072d96ba8a7fef5144ab9d543a6e1e",
+    "src/vertexfilter.cpp": "b94f0cf384dd38177625a1b3798a3e673b9cb385"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:07:30.494Z"
+  },
+  "brief": "In-engine three-quarter view of a single weathered stone gargoyle, large and softly lit against a plain dark backdrop. Across one shoulder, thin cyan wireframe reveals chunky triangles. A bright amber edge marks the border shared with the next triangle, which unfolds from it toward one lone glowing vertex: the only new point needed. Faint completed triangles trail behind in cyan, fading. Keep overlay lines sparse and bold enough to read at thumbnail size."
+}

@@ -1,0 +1,170 @@
+{
+  "id": "fixed-step-flight-physics--felixpy-tailfin",
+  "technique": "fixed-step-flight-physics",
+  "variant": "fixed-wing dynamics with guided flight",
+  "repo": "felixpy/tailfin",
+  "sha": "c9e70a3bd53fd0f06afbad8f0e4ed0d7c41c0b9d",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a sightseeing flight model in which a kinematic assisted path follows waypoints and safe altitude, while an optional manual path integrates speed, flight-path angle and attitude in substeps of at most 1/120 s for positive frame times.",
+  "needs": "You need a per-frame update with dt in seconds, a height query elevation(x,z) in metres, normalised control axes, and a transform or camera consumer. You also need vector trigonometry, 64-bit floats if possible, and an aircraft profile.\n\n**Not supplied in the reviewed files:** the bodies of the lateral controller, longitudinal controller, AdvancedLongitudinal (lift, drag, thrust and stall), turbulence sampler, time-step sanitiser, terrain-peak sampler and altitude snapping, plus the profile values. The replacements below are marked PROPOSED and are not claims about upstream.",
+  "mechanism": "**Why it works.** Sightseeing needs stability more than force accuracy. The assisted path therefore relaxes speed toward a target and gives bank and height to controllers. The manual path couples speed, load and flight path, so it uses short substeps. Both write one shared pose, and terrain limits run after either path.\n\n**Observed stepping.** There is no accumulator. Frame time passes through a sanitiser whose limits are not shown. The assisted path advances once per frame. The advanced path uses `count = ceil(dt·120)` and `h = dt/count`. h is constant within a frame but varies with frame time, so this is bounded substepping, not a globally fixed tick.\n\n**Observed path selection.** Advanced flight requires autopilot off, handling set to `advanced`, and a supporting profile.\n- **Entry:** speed becomes `hypot(speed, vy)`, because assisted speed is horizontal and advanced speed is along the flight path. The advanced state is then seeded.\n- **Exit:** target speed takes the total speed in knots, engine speed becomes `hypot(vx,vz)`, wing drop clears and both controllers reset. The assisted step runs in the same frame.\n\n**Observed assisted order.**\n1. Damp flaps at rate 2.8/s.\n2. Update propulsion using the previous bank and vertical speed.\n3. Request the autopilot bank and step lateral control.\n4. Move horizontally.\n5. Refresh the altitude target at the new position.\n6. Step height, then synchronise velocity, yaw and bank.\n\n**Observed propulsion.** Throttle spans 0.24–1. A nonzero throttle axis changes it by 0.42/s and maps the lever position to a target speed between the flap-adjusted limits. With no throttle input, autopilot damps target speed toward cruise at 1.2/s; otherwise the target is held within limits. Throttle then follows a speed curve plus a climb offset, at 2/s on autopilot or 1.8/s without.\n- `loadFactor = 1/max(0.55, cos(bank))`\n- `penaltyKt = 10(loadFactor−1) + 12·flaps`\n- Equilibrium speed is target minus `0.25·penaltyKt`, clamped, and approached at the profile's response rate.\n\nRPM is a clamped linear function of throttle, climb and speed, damped at 3.8/s.\n\n**Observed advanced order, per substep.** Flaps, throttle and RPM, wing drop, direct lateral step, advanced longitudinal step, then horizontal movement by `speed·cos(gamma)·h`. During a stall, wing-drop rate approaches half the profile's advanced roll rate at 2.5/s. It decays at 4/s after recovery. If vy is exactly zero at frame start, gamma is reset to zero, which clears a stale descent after a floor clamp.\n\n**Observed guidance.** Desired yaw is a held heading or the bearing to a waypoint. Bank command is `clamp(−0.85·wrappedError, ±24°)`. The waypoint advances when distance is below `max(2200 m, 0.65·v²/(g·tan24°))`. The old target still steers on the switching frame. Roll, pitch, rudder or level input disengages autopilot; throttle alone does not.\n\n**Observed altitude limits.** The effective target is the greater of selected altitude and terrain safety floor. Advanced flight refreshes this target but discards it for control. Both paths still obey the ceiling and the ground-clearance floor.",
+  "differs": "FableFlight's summary describes a 180 Hz accumulator with carried remainder, capped catch-up, a separate autopilot cadence and recorded-state replay. This implementation has no accumulator in the supplied files. Assisted flight advances once per frame, and only advanced manual flight divides the frame into equal substeps of at most 1/120 s. That avoids backlog management and leftover time, but step size varies with frame rate, so trajectories may differ. Its focus is guidance: waypoint banking, terrain-aware altitude targets, and explicit speed conversion between assisted and advanced modes. No replay appears in the supplied files. Choose this one for relaxed sightseeing with optional manual handling; choose FableFlight's approach when a constant tick, accelerated simulation or state replay matters more.",
+  "contract": "**Coordinates (observed).** Y is up. Yaw 0 faces −Z, and positive yaw turns toward −X. Horizontal velocity is `(-sin(track)·v, -cos(track)·v)`. Positive bank is to the right; the render rotation uses YXZ order with `(pitch, yaw, −bank)`.\n\n**Units.** Metres, seconds, m/s and radians. Profile speeds are in knots, with 1 kt = 0.514444 m/s. Axes are −1..1 and flaps 0..1.\n\n**Persistent state**\n- Pose: x, y, z, vx, vy, vz, yaw, pitch, bank.\n- Engine: throttle, targetSpeedKt, speedMps, rpm.\n- Controllers: track yaw, flap actual and target, elevator, vertical mode (`altitude` or `pitch`).\n- Advanced: gamma, alpha, load, stalled, wing-drop rate, direct flag.\n- Guidance: autopilot flag, optional heading hold, waypoint index, selected altitude, safety floor.\n\n**Ownership.** The flight model owns and mutates the pose. The driver owns engine and control state. The outer controller handles input, camera, gear and rendering, and should treat the pose as read-only.\n\n**Lifetime (observed).** State persists between frames. A region change or spawn resets kinematics. An aircraft swap copies pose, flaps, elevator and positive RPM, but reinitialises engine speed to the new cruise value.\n\n**Boundaries.** At dt ≤ 0, refresh the altitude target and telemetry without moving. Non-finite terrain height becomes 0, and ground used for clearance is at least 0. An origin shift subtracts the offset from x and z and converts waypoint touring into a hold of the current track.\n\n**Output.** Pose, control-surface positions, throttle, RPM, load, stall and altitude telemetry.",
+  "steps": [
+    "Create the state and profile. Define wrap(a) to [-pi, pi] and PROPOSED damp(a,b,r,dt)=b+(a-b)exp(-r dt). Start at cruise speed, load 1, gamma 0 and a pose above the ground. Reject invalid profile ranges.",
+    "Build the assisted path in the observed order: flaps, propulsion, bank request, lateral step, horizontal move, altitude refresh, height step, velocity sync. Test straight flight before adding controllers.",
+    "Add guidance: choose heading hold or waypoint bearing, compute wrapped error and bank command, and advance the waypoint by the capture-radius rule. Return null for no autopilot command, because zero means wings level.",
+    "Add altitude protection. Sample terrain ahead and beside the track, compute the safety floor, and use the greater of it and the selected altitude. After either path, apply the soft ceiling and then the hard floor.",
+    "Build the advanced path. For dt > 0, compute count and h, convert horizontal speed to total speed on entry, and run every coupled operation inside the substep loop. Write aggregate velocity and attitude after the loop.",
+    "Implement both transitions, manual autopilot disengagement, spawn, origin shift and aircraft reset. Clear the direct flag and wing drop on reset. Reset controllers from the current pose so exit does not jump.",
+    "Connect telemetry, control surfaces and camera after the physics update. Run the numeric fixture, then tune one response rate at a time."
+  ],
+  "integration": "**Frame order.** Sanitise dt → read input → disengage autopilot if needed → compute gusts → advance one path → limit altitude → smooth displayed load at 6/s → publish telemetry → update transform, then camera. The outer update applies the caller's autopilot setting every frame, so the caller must store autopilot-change notifications or stale input can re-engage it. When the player is not controlling the aircraft, the outer layer uses neutral axes, autopilot and assisted handling.\n\n**PROPOSED minimal profile.** Speeds min/cruise/max 60/110/160 kt; full-flap 45/70/90 kt; idle 0.3, range 0.6, speed response 0.5/s; climb 5 m/s, descent 6 m/s; minimum altitude 300 m, ceiling 5000 m, clearance 80 m; roll rate 60°/s. Cap dt at 0.1 s and map non-finite dt to 0. Start with gusts and heave at zero.\n\n**PROPOSED speed curve and RPM.** Baseline throttle is `0.3+0.6(targetKt−60)/100`, clamped to 0.24..1. Climb offset is `0.2·clamp(vy/5,−1,1)`. RPM target is `800+1700·throttle`, clamped to 800..2500.\n\n**PROPOSED assisted lateral control.** Use the autopilot bank if non-null. Otherwise use `rollAxis·45°`; with neutral roll, target 0 if level or auto-level is active, else keep bank. Damp bank at 2.5/s. Then `track = wrap(track − g·tan(bank)·dt/max(v,15))` and yaw = track.\n\n**PROPOSED assisted height.** Pitch input or level selects `pitch` mode; autopilot engagement or an altitude selection selects `altitude` mode. In altitude mode, `vyCmd = clamp(0.25(target−y), −6, 5)`. In pitch mode, `vyCmd = pitchAxis·5` when positive, `pitchAxis·6` when negative, and 0 when neutral. Damp vy at 1.2/s, add `vy·dt` to y, and set `pitch = atan2(vy,v)`.\n\n**PROPOSED safety floor.** Take the maximum height at 0, 1000, 2000 and 4000 m ahead and 1000 m to each side, then use `max(300, peak+300)`. Forward is `(−sin(track),−cos(track))`; right is `(cos(track),−sin(track))`.\n\n**PROPOSED advanced forces, each h.** m=1100 kg, S=16 m², g=9.81 m/s², Tmax=2800 N, and V floored at 10 m/s in denominators.\n- `W=mg`; `rho=1.225·exp(−y/8500)`; `qS=0.5·rho·V²·S`.\n- `CL0=0.25+0.5·flaps`; `nCmd=cos(gamma)/max(0.55,cos(bank))+1.5·pitchAxis`.\n- `alphaCmd=clamp((nCmd·W/qS−CL0)/5, −8°, 18°)`; damp alpha toward it at 5/s.\n- Stall starts at alpha ≥15° and clears below 11°.\n- `CL=CL0+5alpha`, multiplied by 0.65 when stalled. `CD=0.03+0.04·flaps+0.054CL²`, plus 0.1 when stalled.\n- `L=qS·CL`; `D=qS·CD`; `T=Tmax·clamp((throttle−0.24)/0.76,0,1)`; `load=L/W`.\n- `V += h[(T·cos(alpha)−D)/m − g·sin(gamma)]`.\n- `gamma += h[L·cos(bank)/m − g·cos(gamma)]/V`, clamped to ±75°.\n- `bank += h(rollAxis·60°/s + wingDrop)`, clamped to ±75°. For level input, damp bank to 0 instead.\n- `track −= h·L·sin(bank)/(m·V·cos(gamma))`.\n- `y += V·sin(gamma)·h`; `vy=V·sin(gamma)`; `pitch=gamma+alpha`; yaw=track.\n\nSeed gamma as `atan2(vy, horizontal speed)` and alpha from alphaCmd. Pick the wing-drop side from a deterministic sign sampler; upstream samples noise.\n\n**Observed altitude limits.** Ceiling is `max(manualCeiling, safetyFloor)`. Above it, `returnSpeed=damp(min(previousVy,0),−descentMps,1.65,dt)` and `upper=max(ceiling,previousY+returnSpeed·dt)`. If y exceeds upper, set y to upper and `vy=min(0,(upper−previousY)/dt)`. Below ground plus clearance, set y to that floor and remove negative vy.\n\n**Fallback.** Use the assisted path if a profile lacks advanced data. PROPOSED: compute the advanced step on a scratch copy of the full state and commit only finite results; otherwise keep the last valid state and report the error.",
+  "cost": "For dt > 0, advanced work per second is `fps·ceil(120/fps)` substeps: 120 at 30 or 60 fps and 144 at 144 fps. At a capped 0.1 s frame it is 12 substeps. Assisted flight costs one integration per frame.\n\nWith the PROPOSED sampler, each frame needs seven height queries: four along the track, two at the sides and one final ground query. Terrain therefore scales with frames, not substeps, and may dominate if a query is expensive.\n\nAbout 40 scalar states fit in 320 bytes as 64-bit values, excluding objects, profiles, telemetry strings and the terrain cache. A preallocated scratch state adds a similar amount.\n\nProfile terrain queries, assisted step, advanced loop, and transform or camera update separately. Record median and 95th-percentile time at 30, 60 and 144 fps, plus substep count and allocations per frame. No runtime measurements were made for this guide.",
+  "risks": "- **Turns away from the waypoint:** yaw or bank sign is reversed. Place a target toward +X from yaw 0 and check for positive bank and decreasing yaw.\n- **Speed jumps on mode change:** horizontal and total speed were confused. Log vx, vy, vz and engine speed on both sides of the switch.\n- **Results differ by frame rate:** h changes with frame time, and the assisted path has only one step. Compare fixed input traces. If repeatability is required, add an outer accumulator.\n- **Autopilot re-engages after stick input:** the caller resubmits an old flag. Log the caller's flag and the model's flag.\n- **Aircraft keeps sinking after touching the clearance floor:** gamma was not cleared when vy became zero. Log gamma before the next first substep.\n- **Terrain clipping:** peak samples are too sparse, or the assisted climb rate is too low. Draw the sample points and compare the floor with actual ground. The hard floor prevents penetration at the aircraft position but is not obstacle avoidance.\n- **Division by zero:** count is zero when dt is zero. Return before the substep calculation.\n- **Unrealistic assisted energy:** assisted speed is a relaxation model, not a force balance. Use the advanced path when climb must trade directly against airspeed.",
+  "fixture": "Use the PROPOSED profile, zero gusts, neutral controls and dt=0.05 s.\n\n**A. Assisted propulsion and movement.** Speed is 110 kt = 56.58884 m/s, target 110 kt, flaps 0, autopilot off, previous bank 60°. For this isolated movement check, supply travel track 0 directly instead of running the lateral controller.\n- Load = 1/max(0.55,0.5) = 1.818182.\n- Speed penalty = 0.25·10·0.818182 = 2.045455 kt.\n- Equilibrium = 107.954545 kt = 55.536568 m/s.\n- `exp(−0.025)=0.97530991`.\n- New speed = **56.562859 m/s**; z changes by **−2.828143 m**; x is unchanged.\n\n**B. Waypoint guidance.** Aircraft at (0,0), track 0, speed 56.58884 m/s, target (1000,−10000).\n- Desired yaw = atan2(−1000,10000) = −0.099669 rad.\n- Bank command = **+0.084718 rad (4.854°)**.\n- Turn radius at 24° ≈ 733.2 m, so the capture threshold is **2200 m**. Distance is 10049.9 m, so the waypoint does not advance.\n\n**C. PROPOSED force balance.** V=55 m/s, y=0, gamma=bank=0, flaps=0.\n- qS=29645 N; W=10791 N; CL=0.364007; alpha=0.022801 rad.\n- CD=0.037155 and D≈1101.5 N.\n- Balancing throttle ≈ **0.539**. With settled alpha, gamma rate and speed rate should be near zero.\n\n**D. Hard floor.** Ground 500 m, clearance 80 m, y=575 m, vy=−3 m/s gives **y=580 m, vy=0**.",
+  "test": "These are proposed checks; none were executed here.\n\n1. **Numeric:** fixtures A, B and D match within 1e-4 in their stated units. In C, balancing throttle is within 0.001 of 0.539; using the unrounded balance, |dV/dt| is below 0.01 m/s².\n2. **Substeps:** dt=0.02 gives count 3 and h=0.0066667 s. With speed held at 50 m/s, gamma 0 and track 0, z changes by −1 m within 1e-9.\n3. **Zero time:** dt=0 leaves pose, throttle and RPM unchanged and produces no NaN.\n4. **Throttle:** from 0.5, full positive throttle for 1 s reaches 0.92 within 1e-6 at both 30 and 60 fps.\n5. **Mode transition:** enter with horizontal speed 40 and vy 30; the seeded total speed is 50 m/s before the first substep. On immediate exit with that pose unchanged, horizontal speed is 40 m/s and target speed is 50 m/s expressed in knots.\n6. **Disengagement:** roll, pitch, rudder and level each turn autopilot off. Throttle alone does not.\n7. **Waypoint boundary:** at threshold 2200 m, distance 2200 does not advance; 2199.9 does. The current call still steers to the old target.\n8. **Origin shift:** shift by (1000,−2000). x falls by 1000, z rises by 2000, velocity is unchanged, and touring becomes heading hold.\n9. **Regression:** run a 10-minute scripted flight over synthetic hills at 30 and 60 fps. Every state stays finite, final clearance is never below 80 m minus 1e-6, and the trajectory difference is recorded against a project-chosen tolerance. Do not expect bitwise equality.",
+  "evidence": [
+    {
+      "path": "src/simulation/fixed-wing.ts",
+      "start": 40,
+      "end": 72,
+      "symbol": "advanceManual"
+    },
+    {
+      "path": "src/simulation/fixed-wing.ts",
+      "start": 73,
+      "end": 110,
+      "symbol": "horizontalMps"
+    },
+    {
+      "path": "src/simulation/fixed-wing.ts",
+      "start": 162,
+      "end": 216,
+      "symbol": "advanceTrack"
+    },
+    {
+      "path": "src/simulation/motion-integrator.ts",
+      "start": 35,
+      "end": 76,
+      "symbol": "splitTrack"
+    },
+    {
+      "path": "src/simulation/propulsion.ts",
+      "start": 21,
+      "end": 56,
+      "symbol": "THROTTLE_MIN"
+    },
+    {
+      "path": "src/simulation/propulsion.ts",
+      "start": 58,
+      "end": 104,
+      "symbol": "stepLongitudinalPropulsion"
+    },
+    {
+      "path": "src/simulation/propulsion.ts",
+      "start": 106,
+      "end": 130,
+      "symbol": "stepEngineRpm"
+    },
+    {
+      "path": "src/simulation/guided-flight.ts",
+      "start": 51,
+      "end": 102,
+      "symbol": "refreshAltitudeTarget"
+    },
+    {
+      "path": "src/simulation/guided-flight.ts",
+      "start": 173,
+      "end": 226,
+      "symbol": "resetKinematics"
+    },
+    {
+      "path": "src/simulation/guided-flight.ts",
+      "start": 228,
+      "end": 272,
+      "symbol": "autopilotBank"
+    },
+    {
+      "path": "src/simulation/guided-flight.ts",
+      "start": 274,
+      "end": 323,
+      "symbol": "hardFloor"
+    },
+    {
+      "path": "src/simulation/guided-flight.ts",
+      "start": 325,
+      "end": 338,
+      "symbol": "transferYawRad"
+    },
+    {
+      "path": "src/simulation/flight-dynamics.ts",
+      "start": 145,
+      "end": 152,
+      "symbol": "syncAircraftTransform"
+    },
+    {
+      "path": "src/simulation/flight-dynamics.ts",
+      "start": 280,
+      "end": 331,
+      "symbol": "piloted"
+    },
+    {
+      "path": "src/simulation/flight-dynamics.ts",
+      "start": 332,
+      "end": 390,
+      "symbol": "updateArticulated"
+    }
+  ],
+  "files": [
+    "src/simulation/fixed-wing.ts#L40-L72",
+    "src/simulation/fixed-wing.ts#L73-L110",
+    "src/simulation/fixed-wing.ts#L162-L216",
+    "src/simulation/motion-integrator.ts#L35-L76",
+    "src/simulation/propulsion.ts#L21-L56",
+    "src/simulation/propulsion.ts#L58-L104",
+    "src/simulation/propulsion.ts#L106-L130",
+    "src/simulation/guided-flight.ts#L51-L102",
+    "src/simulation/guided-flight.ts#L173-L226",
+    "src/simulation/guided-flight.ts#L228-L272",
+    "src/simulation/guided-flight.ts#L274-L323",
+    "src/simulation/guided-flight.ts#L325-L338",
+    "src/simulation/flight-dynamics.ts#L145-L152",
+    "src/simulation/flight-dynamics.ts#L280-L331",
+    "src/simulation/flight-dynamics.ts#L332-L390"
+  ],
+  "blobs": {
+    "src/simulation/flight-dynamics.ts": "624f42202a9ac6531b39099c2b4dea9599d0f1f7",
+    "src/simulation/fixed-wing.ts": "65d7644d17e85f7fbeb8f7152fcf1a913ecea933",
+    "src/simulation/motion-integrator.ts": "baecdf522276884c98681b4a42ac1b375f68972c",
+    "src/simulation/propulsion.ts": "89c1e15f230f3619135f0e9e528922cd67b36a14",
+    "src/simulation/guided-flight.ts": "6902433cd776d7d5abfa41fffe28e518132f824e"
+  },
+  "verify": {
+    "score": 0.926,
+    "supported": 25,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "One knot equals 0.514444 m/s.",
+        "verdict": "unsupported",
+        "note": "KT_TO_MPS is imported but its value is not in the supplied lines."
+      },
+      {
+        "section": "contract",
+        "claim": "Advanced persistent state includes alpha alongside gamma, load and stall.",
+        "verdict": "unsupported",
+        "note": "The AdvancedLongitudinal body is not supplied and no line refers to an alpha field."
+      }
+    ],
+    "overlap": 12,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:52:10.747Z"
+  },
+  "brief": "In-engine chase view of a small fixed-wing aircraft, large in frame, banking gently over sunlit mountains and coastline. A thin cyan overlay traces its guided path curving toward a glowing waypoint ring, beaded with fine, evenly spaced substep ticks. At the aircraft, a slim arc compares the wings with the horizon, showing limited bank, while a straight sightline points to the waypoint, exposing the heading error being steered out. No text, numbers, logos or interface."
+}

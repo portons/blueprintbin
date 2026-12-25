@@ -1,0 +1,186 @@
+{
+  "id": "weather-effects--matthewthedude-rallybench",
+  "technique": "weather-effects",
+  "variant": "GPU windscreen droplets with wipers",
+  "repo": "matthewthedude/rallybench",
+  "sha": "b138b7d9830b44fed92cee7b0f6d3eeaa845838a",
+  "tech": "WGSL / TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Simulate each drop on the glass as a GPU particle with contact-line stick/slip, merging and wiper removal, then splat height, slope and curvature into a texture that drives refraction.",
+  "needs": "Compute shaders with 32-bit integer atomics; storage buffers readable in vertex shaders; additive blending to a 16-bit float RGBA target; a two-channel 32-bit float target; a scene colour image with blurred mips; an environment cube; a fixed seed. You also need a map between pane millimetres and car space, and one between pane millimetres and wiper polar coordinates.\n\nNot in the supplied files: the surface mapping and its pane/wiper dimensions, the wiper motion controller, the mip and grime shaders, and the pass that evaluates light through windscreen drops. Replacements below are marked PROPOSED.",
+  "mechanism": "OBSERVED unless marked otherwise.\n\n**Structure.** Drops are free particles, not drops fixed to a lattice. A 6 mm grid only accelerates neighbour search. Only the static mist beads sit one per cell (4 mm cells).\n\n**Why it works.** A drop stores wetted radius a (mm), volume V (mm³, equal to mg), velocity and tail. The ratio τ = 1.2732395·V/a³ stands in for contact angle, and capRadius(V,τ) = (1.2732395·V/τ)^(1/3). Between a receding and an advancing τ the contact line stays pinned, so small drops stick, and drops that merge or grow start to run.\n\n**Substep order.** clear grid → place deferred births → place rain → insert into cell linked lists → touch → drain → move → ridge.\n\n**Touch.** Only drops with kick ≥ 0.02 or speed ≥ 1 mm/s search. Reach is a·mix(1,0.45,s)+a_other, where s is the position along 0.75 of the tail; contact needs distance² < 0.94·reach². The larger drop owns the smaller. An atomic max of (radius·64)<<16 | index picks the owner.\n\n**Drain.** The transferred fraction is f = 1−exp(−dt/(0.004+0.005a)). The whole drop transfers if the remainder is < 0.03 mm³ or < 4% of the owner. Volume, volume-weighted offset and momentum are added atomically in fixed point (volume scale 2048). The owner's kick becomes max(kick, min(1, 6·received/V)).\n\n**Forces (mg·mm/s²).** n is fixed dirt noise in [−1,1].\n- Wetted area A = 3.14159a² + 1.2a·|tail|.\n- F = V·(acceleration projected on the pane axes) + windDir·q·(0.012A + 0.99V/√A).\n- q = 625·U²·(1+0.14·gust)·min(1, 1.5V/(8A))^0.2857, with U in m/s.\n- ac = capRadius(V,0.8), hold = 73500·2·ac·0.92, pull = |F|/hold.\n- start = (0.48+0.45·ac^−2.5)·(1+0.42n/(1+0.25ac))·(1−0.6·kick).\n\nIf speed < 1 and pull < start, velocity is zero. Otherwise the target speed is 190(1−e^(−0.25ac²))·√min(pull/0.75,4)·smoothstep(0.62,1.05,pull/start)·(1−0.35n) mm/s, approached with a 0.016 s time constant. The direction is F plus side·hold·0.30·(dirt difference between the drop's two sides), which makes paths meander.\n\n**Shape.**\n- If τ > 1.077(1+0.20n)(1−0.18·kick), a relaxes to that limit in 7 ms.\n- If τ < 0.452(1+0.40n), a relaxes to that limit in 12 ms.\n- Moving drops also relax toward τ = 0.80 over a distance of 1.5a.\n- The tail lags the motion, decays in 0.10 to 0.045 s and is capped at 6a.\n- Runners lose film volume and shed beads.\n\n**Wiper.** Drops inside the swept angle are deleted and their volume goes into 64 radial ridge bins. The ridge flows outward, throws drops past the tip and leaves drops where the stroke reverses.\n\n**Rendering.** Each drop is a stretched profile h = H0·t^e·(1+c0·r²), t = 1−r². Additive blending sums slope, curvature and height, so neighbouring drops form bridges. The supplied ray helper applies Snell refraction or total internal reflection at the tilted water surface; the side-window shader calls it. The windscreen shader instead composites a precomputed drop-light image whose generating shader is not supplied.",
+  "differs": "The listed entries cover airborne rain streaks and splashes, Blender particle emitters, tornado and lightning effects, wetness on surfaces from a water level, and deterministic storm fields. None simulates water sitting on glass. Here each drop persists on the pane with volume, contact radius, momentum and a tail; drops merge, run under gravity, vehicle acceleration and wind, and are swept into a wiper ridge. The result is a height and slope texture for refraction, not visible streaks or a material wetness factor. The trade-off is persistent GPU state, atomics, several passes per substep and a large float texture, with no closed-form evaluation at an arbitrary time. Pick it for close cockpit or window views; use the others for weather in the surrounding world.",
+  "contract": "**Units.** Pane coordinates are millimetres on unrolled glass (x across, y up). Time is seconds, angles are radians, air speed is m/s. Water acceleration is mm/s² in car space with x right, y forward, z up: (−aRight, −aForward, −9.81−aUp)·1000.\n\n**Per-drop storage (GPU-owned, persists between frames).**\n- Head, 16 B: x, y, a, V. a = 0 means a free slot.\n- Motion, 32 B: velocity, tail vector (points behind the drop), run distance, next bead distance, kick, seed.\n- Exchange, 32 B, reset every substep: next index, owner, volume change, two offsets, two momenta, received volume.\n\n**Shared.** Cell heads (−1 = empty); a stack of free slots; counters and 64 ridge bins (volume·256); 1024 deferred births; a CPU-written rainfall list of up to 512 births per substep. The default capacity is 32768. Owner packing leaves 16 bits for the index, so never exceed 65536.\n\n**Persistent field.** About 1 texel per mm. R = accumulated rain exposure at the last cleaning; G = time of the last wipe. Reset to R = 0, G = −100.\n\n**Per-frame output.** RGBA16F water texture: (dh/dx, dh/dy, curvature in 1/mm, height in mm), default width 2688 with five levels. The glass shader reads it and never writes it.\n\n**Boundaries.** Rain landing less than 10.5 mm inside the pane outline is rejected. Near the seal V decays with 0.05 s and a with 0.16 s; a drop dies 1 mm past the seal or below 0.03 mm³. Any drop below 0.012 mm³ is removed.",
+  "steps": [
+    "Define the pane. PROPOSED minimal surface: flat, 1400×800 mm, constant car-space axes ex and ey, normal N pointing outward, seal width 8 mm, wiper pivot (700,−20), blade radii R0=100 and R1=740. sweep(m)=m−pivot, unsweep(p)=p+pivot, angle=atan2(p.x,p.y), radius=|p|. inset(m)=distance to the nearest pane edge.",
+    "Allocate the buffers in the contract. Fill the free stack with every index, set the free count to capacity, zero the heads. Popping with a count ≤0 must restore the counter and drop the birth. Generate rain on the CPU with a seeded Poisson count and write it per substep.",
+    "Implement grid insertion, touch and drain as separate dispatches with storage barriers between them. Insert by atomically exchanging the cell head. Limit each cell walk to 48 entries and the search window to 8×8 cells. Write transfers only through atomics; mark a fully drained drop with a large negative volume sentinel.",
+    "Implement move: apply transfers, evaluate F, hold and start, update velocity and position, relax a, update the tail, shed beads, then test seal and blade. Queue new beads for the next substep. Check a single drop against the fixture before enabling merging.",
+    "Implement the ridge as one serial invocation after move. Deposit deleted volume by radius, move it outward from the outermost bin inward, emit tip drops, and on stroke reversal turn 90% of each group of one or two bins into resting drops just beyond the blade.",
+    "Render the field: for drops moving at 3 mm/s or faster write exposure into R along their outline; for the swept sector write exposure and time into R and G. Load, never clear, this target.",
+    "Clear the water texture and additively draw drops, mist beads and ridge segments as four-vertex quads. Build its mips.",
+    "Shade the glass: read slope and height, refract the view ray, sample the blurred scene or environment, and composite over the dry view with Fresnel reflection."
+  ],
+  "integration": "**Update order (observed).** Wiper and rain events on CPU → all substeps → field pass → water splat → water mips → blurred scene and drop-light pass → glass draw. Clamp dt to [0,0.1]; substeps = clamp(ceil(110·dt),1,8), or none when dt = 0. With the pane missing, skip simulation and splatting.\n\n**Rain (observed).** Expected hits = 5950·h·rain·(0.72·speed+4.83)/19.2, where h is the substep. Diameter D = 0.45 + an exponential of mean 0.5 mm, resampled above 3 mm. V = 0.5236D³. Base a = 1.35D·(0.85+0.35u), then narrowed for impact smear at speed. Initial kick = 1.\n\n**Exposure (observed).** Grows at clamp(rain/0.65, 0.02, 1.6) + 0.9·wake per second. Mist appears in a cell when its hash ≤ 0.9·(1−e^(−age/9)), where age is exposure minus the field's R.\n\n**Blade test (observed).** With s = sign(w1−w0), radius ρ, angle φ and m = a/ρ, remove when R0−0.2a < ρ < R1+0.25a, s(w1−φ) > −0.75m and s(φ−w0) > −0.9m. Skip if w0 = w1.\n\n**Ridge (observed).** With bin width bw and angular speed ω, slide = clamp(80·ω²·h/bw, 0, 0.5). Bin k (1..64) moves q·slide·(0.4+0.6k/64) outward. Of the outermost flow, 70% joins the tip store, which emits a drop when it exceeds 0.05+3u⁴ mm³.\n\n**Splat (observed).**\n- e = 1+1.2/(1+5a²); R = √(2(e+2)(a²/6+0.21²)); L = |tail|/R.\n- ends = mix(0.62,0.30,min(L/2,1)); shape = 1+L(1+ends)/π; c0 = 0.75·smoothstep(1.2,4.5,a).\n- H0 = min((e+1)V/(πR²·shape·(1+c0/3)), 0.62R).\n- With tail parameter k in [0,1], local radius Rl = R·mix(1,ends,k(2−k)), and H0 scales with the same factor.\n- dh/dr = 2·H0·r·t^(e−1)·(c0·t − e(1+c0r²))/Rl. Curvature = 2e·H0·t^(e−1)/Rl².\n- The source also adds small outline wobble and a steeper front; both are optional.\n\n**Refraction (observed helper).** With normalized view direction d and index 1.333: first flip N if needed so that d·N > 0, then c = max(d·N, 0.05); tangential part T = (d−Nc)/1.333, ray in water d1 = T+N√(1−|T|²). Surface normal n = normalize(N−ex·sx−ey·sy), ci = d1·n, K = 1−1.333²(1−ci²). If K ≤ 0 or ci ≤ 0, return dark cabin light. Otherwise d2 = 1.333·d1+(√K−1.333·ci)·n.\n\n**PROPOSED choices.**\n- Coverage = smoothstep(0.004,0.02,height); colour = mix(dry, sceneLookup(d2)·(1−Fresnel), coverage). The source uses this coverage range in a helper.\n- For the scene lookup, project d2 with the camera; if it falls off-screen, sample the environment cube.\n- Wind: constant upward direction and a share of 0.7 of vehicle speed; start with gust = 0.\n- Dirt: two octaves of value noise clamped to [−1,1].\n- Wiper angle: 0.7·sin(2πt/1.5) while active. Parking holds the last angle.\n\n**Tuning order.** First dirt = 0 and wind = 0, then add wind, then dirt, then bead shedding.\n\n**Fallback.** Without compute, show only procedural static beads and use the field for clearing. On first use the source pre-runs 9 s of weather so the glass starts wet.",
+  "cost": "Derived, not measured. At the default 32768 drops, head + motion + exchange + free stack = 84 B each, about 2.75 MB. At 60 fps there are 2 substeps, so four full-capacity passes give 262,144 invocations per frame, plus neighbour visits. Splatting submits 32,768 drop quads, 73,032 mist quads and 64 ridge quads before culling. Assuming a 2688×1536 water texture, the base level is 33 MB and five levels about 44 MB; the true height depends on the unsupplied pane size.\n\nTouch cost grows with local crowding; splat cost grows with covered area and overdraw.\n\nProfiling plan: put timestamps around simulation, field, splat, mips and glass separately. Record live count, maximum cell length and births refused. Compare dry, steady rain and splash cases at 30, 60 and 120 fps. Reduce texture width first if splatting dominates, and capacity if touch or move dominates.",
+  "risks": "- **Water vanishes in clusters.** If A drains into B while B is wholly absorbed by C, B's sentinel discards A's contribution. This follows from the atomic logic. Log total volume; to fix it, resolve owner chains or defer the second merge.\n- **Slow volume drift.** Fixed-point conversion truncates by up to 1/2048 mm³ per transfer. Compare sender and receiver sums.\n- **Every drop slides, or none does.** Usually m/s² was used instead of mm/s², or a pane axis is flipped. Print pull and start for one drop.\n- **Drops survive the blade.** Wrong previous/current angle, or sweep and unsweep disagree. Round-trip random points.\n- **Mist never clears or never returns.** The field was cleared each frame, or the vertical texture flip differs between writing and reading. Display R directly.\n- **Merges flicker or index wrong drops.** Missing barriers, or capacity above 65536. Validate owner indices.\n- **Rain thins under heavy load.** The 512-event, 1024-birth or free-slot limit was reached. Count refusals; the source also dries tiny drops at random when free slots fall below 1/24 of capacity.\n- **Bright speckles.** Unbounded sun refraction; widen the lobe by curvature and compress the peak.\n- **Image does not invert inside drops.** Slope sign or N orientation is wrong. Run the refraction fixture.",
+  "fixture": "Set dirt, wind, kick, tail and wobble to 0. Use h = 1/120 s and test perpendicular to the drop axis.\n\n**Splat.** a = 1, V = 0.628319, so τ = 0.8. e = 1.2; R = √(6.4·0.210767) = 1.16142 mm; H0 = 2.2·0.628319/(π·1.348907) = 0.32619 mm. Centre: height 0.32619, slope 0, curvature 0.58036 1/mm. At r = 0.5: height 0.23096 mm, slope −0.31818.\n\n**Stick or slip,** with 9810 mm/s² along the pane:\n- ac = 1: F = 6163.8, hold = 135240, pull = 0.0456, start = 0.93. It stays at rest.\n- ac = 4, V = 40.2124, from rest: pull = 0.7292, start = 0.4941, target 183.92 mm/s. After one substep the blend is 1−e^(−0.520833) = 0.405975, giving 74.67 mm/s and 0.622 mm of travel.\n\n**Merge.** The a = 1 drop touches an owner with V = 16.9646. f = 0.603835 leaves 0.24892, which is below 4% of the owner (0.67858), so everything transfers: trunc(0.628319·2048) = 1286 units = 0.62793 mm³. Owner total before other losses = 17.5925 mm³ and kick = 0.2142.\n\n**Blade.** w0 = 0, w1 = 0.05, ρ = 400, a = 1, so 0.75m = 0.001875. φ = 0.0515 is removed (−0.0015 > −0.001875); φ = 0.0520 stays. With R0 = 100 and R1 = 740 the volume enters bin 30 as 160 units.\n\n**Refraction.** d1 = N = (0,0,1), slope x = +0.31818: ci = 0.95293, K = 0.83665, d2 = (0.10781, 0, 0.99417), a 6.19° deflection toward +x.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal.** Reproduce every fixture value within 0.1% (fixed-point integers exactly). Sum the height of one untailed drop times texel area at 0.1 mm resolution; accept within 2% of V when the H0 limit is inactive.\n\n**Boundary.**\n1. dt = 0 leaves drop buffers unchanged; dt = 1 is clamped to 0.1 s and runs 8 substeps.\n2. Fill capacity, then request 1000 births: no out-of-range write, and the free count returns to 0.\n3. w0 = w1 removes nothing.\n4. Slope 2.0 at normal incidence returns the total-reflection branch without NaN.\n5. A drop 1.1 mm past the seal is freed in one substep.\n\n**Regression.**\n1. For isolated pairs with shedding, seal and blade off, total volume changes by no more than 1/2048 mm³ per transfer. Test three-drop chains separately and record the loss.\n2. Free slots plus live slots equals capacity after every completed substep.\n3. Two fixed-seed runs on one device give the same CPU rainfall bytes. Compare GPU results statistically, because atomic slot order may vary.\n4. After one stroke, the swept field holds the current exposure, and mist density later follows 0.9(1−e^(−age/9)) within 3 percentage points over at least 5000 interior cells.\n5. Over 30 s at 30 and 60 fps with identical inputs and 20 seeds, mean live counts differ by less than 10%.",
+  "evidence": [
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 5,
+      "end": 30,
+      "symbol": "NBIRTH"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 46,
+      "end": 59,
+      "symbol": "spawn_births"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 61,
+      "end": 75,
+      "symbol": "touch"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 77,
+      "end": 88,
+      "symbol": "drain"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 90,
+      "end": 116,
+      "symbol": "move_drops"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 117,
+      "end": 140,
+      "symbol": "WIPER_R0"
+    },
+    {
+      "path": "src/rain/sim.wgsl",
+      "start": 142,
+      "end": 156,
+      "symbol": "ridge"
+    },
+    {
+      "path": "src/rain/splat.wgsl",
+      "start": 28,
+      "end": 36,
+      "symbol": "outline"
+    },
+    {
+      "path": "src/rain/splat.wgsl",
+      "start": 38,
+      "end": 50,
+      "symbol": "micro_vertex"
+    },
+    {
+      "path": "src/rain/splat.wgsl",
+      "start": 52,
+      "end": 57,
+      "symbol": "lump"
+    },
+    {
+      "path": "src/rain/splat.wgsl",
+      "start": 59,
+      "end": 71,
+      "symbol": "sector_vertex"
+    },
+    {
+      "path": "src/rain/rain.ts",
+      "start": 42,
+      "end": 48,
+      "symbol": "mipLevelCount"
+    },
+    {
+      "path": "src/rain/rain.ts",
+      "start": 100,
+      "end": 112,
+      "symbol": "warm"
+    },
+    {
+      "path": "src/rain/rain.ts",
+      "start": 114,
+      "end": 136,
+      "symbol": "update"
+    },
+    {
+      "path": "src/rain/rain.ts",
+      "start": 141,
+      "end": 153,
+      "symbol": "events"
+    },
+    {
+      "path": "src/rain/glass.wgsl",
+      "start": 38,
+      "end": 42,
+      "symbol": "glass_water"
+    },
+    {
+      "path": "src/rain/glass.wgsl",
+      "start": 62,
+      "end": 71,
+      "symbol": "gw_ray"
+    },
+    {
+      "path": "src/rain/glass.wgsl",
+      "start": 79,
+      "end": 95,
+      "symbol": "dropLight"
+    },
+    {
+      "path": "src/rain/glass.wgsl",
+      "start": 127,
+      "end": 134,
+      "symbol": "glass_side"
+    }
+  ],
+  "files": [
+    "src/rain/sim.wgsl#L5-L30",
+    "src/rain/sim.wgsl#L46-L59",
+    "src/rain/sim.wgsl#L61-L75",
+    "src/rain/sim.wgsl#L77-L88",
+    "src/rain/sim.wgsl#L90-L116",
+    "src/rain/sim.wgsl#L117-L140",
+    "src/rain/sim.wgsl#L142-L156",
+    "src/rain/splat.wgsl#L28-L36",
+    "src/rain/splat.wgsl#L38-L50",
+    "src/rain/splat.wgsl#L52-L57",
+    "src/rain/splat.wgsl#L59-L71",
+    "src/rain/rain.ts#L42-L48",
+    "src/rain/rain.ts#L100-L112",
+    "src/rain/rain.ts#L114-L136",
+    "src/rain/rain.ts#L141-L153",
+    "src/rain/glass.wgsl#L38-L42",
+    "src/rain/glass.wgsl#L62-L71",
+    "src/rain/glass.wgsl#L79-L95",
+    "src/rain/glass.wgsl#L127-L134"
+  ],
+  "blobs": {
+    "src/rain/sim.wgsl": "b26108891cbf0f817881e5de553844d9e060ac3f",
+    "src/rain/rain.ts": "3763e9b7b077c91483515d2bdeca556356525528",
+    "src/rain/splat.wgsl": "aea61b7227ed70ca030eb13d6cd1cdf9255eb90f",
+    "src/rain/wiper.wgsl": "b26bdce8e6d887d5b3d5d7ef0f347bd2912dd73a",
+    "src/rain/glass.wgsl": "f30a6b7b3033d359ca1e10e6c970e8be1903bcee"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:28:27.885Z"
+  },
+  "brief": "In-engine view from a rally car's driver seat on a rainy forest gravel stage: the windscreen fills the frame, wiper mid-sweep, leaving a clear fan edged by a heaped water ridge. Outside the fan, fat droplets run in meandering trails while tiny beads cling. A thin cyan overlay circles one large drop absorbing a neighbour, with fine arrows showing gravity and airflow pull. No text or interface."
+}
