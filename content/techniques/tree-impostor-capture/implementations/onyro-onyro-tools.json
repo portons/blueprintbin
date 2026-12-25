@@ -1,0 +1,160 @@
+{
+  "id": "tree-impostor-capture--onyro-onyro-tools",
+  "technique": "tree-impostor-capture",
+  "variant": "Hemi-octahedral atlas with ray march",
+  "repo": "Onyro/onyro-tools",
+  "sha": "62c0fc01f383f0b6ae23f2487585a437450cf832",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake each object from an N×N hemisphere of orthographic views into albedo/coverage and normal/depth atlases, then draw a camera-facing card that picks one nearby view per pixel and marches its depth, with a four-view blend as the alternative.",
+  "needs": "You need:\n- A renderer with two colour targets plus depth, viewport and scissor, shader fragment depth and discard.\n- Indexed meshes with albedo and normals.\n- Per object: a bounding sphere (local centre c, radius R) containing all geometry.\n- Per instance: position, unit quaternion q and uniform scale σ.\n- The camera position and view-projection matrix.\n\nThe source relies on culling, indirect arguments, draw-success detection, memory admission and a tile-wipe helper that were not supplied. Replace them with your own.",
+  "mechanism": "**Why it works.** An object looks similar from nearby directions. Attributes rather than lit colour permit relighting, and per-view depth recovers parallax and intersections.\n\n**Direction map (observed).** Y is up.\n- Encode: s=|x|+|y|+|z|, p=x/s, r=z/s, (u,v)=((p+r)/2+½, (p−r)/2+½).\n- Decode: a=2u−1, b=2v−1, p=(a+b)/2, r=(a−b)/2, d=normalize(p, 1−|p|−|r|, r).\n- View (i,j) decodes (i,j)/(N−1), so the square's edge is the horizon.\n- Defaults are N=8, tile T=72 px and capacity 25.\n\n**Basis.** right=normalize(Y×d), or (1,0,0) if |d.y|>0.999. up=d×right.\n\n**Bake (observed).**\n- Orthographic half-extent R, camera at c+2Rd looking at c, near 0.001R, far 4R.\n- Target 0 is (albedo, 1) over a transparent clear.\n- Target 1 is normal·0.5+0.5 plus e=clamp((P−c)·d/R·0.5+0.5, 0, 253/255). The geometric normal is flipped toward d. e=1 means empty.\n- Each view is its own pass. A reused cell's tile is wiped first.\n\n**Scheduling.**\n- Each frame allows at most 64 view passes or 24e6 triangles, but always one view. Atlas growth passes count against the pass limit.\n- The nearest-ranked object goes first. It is unusable until all N² views were really drawn.\n- A dropped draw is retried later. After an imported miss limit (value unseen) the object is abandoned.\n\n**Runtime (observed).** The depth march is on by default. A global flag or URL parameter impmarch=0 selects the blend.\n- March: one of three surrounding views is chosen stochastically, and its height field is intersected.\n- Blend: four views are bilinearly weighted with fixed-point parallax.",
+  "differs": "Unlike the listed versions, this one by default picks a single view stochastically and ray-marches its height field, instead of relying on blended views. It also shares one growable atlas across many object types and meters baking by view passes and triangles. Its defaults are smaller (8×8 views, 72 px tiles, no mips or padding). Choose it for true intersections between nearby cards with bounded reads. Expect dither noise, possible holes in thin foliage and fragment-depth cost.",
+  "contract": "**Atlas.**\n- Two RGBA8 textures, linear values, no mips, linear filtering, plus a depth buffer.\n- cols=max(ceil(√capacity), minCols). Cell side is N·T.\n- Cell k starts at ((k mod cols)·NT, floor(k/cols)·NT), and view (i,j) is offset by (iT,jT).\n- The owner is the impostor system. A cell lives from allocation until release, then goes to a free list.\n- Rows grow to max(ceil(need/cols), rows+max(2,ceil(rows/4))), limited by maximum texture size. Old pictures are copied, and the old target is freed three frames later.\n\n**Spaces.** Bake is in object space, centred on c. At runtime C=position+q·(c·σ), o=q⁻¹(camera−C)/σ, and ray direction w=normalize(q⁻¹(fragment−C)/σ − o). R and t are unscaled object metres.\n\n**Frame space.** S(t)=A+Bt.\n- A=(o·right/2R+½, o·up/2R+½, o·d/R).\n- B=(w·right/2R, w·up/2R, w·d/R).\n- S.xy is tile UV with up positive, and S.z is height h=2e−1.\n\n**Atlas lookup.** Use (S.x, 1−S.y), clamp to 0..1, scale by the tile size in atlas UV, add the tile origin, then clamp half a texel inside the tile. This assumes a top-left texture origin.\n\n**Output.** Albedo, world normal, coverage decision and fragment depth, which go into an ordinary lit material.",
+  "steps": [
+    "Bounds and atlas: compute c and R (PROPOSED: box centre, then the farthest vertex distance). Allocate both targets and depth. Implement encode, decode and basis, shared by CPU and shader.",
+    "Baker: keep a job (cell, view index). Set tile viewport and scissor. Clear depth on the job's first view, clear colour only once per atlas, and draw a wipe quad writing (0,0,0,0) and (0,0,0,1) on reused cells. Render, advance only on success, and publish after N² views.",
+    "Card vertex stage: with R'=Rσ, f=normalize(camera−C), D=max(|camera−C|,1.05R'), m=+0.98R' (shadow pass −0.98R'), half-width W=1.06·R'·(D−m)/D / sqrt(1−R'²/D²). The vertex is C+f·m+(rr·x+uu·y)·W, with x,y in ±1, rr=normalize(Y×f) (fallback X), uu=f×rr.",
+    "View choice: g=encode(normalize(o.x, max(o.y,0), o.z))·(N−1). base=clamp(floor(g),0,N−2), φ=g−base. If φx+φy<1, the frames are base, base+(1,0), base+(0,1) with weights (1−φx−φy, φx, φy). Otherwise they are base+(1,1), base+(1,0), base+(0,1) with weights (φx+φy−1, 1−φy, 1−φx). Raise weights to the 4th power, normalise, and select by cumulative weight using ξ.",
+    "Intersect the chosen view as described under integration, fetch albedo and normal at the hit, write depth and discard misses.",
+    "Add shadows and the optional four-view blend, then connect albedo and normal to lighting."
+  ],
+  "integration": "**Per frame.** Run the bake queue, cull instances, draw shadows, then draw the lit pass. Skip unpublished objects.\n\n**Observed march.**\n- ξ is a hash of floor(pixel x) + 4099·floor(pixel y) + 7919·floor(251·fract(0.618·cell)). The seed is per atlas cell, not per instance.\n- Clip the ray to [0,1]²×[−1,1] with t≥0, replacing any |B component|<1e−6 by 1e−6.\n- A sample is solid if UV is inside, e<254/255, and h−0.4 ≤ S.z ≤ h.\n- Take 9 samples (8 intervals). The first only records whether the ray starts solid. While still in that initial shell, ignore solidity until the ray leaves it.\n- At the next solid sample, bisect 4 times from the previous t and stop. It is a hit if coverage at the upper bound is ≥0.35, otherwise a miss with no further search.\n- A miss also results if the clip interval is empty.\n\n**Large cards.** Projected diameter is 2Rσ·projScale/distance. Above 300 px, use one step:\n- b=min(B.z,−1e−4).\n- Read h at t=−A.z/b.\n- Set t=(h−A.z)/b and read coverage there.\n- Require a nonempty texel, UV inside and coverage ≥0.35.\n\nPROPOSED: projScale=viewportHeight/(2·tan(fovY/2)).\n\n**Shading.** Albedo is min(rgb/max(α,1e−4),1), times tint. The normal is q·(2n−1) normalised, with a tiny +Y bias of 1e−4. Project C+q·(o+wt)σ and write z/w. Metalness is 0 and roughness is per object. Optional emissive is albedo×tint×glow.\n\n**Observed blend alternative.**\n- Use the four corners of base, with bilinear weights.\n- Each view starts on the δ=0 plane: t=(δ−o·d)/min(w·d,−1e−4).\n- Twice, read e at that UV, set δ=hR (0 if empty) and recompute.\n- Weight by coverage×bilinear weight, zero outside the tile. Accumulate colour, normal and t, divide by total α, and keep if α>0.5.\n- Automatic quality uses one rounded view and one step at 28 px or below.\n\n**Shadows (observed).** Use the nearest view, no parallax, coverage >0.5. Receive shadows at the view ray's intersection with the plane through C facing the camera. Render the caster double-sided.\n\n**PROPOSED fallback.** Draw the real mesh until the object is published.",
+  "cost": "**Memory (derived).** Defaults give cols=rows=5 and side 5·8·72=2880 px. At 12 bytes per pixel (two RGBA8 plus an assumed 4-byte depth), this is 99,532,800 bytes, about 94.9 MiB. During growth both old and new targets exist.\n\n**Baking.** Each object needs 64 passes. With Ttri triangles per view, views per frame is about max(1, min(64, floor(24e6/Ttri))). At 1 million triangles that is 24 views, so one object spans 3 frames.\n\n**March per covered pixel.** At most 9 scan reads, 4 refinements and 1 coverage read, then 2 attribute reads. The large-card path uses 2 intersection reads plus 2. The blend uses 16 reads, or 3 for one view. Shadows use 1 per pixel. Missed pixels still cost shading work, and writing depth can disable early depth rejection.\n\n**PROPOSED profiling.** Time bake, shadow and lit passes separately. Sweep instance count and screen size either side of 28 and 300 px. Compare march, blend and card depth on target hardware.",
+  "risks": "The first four causes are inferences from the stated rules.\n- **Halos or false surfaces at silhouettes:** linear filtering mixes real depth and normals with empty values. View e and coverage separately, and try nearest sampling for depth.\n- **Dark fringes in blend mode:** filtered RGB is already coverage-weighted and is multiplied by coverage again. Accumulate RGB×weight without the second coverage factor (PROPOSED).\n- **Holes in thin foliage:** first-crossing termination, or coverage lost in 72 px tiles. Visualise the miss reason.\n- **Surfaces disappear near grazing angles:** 8 intervals can skip thin parts or short UV features. Raise the step count as a diagnostic.\n- **Shimmer:** the stochastic view choice and absence of mips. Freeze ξ and compare.\n- **Empty tiles:** a pipeline was not ready. Count actual draws.\n- **Views upside down:** mismatched texture origin. Bake a mesh with coloured axes.\n- **Normals wrong:** the bake mesh was not at identity.\n- **Views below the horizon look wrong:** by design, directions are clamped to the upper hemisphere.",
+  "fixture": "**View pick.** N=8, local camera direction (0.5,0.5,0).\n- Encode gives (0.75,0.75), so g=(5.25,5.25), base=(5,5), φ=(0.25,0.25).\n- Weights (0.5,0.25,0.25) become (0.0625, 0.0039, 0.0039) after the 4th power, then (0.8889, 0.0556, 0.0556).\n- ξ=0.5 picks (5,5), 0.92 picks (6,5), and 0.96 picks (5,6).\n\n**March.** R=1, frame d=(0,1,0), right=(1,0,0), up=(0,0,−1). o=(0,3,0), w=(0,−1,0). The surface has h=0.2 (e=0.6) everywhere and coverage 1.\n- A=(0.5,0.5,3), B=(0,0,−1), and the clip interval is [2,4], with step 0.25.\n- Heights at t=2, 2.25, 2.5, 2.75, 3 are 1, 0.75, 0.5, 0.25, 0. Only the last is solid.\n- Midpoints 2.875 (solid), 2.8125 (solid), 2.78125 (empty) and 2.796875 (empty) give final t=2.8125.\n- Expected: a hit at local y=0.1875 after 10 height/coverage reads.\n- The one-step path gives t=2.8 and y=0.2.",
+  "test": "These checks are proposed and have not been run.\n- **Mapping:** decode all 64 grid points, re-encode, and require error below 1e−6. All y≥−1e−6.\n- **Fixture:** require the picks above, |t−2.8125|<1e−6, and one-step t within 1e−6 of 2.8.\n- **Card:** R=1, D=5 gives half-width 0.8698 ±0.0001.\n- **Boundaries:** an empty texel (e=1) always misses. Coverage 0.349 misses and 0.351 hits. A ray outside the box misses. Camera directly above and below yields no NaN.\n- **Bake:** a sphere of radius R fills each tile to within one texel, with no leakage into neighbours. A reused cell shows nothing from its old object.\n- **Regression:** fail a draw deliberately and confirm the view index does not advance. Grow the atlas and require old cells to be byte-identical.\n- **Visual:** orbit a test tree and compare silhouette and depth with the mesh. Record thresholds before tuning.",
+  "evidence": [
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 10,
+      "end": 17,
+      "symbol": "hemiOctDecode"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 22,
+      "end": 43,
+      "symbol": "uAtlasH"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 47,
+      "end": 59,
+      "symbol": "bakeMRT"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 74,
+      "end": 85,
+      "symbol": "grow"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 101,
+      "end": 120,
+      "symbol": "MISSES"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 122,
+      "end": 131,
+      "symbol": "reallyDrawn"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 137,
+      "end": 163,
+      "symbol": "shadowCasterNode"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 169,
+      "end": 195,
+      "symbol": "frameUV"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 200,
+      "end": 242,
+      "symbol": "sampleAll"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 248,
+      "end": 260,
+      "symbol": "sampleMarch"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostors.js",
+      "start": 268,
+      "end": 287,
+      "symbol": "receivedShadowPositionNode"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostor-march.js",
+      "start": 24,
+      "end": 34,
+      "symbol": "marchOn"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostor-march.js",
+      "start": 46,
+      "end": 61,
+      "symbol": "pickFrame"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostor-march.js",
+      "start": 63,
+      "end": 79,
+      "symbol": "marchRef"
+    },
+    {
+      "path": "web/sdk/src/recipes/impostor-march.js",
+      "start": 96,
+      "end": 123,
+      "symbol": "clipBox"
+    }
+  ],
+  "files": [
+    "web/sdk/src/recipes/impostors.js#L10-L17",
+    "web/sdk/src/recipes/impostors.js#L22-L43",
+    "web/sdk/src/recipes/impostors.js#L47-L59",
+    "web/sdk/src/recipes/impostors.js#L74-L85",
+    "web/sdk/src/recipes/impostors.js#L101-L120",
+    "web/sdk/src/recipes/impostors.js#L122-L131",
+    "web/sdk/src/recipes/impostors.js#L137-L163",
+    "web/sdk/src/recipes/impostors.js#L169-L195",
+    "web/sdk/src/recipes/impostors.js#L200-L242",
+    "web/sdk/src/recipes/impostors.js#L248-L260",
+    "web/sdk/src/recipes/impostors.js#L268-L287",
+    "web/sdk/src/recipes/impostor-march.js#L24-L34",
+    "web/sdk/src/recipes/impostor-march.js#L46-L61",
+    "web/sdk/src/recipes/impostor-march.js#L63-L79",
+    "web/sdk/src/recipes/impostor-march.js#L96-L123"
+  ],
+  "blobs": {
+    "web/sdk/src/recipes/impostors.js": "8d897bf29465570c8a7bc7320802ab0ba2b1ed0d",
+    "web/sdk/src/recipes/impostor-march.js": "b7aafc1636075d5c7639f039a5dc7d50f3eaf656"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "Each frame runs the bake queue, then culls instances, then draws shadows, then draws the lit pass.",
+        "verdict": "unsupported",
+        "note": "The frame loop that orders these passes is not among the supplied lines."
+      }
+    ],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:46:01.823Z"
+  },
+  "brief": "A teal reef organism with a perforated lattice stem, fluted anemone discs and trailing tentacles stands alone on a warm-grey studio floor with a soft shadow. A thin white half-octahedron cage, evenly triangulated, surrounds it. Tiny snapshots of the creature, each seen from that angle, sit at the cage's vertices. One front triangle glows amber, its three snapshots enlarged. A single amber sightline enters through it, dotted in even steps, ending on the creature's surface."
+}
