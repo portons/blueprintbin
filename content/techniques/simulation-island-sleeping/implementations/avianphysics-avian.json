@@ -1,0 +1,259 @@
+{
+  "id": "simulation-island-sleeping--avianphysics-avian",
+  "technique": "simulation-island-sleeping",
+  "variant": "Persistent incrementally maintained islands",
+  "repo": "avianphysics/avian",
+  "sha": "85e38751db4028363d02c683a8905da41f4edbaf",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Keep connected bodies, contacts and joints in persistent linked-list islands that merge immediately when constraints appear, split lazily when they disappear, and sleep or wake as a unit.",
+  "needs": "You need:\n- A fixed-step rigid-body loop with linear and angular velocities, in length units/s and rad/s.\n- Stable integer IDs for bodies, contacts and joints.\n- Contact begin/end events, where \"contact\" means a touching pair that generates solver constraints.\n- Per-body adjacency that lists incident contacts and joints with both endpoints.\n- A way to exclude sleeping bodies and their contact constraints from the solver.\n- Reliable detection of user edits, kept separate from solver writes.\n\nThe supplied files call but do not contain the contact graph, joint graph, constraint graph, stable vector, bit vector and most contact/joint event callers. This guide gives replacements for each and labels them as proposed.",
+  "mechanism": "OBSERVED\n\n**Why it works.** A body can rest only if everything holding it up or pushing it also rests, so sleep is decided per connected component. Adding an edge can only join two components, and splicing linked lists does that cheaply. Removing an edge may or may not disconnect a component, and finding out needs a traversal. The implementation therefore only counts removals and defers the traversal until a body in that island wants to sleep. Between those moments an island may be too large (a conservative superset). That delays sleep but does not sleep connected bodies separately.\n\n**Creation.** Adding a body's island node creates a one-body island. Nodes are required for bodies that have a solver body. They are also inserted when dynamic or kinematic bodies are re-enabled, and removed when a body becomes static, is disabled, or loses its rigid-body component.\n\n**Adding a constraint.** The endpoints' islands are merged and the constraint is then inserted at the head of the resulting island's list.\n- If only one endpoint has an island, that island is used and nothing merges.\n- If neither has one, the merge panics.\n- A contact lacking either body reference is ignored.\n\n**Merge.**\n- The island with more bodies survives. On a tie, the first body's island survives.\n- Every small-island node gets the surviving ID, and the small lists are appended to the big lists.\n- Counts and constraints_removed are summed.\n- If the small island was sleeping, the result is marked sleeping and its island timer becomes the maximum of the two. A sleeping big island also stays sleeping. The caller must wake the result if needed.\n\n**Removing a constraint.** The node is unlinked, head/tail are repaired, the count drops by 1 and constraints_removed rises by 1. No traversal happens.\n\n**Split.** It returns early if the island sleeps or constraints_removed is 0. Otherwise it:\n1. Snapshots the body IDs and clears visited flags.\n2. Removes the old island.\n3. Runs depth-first search from each unvisited body, rebuilding all three lists.\n\nNew islands start awake with zero removals. Per-body timers are untouched. Endpoints without an island node are not traversed, so static bodies do not connect separate piles.\n\n**Sleep test.** Let v and w be linear and angular velocity, L the length unit, and a and b the linear and angular thresholds. A body is slow when |v|² < L²·a·|a| and |w|² < b·|b|. Both comparisons are strict, and retaining the sign makes a negative threshold unsatisfiable. Defaults are a = 0.15, b = 0.15 and time to sleep T = 0.5 s. Slow bodies add dt to their timer; others reset it to 0.\n- A timer below T sets the island's awake bit.\n- A timer at or above T in an island with pending removals nominates it for splitting. The strictly largest timer wins, so the scheduled path splits at most one island per step.\n\n**Limits of the evidence.** The files show the split registered in the solver's Finalize set and the sleep chain in a Sleeping set, but not the order between those sets. Rules that wake islands on contact or joint events are documented there, but their callers are not included.",
+  "contract": "**Island record (observed fields):** id; head, tail and count for each of bodies, contacts and joints; sleep_timer in seconds; is_sleeping; constraints_removed. The island-level timer is only written during merges in these files. Sleep decisions use per-body timers.\n\n**Node:** island_id, prev, next, visited. Body nodes live with bodies. Contact and joint nodes live in optional arrays indexed by constraint ID and owned by the island manager.\n\n**Manager:** islands in stable slots, an optional split_candidate and its split_candidate_sleep_timer.\n\n**Lifetime:** an island exists from body registration until it is merged away, split, or completely empty. It may temporarily hold contacts but no bodies while deferred removals drain. IDs are transient handles, so never save one across a merge or split; re-read it from the body.\n\n**Invariants:**\n- Each registered body is in exactly one island.\n- Each linked constraint appears once, in its registered endpoint's island.\n- Head is null exactly when tail is null and count is 0.\n- Following next visits exactly count nodes and ends at tail.\n- Every visited node carries the owner's ID.\n\n**Coordinates:** no positions are used. Take both speeds as magnitudes in one consistent inertial frame. L converts the linear threshold into world units/s.\n\n**Output:** a sleeping flag per body, plus notifications to deactivate or reactivate solver constraints. Islands do not partition solver work here; the source uses a separate constraint graph for that.",
+  "steps": [
+    "Build storage. Use a slot array with a free list (proposed: reuse the lowest free slot, for reproducible IDs) and an explicit null ID. Add body nodes, optional contact and joint nodes, and a validator for every contract invariant. Registering a body allocates an island with head = tail = body and count 1.",
+    "Implement generic list operations: push-front, unlink and splice. Unlink must update head and tail independently, because a sole element is both. Splice must handle an empty destination, an empty source and two non-empty lists.",
+    "Implement merge. Resolve both endpoint islands, return early if they are equal or only one exists, and choose the survivor by body count. Relabel the smaller island's nodes, splice all three lists, sum the counters, combine sleep state, then free the smaller slot. Clear split_candidate whenever its island is freed.",
+    "Connect constraint events. On begin, merge and then push-front the constraint. On end, remove it from adjacency, unlink it and increment constraints_removed. After either event, wake the affected island if it is sleeping. On body deletion, remove its constraints first, unlink the body, and free the island only when all three counts are zero.",
+    "Implement split. Apply the two early exits, copy the body list, clear visited flags, and free the old island. For each unvisited seed, mark it and push it on a stack. On pop, append the body, scan its adjacency, append each linked unvisited constraint, and mark a registered neighbour when pushing it. Marking on push prevents duplicate stack entries.",
+    "Implement the sleep pass. Reset the best candidate timer to 0, update body timers, set awake bits and choose the split candidate. Add wake requests from sleep-disabled bodies, user edits and gravity changes. Then compare each island's bit with its sleep state, collect separate sleep and wake lists, apply them, and clear the bits.",
+    "Implement transitions. For sleep, first mark all islands in the batch, then gather bodies and deactivate contact pairs whose other endpoint is asleep or immovable, then set body flags. For wake, clear the island flag, reactivate touching constraint-generating pairs, zero every body timer and clear body flags."
+  ],
+  "integration": "**Proposed update order per fixed step**\n1. Apply user edits and body or joint changes.\n2. Run collision detection and process contact begin/end events.\n3. Wake islands affected by those events.\n4. Solve and integrate awake bodies.\n5. Split split_candidate, if set.\n6. Run the sleep pass.\n\nWith this order, a candidate chosen in step n is split in step n+1.\n\n**Observed order inside the sleep pass:** update timers, process sleep-disabled bodies, detect changes, handle changed gravity, then decide islands.\n\n**Observed decision table**\n\n| Awake bit | Island state | Action |\n|---|---|---|\n| set | sleeping | wake |\n| set | awake | none |\n| clear | awake, constraints_removed = 0 | sleep |\n| clear | awake, constraints_removed > 0 | wait for split |\n| clear | sleeping | none |\n\nAlready-sleeping bodies are skipped by the timer update, so a quiet sleeping island keeps a clear bit. Sleep-disabled bodies set the bit and reset their timer to 0 on every pass.\n\n**Initial values:** timer 0, awake, no removals, a = b = 0.15, T = 0.5 s. Set L to the number of world units per reference length, for example 1 in metres or 100 in centimetres when the reference is one metre.\n\n**Observed wake sources:** user changes to position, rotation, velocity or the sleep timer; changes to constant forces or gravity scale; a global gravity change; replacing the rigid-body type. Changes to motion state count only if made after the previous physics tick, which filters out solver writes. PROPOSED for engines without change tracking: have public setters call a request_wake(body) function, and have the solver write through a separate path.\n\n**Observed forced sleep:** if the body's island has pending removals, split it immediately, re-read the body's island ID, and sleep only that island. Sleeping the old ID would be wrong.\n\n**Observed pair rule:** deactivate a pair only if its other body is absent, not found among island bodies, or in a sleeping island. Marking the whole batch first makes this independent of processing order.\n\n**Proposed safeguards**\n- Queue structural changes and apply them between passes. Do not merge or split between setting awake bits and reading them.\n- Size the bitset to slot capacity, not live island count, because slots may have gaps.\n- Ignore constraints whose endpoints are both unregistered.\n- Before splitting, drain constraint removals for deleted bodies, or orphaned constraints will be missed by the traversal.\n- If validation fails, wake all bodies and rebuild every island from adjacency.\n\nConnect the output by having the integrator skip sleeping bodies and the solver skip deactivated pairs. Broad-phase queries must still find sleeping bodies so that awake bodies can hit and wake them.",
+  "cost": "**Derived operation counts.** Let Bs, Cs and Js be the bodies, contacts and joints in the smaller island (by body count).\n- Constraint add without merge: O(1). Merge: O(Bs + Cs + Js) relabelling plus constant-time splices. The survivor is chosen by body count, so the \"smaller\" island can still hold more constraints.\n- Constraint removal: O(1).\n- Split of an island with B bodies, C contacts and J joints: O(B + C + J), plus scans of non-constraint adjacency entries. The stack and seed list hold at most B IDs each.\n- Sleep pass: O(awake bodies + islands), plus wake-source checks.\n\n**Memory example (assumptions: 32-bit IDs and counters, padded 16-byte nodes, 13-word island records, no bit packing).** For 10,000 bodies, 30,000 contacts and 1,000 joints:\n- Nodes: 41,000 × 16 = 656,000 bytes.\n- Worst case of one island per body slot: 10,000 × 52 = 520,000 bytes.\n- Total: 1,176,000 bytes, excluding adjacency, free list and scratch space.\n\n**Profiling plan.** Time merge, split, timer update and sleep/wake transitions separately. Record nodes relabelled, edges scanned, largest island and pending removals. Compare a settled pile, one large collapsing pile and many tiny separate islands. Report median and 99th-percentile step time. The split of one huge island is the likely spike to examine. No performance was measured for this guide.",
+  "risks": "- **A pile never sleeps.** One body may be jittering above a threshold, sleep-disabled, or have a negative threshold; or constraints_removed never clears. Log the body with the smallest timer, the awake-bit source and the split candidate.\n- **Separated groups stay linked.** The split has not run, or removed edges remain in adjacency. Compare adjacency with island lists before the split.\n- **Unrelated piles merge through the ground.** Static bodies were registered as island members. Check that they have no node.\n- **A moving body freezes after touching a sleeper.** Merge kept the sleeping state and the caller did not wake the result. Assert the island is awake after a contact joins awake and sleeping bodies.\n- **Bodies float after support is removed.** The contact or joint removal did not wake the sleeping island. Trace the removal event through to the wake request.\n- **Sleeping islands wake every step.** Solver writes are treated as user edits. Log the write source and tick.\n- **Random crash or wrong group wakes.** A stale island ID was reused. Re-read IDs from bodies, and add generation counters in debug builds.\n- **Traversal loops or loses nodes.** Links or tail were repaired incorrectly. Run the validator after each mutation and stop at the first failure.\n- **Contacts vanish between a sleeping and an awake body.** The pair was deactivated without checking the other endpoint. Log both endpoints' states.\n- **Frame spike on forced sleep.** An immediate split ran on a large island. Record its B, C and J; prefer the scheduled path.",
+  "fixture": "**Setup.** L = 1, a = b = 0.15, T = 0.5 s, dt = 1/64 s (exact in binary floating point). Use the proposed step order and lowest-free-slot reuse. Dynamic bodies A, B, C are registered in that order as islands 0, 1, 2. This is a bookkeeping test: supply speeds and events directly, without a solver. Angular speeds are 0.\n\n**Merges**\n1. Add contact c0(A,B). Sizes tie at 1, so island 0 survives: bodies A,B; contacts c0.\n2. Add contact c1(B,C). Sizes are 2 and 1, so island 0 survives: bodies A,B,C; contacts c1,c0 (newest first).\n\n**Ticks 1–20.** All linear speeds are 0.1. Since 0.01 < 0.0225, every timer increases. After tick 20 each timer is 20/64 = 0.3125 s.\n\n**Before tick 21.** Remove c1 from adjacency and the island. Island 0 now has contact_count 1 and constraints_removed 1. From tick 21, C moves at 0.2. Since 0.04 ≥ 0.0225, C's timer resets to 0 on every tick.\n\n**Tick 32.** A and B reach 32/64 = 0.5 s, which is not below T. Island 0 has a pending removal, so split_candidate = 0 with timer 0.5. C still sets island 0's awake bit, so nothing sleeps.\n\n**Tick 33.** The split runs before the sleep pass. Seed A visits c0 and B; seed C forms its own component.\n- Island 0: bodies A,B; contacts c0; removals 0.\n- Island 1: body C; no contacts; removals 0.\n\nA and B timers become 33/64 = 0.515625 s, so island 0's bit is clear and it sleeps. C sets bit 1 and stays awake.\n\n**Expected final state at tick 33:** A sleeping, B sleeping, C awake; two islands; split_candidate empty.\n\n**Wake check.** Before tick 40, the user sets A's velocity to 1. In tick 40's sleep pass, bit 0 is set and island 0 wakes. Both A and B have sleeping = false and timer = 0. C's island is unchanged.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n- Run the fixture. Accept only the exact lists, counts, IDs, timers and tick numbers shown.\n- Build a 10-body chain with 9 joints and zero speeds at dt = 1/64. Accept if all bodies first sleep on tick 32, and an edit to one end wakes all 10 in one pass.\n\n**Boundary**\n- Set linear speed exactly equal to a representable threshold, such as speed 0.125 with a = 0.125. The timer must stay 0.\n- Set a = -0.15 with zero speed. The body must never sleep.\n- Make a timer exactly equal to T with no pending removals. The island must sleep.\n- Touch two separate dynamic bodies to one static body. There must be two islands, and either may sleep alone.\n- Remove the only body while a contact removal is pending. The island must survive until the contact is unlinked, then disappear.\n- Unlink the head, middle, tail and sole element from each list type. The validator must pass every time.\n\n**Regression**\n- Remove one edge of a triangle A-B-C. The split must yield one component with removals reset to 0.\n- Join an awake island to a larger sleeping one, then a smaller sleeping one. Merge alone must report sleeping both times. After the event handler wakes it, all bodies must be awake with timers at 0.\n- Force sleep on A after removing the A-B link. Only A's true component may sleep.\n- Sleep two islands sharing an inactive pair in one batch, in both orders. The final active-pair sets must match.\n- With a fixed random seed, perform 10,000 body and constraint additions and removals. After each operation, run the validator and check that every true component from a separate breadth-first search lies within one island. After repeatedly splitting all awake islands with pending removals, the partitions must match exactly.",
+  "evidence": [
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 76,
+      "end": 120,
+      "symbol": "BodyIslandNode"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 122,
+      "end": 179,
+      "symbol": "split_candidate"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 199,
+      "end": 231,
+      "symbol": "PhysicsIsland"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 304,
+      "end": 339,
+      "symbol": "validate_bodies"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 418,
+      "end": 438,
+      "symbol": "split_candidate_sleep_timer"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 464,
+      "end": 489,
+      "symbol": "remove_island_if_empty"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 571,
+      "end": 628,
+      "symbol": "add_contact"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 656,
+      "end": 704,
+      "symbol": "remove_contact"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 808,
+      "end": 851,
+      "symbol": "remove_joint"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 866,
+      "end": 906,
+      "symbol": "merge_islands"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 908,
+      "end": 961,
+      "symbol": "tail_body_id"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1022,
+      "end": 1047,
+      "symbol": "constraints_removed"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1053,
+      "end": 1103,
+      "symbol": "split_island"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1131,
+      "end": 1177,
+      "symbol": "seed_id"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1181,
+      "end": 1222,
+      "symbol": "contact_edges"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1329,
+      "end": 1341,
+      "symbol": "IslandNode"
+    },
+    {
+      "path": "src/dynamics/solver/islands/mod.rs",
+      "start": 1395,
+      "end": 1448,
+      "symbol": "on_remove"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 70,
+      "end": 85,
+      "symbol": "PhysicsStepSystems"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 127,
+      "end": 160,
+      "symbol": "wake_on_replace_rigid_body"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 166,
+      "end": 184,
+      "symbol": "wake_islands_with_sleeping_disabled"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 190,
+      "end": 246,
+      "symbol": "lin_threshold_squared"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 249,
+      "end": 290,
+      "symbol": "sleep_islands"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 303,
+      "end": 343,
+      "symbol": "SleepBody"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 387,
+      "end": 445,
+      "symbol": "is_other_body_asleep"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 499,
+      "end": 550,
+      "symbol": "wake_entity_with"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 576,
+      "end": 626,
+      "symbol": "wake_on_changed"
+    },
+    {
+      "path": "src/dynamics/solver/islands/sleeping.rs",
+      "start": 628,
+      "end": 638,
+      "symbol": "wake_all_islands"
+    },
+    {
+      "path": "src/dynamics/rigid_body/sleeping.rs",
+      "start": 7,
+      "end": 61,
+      "symbol": "Sleeping"
+    },
+    {
+      "path": "src/dynamics/rigid_body/sleeping.rs",
+      "start": 72,
+      "end": 110,
+      "symbol": "SleepThreshold"
+    },
+    {
+      "path": "src/dynamics/rigid_body/sleeping.rs",
+      "start": 130,
+      "end": 153,
+      "symbol": "TimeToSleep"
+    }
+  ],
+  "files": [
+    "src/dynamics/solver/islands/mod.rs#L76-L120",
+    "src/dynamics/solver/islands/mod.rs#L122-L179",
+    "src/dynamics/solver/islands/mod.rs#L199-L231",
+    "src/dynamics/solver/islands/mod.rs#L304-L339",
+    "src/dynamics/solver/islands/mod.rs#L418-L438",
+    "src/dynamics/solver/islands/mod.rs#L464-L489",
+    "src/dynamics/solver/islands/mod.rs#L571-L628",
+    "src/dynamics/solver/islands/mod.rs#L656-L704",
+    "src/dynamics/solver/islands/mod.rs#L808-L851",
+    "src/dynamics/solver/islands/mod.rs#L866-L906",
+    "src/dynamics/solver/islands/mod.rs#L908-L961",
+    "src/dynamics/solver/islands/mod.rs#L1022-L1047",
+    "src/dynamics/solver/islands/mod.rs#L1053-L1103",
+    "src/dynamics/solver/islands/mod.rs#L1131-L1177",
+    "src/dynamics/solver/islands/mod.rs#L1181-L1222",
+    "src/dynamics/solver/islands/mod.rs#L1329-L1341",
+    "src/dynamics/solver/islands/mod.rs#L1395-L1448",
+    "src/dynamics/solver/islands/sleeping.rs#L70-L85",
+    "src/dynamics/solver/islands/sleeping.rs#L127-L160",
+    "src/dynamics/solver/islands/sleeping.rs#L166-L184",
+    "src/dynamics/solver/islands/sleeping.rs#L190-L246",
+    "src/dynamics/solver/islands/sleeping.rs#L249-L290",
+    "src/dynamics/solver/islands/sleeping.rs#L303-L343",
+    "src/dynamics/solver/islands/sleeping.rs#L387-L445",
+    "src/dynamics/solver/islands/sleeping.rs#L499-L550",
+    "src/dynamics/solver/islands/sleeping.rs#L576-L626",
+    "src/dynamics/solver/islands/sleeping.rs#L628-L638",
+    "src/dynamics/rigid_body/sleeping.rs#L7-L61",
+    "src/dynamics/rigid_body/sleeping.rs#L72-L110",
+    "src/dynamics/rigid_body/sleeping.rs#L130-L153"
+  ],
+  "blobs": {
+    "src/dynamics/solver/islands/mod.rs": "d8b64db701fad5e2dacdee45db943565eff30289",
+    "src/dynamics/solver/islands/sleeping.rs": "add8be29324ae80504fef799b2a87ae7e1577f1b",
+    "src/dynamics/rigid_body/sleeping.rs": "564df036c8fcc115ab00912fe1551f2e5339011a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:27:57.660Z"
+  },
+  "brief": "In-engine 3D view: two separate crate piles on one shared floor. A rolling ball has just clipped the right pile's edge. That whole pile glows warm and awake, even crates still motionless; the untouched left pile rests in cool, dim slate. Thin overlay lines join touching bodies' centres into two distinct webs, extending to the ball but never through the floor. Three-quarter camera, large simple shapes, wide gap between piles, plain dark background. No text, numbers, logos or interface."
+}

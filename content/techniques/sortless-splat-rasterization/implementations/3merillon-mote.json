@@ -1,0 +1,157 @@
+{
+  "id": "sortless-splat-rasterization--3merillon-mote",
+  "technique": "sortless-splat-rasterization",
+  "variant": "atomic nearest-wins with solid hull",
+  "repo": "3merillon/mote",
+  "sha": "3e4bf52c18e40f9cafe2e410666ef82bb8c74f64",
+  "tech": "WGSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Rasterize opaque surface discs in compute without sorting by keeping the largest inverse depth per pixel atomically, rejecting splats behind a depth-only solid hull, then fitting a local colour plane at the splats' true screen positions.",
+  "needs": "Required: compute shaders with storage buffers and 32-bit atomic load, add, max, or, and compare-exchange; 64-bit atomic max is optional. You also need a depth-only raster pass whose result compute can read, and opaque splats with position, unit normal, radius and colour. Assumed knowledge: perspective projection, IEEE-754 float bit reinterpretation, GPU barriers.\n\nNot in the supplied files: the 64-bit offer routine, tie resolver, oversized-splat pass, hull vertex/raster pass, colour resolve that writes the filter inputs, shared structures, and the values of frame settings (near, focal, widest, radius, spacing, blend). Replacements below are marked PROPOSED.",
+  "mechanism": "OBSERVED: visibility. For opaque surfaces only the nearest sample matters, and maximum is commutative, so arrival order is irrelevant. The key is the bit pattern of s = 1/depth. Positive finite floats keep their order when their bits are compared as unsigned integers, so a larger key is nearer and zero means empty. Comments say the 64-bit variant is one maximum that gives equal depths to the largest splat number; its code was not supplied.\n\nOBSERVED: two-word fallback. Each pixel has `number` and `nearness`.\n1. Leave if the stored nearness already exceeds the key.\n2. Read the held number, then atomically maximise nearness and keep the previous value.\n3. If the previous value equals the key, append (pixel, number, key) to a tie list. If it is equal or greater, leave.\n4. Otherwise compare-exchange the number against the held value. On failure, adopt the returned number and re-read nearness with an atomic OR of zero. Leave if nearness is no longer this key; otherwise retry, up to 1024 times.\n\nReading the number before the maximum is essential: a delayed farther splat then holds a stale expected number and cannot overwrite the winner. Each splat number must reach a pixel at most once, so an old value cannot reappear. Numbers are below 2^30 and stored with bit 31 set, so splat 0 differs from empty. The nearness address is made artificially dependent on the held number because WGSL does not order atomics on different locations.\n\nOBSERVED: splat shape. A projected radius below 0.7072 px writes exactly the containing pixel at centre depth. Larger splats are discs intersected by each pixel-centre ray, giving a true outline and per-pixel depth. Optional curvature bends the disc, and a slide value in 0..1 moves position and normal from a parent surface to the splat's own during detail changes.\n\nOBSERVED: hull. Each brick has a 64-bit mask of 4x4x4 solid blocks. Open bricks (those replaced by children) hang their blocks, except in octants whose child is also open. Unopened roots hang theirs too. Eye-facing faces directly covered by another solid block are omitted; full octants and full bricks merge into one cube. The hull depth is near/depth. A splat whose centre is on screen is dropped when hull * z > near. This stops farther surfaces from showing through gaps between near splats. The supplied code does not show the hull colouring empty pixels.\n\nOBSERVED: group culling. The hull is reduced to minimum values over 8, 16, 32 and 64 px squares. A page is hidden only if even the minimum over its touched squares is nearer than the page's nearest point.\n\nOBSERVED: filter. Each neighbour contributes at its real sub-pixel splat position, not at its pixel centre. A weighted plane fit is evaluated at the current pixel centre, correcting the bias of a plain mean when samples lie to one side.",
+  "contract": "Coordinate spaces: camera-relative vectors with orthonormal axes right, up and ahead. z is distance along ahead in world units (source comments use metres). Screen x runs right and y down, in pixels; pixel centres are at integer + 0.5. `focal` is in pixels and `axis` is the principal point.\n\nSplat input: q = position minus eye, unit normal N, radius R, stable integer id (< 2^30 for the two-word path), colour, optional curvature b in 1/length.\n\nVisibility buffer: width * height entries, index = y * width + x, cleared to zero every frame. PROPOSED 64-bit layout: key in the high 32 bits, id in the low 32. Two-word layout: number = id | 0x80000000, plus nearness bits. The raster pass is the only writer, then the oversized and tie passes; resolve reads it. It lives for one frame.\n\nHull: a screen-sized texture storing near/depth, where larger is nearer. PROPOSED: clear to 0 and depth-test greater. Hull geometry must lie inside the visible surface, or valid splats vanish.\n\nFilter input 1 is RGB plus a positive distance-like value in w; w = 0 means empty. PROPOSED: use depth z. Filter input 2 is two 32-bit words. Word A holds x offset in bits 0–11, y offset in bits 12–23 and splat separation times 16 in bits 24–31. An offset decodes as (code/4095 - 0.5) * 16 px, a range of ±8 px. Word B holds the normal as signed normalized bytes. Offset means splat centre minus pixel centre, inferred from how the filter adds the neighbour step.\n\nOutput: filtered RGB with w unchanged; empty pixels pass through. Coverage is opaque and binary, with no transparency.",
+  "steps": [
+    "Build a serial CPU reference. Project splats, intersect discs, and for each pixel keep the lexicographic maximum of (inverse depth bits, id). Use it as the oracle for all GPU variants.",
+    "Allocate and clear the visibility buffer, tie counter and oversized-splat counter. Render conservative interior solids into the near/depth hull with colour writes off. Start with a zero hull so occlusion can be tested separately.",
+    "Write the raster kernel, one invocation per splat. Compute z, divert oversized splats, project, test the hull at the centre pixel, then take either the one-pixel path or the bounded disc loop. Flatten the disc loop into a single counter over the rectangle.",
+    "Implement one offer interface with two backends: a single 64-bit atomic maximum, or the two-word held-number protocol. After a barrier, resolve ties in the two-word path.",
+    "Handle the oversized queue in a separate pass, for example instanced quads whose fragment stage performs the same ray-disc test, tests the hull at every pixel and calls the same offer routine. Finish it before tie resolution.",
+    "Resolve visibility. Decode the id, fetch colour and normal, recover depth as 1/nearness, and write colour, encoded centre offset, separation and normal. Keep empty pixels at w = 0.",
+    "Add the edge-aware plane filter, reading from the resolved textures and writing to a separate output.",
+    "Only after image equality is proven, add batches of 64 splats, detail-based prefix counts and the hull minimum pyramid for whole-group rejection."
+  ],
+  "integration": "PROPOSED frame order: clear; select groups; hull depth; hull pyramid and group culling; ordinary splats; oversized splats; ties; resolve; filter; tone mapping. Put a write-to-read barrier between dependent passes and an indirect-argument barrier before indirect dispatch.\n\nOBSERVED raster rules:\n- Divert if z < R or R * focal > widest * z. Queue only if z + R > near; otherwise discard.\n- scale = focal/z; at = axis + (q·right, -q·up) * scale; r = R * scale; home = floor(at).\n- If home is on screen and hull(home) * z > near, reject. Off-screen centres skip this test because their discs may still enter the image.\n- If r < 0.7072, offer only home when on screen, with s = 1/z.\n\nFlat disc: let S = (q·right, q·up), n = (N·right, N·up), a = N·ahead and d = N·q. Cull when d >= 0. For pixel p:\nw = ((p.x + 0.5 - at.x)/focal, (at.y - p.y - 0.5)/focal)\ng = (w·n)/d\ns = 1/z + g\no = (w - S*g, z*g)\nAccept if s > 0 and |o|² <= R² s². The s > 0 guard is PROPOSED.\n\nBounds for the flat case: t = S/z; f = n - t*a; zmin = z - R*sqrt(max(0, 1-a²)); c = sqrt(max(0, 1+t²-f²)) per axis; reach = min(r, c*R*focal/zmin*1.001 + 0.002). Scan from ceil(at-reach-0.5) to floor(at+reach-0.5), clamped to the image. Skip empty rectangles. PROPOSED for a first build: use a looser rectangle and compare it with this one, especially far off-axis.\n\nOptional bend: with ray D = ahead + right*(S.x/z + w.x) + up*(S.y/z + w.y), solve\n(b|q|² - 2d)s² + 2(N·D - b D·q)s + b|D|² = 0\nand take the larger root, which is nearest for a positive leading coefficient. Reject a negative discriminant. The source uses an equivalent centre-relative form to reduce cancellation. Its facing cull becomes d >= min(bR,1)|q|, and its bounds expand by the sink term bR/2.\n\nOBSERVED detail rule: pixelSpacing = groupSpacing*focal/max(distance-groupReach, near); share = clamp((pixelSpacing/targetSpacing)², 0, 1); count = clamp(ceil(share*total), 1, total); R = radiusFactor*groupSpacing*sqrt(total/count). Prefix drawing needs every prefix to be spatially well distributed.\n\nPROPOSED tie resolver: for each stored entry, if final nearness equals its key, atomically maximise `number` with the entry's number. If the tie counter exceeds capacity, report it: colours at exact ties may then depend on order, though depths stay correct.\n\nOBSERVED filter: separation e; half-width 2 if e > 1.15, else 1; h = max(blend, 0.42*min(e,2.2)). Clamp neighbour coordinates to the image. Skip if |wi-w0| > 0.04*w0. Normal weight A = clamp((N0·Ni-0.35)*3, 0, 1); skip zero. With total offset x = decoded offset + neighbour step, weight W = (exp(-|x|²/(2h²)) + 0.0001)*A. Form the weighted mean colour C, mean offset m, covariance V with 0.03 added to both diagonal terms, and colour-offset covariance K. Output C - K V⁻¹ m, clamped per channel to the accepted colours' minimum and maximum.\n\nPROPOSED starting values, not source settings: near 0.1, widest 64 px diameter-scale limit as used in the formula, radiusFactor 0.9, targetSpacing 1 px, blend 0.5 px, tie capacity 65,536. Add a PROPOSED guard: if the total filter weight is zero, return the original colour.\n\nPROPOSED empty-pixel fallback: show background where hull = 0; where hull > 0, flag it in debug and optionally fill from the nearest valid neighbour. Without 64-bit atomics use the two-word path; without a hull bind zeros.",
+  "cost": "Derived, not measured. At 1920x1080 there are 2,073,600 pixels. Either 8-byte visibility layout takes 16,588,800 bytes. A 4-byte hull takes 8,294,400 bytes. A 65,536-entry tie list at 12 bytes takes 786,432 bytes plus its counter.\n\nRaster work is one setup per submitted splat plus candidate-rectangle tests and one offer per accepted pixel. In the 64-bit path an accepted offer is one atomic. An uncontended new winner in the two-word path uses four atomic operations: two loads, one maximum and one exchange; contention adds an exchange and a nearness read per retry.\n\nEvery non-empty pixel filters 9 or 25 neighbours with two texture reads each. If all pixels are filled that is 37,324,800 or 103,680,000 neighbour reads, plus two centre reads per pixel.\n\nProfile hull, culling, raster, oversized, ties, resolve and filter with separate GPU timestamps. Count submitted splats, hull rejects, one-pixel splats, candidate pixels, accepted offers, exchange retries, ties and oversized splats. Compare hull on/off and both atomic backends on fixed cameras, reporting median and 95th percentile. Keep the hull only if saved raster time exceeds its raster, pyramid and culling cost, unless it is needed to block see-through gaps.",
+  "risks": "Wrong colour with correct depth: the two-word writes tore. Check that the held number is read before the maximum, that the expected value is replaced after failure, and that no id is offered twice to one pixel.\n\nShimmer at coincident splats: ties are unresolved or overflowed. Log the total tie count against capacity.\n\nMissing surface patches: the hull protrudes beyond the surface, or its depth convention is reversed. Display hull depth minus splat depth, then bind a zero hull.\n\nMissing silhouette slivers: ordinary splats are rejected by centre only, so an edge can be visible while its centre is hidden. Compare with a per-pixel hull test and shrink the hull or limit splat radius.\n\nFar geometry visible through near ground: splats are too sparse or the hull has holes. Visualise empty pixels and hull coverage.\n\nLong GPU stalls or holes near the camera: oversized splats entered the loop or their queue overflowed. Record the largest rectangle and queue count, and clamp indirect counts to capacity.\n\nJagged outlines: a pixel was accepted although its centre misses the disc. Verify the half-pixel convention and the radius test.\n\nBlurred object edges: filter distance or normal rejection is inactive. Display both rejection masks. Colour drift usually means the offset sign or y direction is wrong; test a linear colour ramp.\n\nPages popping behind hills: the pyramid used maximum instead of minimum, or its footprint missed a square. Compare rejected pages with brute-force centre tests. Pages crossing the image edge, wider than 192 px or containing potentially oversized splats should not be rejected here.",
+  "fixture": "PROPOSED input: image 8x8, focal 100 px, axis (4,4), near 0.1, widest 64, zero hull, no bend or slide. Vectors are (right, up, ahead).\n- Splat 5: q=(0,0,2), N=(0,0,-1), R=0.03.\n- Splat 12: identical geometry.\n- Splat 9: q=(0.005,-0.005,1), same normal, R=0.005.\n\nSplats 5 and 12: scale=50, at=(4,4), r=1.5, d=-2. zmin=2, c=(1,1), reach=1.5. The scan is x,y=2..5, or 16 candidates. Since g=0, s=0.5 and the acceptance limit is R²s²=0.000225, which is a pixel distance of 1.5. Centres at offset (±0.5,±0.5) are 0.7071 px away and pass; the next at (1.5,0.5) is 1.5811 px away and fails. Each splat therefore covers (3,3), (4,3), (3,4), (4,4), indices 27, 28, 35, 36.\n\nSplat 9: scale=100, at=(4.5,4.5), r=0.5, so it writes only index 36 with s=1.\n\nKeys: 0.5 is 0x3F000000; 1.0 is 0x3F800000. Expected final image: indices 27, 28 and 35 hold id 12 at depth 2; index 36 holds id 9 at depth 1; all others are empty. Two-word numbers are 0x8000000C and 0x80000009. There are 9 offers. The tie list has 3 or 4 entries depending on arrival order, but the resolved image is identical.\n\nHull variant: fill the hull with depth 1.5, stored as 0.0666667. For splats 5 and 12, 0.0666667*2=0.133333 > 0.1, so both are rejected. For splat 9, 0.0666667 is not > 0.1. Only index 36 remains, holding id 9.\n\nTilt check: q=(0,0,2), N=(0.6,0,-0.8), w=(0.005,0). d=-1.6, g=-0.001875, s=0.498125, depth=2.007528.\n\nPlane-solver check: two equal weights, scalar colours 0 and 1, total offsets (0,0) and (1,0). C=0.5, m=(0.5,0), Vxx=0.25+0.03=0.28, Kx=0.25. Result = 0.5 - (0.25/0.28)*0.5 = 0.053571. The nonzero result is the expected effect of regularization.",
+  "test": "These tests are specified, not executed.\n\nNormal: run the fixture on the CPU oracle and each GPU backend. Require exact ids and coverage, and exact keys for depths 1 and 2. Require the tilted depth and plane result within 0.00001.\n\nOrder: submit the fixture in all 6 splat orders, then 1,000 seeded shuffles of 10,000 small splats on a 64x64 target. After tie resolution every image must match the first exactly, with no tie overflow. For CPU/GPU comparison of general discs, feed both the same precomputed keys to separate atomic errors from floating-point differences.\n\nAtomic stress: make 4,096 unique ids offer distinct positive keys to one pixel. The largest key's id must win in 100 repeats. Repeat with equal keys: the largest id must win. Include id 0 alone and confirm it is not treated as empty.\n\nBoundary: test r just below and at 0.7072; z just below R; R*focal/z just above and at `widest`; an off-screen centre with a visible disc edge; an entirely off-screen disc; d=0; hull*z exactly equal to near, which must not reject; and an empty filter pixel, which must pass through.\n\nTie capacity: set it to 1 and submit three equal splats. Require no out-of-bounds write, correct depth and a reported overflow.\n\nHull regression: for each culled group, brute-force every ordinary splat's centre hull test. Zero groups containing an on-screen unhidden centre may be rejected. A zero hull must reject nothing.\n\nFilter regression: constant colour must remain constant within 0.0001, regardless of offsets. Across a depth difference above 4%, or a normal dot product at or below 0.35, neighbours must contribute zero. Every output channel must remain within the accepted neighbours' colour range.",
+  "evidence": [
+    {
+      "path": "src/shaders/nearest32.wgsl",
+      "start": 1,
+      "end": 19,
+      "symbol": "Ties"
+    },
+    {
+      "path": "src/shaders/nearest32.wgsl",
+      "start": 21,
+      "end": 48,
+      "symbol": "atomicCompareExchangeWeak"
+    },
+    {
+      "path": "src/shaders/splat.wgsl",
+      "start": 16,
+      "end": 35,
+      "symbol": "unpack_slide"
+    },
+    {
+      "path": "src/shaders/splat.wgsl",
+      "start": 36,
+      "end": 62,
+      "symbol": "footprint"
+    },
+    {
+      "path": "src/shaders/splat.wgsl",
+      "start": 64,
+      "end": 85,
+      "symbol": "reach"
+    },
+    {
+      "path": "src/shaders/splat.wgsl",
+      "start": 87,
+      "end": 121,
+      "symbol": "nearness"
+    },
+    {
+      "path": "src/shaders/show.wgsl",
+      "start": 15,
+      "end": 32,
+      "symbol": "hung_by"
+    },
+    {
+      "path": "src/shaders/show.wgsl",
+      "start": 73,
+      "end": 131,
+      "symbol": "hang_hull"
+    },
+    {
+      "path": "src/shaders/show.wgsl",
+      "start": 149,
+      "end": 198,
+      "symbol": "share"
+    },
+    {
+      "path": "src/shaders/behind.wgsl",
+      "start": 21,
+      "end": 48,
+      "symbol": "shrink"
+    },
+    {
+      "path": "src/shaders/behind.wgsl",
+      "start": 50,
+      "end": 78,
+      "symbol": "least_near"
+    },
+    {
+      "path": "src/shaders/behind.wgsl",
+      "start": 80,
+      "end": 100,
+      "symbol": "pick"
+    },
+    {
+      "path": "src/shaders/filter.wgsl",
+      "start": 1,
+      "end": 34,
+      "symbol": "apart"
+    },
+    {
+      "path": "src/shaders/filter.wgsl",
+      "start": 35,
+      "end": 65,
+      "symbol": "alike"
+    }
+  ],
+  "files": [
+    "src/shaders/nearest32.wgsl#L1-L19",
+    "src/shaders/nearest32.wgsl#L21-L48",
+    "src/shaders/splat.wgsl#L16-L35",
+    "src/shaders/splat.wgsl#L36-L62",
+    "src/shaders/splat.wgsl#L64-L85",
+    "src/shaders/splat.wgsl#L87-L121",
+    "src/shaders/show.wgsl#L15-L32",
+    "src/shaders/show.wgsl#L73-L131",
+    "src/shaders/show.wgsl#L149-L198",
+    "src/shaders/behind.wgsl#L21-L48",
+    "src/shaders/behind.wgsl#L50-L78",
+    "src/shaders/behind.wgsl#L80-L100",
+    "src/shaders/filter.wgsl#L1-L34",
+    "src/shaders/filter.wgsl#L35-L65"
+  ],
+  "blobs": {
+    "src/shaders/splat.wgsl": "6a9998f22ac76eda016e91f7f4b2f81cb9153e6a",
+    "src/shaders/nearest32.wgsl": "9cd96c8b8ba87df3cdebcc93d98fc6dd9fd9439a",
+    "src/shaders/show.wgsl": "506f3bd79ec5f9e85897f33f7d29ee0c5e07e425",
+    "src/shaders/filter.wgsl": "e58c3637a830c94b9a1423f8f96fd522656586bf",
+    "src/shaders/behind.wgsl": "7feceb8e2962aac29f20abaaec9b31e5be67af28"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The raster pass writes the visibility buffer first, followed only by the oversized and tie passes, resolve reads it, and it lives for one frame.",
+        "verdict": "unsupported",
+        "note": "The supplied lines do not show the frame's pass order, the resolve pass or the buffer lifetime."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:09:35.364Z"
+  },
+  "brief": "In-engine view of one natural stone arch on a small floating island, built entirely of overlapping round Gaussian splats, crisp at centre, discs loosening at one edge. Overlay, in thin cyan lines: a single sight ray from a small eye-point pierces three separated, overlapping discs; only the nearest glows solid, the two behind stay hollow. Faint wireframe cubes nest inside the arch, stopping the ray. Plain dark sky, large silhouette, generous margins. No text, numbers, logos or interface."
+}

@@ -1,0 +1,247 @@
+{
+  "id": "ocean-waves--themaister-granite",
+  "technique": "ocean-waves",
+  "variant": "Compute FFT with GPU-driven LOD",
+  "repo": "Themaister/Granite",
+  "sha": "bf5f1bc42f9d3d44ab3aaefe9c575a9f32574241",
+  "tech": "C++ / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Animate a Phillips wave spectrum, inverse-FFT it into height, displacement and slope maps, and draw it with one indirect draw per LOD over frustum-culled patches whose shared edges agree on a common fractional LOD.",
+  "needs": "You need compute shaders, storage buffers and images, RG16F/RGBA16F/R16F textures with wrapping filters, atomics, indexed indirect draws and vertex-shader texture reads. You also need the camera position, six inward-facing world-space frustum planes and elapsed seconds.\n\n**Missing from the supplied files**\n- Configuration defaults\n- FFT kernels\n- Mip filter shader\n- Shared patch/indirect struct header\n- Ocean vertex, border and fragment shaders\n\nReplacements for these are marked PROPOSED.",
+  "mechanism": "**Symbols.** S = ocean size (m), C = patches per side, R = cells per patch side, N = FFT size, d = displacement downsample exponent, M = N>>d, g = 9.81. Patch size P = S/C. Vertex and texel spacing Δ = P/R (m). Wave tile side W = Δ·N. All are per axis where applicable.\n\n**Observed: seed.** Index i maps to i−N when i > N/2, so N/2 stays positive. k = 2π·index/W (rad/m). With wind velocity V, unit wind w and L = |V|²/g:\n\nPh(k) = (k̂·w)²·exp(−(0.02|k|)²)·exp(−1/(|k|L)²)/|k|⁴, and Ph(0) = 0.\n\nh0(k) = (n1 + i·n2)·A·√(Ph/2), where n1 and n2 are standard normals and A = userAmplitude·√(1/(Wx·Wz)).\n\nThe normal field has its own spectrum on a tile of side W/normal_mod, with amplitude A·normal_mod. Both generators start from a default-seeded engine, so they use the same random sequence. The displacement seed is not regenerated. It is the low-frequency subset of the height seed, copied into an M×M array.\n\n**Observed: animation.** With T = 256 s, ω = round(√(g|k|)·T/2π)·2π/T, and t = elapsed mod T. Every mode completes whole cycles in T, so time wraps without a jump.\n\nH(k) = h0(k)e^(iωt) + conj(h0(−k)e^(iωt)). The mirror index is (N−i) mod N. This is conjugate-symmetric, so height is real. Because (k̂·w)² is even, opposite directions have equal expected energy (derived).\n\n**Observed: packing.** Multiplying H by (−kz + i·kx) equals i·kx·H + i·(i·kz·H). One complex inverse FFT therefore returns ∂h/∂x in the real part and ∂h/∂z in the imaginary part. Displacement uses the same trick with k/(|k| + 1e-5). Height uses a complex-to-real transform. Coefficients are packed as two half floats.\n\n**Observed: bake.** Displacement is scaled by λ = 1.2. Height slopes are central differences divided by 2Δ. Displacement derivatives use 2Δ·2^d. J = (1 + ∂Dx/∂x)(1 + ∂Dz/∂z) − (∂Dz/∂x)(∂Dx/∂z). One map stores (h, λDx, λDz, 0) and the other (∂h/∂x, ∂h/∂z, J, 0). Height is multiplied by zero in the last vertex mip, which lets it meet a flat border. Displacement is not zeroed.\n\n**Observed: optional band control.** Eight gains are interpolated at band = max(ix, iz)·14/N, clamped to [0, 6.999]. The components are signed. Opposite frequencies can therefore get different gains, which breaks conjugate symmetry (derived).\n\n**Observed: LOD.** For each patch, take the minimum squared camera distance to its four corners and centre at y = 0. lod = clamp(½·log2(d² + 1) + bias, 0, maxLod). Positive bias is coarser.\n\nEdge LODs, in order −x, +x, −z, +z, are max(neighbour, centre). In infinite mode, outer edges are forced to maxLod. The mesh chosen is floor(centre LOD), since every edge value is at least the centre value.\n\n**Observed: stitch inputs.** Each mesh vertex carries integer coordinates, flags for the lower half of each axis, and a one-hot edge weight. Corners get the x-edge weight. The shader that consumes these is absent, so its morph formula is unknown.",
+  "differs": "The existing summaries centre on wave synthesis. This one also covers GPU patch culling, continuous distance LOD, edge matching and an outer border. Its sea model is simpler: a Phillips spectrum with wind speed and direction, where the listed JONSWAP-based versions add peak sharpening and, in several cases, fetch, depth or swell. It uses one displaced tile plus a separately scaled normal-only tile, instead of several displaced cascades. That reduces transforms but gives more visible repetition and less control over sea state. Foam input is an instantaneous Jacobian, with no accumulation in the supplied files. Like typegpu-kit, it quantizes frequency for exact looping, here over 256 s. Choose it when a large, view-dependent mesh with little CPU draw work matters more than oceanographic detail.",
+  "contract": "**Coordinates.** Y is up, the plane is XZ, and distances are metres. Integer grid coordinate q maps to horizontal position q·Δ plus a world offset. Waves are a function of absolute q and repeat every N cells. Moving the patch window therefore does not move the waves.\n\n**Two placement modes (observed)**\n- *Infinite* (no scene node): base = round(camera.xz/P) − C/2 patches, world offset zero, border drawn.\n- *Fixed* (scene node): base 0, world offset = node centre − (Sx/2, 0, Sz/2), no border.\n\n**Buffers and textures (observed)**\n\n| Data | Format | Lifetime |\n|---|---|---|\n| Height and normal seeds | N² float2 each | until device loss |\n| Displacement seed | M² float2 | until device loss |\n| FFT inputs | 2×16-bit float in a uint | frame |\n| Height+displacement | RGBA16F, one mip per mesh LOD | frame |\n| Slope+Jacobian | RGBA16F, full mips | frame |\n| Fine normal slopes | RG16F, full mips | frame |\n| LOD map | R16F, C×C | frame |\n| Patch records | 32 bytes, C² slots per LOD, 8 LODs | frame |\n| Indirect records | 32 bytes × 8 | frame |\n\nA patch record holds float2 origin in cells, inner LOD, one zero pad and float4 edge LODs.\n\n**Constraints**\n- C must be a power of two, because the LOD map is addressed with a bit mask.\n- N must be a power of two, because the mirror index uses a mask.\n- N and M must be multiples of 64 with the observed 64-wide groups.\n- R should be a power of two between 2 and 128 (derived). Coordinates are 8-bit, so 256 would wrap to 0.\n\n**Output.** Displaced opaque geometry, plus slope and Jacobian textures for shading. If height mapping is off, a static plane and only the shading maps are used.",
+  "steps": [
+    "Create the seeds. Generate the N×N height seed and the separate normal seed from the formulas. Build the M×M displacement seed by mapping each small index to its signed frequency, then to the matching index in the large array. Set DC to zero. Upload once and regenerate when wind, tile size or amplitude changes.",
+    "Write the spectrum pass. For each cell compute signed k, the quantized ω, H, and one output: H, H·(−kz+i·kx), or H·(−kz+i·kx)/(|k|+1e-5). Run it for height, normal and displacement with their own k spacing and size. PROPOSED: zero the row and column at index N/2 (M/2 for displacement) in all three outputs, because an odd multiplier there is not conjugate-symmetric and leaks between packed fields.",
+    "PROPOSED FFT: use ping-pong Stockham radix-2 along rows, then columns. For spans s = 1, 2, …, size/2 and output n, let b = floor(n/(2s)), q = n mod s, u = in[b·s+q], v = in[b·s+q+size/2]·e^(+iπq/s). Output u+v when n mod 2s < s, otherwise u−v. Do not divide by the size. For a first version, run height as a complex transform and keep the real part.",
+    "Bake the maps with wrapping reads. For height texel n, sample displacement at uv = n/N + 0.5/M, which aligns the two lattices. Write (h, λD) and (slopes, J). Build mips. PROPOSED: use a 2×2 box average. Multiply height by zero only in the final vertex mip.",
+    "Build one mesh per LOD while cell count per side is at least 2: strides 1, 2, …, R/2, giving log2(R) meshes and maxLod = log2(R)−1. Store coordinates, half flags and edge weights. The observed strip layout has size·(2·(size+1)+1) indices including restarts. A plain triangle list also works.",
+    "Write the LOD pass over C×C patches. Store each value at (patch id + base) & (C−1). Reset the eight indirect records to each mesh's index count, zero instances and zero offsets; unused LODs get zero indices.",
+    "Write the culling pass after a barrier. Test each patch box against six planes. For survivors compute edge LODs, atomically increment the instance count of the selected LOD, and write the record at LOD·C² + the previous count.",
+    "Write the vertex shader using the PROPOSED morph in the integration section. Loop over LODs, bind that mesh and its record range, and issue one indirect indexed draw. Add the border in infinite mode."
+  ],
+  "integration": "**Observed update order**\n1. LOD pass: LOD map and counter reset → barrier → cull.\n2. FFT pass: three spectra → barrier → FFT iterations with a barrier after each → bake → mips with barriers.\n3. Graphics: make the records, LOD map and height map visible to vertex reads, the counters to indirect reads, and the slope maps to fragment reads.\n\n**Observed culling.** Box y is −10 to +10 m. XZ is expanded by 5 m, then the world offset is added. For each plane (n, c), take the box corner furthest along n and reject if n·corner + c < 0.\n\n**PROPOSED vertex morph.** All coordinates are in cells.\n1. Λ = the edge LOD whose weight is 1, or the inner LOD if no weight is set. I = floor(Λ), f = Λ − I, s = 2^I.\n2. Define snap(p, s) per axis: floor((p + s/2)/s)·s if the vertex is in the lower half, otherwise ceil((p − s/2)/s)·s.\n3. p0 = snap(p, s). If f > 0, p1 = snap(p0, 2s) and p′ = mix(p0, p1, f). Otherwise p′ = p0.\n4. q = patch origin + p′, uv = (q + 0.5)/N.\n5. mip = bilinear wrapped LOD-map value at patch coordinate q/R, with uv = q/(R·C). On the outer perimeter in infinite mode, use maxLod.\n6. Sample (h, D). World position = offset + (q.x·Δx + D.x, h, q.y·Δz + D.y).\n\nNeighbours use the same Λ on their shared edge, and each mesh contains every point of the 2^I lattice. Both sides therefore generate the same edge points. Taking mip from position rather than from the patch also makes four-way corners agree.\n\n**Border.**\n- *Observed:* the inner strip has vertices every R/2 cells, matching the coarsest patch mesh, and is C·R/8 cells wide. A fill ring reaches 32,768 cells beyond the grid. The inner and outer strip vertices are flagged 1 and 0.\n- *PROPOSED:* sample displacement at maxLod, multiply it by that flag, and keep height zero.\n\n**PROPOSED shading.** Total slope m = coarse slope at uv + fine slope at uv·normal_mod. Normal = normalize(−m.x, 1, −m.y). Foam = 1 − smoothstep(0.2, 0.7, J).\n\n**PROPOSED starting values** (repository defaults are not visible): N = 256, d = 1, C = 32, R = 64, S = 1024 m, V = (10, 5) m/s, normal_mod = 7.3, bias = 0. Tune the user amplitude by measuring height RMS.\n\n**Tuned observed values:** λ = 1.2, small-wave cutoff 0.02 m, period 256 s.\n\n**Fallback.** Without vertex textures or indirect draws, draw a flat grid and keep the shading maps. In the observed plane mode, C is halved and R doubled while C > 8 and even. This preserves total cell count and tile size.",
+  "cost": "**Derived budget** for the proposed N = 256, M = 128, C = 32, R = 64.\n\nA size-n radix-2 2D transform takes n²·log2(n) butterflies. Two at 256 and one at 128 total 1,163,264 per frame, treating height as fully complex. A real-output transform needs less.\n\n| Memory | Bytes |\n|---|---|\n| Seeds | 1,179,648 |\n| FFT inputs | 589,824 |\n| Raw height + displacement | 196,608 |\n| Fine normal with mips | 349,524 |\n| Slope+J with mips | 699,048 |\n| Vertex map, 6 mips | 698,880 |\n| Patch records | 262,144 |\n| Counters + LOD map | 2,304 |\n| **Total** | **3,977,980 (about 3.79 MiB)** |\n\nThis excludes FFT scratch, meshes, padding and frames in flight.\n\nLOD selection does five distance tests for each of 1,024 patches. Culling does at most six plane tests each. The CPU issues six indirect draws plus the border, regardless of visibility.\n\n**Profiling plan.** Put GPU timestamps around spectrum, each FFT, bake, mips, LOD/cull and draw. Record instance counts per LOD. Vary N, R and bias separately, with the camera low, high and facing away. No timings were measured here.",
+  "risks": "- **Height has a visible imaginary part:** mirror index, Nyquist handling or band gains are asymmetric. Log max |Im| before discarding it. If you add band gains, PROPOSED: use max(|ix|, |iz|).\n- **Crests are round and troughs sharp:** the displacement sign or FFT exponent sign is reversed. Check the fixture's J at x = 0 and x = 4.\n- **Waves run both ways:** expected from the even wind term. For directional seas, reduce modes opposing the wind, then verify the travel direction against your FFT sign.\n- **Cracks between patches:** neighbours disagree on Λ, snapping or height mip. Colour by Λ and dump both edge vertex lists.\n- **Gap at the outer border:** the perimeter is not using maxLod, or displacement differs between border and patch.\n- **LOD pattern jumps with camera motion:** the LOD map was written and read with different toroidal offsets.\n- **Patches pop at screen edges:** height exceeds ±10 m or |λD| exceeds the 5 m guard. Compute the actual extrema and enlarge the bounds.\n- **Missing or flickering patches:** counters were not reset, or the cull-to-indirect barrier is absent.\n- **Blocky or infinite values:** 16-bit range or precision was exceeded. Compare with a 32-bit FFT.\n- **Strip corruption on some ARM drivers:** the source uses 32-bit indices on ARM for a restart-plus-indirect bug.\n- **Plane mode fails during mip generation:** the source reads the first vertex mip view even though plane mode creates none. Skip vertex mip work explicitly.",
+  "fixture": "**A. One wave.** N = 64, d = 0, Δ = 1 m, W = 64 m. All seeds are zero except h0 = 0.25 at x-frequencies +8 and −8, with z-frequency 0.\n\n- k = 2π·8/64 = 0.785398 rad/m. Raw ω = √(9.81·0.785398) = 2.775744 rad/s.\n- ω·256/2π ≈ 113.094, which rounds to 113, so ω = 2.773437 rad/s.\n- At t = 0, H(±k) = 0.5, so h = cos(kx) and λD = −1.2·sin(kx).\n\n| x | h (m) | λDx (m) | baked slope | J |\n|---|---|---|---|---|\n| 0 | 1 | 0 | 0 | 0.151472 |\n| 2 | 0 | −1.2 | −0.707107 | 1 |\n| 4 | −1 | 0 | 0 | 1.848528 |\n\nFor x = 0: ∂Dx/∂x = 0.5·1.2·(−0.707107 − 0.707107) = −0.848528, so J = 0.151472. The slope at x = 2 is a finite difference; the exact derivative is −0.785398.\n\nAt t = 64 s the phase is 113·π/2, so h = 0 everywhere. At t = 128 s, h(0) = −1. At t = 256 s the t = 0 state returns.\n\n**B. Stitching.** R = 64, P = 16 m, bias 0, maxLod 5, camera (−12, 4, 0).\n\n- Patch A starts at (0, 0). Nearest d² = 144 + 16 = 160, so lod = ½·log2(161) = 3.665458, mesh 3, stride 8.\n- Patch B starts at (16, 0). Nearest d² = 784 + 16 = 800, so lod = 4.822829, mesh 4, stride 16.\n- Shared edge Λ = 4.822829, so s = 16 and f = 0.822829.\n- A's edge vertex z = 8 snaps to p0 = 16, then p1 = 32. Result: 16 + 0.822829·16 = 29.165264 cells.\n- B's edge vertex z = 16 gives p0 = 16, p1 = 32 and the same 29.165264 cells.",
+  "test": "These are proposed checks; none have been run.\n\n**Normal**\n- Reproduce fixture A in 32-bit float within 1e-4. With 16-bit storage, accept 1e-2.\n- Compare the FFT with a direct Fourier sum on random 64×64 conjugate-symmetric input with zeroed Nyquist lines. Maximum error must be under 1e-4 of the peak magnitude in 32-bit.\n- Reproduce fixture B within 1e-4 cells on both sides.\n\n**Boundary**\n- DC seed is exactly zero, with no NaN or infinity.\n- Outputs at t = 0 and t = 256 s match exactly after the modulo.\n- Baked values at column 0 use column N−1 as the left neighbour.\n- For every camera cell crossed over two full grid widths, the toroidal LOD entry equals the directly computed LOD.\n- With every patch visible, instance counts sum to C². With all outside, they sum to zero.\n- In infinite mode, every outer-edge LOD equals maxLod. After the last mip, its height channel is zero.\n\n**Regression**\n- For all pairs of edge LODs from 0 to maxLod in steps of 0.1, the deduplicated edge positions from both patches match within 1e-4 cells.\n- Compare GPU culling with a CPU version for 1,000 seeded cameras. Visible patch sets must match, except boxes within 1e-3 m of a plane.\n- Fly a fixed path over a bright clear colour. No clear pixels may appear inside the ocean.\n- With band control on, max |Im(height)| must stay below 1e-4 of peak in 32-bit.",
+  "evidence": [
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 45,
+      "end": 71,
+      "symbol": "phillips_L"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 106,
+      "end": 134,
+      "symbol": "AnimationPeriodScaled"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 263,
+      "end": 319,
+      "symbol": "get_snapped_grid_center"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 321,
+      "end": 331,
+      "symbol": "init_counter_buffer"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 351,
+      "end": 407,
+      "symbol": "heightmap_range"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 409,
+      "end": 464,
+      "symbol": "normalmap_world_size"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 466,
+      "end": 512,
+      "symbol": "compute_fft"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 514,
+      "end": 545,
+      "symbol": "delta_displacement"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 547,
+      "end": 602,
+      "symbol": "filter_mods"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 697,
+      "end": 731,
+      "symbol": "lod_info_counter"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 733,
+      "end": 792,
+      "symbol": "displacement_map"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 794,
+      "end": 824,
+      "symbol": "gradient_jacobian_output"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 901,
+      "end": 942,
+      "symbol": "draw_indexed_indirect"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 960,
+      "end": 974,
+      "symbol": "get_world_offset"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1102,
+      "end": 1159,
+      "symbol": "build_fill_edge"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1184,
+      "end": 1243,
+      "symbol": "OceanVertex"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1260,
+      "end": 1311,
+      "symbol": "outer_delta"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1337,
+      "end": 1372,
+      "symbol": "neg_edge_size"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1413,
+      "end": 1458,
+      "symbol": "phillips"
+    },
+    {
+      "path": "renderer/ocean.cpp",
+      "start": 1460,
+      "end": 1519,
+      "symbol": "generate_distribution"
+    },
+    {
+      "path": "assets/shaders/ocean/generate_fft.comp",
+      "start": 47,
+      "end": 104,
+      "symbol": "angular_velocity"
+    },
+    {
+      "path": "assets/shaders/ocean/bake_maps.comp",
+      "start": 17,
+      "end": 55,
+      "symbol": "LAMBDA"
+    },
+    {
+      "path": "assets/shaders/ocean/update_lod.comp",
+      "start": 17,
+      "end": 48,
+      "symbol": "get_square_dist"
+    },
+    {
+      "path": "assets/shaders/ocean/cull_blocks.comp",
+      "start": 39,
+      "end": 71,
+      "symbol": "compute_lod"
+    },
+    {
+      "path": "assets/shaders/ocean/cull_blocks.comp",
+      "start": 73,
+      "end": 112,
+      "symbol": "handle_edge_lods"
+    }
+  ],
+  "files": [
+    "renderer/ocean.cpp#L45-L71",
+    "renderer/ocean.cpp#L106-L134",
+    "renderer/ocean.cpp#L263-L319",
+    "renderer/ocean.cpp#L321-L331",
+    "renderer/ocean.cpp#L351-L407",
+    "renderer/ocean.cpp#L409-L464",
+    "renderer/ocean.cpp#L466-L512",
+    "renderer/ocean.cpp#L514-L545",
+    "renderer/ocean.cpp#L547-L602",
+    "renderer/ocean.cpp#L697-L731",
+    "renderer/ocean.cpp#L733-L792",
+    "renderer/ocean.cpp#L794-L824",
+    "renderer/ocean.cpp#L901-L942",
+    "renderer/ocean.cpp#L960-L974",
+    "renderer/ocean.cpp#L1102-L1159",
+    "renderer/ocean.cpp#L1184-L1243",
+    "renderer/ocean.cpp#L1260-L1311",
+    "renderer/ocean.cpp#L1337-L1372",
+    "renderer/ocean.cpp#L1413-L1458",
+    "renderer/ocean.cpp#L1460-L1519",
+    "assets/shaders/ocean/generate_fft.comp#L47-L104",
+    "assets/shaders/ocean/bake_maps.comp#L17-L55",
+    "assets/shaders/ocean/update_lod.comp#L17-L48",
+    "assets/shaders/ocean/cull_blocks.comp#L39-L71",
+    "assets/shaders/ocean/cull_blocks.comp#L73-L112"
+  ],
+  "blobs": {
+    "renderer/ocean.cpp": "b5722b2ed88d7fbe7fc6bb84b8adc0475da930bf",
+    "assets/shaders/ocean/generate_fft.comp": "4494c077c07dc6b607ef1f132353e31178dd3587",
+    "assets/shaders/ocean/bake_maps.comp": "ab52e8b9f28474d7f475a76cc9e500cb45e719bf",
+    "assets/shaders/ocean/update_lod.comp": "40258096d1616daf69a4164a8ba65080af06621b",
+    "assets/shaders/ocean/cull_blocks.comp": "da813580c678045b0d3ebd30755143e5d36208c2"
+  },
+  "verify": {
+    "score": 0.9,
+    "supported": 27,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Waves are a function of absolute grid coordinate q and repeat every N cells, so moving the patch window does not move them.",
+        "verdict": "unsupported",
+        "note": "The vertex shader that turns grid coordinates into texture coordinates is not supplied, although the CPU passes a coordinate offset and 1/N to it."
+      },
+      {
+        "section": "steps",
+        "claim": "The indirect records are reset to each mesh's index count with zero instances and zero offsets, and unused LODs get zero indices.",
+        "verdict": "unsupported",
+        "note": "The C++ uploads the index counts or zero, but the init_counter_buffer shader that writes the other fields is not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "With h0 = 0.25 at ±8, the upstream outputs at t = 0 are h = cos(kx) and λDx = −1.2·sin(kx).",
+        "verdict": "unsupported",
+        "note": "The spectrum values follow from the shader, but the FFT library's normalization and exponent sign that fix these outputs are not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:25:44.791Z"
+  },
+  "brief": "In-engine view from just above a deep-blue open ocean: one large, wind-sharpened swell dominates the foreground, with rolling waves receding to the horizon under a plain sky. A thin, pale wireframe clings to the displaced surface, divided into equal square patches. Triangles are fine and dense near the camera, then visibly coarser patch by patch with distance. Keep the water richly shaded beneath the lines. No text, numbers, logos or interface."
+}

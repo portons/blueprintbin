@@ -1,0 +1,172 @@
+{
+  "id": "culling--victorzakharov-threejs-nanites",
+  "technique": "culling",
+  "variant": "Two-phase HZB with instance chunks",
+  "repo": "VictorZakharov/threejs-nanites",
+  "sha": "33a38f68916bf9975ffa3769e3bf8c62aa86f4e5",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Reject instance runs on the CPU, then cull instances and LOD clusters on the GPU, testing first against last frame's max-depth pyramid and retesting only the failures against one rebuilt from this frame's early depth.",
+  "needs": "Compute shaders with 32-bit atomics, storage buffers, indirect dispatch and indirect draw. A sampleable depth buffer using perspective depth with 0 near and 1 far. A view matrix looking down -Z, a projection matrix and six inward-facing, normalized frustum planes.\n\nPer type: bounding radius, height, first cluster and cluster count. Per cluster: a culling sphere, its own LOD sphere and error, its parent LOD sphere and error, a triangle count and an optional material class. Clusters of each type must be sorted by descending parent error. For models without LOD, use one level with own error 0 and a very large finite parent error.\n\nNot in the supplied files, so define these yourself: list capacities, the margin function, the curvature function, buffer accessors, the frame loop, the draw shaders, and the impostor and software-raster paths. The last two are optional.",
+  "mechanism": "**Why it works (explanation).** Last frame's depth predicts most occlusion. A wrong phase 1 rejection is recoverable, because the item is queued and retested against current depth. A wrong acceptance only costs drawing. Coarse chunks avoid launching a thread for every instance in the world.\n\n**Chunks (observed, on the CPU rather than in compute).** Consecutive instances form runs of at most 2048. A run is also cut when its X or Z extent, including bounding spheres, would exceed 560 m. If there are more than 7000 runs, the extent is multiplied by 1.5 and the runs are rebuilt. Each frame and view, a box is skipped if its nearest point is farther than maxDist from the LOD origin, or if its farthest corner along any plane normal is behind that plane. For a curved world, box bottom and top are lowered by D²/(2R), using the farthest and nearest horizontal distance from the viewer respectively. Visible (first, count) pairs are packed two per vec4.\n\n**Instance pass (observed).** Thread t uses chunk entry t>>11 and slot t&2047, and exits if slot ≥ count. The sphere centre is position + (0, height·s/2, 0) and the radius is typeRadius·s. The instance is visible if no plane distance is below -r and dCam-r < maxDist. If occlusion is on and the old pyramid hides it, its index goes to the instance retest list. Otherwise it emits cluster work.\n\n**Work emission (observed).** thr = tau·max(dCam-r, 0.05)/(projScale·s). A 20-step binary search finds n, the number of leading clusters whose parent error exceeds thr. It emits ceil(n/WG) items, each holding the instance id and a packed word: the group's start offset in the low 16 bits and n in the high 16.\n\n**Cluster pass (observed).** Projected error is E(sphere, err) = err·s·projScale / max(distance to sphere centre - sphereRadius·s, 0.05). A cluster is selected when its own E ≤ tau and its parent's E > tau. It then takes the frustum sphere test and the occlusion test. Phase 1 occlusion failures go to a cluster retest list; phase 2 failures are dropped. Survivors are appended to one of two material lists or, in the main view, to a software-raster list.\n\n**Occlusion test (observed).** Transform the centre with the pyramid's stored view. Let d = -z, d0 = d-r, d1 = d+r. If d0 ≤ near, report not occluded. For X, take the minimum and maximum of (x±r)/d0 and (x±r)/d1, multiply by P00 and clamp to [-1,1]. Do the same for Y with P11, then flip Y for pixels. With S the larger pixel side and T = 8 taps, L = clamp(ceil(log2(max(S/(T-1),1)))-1, 0, levels-1). A level L texel covers 2^(L+1) pixels. Read up to T×T texels, clamped to the rectangle, and keep the maximum. Nearest sphere depth is (P22·(-d0)+P32)/d0. The sphere is occluded only if this is strictly greater than the maximum.\n\n**Pyramid (observed).** Level 0 is half resolution, rounded up. Every covered pixel and MSAA sample is first replaced by the minimum depth in a 3×3 neighbourhood of the same sample, which closes gaps up to 2 pixels wide. The texel stores the maximum of those values. Each later level is the maximum of 2×2 parents with clamped coordinates. All levels share one float buffer.\n\n**Phase 2 order (observed).** Build all levels, write retest dispatch arguments, retest instances, retest clusters, clamp the work dispatch, cull the clusters of newly accepted instances, clamp the draw counts. The matrices and size stored with the pyramid are updated here, so next frame's phase 1 uses the matching old camera.\n\n**Impostors (observed).** When phase 2 will run, distant billboard instances skip the phase 1 occlusion test. They enter the instance retest list with a flag bit and are tested once against the new pyramid.\n\n**Limits.** The files do not show the caller's full schedule, the resets being invoked, render-pass load operations, or the bodies of the margin and curvature functions.",
+  "differs": "Unlike niagara, which seeds its early pass from saved visibility bits, this tests against last frame's actual pyramid and stores no per-object history. Bevy also retests early rejections, but projects boxes, uses previous transforms and reads four texels. This one projects spheres, reads up to 8×8 finer texels, queues instances and LOD clusters separately, and shows no previous-transform path. It also adds CPU-tested 2048-instance chunks, depth-gap closing and readback-driven LOD relief when lists fill. The costs are more reads per test and possible loss of objects seen through tiny gaps. instanced-mesh compacts instance ids without depth occlusion, and the pascalorg rasterizer builds occluder depth from triangles. Pick this for huge, mostly static, clustered scenes such as forests; prefer Bevy's approach for many moving instances.",
+  "contract": "**Spaces and units.** Positions, radii and distances are in world units (the source uses metres). Cluster spheres and errors are in model units, multiplied by uniform scale s after rotation. tau is in pixels. projScale converts size/distance to pixels; proposed definition: viewportHeight/(2·tan(fovY/2)). Depth is 0 near, 1 far.\n\n**Persistent data.**\n- Instance: position, scale, rotation parameters, type.\n- Type: first cluster, cluster count, radius, height.\n- Chunk: first, count, min/max box. Owned by the CPU and recomputed when a type's radius or height changes.\n- Pyramid: float buffer, per-level (offset, width, height), level count, pixel size, view matrix, (P00, P11, P22, P32), near. It must survive to the next frame as one consistent bundle.\n\n**Per-frame data, for sets A and B.** Work items (2 u32), indirect dispatch arguments, draw entries (instance, cluster) in two equal-capacity regions, and counters. The main view also has an instance retest list (1 u32 each) and a cluster retest list (2 u32 each).\n\n**Boundaries.**\n- The packed work word limits n to 65535 per instance, although the search covers 2^20.\n- Appends past capacity to the work, draw and retest lists are dropped. Work-item and draw counts are clamped by small passes before use. Both retest passes check their thread index against a clamped count, and the cluster retest dispatch is sized from its clamped count, but the instance retest dispatch is sized from the raw, unclamped count.\n- An empty chunk result still yields one zero-count entry.\n- The formulas assume perspective. Orthographic or reversed depth needs a different test and reduction.\n- Phase 1 applies current instance transforms to the old camera; no previous-transform input appears.\n\n**Output.** Set A and set B indirect draws. Together they form the frame's visible geometry, and a cluster should appear in only one of them.",
+  "steps": [
+    "Build chunks offline or at load. Order instances spatially (a Morton curve is suitable), scan them in order, and close a run at 2048 instances or when its X or Z box would exceed the extent limit. Store first, count and a box around all instance spheres. Check that every instance belongs to exactly one run.",
+    "Write the CPU chunk test: nearest-point distance against maxDist, then the box's farthest corner against six planes. Upload visible (first, count) entries and dispatch visibleChunks·2048 threads. Compare the survivors with a brute-force instance loop before continuing.",
+    "Write the instance pass without occlusion. Decode chunk and slot, test the sphere, binary-search the parent-error-sorted clusters, and append packed work items. Clamp the item total and convert it to a 2D dispatch: X = min(total, maxDim), Y = ceil(total/maxDim). Keep the true total for lanes to check, since X·Y can exceed it.",
+    "Write the cluster pass: reconstruct item index and cluster index, reject lanes at or past n, apply the LOD cut, then the frustum test, then append. Clamp draw counts and draw indirectly. Confirm the image matches an unculled reference.",
+    "Build the pyramid from phase 1 depth: half-resolution level 0 with optional 3×3 minimum closing followed by a maximum over pixels and samples, then 2×2 maximum reductions down to 1×1. Use ceil sizes and clamped reads. Synchronize between levels.",
+    "Implement the sphere occlusion function against the stored camera bundle. Validate it on the CPU with the worked fixture before enabling it on the GPU.",
+    "Add the retest lists. Phase 1 queues failed instances and failed clusters. Write indirect arguments as ceil(count/64), and have each pass also check the clamped count.",
+    "Add set B. Accepted retest instances emit work into B, whose cluster pass tests the new pyramid and drops failures. Accepted retest clusters append directly to B's draw list, because their LOD and frustum tests already passed. Draw B over the depth and colour left by A.",
+    "Add counters, overflow alarms and the capacity guard, then tune taps, closing radius and capacities from captured data."
+  ],
+  "integration": "**Proposed frame order** (the caller is not in the supplied files):\n1. Decide once whether phase 2 will run, and share that flag with phase 1.\n2. Update the capacity guard and set effective tau = tau·guardScale.\n3. Run the CPU chunk test with current planes and LOD origin.\n4. Reset counters for A, B and both retest lists.\n5. Run the instance pass, clamp A's dispatch, run A's cluster pass, clamp A's draws.\n6. Clear colour and depth, then draw A and other opaque occluders.\n7. End the pass and make depth readable. Store the current camera bundle and build the pyramid.\n8. Run the observed phase 2 order from the mechanism section.\n9. Draw B with depth and colour loaded, not cleared. Draw transparent content afterwards.\n\nInsert storage-write to storage-read, atomic-write to indirect-read, and depth-write to sample barriers where your API needs them. One resource generally cannot be both indirect arguments and writable storage in the same dispatch; the source copies the item count into the counter buffer for this reason.\n\n**Observed gate.** Phase 2 runs only when culling is not frozen, the depth source is set, occlusion is enabled, both retest passes exist and level 0 fits its capacity.\n\n**Proposed fallback.** If that gate fails, also disable phase 1 occlusion rejection. Otherwise failures are queued and never drawn. On the first frame, fill the pyramid with 1.0 or disable occlusion. After a camera cut the design stays valid, but retest volume can spike.\n\n**Observed values.** 2048 instances per chunk, 560-unit extent, 7000 chunks, 8 taps, closing radius 1, minimum LOD distance 0.05.\n\n**Proposed starting values.** Workgroup 64 (a source comment gives 64 for the retest passes), tau 1 px, maxDim 65535, 2^17 work items per set, 2^18 entries per draw region, 2^18 cluster retests, 14 pyramid levels. Use closing radius 0 when correctness matters more than culling rate.\n\n**Margin.** The source adds a margin to every occlusion radius, but its formula is not supplied. Proposed: 0 for static geometry, otherwise the maximum vertex displacement in world units. For moving instances, retain the previous transform for phase 1, or accept additional retests.\n\n**Capacity guard (observed).** At most every 150 ms, read the counters back asynchronously and compute the fullest list ratio f. If f ≥ 1, scale ×= 1.5; else if f ≥ 0.9, scale ×= 1.15; else if f < 0.45, scale = max(1, scale/1.1). It checks draw lists, work items, cluster retests and the software-raster list, but not instance retests. Connecting scale to tau happens outside the supplied code.",
+  "cost": "These are derived budgets, not measurements.\n\n**Pyramid at 1920×1080.** Levels run from 960×540 to 1×1: 11 levels, 691,302 floats, 2,765,208 bytes. Level 0 with 3×3 closing performs 36 depth loads per texel per sample: 18,662,400 loads at one sample and four times that at 4× MSAA. Without closing it is 4 per texel. Later levels read 4 floats per texel.\n\n**Occlusion test.** The 8×8 loop issues 64 buffer reads per tested sphere, even for small rectangles, because clamped coordinates repeat. 100,000 tests issue 6.4 million reads.\n\n**Lists with the proposed capacities.** Work items take 1 MiB per set and the two draw regions 4 MiB per set, so 10 MiB for A and B. Cluster retests add 2 MiB and instance retests 4 bytes per instance.\n\n**Chunk list.** 7000 entries at two per vec4 take 56,000 bytes. CPU work is linear in chunk count. GPU instance threads equal visibleChunks·2048, including empty slots in short runs.\n\n**Profiling plan.** Timestamp the instance pass, cluster A, draw A, each pyramid level, retests, cluster B and draw B separately. Record chunks visible, instances tested, work items, retest counts, acceptances and triangles per set. Compare occlusion off, phase 1 plus 2, taps 4/8/16 and closing 0/1 on a fixed camera path. Occlusion pays only if saved raster time exceeds pyramid, test and second-draw time.",
+  "risks": "- **Objects vanish for a frame after a turn:** phase 1 rejected them but phase 2 did not run or its list overflowed. Compare raw retest counts with capacity and check that both phases share one gate.\n- **Thin distant objects missing through foliage or fences:** minimum-depth closing filled a real gap, so the pyramid is not strictly conservative. Set the radius to 0 and compare. A source comment reports about 1% of seen triangles lost at radius 1.\n- **Neighbouring groups flicker differently each frame:** an append list is full and thread order decides what is dropped. Log unclamped counts, then raise tau or capacity.\n- **Everything goes to phase 2 at startup:** the pyramid holds zeros, meaning nearest depth everywhere. Initialize it to 1.0.\n- **Wrong culling after resize or a projection change:** matrices, pixel size and level layout come from different frames. Update them together, only when rebuilding.\n- **Almost nothing is occluded:** sky or clear depth enters the rectangle, taps are too few, or phase 1 draws few occluders. Display the selected level and sampled maximum.\n- **Animated parts pop at silhouettes:** the occlusion margin is smaller than the displacement. Inflate it and recheck.\n- **Holes at LOD transitions:** clusters are not sorted by descending parent error, or parent spheres extend outside the instance sphere, so the prefix search omits needed clusters. Compare it with a full scan.\n- **Dense models lose clusters:** n exceeds 65535 and overflows its 16 bits. Use separate words.\n- **Duplicated geometry:** B's counters were not reset or an accepted cluster was also queued. Check that A and B are disjoint.\n- **Invalid indirect dispatch in huge scenes:** the source sizes the instance retest dispatch from the raw count. Proposed: clamp the group count to the device limit, or use a 2D dispatch.",
+  "fixture": "**Occlusion input.** 1024×1024 buffer, P00 = P11 = 1, near 1, far 101, so P22 = P32 = -1.01. Depth at distance d is 1.01 - 1.01/d. Sphere centre in view space (0,0,-21), radius 1, margin 0, T = 8.\n\n**Calculation.**\n- d0 = 20 and d1 = 22, and 20 > near.\n- X and Y NDC extremes are ±1/20 = ±0.05.\n- Pixel bounds are 486.4 to 537.6, so S = 51.2.\n- S/7 = 7.314, log2 = 2.871, ceil = 3, so L = 2 and a texel is 8 pixels.\n- Texel range is floor(60.8) = 60 to floor(67.2) = 67 on both axes, exactly 8×8.\n- Level 2 is 128×128 at offset 512² + 256² = 327,680. The first read index is 327,680 + 60·128 + 60 = 335,420.\n- Nearest sphere depth is (20.2 - 1.01)/20 = 0.9595.\n\n**Expected outcomes.**\n- Full-screen wall at distance 10: depth 0.909. 0.9595 > 0.909, so occluded.\n- Wall at distance 25: depth 0.9696. Not occluded.\n- Wall at 10, but one of the 64 texels is 1.0: maximum 1.0. Not occluded.\n\n**Two-phase outcome.** The old pyramid contains the wall at 10, but the wall is gone this frame. Phase 1 queues the sphere's instance. The new pyramid is 1.0, so phase 2 accepts it and it is emitted through B in the same frame.\n\n**Work packing.** With n = 150 and WG = 64, emit 3 items with start offsets 0, 64 and 128. Packed words are 9,830,400, 9,830,464 and 9,830,528. The last group has 22 valid lanes.\n\n**Chunk decode.** Thread 5000 gives entry 2 and slot 904. If that entry is (first 7000, count 1000), the instance is 7904. If its count is 900, the thread exits.",
+  "test": "These are proposed checks; none have been run.\n\n**Normal**\n1. Run the fixture on CPU and GPU. Level, texel range and all three decisions must match exactly, and depth must agree within 1e-5.\n2. Generate 100,000 instances from a fixed seed and 200 camera poses. The chunk path followed by instance tests must give the same id set as brute-force instance tests, with zero missing or extra.\n3. With closing radius 0 and static opaque geometry, render occlusion on and off with identical LOD and draw state. Use an id buffer: no differing ids except at pixels with exactly equal depth.\n\n**Boundary**\n4. Test a sphere with d0 equal to near: not occluded. Test nearest depth equal to the sampled maximum: not occluded.\n5. Use buffer sizes 1×1, 3×5, 1919×1079 and 1920×1080. Every pyramid texel must equal a CPU maximum over its footprint, and the last level must be 1×1.\n6. With closing radius 1, a straight 2-pixel gap between near surfaces must fill, and a 3-pixel gap must keep a far centre line.\n7. Test chunks of 1, 2047, 2048 and 2049 instances, and zero visible chunks. Each visible instance is processed exactly once and there are no out-of-range reads.\n8. Test n = 0, 1, 64, 65 and 65535. Valid lanes must total n.\n\n**Regression**\n9. Remove an occluder between two frames. The revealed object must appear in the first frame without it.\n10. Make the phase 2 gate fail by exceeding pyramid capacity. The image must match occlusion off, which verifies the proposed shared gate.\n11. Force a tiny retest capacity. The overflow counter must fire and no write may exceed the buffer.\n12. Feed the guard fill ratios 1.0, 0.92, 0.6 and 0.3 from scale 1. Expected scales are 1.5, 1.725, 1.725 and about 1.56818.\n13. Assert that sets A and B never contain the same (instance, cluster) pair in a frame.",
+  "evidence": [
+    {
+      "path": "src/nanite-lib/gpu/chunks.ts",
+      "start": 8,
+      "end": 12,
+      "symbol": "MAX_CHUNKS"
+    },
+    {
+      "path": "src/nanite-lib/gpu/chunks.ts",
+      "start": 37,
+      "end": 50,
+      "symbol": "extent"
+    },
+    {
+      "path": "src/nanite-lib/gpu/chunks.ts",
+      "start": 68,
+      "end": 105,
+      "symbol": "runs"
+    },
+    {
+      "path": "src/nanite-lib/gpu/chunks.ts",
+      "start": 112,
+      "end": 155,
+      "symbol": "visible"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 53,
+      "end": 68,
+      "symbol": "append"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 78,
+      "end": 111,
+      "symbol": "clampDispatch"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 113,
+      "end": 154,
+      "symbol": "projErr"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 159,
+      "end": 197,
+      "symbol": "RETEST_CAP"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 224,
+      "end": 242,
+      "symbol": "sphereVisible"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 278,
+      "end": 326,
+      "symbol": "CHUNK_SHIFT"
+    },
+    {
+      "path": "src/nanite-lib/gpu/culling.ts",
+      "start": 328,
+      "end": 365,
+      "symbol": "clustersPass"
+    },
+    {
+      "path": "src/nanite-lib/gpu/hzb.ts",
+      "start": 28,
+      "end": 41,
+      "symbol": "HZB_CLOSE"
+    },
+    {
+      "path": "src/nanite-lib/gpu/hzb.ts",
+      "start": 64,
+      "end": 104,
+      "symbol": "_hzbOccluded"
+    },
+    {
+      "path": "src/nanite-lib/gpu/hzb.ts",
+      "start": 107,
+      "end": 151,
+      "symbol": "setDepthSource"
+    },
+    {
+      "path": "src/nanite-lib/gpu/hzb.ts",
+      "start": 154,
+      "end": 194,
+      "symbol": "willOcclude"
+    },
+    {
+      "path": "src/nanite-lib/gpu/list-guard.ts",
+      "start": 12,
+      "end": 54,
+      "symbol": "UP_FULL"
+    }
+  ],
+  "files": [
+    "src/nanite-lib/gpu/chunks.ts#L8-L12",
+    "src/nanite-lib/gpu/chunks.ts#L37-L50",
+    "src/nanite-lib/gpu/chunks.ts#L68-L105",
+    "src/nanite-lib/gpu/chunks.ts#L112-L155",
+    "src/nanite-lib/gpu/culling.ts#L53-L68",
+    "src/nanite-lib/gpu/culling.ts#L78-L111",
+    "src/nanite-lib/gpu/culling.ts#L113-L154",
+    "src/nanite-lib/gpu/culling.ts#L159-L197",
+    "src/nanite-lib/gpu/culling.ts#L224-L242",
+    "src/nanite-lib/gpu/culling.ts#L278-L326",
+    "src/nanite-lib/gpu/culling.ts#L328-L365",
+    "src/nanite-lib/gpu/hzb.ts#L28-L41",
+    "src/nanite-lib/gpu/hzb.ts#L64-L104",
+    "src/nanite-lib/gpu/hzb.ts#L107-L151",
+    "src/nanite-lib/gpu/hzb.ts#L154-L194",
+    "src/nanite-lib/gpu/list-guard.ts#L12-L54"
+  ],
+  "blobs": {
+    "src/nanite-lib/gpu/culling.ts": "4ba5388c90fc78372e29d44519cc7bba2985a7b5",
+    "src/nanite-lib/gpu/hzb.ts": "b5c6110ee1e1cf5d9c253feb60b9881cb321ca9b",
+    "src/nanite-lib/gpu/chunks.ts": "816df15e1db1462100c6590a487bc731860a7fce",
+    "src/nanite-lib/gpu/list-guard.ts": "18f0045fc8ba2e49a692713674cf05a22aaec194"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "cost",
+        "claim": "GPU instance threads equal visibleChunks·2048, including empty slots in short runs.",
+        "verdict": "unsupported",
+        "note": "The pass is declared with the total chunk count times CHUNK, and the caller that would size it to visible chunks is not shown."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:27:47.430Z"
+  },
+  "brief": "Elevated in-engine view of one large weathered statue standing before dense rows of smaller statues. From a small wireframe camera frustum, thin cyan sightlines graze the large statue's silhouette, carving an occlusion wedge behind it. Statues fully inside the wedge vanish into faint dashed bounding spheres. One peeking past the edge has an amber sphere and renders solid, rescued by the second test. Soft sunlight, dark ground, no text or interface."
+}

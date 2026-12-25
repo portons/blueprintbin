@@ -1,0 +1,247 @@
+{
+  "id": "meshlet-geometry-compression--themaister-granite",
+  "technique": "meshlet-geometry-compression",
+  "variant": "Bit-plane packed, GPU-decoded meshlets",
+  "repo": "Themaister/Granite",
+  "sha": "bf5f1bc42f9d3d44ab3aaefe9c575a9f32574241",
+  "tech": "C++ / GLSL / C / MESH",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Quantise mesh attributes to small integers, store per-meshlet minima plus fixed-width deltas in a word stream, and let each GPU lane independently decode one triangle and one vertex.",
+  "needs": "You need an indexed triangle mesh with float positions (optionally UVs, normals, tangents with handedness, and four bone indices/weights), and a deduplicated, cache-optimised index buffer. The GPU API needs compute shaders, 32-bit storage buffers and either 64-bit shifts or a two-word funnel shift. Mesh shaders are optional.\n\nThe supplied files omit the shared format header, the oct/UV attribute decode helpers, the primitive-culling helper and the external clustering library. Replacements below are marked PROPOSED. Numeric values for the element limit (32) and chunk factor (8) are inferred from 5-bit indices, 15-word index storage, 32-lane shaders, eight-meshlet workgroups and the \"256\" bounds name.",
+  "mechanism": "OBSERVED. Triangles are clustered into meshlets of at most 32 vertices and 32 primitives, using a cone weight of 0.5. Clustering uses the already-quantised positions. Three properties make decoding cheap:\n\n1. **Local indices need 5 bits.** A triangle costs 15 bits.\n\n2. **Attributes are locally coherent.** For each meshlet and stream, store a component-wise base and unsigned deltas. All components share one width, b = bit length of the largest component range. Ranges are computed under both unsigned and signed interpretation of the same bits. The signed minimum is used only if its largest range is strictly smaller. This handles values straddling zero, and modular addition restores the original bits either way.\n\n3. **Fixed width gives random access.** Element i with C components starts at bit i*C*b, so no lane depends on another.\n\nDespite the \"bitplane\" name, the layout is not transposed planes. It is a sequential, least-significant-bit-first stream: all bits of x, then y, then z, then the next element.\n\n**Position quantisation.** With M = largest absolute component over the whole mesh, s = min(12, 14 - floor(log2 M)). Store q = clamp(round(v*2^s), -32768, 32767). Then strip the trailing zero bits common to all values (t of them) and use exponent e = -s+t. Decode is q*2^e. The cap at 12 means the grid is never finer than 1/4096 mesh unit before stripping.\n\n**UV quantisation.** First remap u' = 2u-1, then do the same without the cap of 12.\n\n**The 64-bit window.** The decoder loads two consecutive words, so (start bit mod 32) + C*b must not exceed 64. For C=3:\n- b <= 11 always fits.\n- b=12 fits because offsets are multiples of 4 (28+36=64).\n- b=13, 14 and 15 can overflow.\n- b=16 fits because offsets are 0 or 16.\n\nThe encoder therefore promotes 13–15 to 16 for three-component 16-bit data. Two 16-bit or four 8-bit components always fit.\n\n**Normals and tangents.** Each is an 8-bit octahedral pair, combined as four bytes. Handedness mode is 1 (all positive), 2 (all negative) or 3 (mixed: the low bit of the reconstructed fourth byte is the sign).\n\n**Observed defect.** In mixed mode the exporter packs the stream first and writes signs into its temporary array afterwards, so those bits never reach the payload although the decoder reads them. Insert signs before computing ranges.\n\n**Bone data.** Indices must be <=255. Weights are UNORM8, with the rounding residual added to the largest weight so the sum is 255.",
+  "contract": "**File order (observed):** magic; header (style, stream count, meshlet count, payload word count); one bound per meshlet; one bound per chunk of 8; stream records in meshlet-major order; payload words; one zero padding word excluded from the payload count.\n\n**Bound:** centre xyz, radius, cone axis xyz, cone cutoff, all in mesh-local space.\n\n**Stream record, four u32 words (16 bytes):**\n- Words 0–1: base. 16-bit components are packed low half first; four 8-bit components fill word 0. For the primitive stream these words are primitive count and vertex count instead.\n- Word 2: width in bits 0–7. The high 16 bits hold a signed exponent (position, UV) or the sign mode (normal/tangent).\n- Word 3: absolute payload offset in words.\n\nEvery stream starts on a word boundary and occupies ceil(count*C*b/32) words.\n\n**Stream counts:** wireframe 2, textured 4, skinned 6, including primitives. Primitive is 0 and position is 1. PROPOSED order for the rest: 2 normal/tangent, 3 UV, 4 bone indices, 5 bone weights.\n\n**PROPOSED for a new format:** little-endian u32 fields, your own magic and a version field; do not claim compatibility with upstream files.\n\n**Lifetime and ownership:** the exporter owns temporary arrays. The CPU file view borrows the mapping, so keep it alive while used. Stream, payload and offset buffers must survive until GPU decode completes.\n\n**Output:** local-space float3 positions; optionally packed 10:10:10:2 normal and tangent plus float2 UV (16 bytes), packed bone indices and weights (8 bytes), and triangle indices at 8, 16 or 32 bits. Decoding is lossless relative to quantised integers, not source floats.",
+  "steps": [
+    "Quantise. Reject missing or non-finite positions. Compute the mesh-wide position and UV exponents, integers and common trailing-zero shift. PROPOSED: if M is zero, emit zero integers with exponent 0, because log2(0) is not guarded upstream. Encode octahedral normals/tangents and bone bytes.",
+    "Cluster. PROPOSED minimal builder: walk optimised triangles in order; count vertices not yet in the current meshlet; flush if adding them exceeds 32 vertices or if 32 triangles are already present; then append local indices and a local-to-global vertex remap. A spatial/cone-aware builder can replace this later.",
+    "Pack each meshlet. Record counts, append 15-bit triangles, then for each attribute gather through the remap, insert mixed tangent signs, choose signed or unsigned base, compute b, apply the three-component promotion, subtract the base modulo component size, and append LSB-first bits. Zero-fill the unused bits of the last word.",
+    "Build bounds and order. Compute per-meshlet bounds. Within each chunk of 8, keep the first entry as anchor and repeatedly swap in the remaining meshlet whose centre is nearest that anchor. Move bounds, meshlet descriptors and stream records together. Payload need not move because offsets are absolute. Then compute one bound per final chunk.",
+    "Serialise and load. Write the sections in contract order plus padding. On load, check magic, every section size with overflow-safe arithmetic, counts <=32, valid widths, and offset+length <= payload size before upload. The last three checks are PROPOSED additions; the observed loader does not perform them.",
+    "Prepare decode. Prefix-sum primitive and vertex counts into one offset record per meshlet, bind stream, payload, offset and output buffers, and dispatch groups of 32 by 8 lanes.",
+    "Decode. Lane i writes triangle i if i < primitive count and vertex i if i < vertex count, then the results are synchronised for drawing. Alternatively run the same decode functions in a 32-lane mesh shader and emit directly."
+  ],
+  "integration": "**Bit extraction.** For width b, element i, component c:\n- p = i*C*b\n- w = offset + floor(p/32), r = p mod 32\n- W = payload[w] + 2^32*payload[w+1]\n- d_c = floor(W / 2^(r+c*b)) mod 2^b\n- value_c = (base_c + d_c) mod 2^k, where k is 8 or 16\n\nFor position and UV, reinterpret as signed 16-bit. If b=0, d=0. PROPOSED: skip payload reads when b=0. Otherwise a final zero-width stream starts on the padding word and its second read is out of range. Without 64-bit shifts, combine the two words manually and special-case shift counts of 0 and 32.\n\n**Attributes.** Position = q*2^e. The UV helper is not supplied; the inverse of the observed encoder is uv = 0.5*(q*2^e)+0.5. Bone weight = byte/255.\n\nPROPOSED octahedral encode for a normalised n:\n- Divide n by |x|+|y|+|z| to get p.\n- If p.z<0, replace xy with ((1-|p.y|)*sgn(p.x), (1-|p.x|)*sgn(p.y)), where sgn(0)=1.\n- Store round(127*xy). Map zero-length input to (0,0).\n\nDecode:\n- Reinterpret bytes as signed, set a=max(x/127,-1), b2=max(y/127,-1), z=1-|a|-|b2|.\n- If z<0, apply the same fold using the original a and b2.\n- Normalise.\n\nTangent handedness is -1 when the sign bit is set, otherwise +1. In mode 3, clear that low bit before decoding.\n\n**Compute dispatch.** Groups = ceil(meshletCount/8), split when the device's group-count limit is exceeded, passing the starting group as an offset. With 32-lane subgroups, lane = subgroup invocation and meshlet = 8*group + subgroup ID. Otherwise use local X as lane and local Y as sublet. Return when meshlet >= meshletCount.\n\n**Index rebasing.** Initialise all offsets to zero.\n- Meshlet draws: add zero to indices.\n- Chunked indirect draws: add the vertex count accumulated since the chunk start and reset every 8 meshlets. At most 256 vertices means byte indices suffice. Each draw has indexCount = 3*sum(primitives), firstIndex = 3*primitiveStart, vertexOffset = vertexStart.\n- Unrolled output: accumulate across the whole mesh and use 32-bit indices.\n\nDestination offsets are the prefix sums plus caller-provided global primitive and vertex bases.\n\n**Frame order.** Upload; make transfer writes visible to compute; decode; make shader writes visible to vertex/index/indirect reads; draw. The supplied decode routine shows no output barrier, so make the caller responsible.\n\n**Mesh shader path.** Observed order is: fetch metadata, decode indices, decode position, transform or skin, primitive-cull/compact, then decode the remaining attributes for active vertices. PROPOSED first version: skip culling, emit the declared counts and all vertices.\n\n**Fallback.** Upstream decode refuses devices without supported subgroup sizes 32–128. PROPOSED: the algorithm needs no cross-lane operations, so the local-ID path or a CPU decoder can serve other devices.",
+  "cost": "DERIVED for a full 32-vertex, 32-triangle meshlet at worst-case widths:\n- Indices: 32*15 bits = 60 bytes.\n- Position: 32*48 bits = 192 bytes.\n- Normal/tangent and UV: 128 bytes each.\n- Four stream records: 64 bytes.\n\nThe textured total is 572 bytes, plus 32 bytes of bound and 4 bytes of amortised chunk bound, assuming 32-byte bounds. Skinning adds at most 2*(128+16) = 288 bytes. Decoded textured output is 32*(12+16) + 32*3 = 992 bytes with byte indices. Narrow ranges reduce the encoded figure; no compression ratio was measured here.\n\nEach stream decode does two payload-word reads per lane plus record reads, with constant arithmetic. Encoding is linear in packed bits. The chunk ordering is O(n^2) in meshlets.\n\nProfile encoded bytes per stream, a histogram of b, average vertices and triangles per meshlet, export time by stage, and GPU timestamps around decode. Compare predecode-plus-draw against direct mesh-shader decode on identical views, reporting median and high percentile after warm-up.",
+  "risks": "- **Mirrored lighting on some meshlets:** mixed tangent signs were inserted after packing. Dump mode 3 meshlets and compare reconstructed low bits with source signs.\n- **Corrupt z at certain vertices:** a three-component width of 13–15 escaped promotion. Assert (start mod 32)+C*b <= 64.\n- **Errors only in the last meshlet:** missing padding or a zero-width trailing stream. Enable buffer bounds checks and log both word addresses.\n- **Huge deltas around zero:** the signed range was not tested, or subtraction was not modular. Log both ranges and the base.\n- **Wrong scale:** the exponent was zero-extended instead of sign-extended. Check the high half of word 2.\n- **Cracks:** different exponents were used for touching meshes, or position was quantised per meshlet. Compare shared-vertex integers. The observed exponent is mesh-wide only, so separate meshes can still disagree.\n- **Correct shapes with wrong indices or bounds:** ordering swapped only some parallel arrays. Attach a debug ID to every entry before sorting.\n- **Invalid scale for all-zero positions, or UVs all exactly 0.5:** log2 of zero. Use the zero guard.\n- **Bad skinning:** bone indices above 255 or weights not summing to 255. Reject or split the palette, and validate sums.\n- **GPU faults from bad files:** the observed loader checks section sizes but not each stream offset. Validate before upload.",
+  "fixture": "Bypass clustering. Use one wireframe meshlet with triangle (0,1,2) and positions v0=(1,0,0), v1=(1.25,0.5,0), v2=(1,0.5,-0.25).\n\n**Quantise:** M=1.25, floor(log2 M)=0, so s=min(12,14)=12. Integers are (4096,0,0), (5120,2048,0), (4096,2048,-1024). The common trailing-zero count is 10, giving (4,0,0), (5,2,0), (4,2,-1) and e=-2.\n\n**Range:** unsigned component ranges are (1,2,65535); signed are (1,2,1). Choose signed: base=(4,0,-1), largest range 2, b=2. Deltas are (0,0,1), (1,2,1), (0,2,0).\n\n**Pack:** six-bit vertex codes are 16, 25 and 8. Position word = 16 + 25*64 + 8*4096 = 34384 = 0x00008650. Index word = 0 + 1*32 + 2*1024 = 2080 = 0x00000820.\n\n**Expected stream records (words 0–3):**\n- Primitive: 1, 3, 0, 0\n- Position: 0x00000004, 0x0000FFFF, 0xFFFE0002, 1\n\n**Expected payload:** 0x00000820, 0x00008650, then padding 0x00000000. The payload count is 2.\n\n**Decode v2:** the start bit is 12; 34384>>12 = 8, giving deltas (0,2,0). Adding the base modulo 65536 gives (4,2,65535), signed (4,2,-1). Multiplying by 2^-2 gives exactly (1,0.5,-0.25). Decoded indices are exactly (0,1,2).",
+  "test": "These are proposed tests; none have been executed.\n\n**Normal**\n- Run the fixture through CPU encode, CPU decode and GPU decode. Require exact record words, payload words and output floats.\n- For 1,000 seeded random meshlets, require decoded integers to equal quantised integers bit for bit. For positions not clamped, require per-component error <= 2^(-s-1) plus floating-point rounding tolerance.\n\n**Boundary**\n- Test vertex and primitive counts 1, 31 and 32.\n- For three-component data, force ranges needing 0, 1, 11, 12, 13, 14, 15 and 16 bits. Require stored widths 0, 1, 11, 12, 16, 16, 16, 16 and exact decode at every index.\n- Test all-zero positions, all-0.5 UVs, signed ranges crossing zero, and a zero-width final stream, with no out-of-bounds access.\n- Test 1, 7, 8, 9 and 17 meshlets. Expect 1, 1, 1, 2 and 3 groups, and a rebasing reset at meshlets 8 and 16.\n\n**Regression**\n- Encode tangent signs positive, negative, positive. Expect mode 3 and reconstructed low bits 0,1,0. All-positive must yield mode 1 and all-negative mode 2, including at 32 vertices.\n- Tag meshlets, sort them, and require each tag's bound, counts and decoded triangle set to be unchanged.\n- Truncate a file at every section boundary and corrupt stream offsets. Require rejection before GPU submission.\n- Compare compute and mesh-shader decoded integers. Require zero mismatches.",
+  "evidence": [
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 69,
+      "end": 111,
+      "symbol": "compute_log2_scale"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 140,
+      "end": 157,
+      "symbol": "log2_scale"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 229,
+      "end": 240,
+      "symbol": "meshopt_encodeFilterOct"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 274,
+      "end": 330,
+      "symbol": "max_index"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 370,
+      "end": 389,
+      "symbol": "encoded_uvs"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 406,
+      "end": 453,
+      "symbol": "write_bits"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 498,
+      "end": 547,
+      "symbol": "diff_max_signed"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 569,
+      "end": 618,
+      "symbol": "offset_in_words"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 620,
+      "end": 656,
+      "symbol": "sign_mask"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 679,
+      "end": 730,
+      "symbol": "required_size"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 757,
+      "end": 782,
+      "symbol": "sort_bounds"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 797,
+      "end": 825,
+      "symbol": "encoded_bound"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 849,
+      "end": 894,
+      "symbol": "num_attribute_streams"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 896,
+      "end": 943,
+      "symbol": "meshopt_buildMeshlets"
+    },
+    {
+      "path": "scene-export/meshlet_export.cpp",
+      "start": 945,
+      "end": 960,
+      "symbol": "encode_bounds"
+    },
+    {
+      "path": "assets/shaders/inc/meshlet_payload_decode.h",
+      "start": 13,
+      "end": 54,
+      "symbol": "MeshletStream"
+    },
+    {
+      "path": "assets/shaders/inc/meshlet_payload_decode.h",
+      "start": 56,
+      "end": 114,
+      "symbol": "meshlet_decode3"
+    },
+    {
+      "path": "assets/shaders/inc/meshlet_payload_decode.h",
+      "start": 116,
+      "end": 151,
+      "symbol": "meshlet_decode_snorm_scaled_i16x3"
+    },
+    {
+      "path": "assets/shaders/inc/meshlet_payload_decode.h",
+      "start": 153,
+      "end": 200,
+      "symbol": "meshlet_decode_normal_tangent_oct8"
+    },
+    {
+      "path": "assets/shaders/decode/meshlet_decode.comp",
+      "start": 43,
+      "end": 89,
+      "symbol": "TexturedAttr"
+    },
+    {
+      "path": "assets/shaders/decode/meshlet_decode.comp",
+      "start": 91,
+      "end": 142,
+      "symbol": "lane_index"
+    },
+    {
+      "path": "assets/shaders/decode/meshlet_decode.comp",
+      "start": 144,
+      "end": 168,
+      "symbol": "packed_weights"
+    },
+    {
+      "path": "vulkan/mesh/meshlet.cpp",
+      "start": 37,
+      "end": 91,
+      "symbol": "num_bounds_256"
+    },
+    {
+      "path": "vulkan/mesh/meshlet.cpp",
+      "start": 143,
+      "end": 167,
+      "symbol": "firstIndex"
+    },
+    {
+      "path": "vulkan/mesh/meshlet.cpp",
+      "start": 171,
+      "end": 219,
+      "symbol": "supports_subgroup_size_log2"
+    },
+    {
+      "path": "vulkan/mesh/meshlet.cpp",
+      "start": 228,
+      "end": 279,
+      "symbol": "decode_offsets"
+    },
+    {
+      "path": "assets/shaders/meshlet_encoded.mesh",
+      "start": 132,
+      "end": 180,
+      "symbol": "meshlet_get_sublet_index"
+    },
+    {
+      "path": "assets/shaders/meshlet_encoded.mesh",
+      "start": 182,
+      "end": 228,
+      "symbol": "meshlet_lane_has_active_vert"
+    }
+  ],
+  "files": [
+    "scene-export/meshlet_export.cpp#L69-L111",
+    "scene-export/meshlet_export.cpp#L140-L157",
+    "scene-export/meshlet_export.cpp#L229-L240",
+    "scene-export/meshlet_export.cpp#L274-L330",
+    "scene-export/meshlet_export.cpp#L370-L389",
+    "scene-export/meshlet_export.cpp#L406-L453",
+    "scene-export/meshlet_export.cpp#L498-L547",
+    "scene-export/meshlet_export.cpp#L569-L618",
+    "scene-export/meshlet_export.cpp#L620-L656",
+    "scene-export/meshlet_export.cpp#L679-L730",
+    "scene-export/meshlet_export.cpp#L757-L782",
+    "scene-export/meshlet_export.cpp#L797-L825",
+    "scene-export/meshlet_export.cpp#L849-L894",
+    "scene-export/meshlet_export.cpp#L896-L943",
+    "scene-export/meshlet_export.cpp#L945-L960",
+    "assets/shaders/inc/meshlet_payload_decode.h#L13-L54",
+    "assets/shaders/inc/meshlet_payload_decode.h#L56-L114",
+    "assets/shaders/inc/meshlet_payload_decode.h#L116-L151",
+    "assets/shaders/inc/meshlet_payload_decode.h#L153-L200",
+    "assets/shaders/decode/meshlet_decode.comp#L43-L89",
+    "assets/shaders/decode/meshlet_decode.comp#L91-L142",
+    "assets/shaders/decode/meshlet_decode.comp#L144-L168",
+    "vulkan/mesh/meshlet.cpp#L37-L91",
+    "vulkan/mesh/meshlet.cpp#L143-L167",
+    "vulkan/mesh/meshlet.cpp#L171-L219",
+    "vulkan/mesh/meshlet.cpp#L228-L279",
+    "assets/shaders/meshlet_encoded.mesh#L132-L180",
+    "assets/shaders/meshlet_encoded.mesh#L182-L228"
+  ],
+  "blobs": {
+    "scene-export/meshlet_export.cpp": "bc7cb83b62f6dd7643bf1272d2d5250f59caddd0",
+    "assets/shaders/decode/meshlet_decode.comp": "e05b69b21e7670d258fb57e38d5944048048d46b",
+    "assets/shaders/inc/meshlet_payload_decode.h": "b2431782859059f36bdb41041822d466ac8e71e8",
+    "vulkan/mesh/meshlet.cpp": "38d653c2b81ac359d4832a465389f8743a7fbf02",
+    "assets/shaders/meshlet_encoded.mesh": "b72c42b36155e6eb3070df53fde6a191475c883f"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:24:57.642Z"
+  },
+  "brief": "In-engine view of a weathered stone fox statue filling the frame against a plain dark backdrop. Half its surface breaks into distinct coloured meshlet patches. One enlarged patch floats off the shoulder inside a thin wireframe box, with a bright base point at one corner and fine offset lines reaching vertices snapped to a faint grid. Beneath it, a slim ribbon of equal-length segments, cycling through three tones, shows the tightly packed data. No text, numbers, logos or interface."
+}
