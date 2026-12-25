@@ -1,0 +1,261 @@
+{
+  "id": "neural-cloth-solver--serdarozturk-three-drape",
+  "technique": "neural-cloth-solver",
+  "variant": "NeDO graph network in WGSL",
+  "repo": "serdarozturk/three-drape",
+  "sha": "682ba9aa1f15a6a4fd73a3331c966fac496c8fb4",
+  "tech": "TypeScript",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Replace the linear solve of an implicit cloth step with a small shared-weight graph network that maps the normalised energy gradient, plus optimizer memory, to a bounded per-vertex position update, iterated a fixed number of times.",
+  "needs": "Skills: compute shaders or another data-parallel backend, implicit-Euler energy minimisation, basic neural layers.\n\nMesh data: triangles; per-face inverse 2x2 rest matrix (d00,d01,d10,d11) and rest area; per-vertex lumped rest area; hinges (two opposite vertices, then two shared-edge vertices) with a length weight; pin flags and targets; a CSR neighbour list that includes each vertex itself.\n\nWeights: a trained checkpoint is required for useful cloth. It is NOT in the supplied source. Its loader accepts depth 1 and width W divisible by 8; the comments describe the pretrained network as W=96. Without a checkpoint you must train one (proposal in integration). The fixture's hand-set weights only check plumbing.\n\nNot visible in the supplied files: the initial step scale, the minimum log scale, the divergence factor, the step-scale-cap formula, the hinge-length definition, the default iteration count, and the self-contact, truncation and mesh-collider query modules. Replacements below are marked PROPOSED.",
+  "mechanism": "OBSERVED. A substep minimises an incremental potential over candidate positions x:\nE = sum m|x-y|^2/(2dt^2) - sum m g.x + membrane + bending + contact.\nHere m = restArea*density and y = position + dt*damp*velocity, with damp = exp(-damping*dt). Gravity is in the energy, not in y. Optional wind changes y. Pinned rows of y hold the pin target.\n\nMembrane, per face: with edges a=xj-xi and b=xk-xi, F0=a*d00+b*d10 and F1=a*d01+b*d11. Let C=F0xF1, D=|C|^2, J=sqrt(max(D,1e-20)), mu=stretchStiffness, B=areaStiffness+mu.\n- Energy density is mu/2*(|F0|^2+|F1|^2-2J) + B/2*(J-1)^2.\n- With q=(B(J-1)-mu)/(2J), P0=A(mu F0+2q F1xC) and P1=A(mu F1+2q CxF0).\n- Corner gradients are Gj=P0*d00+P1*d01, Gk=P0*d10+P1*d11, Gi=-(Gj+Gk).\n- If D<1e-20, q is replaced by the constant slope (B(1e-10-1)-mu)/(2e-10), and the energy gains slope*(D-1e-20).\n\nBending, per hinge: energy is w*theta^2/2, w=bendStiffness*hingeLength. theta is atan2(t.(n1xn2), n1.n2), where t is the unit shared edge. Hinges whose edge or unnormalised normals are shorter than 1e-6 are skipped.\n\nWhy the network can stand in for a solver: the gradient says which way energy falls, but a good step also depends on local stiffness and coupling. The network infers a correction from current gradient, previous gradient and previous update (secant-like information), mixes it once over the mesh neighbourhood, and scales it globally. Iterating allows correction of earlier errors. This is a learned heuristic, with no guarantee of energy decrease; hence the guard.\n\nNormalisation: rms is the root mean square over 3*freeCount components, with pinned gradients zeroed. It is computed through the peak magnitude to avoid overflow and floored at 1.1754944e-38. Dividing by rms removes the force scale. Let clip(v)=10*tanh(v/10). The nine features are clip(g/rms), clip(previous g/current rms) and clip(previous applied update/exp(logScale)), three axes each.\n\nNetwork, shared by all vertices:\n1. h = L2(SiLU(L1(features))), widths 9 to W to W.\n2. r = h + Projection(mean over neighbours, self included, of LayerNorm1(h)).\n3. o = LayerNorm3(r + M2(GELU(M1(LayerNorm2(r))))), widths W to 4W to W.\n4. direction = tanh(D2(SiLU(D1(o)))), three components in [-1,1].\n5. c = S2(SiLU(S1(mean of o over ALL vertices))), three components.\nLayerNorm uses population variance plus 1e-5. GELU is the erf form; erf uses Abramowitz-Stegun 7.1.26.\n\nStep scale, per axis: s = max(logScale + 2*tanh(c/2) - 1, minLog). The increment therefore lies in (-3,1): it can shrink faster than it grows. The update is exp(s)*direction. The cap applies only to the value carried forward, min(s,maxLog), not to the current update.\n\nState: previous gradient, previous APPLIED update and logScale persist across iterations and substeps. With contact truncation, the applied update is the truncated displacement, not the raw network output.\n\nGuard: each iteration, before updating, the candidate is saved if its rms is the smallest so far. At the end, if last rms exceeds guard*smallest, the saved candidate becomes the result and logScale restarts at its initial value. Since rms is measured before each update, the final candidate's gradient is never evaluated.",
+  "contract": "Space and units: positions, targets and updates share one world Cartesian space. In SI: length m, dt s, density kg/m^2, stretch and area stiffness N/m, gradient N. logScale is the log of a length in the same unit, so changing world units requires shifting it by log(unit ratio).\n\nInputs per substep: positions, velocities, pin targets, material, gravity, dt>0, iterations>=1, colliders.\nOutput: new positions and smoothed velocities. No energy-convergence status is returned.\n\nPersistent, solver-owned, needed by the minimal version: pos[n], vel[n], lastGradient[n], lastUpdate[n], logScale[3]. This is not the full upstream state: for optional features upstream also persists each vertex's previous velocity along gravity (adaptive start), the carried friction slide (sticking friction) and the last mesh-collider contacts.\nPer-substep: y[n], candidate[n], best[n], smallestRms, currentRms.\nPer-iteration: element gradients, raw gradient, activations.\n\nInitial state and reset: velocity (unless supplied), lastGradient and lastUpdate are zero; logScale is log(initialScale) on all axes; both rms records are 1e30.\n\nWeight file (observed): ASCII NEDO; little-endian uint32 header byte length at byte 4; JSON at byte 8; float32 data immediately after. JSON has config.width, config.depth, config.initial_scale and tensors by name with shape and offset. Offsets count floats from the payload start. Dense matrices are row-major [out,in].\n\nGPU layout: vec4 per vector; features grouped in quads. A dense 4x4 block (m,k) maps input quad k to output quad m. With column-major matrices, transpose each block's storage accordingly.\n\nBoundaries: pins contribute zero gradient and snap to their target after an update; divide by max(freeCount*3,1). A pinned vertex still takes part in neighbour averaging and in the global pool.",
+  "steps": [
+    "Build static mesh data. For each face store indices, inverse rest matrix and area; lump one third of face area to each corner (PROPOSED lumping; the mesh builder is not supplied). Build vertex-to-face, vertex-to-hinge and neighbour CSR tables, adding self to the last one. Reject degenerate rest triangles.",
+    "Write a float64 CPU energy function and its gradient. Implement inertia, gravity and membrane first, then bending. Check with central differences before any network work. Compute hinge gradients by differentiating theta through the two unit normals and unit edge: each normalised vector n=v/|v| back-propagates a cotangent G as (G-n(n.G))/|v|, then each cross product passes it to its two edge vectors.",
+    "Port the gradient to compute using gathering. Pass A writes per-face Gj and Gk plus four vectors per hinge. Pass B, per vertex, computes the inertial and gravity terms and sums incident element entries; corner 0 takes -(Gj+Gk). This needs no float atomics. Write zero for pins.",
+    "Implement the network on the CPU: peak-scaled rms, nine features, encoder, neighbour mean, projection residual, MLP residual, output norm, direction head, global mean, scale head. Validate every tensor shape at load. Record intermediate arrays as references.",
+    "Port one layer per compute pass, with a separate output buffer for each. Finish LayerNorm1 for all vertices before the neighbour gather, and output norm for all vertices before the global pool. Store dense weights as 4x4 blocks. Start in float32; try float16 activations and dense weights later, keeping sums, biases, norms and activations in float32.",
+    "Implement the scale controller and apply pass: candidate plus exp(s)*direction, pins replaced by targets. Store the raw gradient, the actual displacement after any projection or truncation, and the capped log scale for the next iteration.",
+    "Wrap the loop in the best-candidate guard, then derive velocity as (final-old)/dt, commit positions and optionally smooth velocity. Expose reset, which clears all optimizer memory.",
+    "Load trained weights, or train them as described in integration, then compare residual reduction against a conventional descent baseline before making this the default solver."
+  ],
+  "integration": "OBSERVED update order, without self-contact:\n1. If the previous substep was rejected, reset logScale. Set both rms records to 1e30.\n2. Form y, override pins, set the initial candidate (y, plus an optional gravity-directed adaptive start).\n3. Repeat for the configured iterations: element gradients; vertex gradient; smallest=min(smallest,previous rms) and new rms; save best if new rms<smallest; network; scale; apply; store history.\n4. Accept or restore, compute raw velocity, commit positions.\n5. For free vertices, v = vraw + beta*(neighbourMean(vraw)-vraw); beta=0 disables this.\nUpload pin targets and collider poses before step 1; render from positions after step 5. Self-contact forces, when present, are added after step 3's vertex gradient and before its rms; truncation follows apply.\n\nAcceptance rule: healthy means last <= guard*min(smallest,last). The GPU path maps non-finite or huge rms to 1e30. If the candidate is non-finite use best; if best is non-finite use the old position.\n\nOBSERVED contact hook for a sphere or plane: freeze the closest point p and normal n using the start-of-substep position. depth=max(R-(x-p).n,0), load=k*depth^2/R, gradient -load*n. For friction, take the tangential part of x-old-colliderMotion+carriedSlide, of length l; carriedSlide is the vertex's slide kept from earlier substeps when sticking friction is enabled, and zero otherwise. Add friction*load*f(l/e) along it, with f(z)=z(2-z) for z<1 and otherwise 1, e=frictionEps*dt. The normal load is lagged, so this term is not an exact energy derivative.\n\nPROPOSED values, not upstream facts:\n- dt 1/120 s; 10 iterations; beta 0; damping 0.\n- minLog -20; guard 10.\n- initialScale 0.01*mean rest edge if training your own network; otherwise use the checkpoint's value.\n- maxLog log(mean rest edge), or +infinity to match the CPU function's default.\nOmit adaptive start, wind and self-contact in the first version.\n\nPROPOSED training: unroll the same iteration loop on varied meshes, materials, pins and velocities. Minimise the mean over iterations of (E(candidate)-E(start))/(sum of m*|g|*meanEdge+1e-12), averaged over the batch. Use Adam at 1e-3, gradient-norm clipping at 1, and initially 5 unrolled iterations. Continue rollouts from produced states so the network sees its own errors. Hold out meshes and stiffness ranges. These are starting points and have not been validated.\n\nPROPOSED fallback when weights are missing or repeatedly rejected: Jacobi-style descent, dx=-alpha*g/(m/dt^2+K), where K is the sum of (mu+B) over incident faces. Start at alpha=0.5 and halve until E decreases. This is slower but has a measurable descent test. Do not silently substitute zero or random weights.",
+  "cost": "Derived for W=96. Parameters: 113,574 (about 454 kB in float32). Per vertex per iteration, dense multiply-accumulates are 9W + 3W^2 + 8W^2 + 3W = 102,528; the scale head adds W^2+3W = 9,504 once per iteration. The two MLP matrices are 72% of the per-vertex work.\n\nFor 4,225 vertices this is about 433 million MACs per iteration, or 4.33 billion for ten. Norms, activations, physics and memory traffic are extra.\n\nThe observed buffer plan has nine W-wide activation buffers and one 4W-wide: 13W=1,248 scalars per vertex, i.e. 4,992 B in float32 or 2,496 B in float16. At 4,228 padded vertices, that is 21.1 MB or 10.6 MB. Reusing buffers whose lifetimes do not overlap would reduce this.\n\nThe non-contact loop has 22 stages per iteration: 2 physics, 19 network-group, 1 truncation/apply-through.\n\nProfiling plan: use GPU timestamps around physics, dense layers, gather, remaining network and finish. Report median and 95th percentile after warm-up, for three mesh sizes and both precisions. Change tile size, outputs per invocation and precision one at a time. Upstream comments give device-specific timings and tile preferences (four vertices by two output quads); no performance was measured for this guide, so re-tune on the target.",
+  "risks": "- Cloth drifts or barely moves with valid shaders: wrong, random or fixture weights. Check tensor names, shapes, offsets and a CPU layer trace.\n- CPU works but GPU directions are scrambled: transposed 4x4 blocks. Test a dense matrix whose entries encode row and column.\n- Steps explode after changing units: logScale carries length. Convert initialScale and verify the first update magnitude.\n- Behaviour differs only with contact: lastUpdate stores the proposed rather than applied displacement. Compare it with next-candidate minus candidate.\n- Pins pull neighbours oddly: pins entered rms, or their history was not zero. Dump all nine pin features; they must be zero.\n- Double gravity: gravity was added to y as well as the energy. Run the free-fall fixture.\n- Triangles invert or collapse: this membrane measure uses |C|, so it does not distinguish orientation; near zero area the slope branch is very stiff. Log minimum D and maximum element gradient.\n- Occasional pops: guard restores or a scale jump. Log last/smallest rms, logScale and restore count. A small gradient does not prove low constraint error or a global minimum.\n- Results vary by mesh resolution: one neighbour exchange per iteration limits propagation, and the training distribution matters. Compare residual curves across held-out resolutions.\n- Half-precision noise: accumulating dense sums in float16. Accumulate in float32 and compare layer outputs.",
+  "fixture": "Free-fall plumbing check, constructed for this guide. One free triangle: (0,0,0),(1,0,0),(0,1,0); inverse rest matrix identity; area 0.5. Neighbours of every vertex are all three. Density 0.3 gives lumped area 1/6 and m=0.05. dt=0.01, gravity=(0,0,-10), velocity 0, damping 0, mu=100, areaStiffness=50 (B=150), no hinges or contact, one iteration, beta=0.\n\nSet W=8 and every weight, bias, gamma and beta to zero, except:\n- final direction bias = (0,0,-atanh(0.5)) = (0,0,-0.54930614)\n- final scale bias = 2*atanh(0.5) = 1.09861229 on each axis\n- initialScale = 0.002; minLog = -20; maxLog = +infinity\n\nCalculation:\n1. y equals the initial positions. F0=(1,0,0), F1=(0,1,0), C=(0,0,1), J=1, q=-50. P0=0.5*(100-100)=0 along x, and P1=0 likewise.\n2. Each vertex gradient is -m*g=(0,0,0.5).\n3. rms=sqrt(3*0.5^2/9)=0.28867513. The normalised z gradient is 1.7320508; its clipped feature is about 1.714936. Previous-gradient and previous-update features are zero.\n4. direction=(0,0,-0.5). Controller increment=2*0.5-1=0, so exp(s)=0.002.\n5. Update=(0,0,-0.001) for every vertex.\n\nExpected: z=-0.001 and velocity=(0,0,-0.1); x and y unchanged; logScale=log(0.002)=-6.2146081; lastGradient=(0,0,0.5); lastUpdate=(0,0,-0.001).\n\nIndependent check: the new gradient is 0.05*(-0.001)/0.0001+0.5=0, so this step is the exact minimiser. Total energy is 3*(0.00025-0.0005)=-0.00075. Values are exact in real arithmetic apart from the rounded decimals shown. The constant network would wrongly move again on a second iteration, which confirms these weights are not a solver.",
+  "test": "These are specifications; none has been executed here.\n\nNormal:\n- Fixture: position absolute error <=1e-6, velocity <=1e-4, rms relative error <=1e-5 in float32.\n- Membrane: scale the fixture triangle in-plane by 1.1. J=1.21 and energy must be 0.5*(150/2)*0.21^2=1.65375, relative error <=1e-6 in float64.\n- Bending: a hinge folded to |theta|=pi/2 with w=1 has energy 1.23370055.\n- Gradient: at 20 seeded nondegenerate states without friction, central differences with step 1e-6 agree with the float64 gradient to relative error 1e-5 (absolute 1e-6 near zero).\n- Gather: path graph 0-1-2 with self-loops and scalar features 1,2,6 gives 1.5,3,4.\n- LayerNorm: inputs 1..8, gamma 1, beta 0 give a first output of about -1.527524, tolerance 1e-5.\n\nBoundary:\n- All vertices pinned: no NaN, positions equal targets.\n- Zero gradient: rms equals the positive floor, features finite.\n- Collapsed triangle: finite energy and gradient in float64.\n- Inject NaN into a candidate: finish returns finite best or old positions.\n- Set all network values to zero with minLog=-20: direction is zero and logScale falls by exactly 1 per iteration until -20.\n- Cap: with logScale=0, zero increment and maxLog=-1, the current scale is 1 and the carried scale is exp(-1).\n\nRegression:\n- Permute vertices and all tables: outputs permute identically within 1e-5 relative tolerance.\n- Multiply current and previous gradients by 100, holding update history fixed: network direction and controller agree within 1e-5.\n- Fixed random weights, 100 seeded states, one iteration: float32 GPU versus float64 CPU maximum update error <=1e-4*exp(s). Set a separate float16 tolerance from recorded data.\n- Force last rms to twice guard*smallest: positions equal the saved candidate and the next substep begins at initialScale.\n- With trained weights on held-out scenes, record rms and energy per iteration against the fallback solver at equal time. PROPOSED release gate: no non-finite states in 10,000 substeps, restores in under 1% of substeps, and median final rms no worse than the baseline.",
+  "evidence": [
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 49,
+      "end": 67,
+      "symbol": "carried"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 190,
+      "end": 219,
+      "symbol": "determinant"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 220,
+      "end": 254,
+      "symbol": "normalDerivative"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 268,
+      "end": 321,
+      "symbol": "inertial"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 352,
+      "end": 373,
+      "symbol": "meanSquare"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 380,
+      "end": 406,
+      "symbol": "healthy"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 438,
+      "end": 482,
+      "symbol": "softClip"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 545,
+      "end": 586,
+      "symbol": "gatherShader"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 589,
+      "end": 631,
+      "symbol": "directionShader"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 655,
+      "end": 697,
+      "symbol": "controller"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 703,
+      "end": 721,
+      "symbol": "finishShader"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 734,
+      "end": 770,
+      "symbol": "slide"
+    },
+    {
+      "path": "src/gpu/shaders.ts",
+      "start": 773,
+      "end": 798,
+      "symbol": "smoothShader"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 81,
+      "end": 123,
+      "symbol": "blocks"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 319,
+      "end": 329,
+      "symbol": "mlpHidden"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 366,
+      "end": 398,
+      "symbol": "physics"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 550,
+      "end": 553,
+      "symbol": "writeLogScale"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 563,
+      "end": 578,
+      "symbol": "bulk"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 663,
+      "end": 707,
+      "symbol": "truncateIteration"
+    },
+    {
+      "path": "src/gpu/solver.ts",
+      "start": 801,
+      "end": 819,
+      "symbol": "lastUpdate"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 82,
+      "end": 113,
+      "symbol": "touchPlane"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 141,
+      "end": 174,
+      "symbol": "evaluateEnergy"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 194,
+      "end": 225,
+      "symbol": "invariant"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 256,
+      "end": 283,
+      "symbol": "bendingHinge"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 285,
+      "end": 311,
+      "symbol": "initialHistory"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 361,
+      "end": 395,
+      "symbol": "networkUpdate"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 397,
+      "end": 442,
+      "symbol": "maxLogScale"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 478,
+      "end": 505,
+      "symbol": "lastBody"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 625,
+      "end": 657,
+      "symbol": "smallest"
+    },
+    {
+      "path": "src/weights.ts",
+      "start": 12,
+      "end": 29,
+      "symbol": "parseWeights"
+    }
+  ],
+  "files": [
+    "src/gpu/shaders.ts#L49-L67",
+    "src/gpu/shaders.ts#L190-L219",
+    "src/gpu/shaders.ts#L220-L254",
+    "src/gpu/shaders.ts#L268-L321",
+    "src/gpu/shaders.ts#L352-L373",
+    "src/gpu/shaders.ts#L380-L406",
+    "src/gpu/shaders.ts#L438-L482",
+    "src/gpu/shaders.ts#L545-L586",
+    "src/gpu/shaders.ts#L589-L631",
+    "src/gpu/shaders.ts#L655-L697",
+    "src/gpu/shaders.ts#L703-L721",
+    "src/gpu/shaders.ts#L734-L770",
+    "src/gpu/shaders.ts#L773-L798",
+    "src/gpu/solver.ts#L81-L123",
+    "src/gpu/solver.ts#L319-L329",
+    "src/gpu/solver.ts#L366-L398",
+    "src/gpu/solver.ts#L550-L553",
+    "src/gpu/solver.ts#L563-L578",
+    "src/gpu/solver.ts#L663-L707",
+    "src/gpu/solver.ts#L801-L819",
+    "src/cpu.ts#L82-L113",
+    "src/cpu.ts#L141-L174",
+    "src/cpu.ts#L194-L225",
+    "src/cpu.ts#L256-L283",
+    "src/cpu.ts#L285-L311",
+    "src/cpu.ts#L361-L395",
+    "src/cpu.ts#L397-L442",
+    "src/cpu.ts#L478-L505",
+    "src/cpu.ts#L625-L657",
+    "src/weights.ts#L12-L29"
+  ],
+  "blobs": {
+    "src/gpu/shaders.ts": "48a5ef5bb4e8d97dbd3fc876ade85dccfb9a2c59",
+    "src/gpu/solver.ts": "02cac4273c03d3e1885657c15a5e0a31300baa67",
+    "src/cpu.ts": "e25cbbde4a9ba0c2825d9e764f4b6d3888268150",
+    "src/weights.ts": "c7c976bd7fc8b5b056b8ba570e1ce8a53ac676b1"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 15,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:05:09.649Z"
+  },
+  "brief": "A skinned character mid-twirl in a three.js scene, her long heavy skirt draping and folding over her legs as the single subject, rendered in-engine against a plain dark backdrop. Across one side of the skirt, the surface dissolves into its thin triangle mesh. Each vertex there carries a fine arrow, long and scattered at the rough, crumpled edge, shrinking and settling toward the smooth folds, showing learned corrections converging. No text or interface."
+}

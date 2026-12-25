@@ -1,0 +1,234 @@
+{
+  "id": "gaussian-splatting--3merillon-mote",
+  "technique": "gaussian-splatting",
+  "variant": "untrained splats from density field",
+  "repo": "3merillon/mote",
+  "sha": "3e4bf52c18e40f9cafe2e410666ef82bb8c74f64",
+  "tech": "WGSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "When a 16³-cell brick is created, compute passes place one splat per surface-crossing cell, project it onto the zero set, bake filtered colour, normal and roughness, and store the parent's position, normal and appearance so refinement can slide instead of pop.",
+  "needs": "You need compute shaders with storage buffers, workgroup memory, barriers, 32-bit atomics and indirect dispatch. A CPU prototype needs only arrays. Also required: a signed field (positive air, negative solid), an octree brick scheduler that keeps a parent's weights readable while its children are built, a deterministic integer hash, gradient noise, and a renderer that accepts oriented discs. No training images, optimiser or network are involved. Stones, faults, rock beds and forests are optional, and this guide does not depend on them. The supplied field file does define the bed generation, fault blending and ledge functions; the stone-shape and forest generators are not in the supplied files.",
+  "mechanism": "OBSERVED\n\nField. A brick has 16 cells per axis and 19³ cubic B-spline weights for lattice points −1..17. Weights are packed as half floats, and values are measured in the brick's own cells. Because density is distance-like, value divided by gradient estimates the offset to the surface, and the gradient gives the normal.\n\nCell selection. The 17³ corner values use the separable [1,4,1]/6 kernel, a 27-weight sum divided by 216. A cell emits a splat when its minimum corner is <0 and its maximum is ≥0. Extra tests catch small stones between corners.\n\nOrdering. Each cell gets a 12-bit rank. At each of four octree levels, the octant number is XORed with 3 hash bits of the path so far. The coarsest octant occupies the lowest rank bits, so consecutive ranks jump across the brick and any prefix is spatially spread. A bitmask by rank plus prefix counts gives each cell a dense index. Output is capped at 512 splats in chunks of 64.\n\nStart point. A hashed position in 0.1..0.9 of the cell receives one Newton step on the trilinear corner values. It is then stored at 6 bits per axis.\n\nProjection. Up to five iterations evaluate the 64-weight spline value f and gradient g. The desired move is −g·f/max(|g|²,0.05). It is clamped to 0.25 cell outside the source cell and to 0..15.998 in the brick. The loop ends when the unclamped move is below 0.1 cell, or 0.01 below level 8. Since the last gradient was sampled before the last move, the normal is extrapolated from the previous gradient change by a factor clamped to ±0.5. The remaining value, f+g·move, corrects the altitude used for colour.\n\nParent correspondence. The parent field is evaluated at the same world point and doubled into child cells. A search along the parent's normal, not the child's, finds a signed distance s clamped to ±2.5 child cells. The direction is quantised before s is solved, so the stored distance matches the stored direction. This search also has at most five iterations. The direction stops updating after three, and the loop ends when the point moves less than 0.25 cell.\n\nAppearance. For a noise wavelength λ and cell size h, both in metres, the retained amplitude is K(λ,h)=clamp((λ/h−4)/4,0,1). Each splat evaluates K at h and 2h, sharing the costly noise between its own look and its parent's. Unresolved waves drop out of the zero-centred sum. Unresolved stone cover is mixed in as a mean tint, and unresolved slope variation multiplies colour by exp(−loss). Ground roughness is 0.93. Stone paint blends 0.72 towards 0.93 with moss.\n\nLimits. The files show baking and packing, plus a helper that intersects a ray with a disc or ball piece. They do not show the runtime slide weight, final splat filtering, field refinement code, stone shapes or scheduler. No Gaussian covariance or alpha sorting appears in them.",
+  "differs": "The Brush and Spark entries describe projecting, ordering and compositing splats that already exist. This implementation covers the earlier stage: it creates splats directly from a density field, with no captured data or optimisation. Its records are 16-byte surface elements with a normal, roughness, curvature and parent look, rather than anisotropic covariances with opacity. Instead of global depth sorting, the supplied files emphasise spatially spread ranks for thinning and a parent slide for level changes. The cost is at most one splat per crossing cell, so thin or translucent structure is poorly represented, and a usable distance-like field is mandatory. Pick it for procedural terrain or sculpted solids streamed by level of detail. Pick Brush for differentiable, tile-based rendering, or Spark for compositing many existing splat objects.",
+  "contract": "OBSERVED DATA\n\n- Coordinates: p is in child cells, 0..16 per axis, relative to the brick corner. Multiplying by cell size h gives metres. Cell size halves per level from 262144 m. World corners are integers in 1/256 m steps.\n- Brick field: 6860 half-float slots, of which 6859 are used. x varies fastest, then y, then z.\n- Splat record, four 32-bit words:\n  - Place: 8 bits per axis of p/16, plus signed 8-bit s/2.5. Position decodes at bin centres.\n  - Facing: octahedral normal at 12+12 bits, own roughness 4 bits, parent roughness 4 bits.\n  - Look: square-root-encoded linear RGB at 8 bits per channel, plus own and parent curvature at 4 bits each.\n  - Parent difference: two tangent-plane normal offsets at 7 bits, range ±1.2, and three square-root-colour differences at 6 bits, range ±0.6. The decoded magnitude is the square of the code's offset from centre, so the quantisation step grows with the square root of the magnitude.\n- Page record: corner, cube size, bounding sphere, mean normal, normal-cone sine, spacing, count, level and normal scatter.\n\nOwnership: the creation job writes the splats, and nothing in the supplied creation code updates them per frame. Chunks come from a shared free stack.\n\nBoundaries: parent samples beyond its range are clamped, then extended linearly by the gradient. A brick without a parent has s=0 and its own look duplicated. If free chunks run out, the brick keeps only the prefix that fits.\n\nPROPOSED CONTRACT\n\nKeep a page invisible until all passes finish. Free its chunks only after no in-flight frame references them. Output to the renderer is world position, unit normal, linear RGB, roughness and disc radius.",
+  "steps": [
+    "Build the field (PROPOSED refinement, using the standard cubic B-spline identity; the upstream refinement file was not supplied). For child lattice index j and octant bit o per axis, let P=j/2+8o. If P is an integer i, use (c[i−1]+6c[i]+c[i+1])/8; otherwise use (c[floor P]+c[floor P+1])/2. Apply this along x, y and z, multiply by 2 to convert to child cells, then add new detail at the child's lattice. All indices stay within −1..17.",
+    "Find cells. Evaluate the 17³ corners with the [1,4,1]/6 tensor kernel. Mark each cell with minimum <0 and maximum ≥0. For each marked cell compute the scrambled octree rank, set that bit in a 4096-bit mask, and prefix-sum the population counts. The dense index is the number of set bits before the rank.",
+    "Allocate. Let want=ceil(min(count,512)/64). Atomically subtract want from the free-chunk counter, grant clamp(previous,0,want), and add back the shortfall. Record chunk IDs, set count=min(count,64·granted), and queue one fill job per chunk. Write cell ID and hashed start only for dense indices below count.",
+    "Project each splat. Evaluate the four spline weights and their derivatives per axis, accumulate f and g over 4³ weights, and apply the guarded, clamped Newton loop. Extrapolate the normal, normalise it, and retain the residual. Write positions to scratch first.",
+    "Match the parent. Evaluate it at (16·octant+p)/2, multiply the value by 2, and leave the gradient unscaled. Iterate the direction and signed distance using the rule in integration. Encode and decode the direction before each distance solve.",
+    "Bake both looks. Evaluate each noise band once at p. Accumulate it with K(λ,h) for the splat and K(λ,2h) for the parent. Shade with the splat's normal at its level and with the parent's normal at level−1. Pack the four words.",
+    "Summarise the page. Reduce the minimum and maximum positions and the normal sum per chunk, then per page. Compute the sphere and normal cone, handle the zero-splat case explicitly, and publish the page after a barrier.",
+    "Connect rendering. Decode the record, blend from parent to child with the weight in integration, and submit the disc. Change only that weight per frame; do not bake again."
+  ],
+  "integration": "UPDATE ORDER\n\nParent field → child field → cells and allocation → barrier → indirect splat fill → barrier → page summary → publish → cull and draw.\n\nOBSERVED RULES\n\nProjection: move = clamp(p−g·f/max(|g|²,0.05), max(cell−0.25,0), min(cell+1.25,15.998))−p.\n\nNormal: let previous be the last move. After the first iteration, e=clamp(dot(move,previous)/max(|previous|²,0.001),−0.5,0.5); on the first iteration, or if the hit object changes, e=0. Then normal direction = g+(g−g_previous)e. The source feeds the already extrapolated direction back as g_previous.\n\nParent distance: let G and F be the parent's gradient and doubled value at q, let u be the quantised unit direction, and let a=dot(G,u). Then\ns = clamp(dot(G,q−p)/max(a,0.05) − F/max(a,0.2), −2.5, 2.5), and q=p+u·s.\nStart with q=p.\n\nNoise grain: clamp(0.28·Σ K·noise,−1,1). Wavelengths used there include 16 km to 16 m in factors of four, then 2 m to 4 mm in factors of two.\n\nUnresolved relief: for drawn level L, loss=(29−max(L,13))·mix(0.002,0.010,rock), plus 0.82·steepness² for each level from L+1 through 13.\n\nBounds in cells: radius = half the box diagonal + 1.2 + 2.5. The 2.5 covers the slide. An empty page uses centre (8,8,8) and radius 13.9. The cone sine is √(1−m²), where m is the minimum dot product with the axis. It is set to 2 when m≤0.05 or the page is empty, marking the cone as unusable.\n\nPROPOSED MINIMAL MATERIAL\n\nbase=(0.30,0.25,0.18), colour=clamp(base·(1+0.55·grain)·exp(−loss),0,1), rock=0 and roughness=0.93. Set steepness to 0 for levels 13 and finer. For coarser levels, supply the RMS slope of your own omitted octaves.\n\nPROPOSED RUNTIME BLEND\n\nLet D be the distance from the eye to the nearest point of the parent brick, at least the near-plane distance. Let focal be in pixels and T=2 pixels. Compute parentPixels=2h·focal/D and w=clamp(parentPixels/T−1,0,1). Split the parent when parentPixels>T. Use one w for all eight children, and w=1 for roots. Then:\n\n- position = corner+h·(p+u·s·(1−w))\n- normal = normalize(mix(parentNormal,ownNormal,w))\n- colour and roughness = mix(parent,own,w)\n- radius = 0.75·h·(2−w)\n\nDraw opaque depth-tested discs first; add a soft filter later if required. Tune T against frame budget and 0.75 against holes.\n\nFALLBACK\n\nKeep drawing the parent until all eight children are published, including valid empty children. If allocation is partial, retain the parent and retry rather than exposing a sparse child. This is stricter than the observed creation pass, which can publish a reduced count.",
+  "cost": "DERIVED FROM LAYOUT\n\n- Field: 3430 words = 13,720 bytes per brick.\n- Splats: 4 words × 512 = 8,192 bytes maximum per brick, allocated in 1,024-byte chunks.\n- Page record: 64 bytes. The page's chunk list and solid-block bits add 40 bytes, and reverse chunk ownership adds 4 bytes per chunk.\n- Example: 10,000 resident bricks averaging 4 chunks use 137.2 MB for fields and 40.96 MB for splats (decimal), excluding queues and scratch.\n\nCorner evaluation without layer reuse reads 4913×27=132,651 weights. The observed column schedule reads 256×19×9 + 33×261 = 52,389. Projection reads 64 weights per sample, so five child and five parent samples give at most 640 weight reads per splat, before stones and noise.\n\nPROFILING PLAN\n\nTimestamp refinement, cells, fill and page summary separately. Record crossing cells, granted chunks, Newton iterations, parent iterations, noise calls and allocation failures. Test flat, steep, empty and multi-surface bricks. Cap brick families created per frame from the measured high-percentile time. No runtime was measured for this guide.",
+  "risks": "- Pop at a split: compare decoded child state at w=0 with the parent surface. Common causes are an undoubled parent value, a wrong octant offset, using the child's normal as slide direction, or blending from w≠0.\n- Colour changes with distance: assert K(λ,h).parent equals K(λ,2h).own. Check that both looks use the same world noise position.\n- Splats float or sink: plot |f+g·move|. Large residuals indicate cell clamping, weak gradients, or a field that is no longer distance-like.\n- Holes: compare crossing count, the 512 cap and granted chunks. If counts agree, inspect features smaller than a cell; corner signs alone cannot see them.\n- Uneven thinning: draw only the first 64 splats. Clustering means the rank bits are reversed, with the coarsest octant not in the lowest bits.\n- Slide clips: histogram |s| near 2.5. New detail may displace the surface too far, or the direction may be almost tangent to the parent surface.\n- Missing pages while sliding: bounds probably omit the 2.5-cell slide or disc radius.\n- Coordinate jitter far from the origin: subtract integer world positions before converting to float.\n- Seams or changes between devices: check half-float rounding. The source defines a nearest_half helper for this, but no supplied line calls it.\n- Multiple sheets in one cell: this method creates at most one splat there, so refine or accept the loss.",
+  "fixture": "SYNTHETIC INPUT (derived by hand, not executed)\n\nChild cell size h=0.25 m, octant (0,0,0), level at least 8, no stones. Child field f=z−5.3. Parent value in its own cells is Z−2.5, so after doubling it is z−5 in child cells. For a linear field, each spline weight equals the function at its lattice point.\n\nSelection: all 256 cells with z index 5 have corner values −0.3 and 0.7. They emit 256 splats in 4 chunks.\n\nTake cell (2,3,5) and override the hashed start to (0.5,0.5,0.9).\n\n1. Trilinear value is 0.6 and slope is (0,0,1), so the start becomes (0.5,0.5,0.3).\n2. Six-bit quantisation gives bins (32,32,19). Bin-centre decoding gives p=(2.5078125,3.5078125,5.3046875).\n3. f=0.0046875, so one Newton move gives z=5.3 and residual 0. The normal is approximately (0,0,1).\n4. The parent value is 0.3 and a≈1, so s=−0.3. The point moved 0.3, which exceeds 0.25, so the search repeats. The second pass has F=0 and again gives s=−0.3, then stops.\n5. Packed position bins are (40,56,84), which decode to (2.53125,3.53125,5.28125).\n6. Slide byte value is round(−0.3/2.5·127)=−15, which decodes to −0.295276.\n\nExpected decoded z: 5.28125 at w=1 and approximately 4.985974 at w=0. The ideal surfaces are 5.3 and 5.0, so both errors are below 0.02 cell.\n\nFiltering: for λ=2 m, own retention is clamp((8−4)/4)=1 and parent retention is clamp((4−4)/4)=0. At level 20 with rock=0, own loss is 9·0.002=0.018, giving factor 0.98216. The parent at level 19 loses 0.020, giving 0.98020.",
+  "test": "These are proposed checks; none has been executed.\n\nNormal:\n1. Run the fixture. Require exactly 256 splats, the listed integer bins and slide value −15. Require decoded z within 1e-5 of the listed values, allowing for the tiny normal quantisation.\n2. Refine random parent weights with no detail. At 10,000 fixed-seed points, compare the child with twice the parent value. Require error ≤1e-4·max(1,|value|) using 32-bit floats.\n3. Use a sphere of radius 6 cells centred at (8,8,8). For unclamped, converged splats, require unpacked surface error ≤0.1 cell and normal dot radial direction ≥0.99.\n\nBoundary:\n4. All-positive and all-negative fields give zero splats and the explicit empty-page bounds.\n5. A corner value of exactly 0 paired with a negative corner emits; one paired only with positive corners does not.\n6. With 2 free chunks and a request for 4, grant 2, count 128, and leave the free counter at 0. Never write beyond the grant.\n7. A root has zero slide and identical own and parent looks before quantisation.\n\nRegression:\n8. For every noise band, K at 2h must be identical whether computed as parent or own.\n9. All 4096 cell ranks must be unique for each of 100 seeds. When every cell is marked, the first 8 ranks must cover all 8 top-level octants.\n10. Rebuilding with the same seed and allocation order must give byte-identical words on the same device.\n11. Render frames just before and after a split with the camera fixed. Decoded w=0 positions must lie within 0.05 child cell of a planar parent; investigate any larger surface jump.",
+  "evidence": [
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 42,
+      "end": 58,
+      "symbol": "spline_slope"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 102,
+      "end": 107,
+      "symbol": "elder_at"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 190,
+      "end": 200,
+      "symbol": "rank_of"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 283,
+      "end": 304,
+      "symbol": "rows_at"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 309,
+      "end": 337,
+      "symbol": "crossings"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 359,
+      "end": 398,
+      "symbol": "atomicSub"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 403,
+      "end": 418,
+      "symbol": "start_in_cell"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 442,
+      "end": 462,
+      "symbol": "CLOSE_AFAR"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 465,
+      "end": 488,
+      "symbol": "kept_way"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 498,
+      "end": 527,
+      "symbol": "pack_elder"
+    },
+    {
+      "path": "src/shaders/emit.wgsl",
+      "start": 570,
+      "end": 594,
+      "symbol": "reach"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 14,
+      "end": 24,
+      "symbol": "STRIDE"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 34,
+      "end": 50,
+      "symbol": "nearest_half"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 149,
+      "end": 152,
+      "symbol": "kept"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 206,
+      "end": 246,
+      "symbol": "across_faults"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 264,
+      "end": 311,
+      "symbol": "ledge_at"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 349,
+      "end": 365,
+      "symbol": "grain_at"
+    },
+    {
+      "path": "src/shaders/field.wgsl",
+      "start": 420,
+      "end": 427,
+      "symbol": "spline"
+    },
+    {
+      "path": "src/shaders/skin.wgsl",
+      "start": 6,
+      "end": 18,
+      "symbol": "light_lost"
+    },
+    {
+      "path": "src/shaders/skin.wgsl",
+      "start": 45,
+      "end": 60,
+      "symbol": "STONE_MEAN"
+    },
+    {
+      "path": "src/shaders/skin.wgsl",
+      "start": 98,
+      "end": 103,
+      "symbol": "paint"
+    },
+    {
+      "path": "src/shaders/common.wgsl",
+      "start": 83,
+      "end": 108,
+      "symbol": "Page"
+    },
+    {
+      "path": "src/shaders/common.wgsl",
+      "start": 164,
+      "end": 204,
+      "symbol": "pack_place"
+    },
+    {
+      "path": "src/shaders/common.wgsl",
+      "start": 209,
+      "end": 226,
+      "symbol": "meet_splat"
+    },
+    {
+      "path": "src/shaders/common.wgsl",
+      "start": 232,
+      "end": 259,
+      "symbol": "from_step"
+    }
+  ],
+  "files": [
+    "src/shaders/emit.wgsl#L42-L58",
+    "src/shaders/emit.wgsl#L102-L107",
+    "src/shaders/emit.wgsl#L190-L200",
+    "src/shaders/emit.wgsl#L283-L304",
+    "src/shaders/emit.wgsl#L309-L337",
+    "src/shaders/emit.wgsl#L359-L398",
+    "src/shaders/emit.wgsl#L403-L418",
+    "src/shaders/emit.wgsl#L442-L462",
+    "src/shaders/emit.wgsl#L465-L488",
+    "src/shaders/emit.wgsl#L498-L527",
+    "src/shaders/emit.wgsl#L570-L594",
+    "src/shaders/field.wgsl#L14-L24",
+    "src/shaders/field.wgsl#L34-L50",
+    "src/shaders/field.wgsl#L149-L152",
+    "src/shaders/field.wgsl#L206-L246",
+    "src/shaders/field.wgsl#L264-L311",
+    "src/shaders/field.wgsl#L349-L365",
+    "src/shaders/field.wgsl#L420-L427",
+    "src/shaders/skin.wgsl#L6-L18",
+    "src/shaders/skin.wgsl#L45-L60",
+    "src/shaders/skin.wgsl#L98-L103",
+    "src/shaders/common.wgsl#L83-L108",
+    "src/shaders/common.wgsl#L164-L204",
+    "src/shaders/common.wgsl#L209-L226",
+    "src/shaders/common.wgsl#L232-L259"
+  ],
+  "blobs": {
+    "src/shaders/emit.wgsl": "0531ca3dd1d30ba344fa3c6c0388149407f68d91",
+    "src/shaders/field.wgsl": "dc3f65bd4edc7170ea86d62a7cf23af65aea0baa",
+    "src/shaders/skin.wgsl": "de4fd86a5a08d97eadfc11cfb00e4b9fe5a91b9c",
+    "src/shaders/common.wgsl": "2b8b689bec703cc623599d1054e7b706cc597b28"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The update order is parent field, child field, cells and allocation, splat fill, page summary, publish, then cull and draw, with barriers between.",
+        "verdict": "unsupported",
+        "note": "The lines define the cells, splats and page passes, but no host code shows field refinement, publishing, culling or the dispatch order."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T09:56:32.209Z"
+  },
+  "brief": "In-engine view of a mossy boulder on rough ground, filling the frame. Its left half is finished rock; its right half loosens into large, soft discs lying flat along the surface. Over that half, thin white cubes outline only cells the surface crosses. In a few, a small dot starts off the surface, and a short arrow slides it onto the rock, where it opens into a disc. Plain sky; no text, numbers, logos or interface."
+}
