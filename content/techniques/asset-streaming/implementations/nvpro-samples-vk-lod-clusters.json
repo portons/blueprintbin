@@ -1,0 +1,229 @@
+{
+  "id": "asset-streaming--nvpro-samples-vk-lod-clusters",
+  "technique": "asset-streaming",
+  "variant": "GPU-requested cluster group streaming",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "C++ / GLSL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "The GPU reports cluster groups to load or unload, the CPU serves those requests within fixed budgets, and a compute patch pass publishes new addresses while old memory is reclaimed only after that pass completes.",
+  "needs": "Compute shaders with atomics and 64-bit GPU pointers (or buffer offsets), buffer copies, barriers and fences or timeline semaphores. You also need a CPU buffer suballocator, an ID and contiguous-range allocator, and an offline LOD hierarchy split into groups of clusters, where each geometry's coarsest group is small enough to stay loaded permanently. Your renderer supplies the traversal that decides which groups it wants.",
+  "mechanism": "**Observed: tables.** Each geometry has a 64-bit address per group. Values at or above an invalid sentinel mean non-resident. Reset makes every address invalid except the coarsest group, which is uploaded into its own buffer and asserted to have one cluster. Resident groups have a group ID, a contiguous range of cluster IDs, a GPU record (geometry, LOD level, 16-bit age, group pointer) and a slot in a compact active list. Persistent groups come first in that list, and the shader view skips them.\n\n**Requests.** The CPU gives the GPU a per-task load array, unload array, limits and a frame marker equal to invalid sentinel plus frame index. The source states that this marker prevents repeated load requests for a group within a frame. The traversal that records loads and applies the marker is not supplied. Traversal resets a used group's age to 0. After traversal, an age pass visits non-persistent resident groups: it increments age (saturating at 0xFFFF) and, if age exceeds the threshold, atomically reserves an unload slot and writes (geometry ID, group ID) if the slot is within the limit. Arrays and counters are copied to host memory.\n\n**Service.** Each frame the CPU first retires completed updates, freeing their unloaded storage. It then takes one completed storage transfer, then one request, skipping to the newest completed one. Counts are clamped to their limits. Unloads run before loads, and non-resident ones are ignored. An unload emits an invalid-address patch, keeps the storage handle in the update task and removes the group from the CPU tables. Its IDs go on a deferred list. The source says this stops loads in the same update from reusing them. The normal-path flush call is not in the supplied lines.\n\nA load is skipped if already resident. It needs room in the task's transfer budget, storage, a group ID and a cluster range (ray tracing adds acceleration-structure limits). On failure any allocated storage is returned. If the group has fewer than 8 clusters the loop stops; otherwise it tries the next request. The code after a successful check is not supplied.\n\n**Publish.** A compute pass processes unload patches, then load patches by index. For a load it writes the address, stores resident and cluster IDs in the group header, initializes the record with age 0, records the group ID, appends to the active list and fills each cluster's address as group address + header size + cluster stride × index. CPU swap-removals mark a dirty range of the active list, which is staged and copied into place after the patch dispatch.\n\n**Why it works.** Geometry is made available before its address is published. Freed bytes stay reserved until the invalidating update has completed. The permanent coarse group gives each geometry a resident fallback.",
+  "differs": "The sokol and miniaudio entries stream data that CPU code asks for: queued requests over fixed lanes, or page refills ahead of playback. Here GPU traversal and ageing decide what to load or evict, and publication is a compute patch of GPU address tables with fence-gated reclaim. Admission is bounded by transfer bytes, pool space and resident IDs, and dropped requests are simply re-asked. Pick this when visibility is only known on the GPU; pick the others for files or media with a CPU-known access order.",
+  "contract": "**Key:** two 32-bit integers, geometry ID and geometry-local group ID. All-ones means no request.\n\n**Address:** GPU byte address. Values ≥ INVALID are sentinels. INVALID must lie above every real address. Proposed: frame index starts at 1, so markers exceed INVALID.\n\n**Age:** counted in age-pass executions, not seconds. Unload is proposed when age > threshold.\n\n**Active list:** CPU indices are absolute and include the P persistent groups. The shader base pointer is advanced by P entries, so shader indices and load offsets are absolute − P. Dirty-range indices stay absolute and are applied from the unadvanced base.\n\n**Ownership:** the CPU owns allocations, IDs and the key→ID map. The GPU owns ages and applies address patches. A request slot belongs to the GPU until its fence signals. A staging slice stays reserved until its copy completes. Unloaded storage belongs to the update task until that task's GPU work completes.\n\n**Boundaries:** request counters may exceed capacity, so clamp them and bounds-check every GPU write. Persistent groups never enter the age pass. Sizes are bytes and there are no spatial coordinate spaces in this residency layer.\n\n**Output:** a per-geometry address table that traversal reads, plus resident tables. A miss means rendering the coarser resident data.",
+  "steps": [
+    "Build the static data: group metadata (LOD level, byte size, cluster and triangle counts), group blobs, and one address slot per group. Upload each coarsest group, set its address, and set every other slot to INVALID. Register persistent groups first and record P.",
+    "Create N task slots (proposed N=3) for requests, transfers and updates, each with its own buffer slice and completion value. Implement acquire, push, poll and release; never reuse a slot while the GPU can access it.",
+    "In traversal, set age to 0 for each resident group used. For a wanted non-resident group, proposed: atomic-max the current frame marker into its address slot, and append the key only if the previous value was smaller than the marker. Treat any value ≥ INVALID as missing.",
+    "Add the age pass after traversal, over the non-persistent active list. Copy the request arrays and counter header to host memory with barriers before the copy and before host reads.",
+    "Implement the CPU service: take the newest completed request, process unloads with swap-removal, record the append offset, then admit loads against transfer, storage and ID limits. Stage admitted blobs at 16-byte alignment and emit patches, unloads first.",
+    "Add the patch compute pass, then the dirty active-list copy, then a barrier to traversal. Run the patch only after the geometry upload has completed."
+  ],
+  "integration": "**Frame order.** Observed:\n1. Retire completed updates.\n2. Handle one completed transfer.\n3. Service one request.\n4. Run patch and active-list copy before traversal.\n5. Traverse.\n6. Age filter.\n7. Request readback.\n\n**Age rule (observed).** a ← stored age; if a < 0xFFFF, a ← a+1 and store it; unload if a > T. With BLAS caching, levels at or above the cached level are first reset to 0; a minimal raster version omits this. The optional ray-hit unload path can also be omitted.\n\n**Initial values (proposed).** T=16, N=3, 1,024 loads and 1,024 unloads per request, 32 MiB transfer per task. Require T≥1. Raise T if groups reload soon after eviction; lower it if the pool stays full of unused data. Raise the transfer budget if transfer rejections dominate, and the pool size if storage rejections dominate.\n\n**Success path (proposed, since these lines are unavailable).** After all checks, allocate IDs, insert the key, append to the active list, copy the blob to staging and write a patch holding geometry ID, group ID, device address, group ID in residency, first cluster ID, cluster count and LOD level. Reserve capacity atomically across checks, or roll back every partial allocation. After all loads, stage the dirty range from the final CPU list.\n\n**Asynchrony.** With a transfer queue, hold the update until the upload fence signals, then submit it on the graphics queue with the required semaphore and ownership handling. On a single queue, a copy barrier allows patching in the same frame.\n\n**Reclaim (proposed flush point).** When the update completes, free its storage and release its deferred group and cluster IDs together. Keep the deferred ID list per update task.\n\n**Fallback.** If no transfer or update slot is free, release what was acquired and drop the request; the GPU asks again. A rejected load is also retried only through a later request. Traversal must render the coarser resident cut when any needed finer group is missing.",
+  "cost": "Derived for a proposed minimal layout, not measured. Per resident group: 16-byte record + 4 group ID + 4 active entry + 4N update staging = 36 bytes at N=3. With 65,536 groups that is 2,359,296 bytes. Per cluster, an 8-byte address over 1,048,576 clusters is 8,388,608 bytes. Together: 10,747,904 bytes.\n\nRequests with 1,024 + 1,024 keys of 8 bytes use 16,384 bytes per task, 49,152 bytes for three, duplicated in host memory, plus headers. Transfer staging is 3 × 32 MiB = 96 MiB. The address table adds 8 bytes per scene group. Patches, dirty-list host staging, the geometry pool and allocator metadata are extra.\n\nPer frame, the age pass is O(resident groups), patching is O(patches + loaded clusters) and CPU service is O(requests) plus allocator cost. Profile the age and patch dispatches with GPU timestamps, time CPU service separately, and log requested, admitted and rejected counts by cause, transfer bytes, resident groups, and frames from miss to visible.",
+  "risks": "- **Flicker or GPU fault after eviction:** storage or IDs were reused early. Poison freed ranges and log the completion value at each free.\n- **Wrong or duplicate active entries:** absolute and shader-relative indices were mixed, or the moved group's index was not updated. Validate after each service that every active entry maps back to its position.\n- **The same group loads twice:** requests stay in flight before patches take effect. Check the key map at service time.\n- **A group is never requested again:** its slot holds a marker that compares as current after a frame-index reset. Reset slots to INVALID on reset.\n- **Thrashing:** T is too small or the pool is too tight. Log reload intervals.\n- **Large loads starve:** budget rejection, or the small-group early exit drops later requests. Log rejection cause and position. A group larger than the whole transfer budget can never load, so reject it at build time.\n- **Corrupt merged uploads:** coalesce copy regions only when both source and destination are contiguous, remembering that staging padding can break source contiguity.",
+  "fixture": "Setup: P=1. Active list by absolute index is [0 (persistent), 1 (A), 2 (G)], where numbers are group IDs. Allocator policy (proposed): lowest free ID. Transfer budget 2,048 bytes. Storage and cluster IDs are plentiful.\n\nRequest: unload A; load B (1,000 B, 10 clusters), C (3,000 B, 9), D (500 B, 2), E (600 B, 2), F (100 B, 1).\n\n1. Removing A at absolute index 1 moves G there. The list is [0,2], dirty absolute index is 1, and ID 1 is deferred.\n2. Load offset = 2 − 1 = 1.\n3. B: 0+1000 ≤ 2048, accepted with ID 3, staging offset 0, used 1008.\n4. C: 1008+3000 > 2048, rejected. It has ≥8 clusters, so continue. Uncompleted = 1.\n5. D: 1008+500 ≤ 2048, accepted with ID 4, staging offset 1008, used 1520.\n6. E: 1520+600 = 2120 > 2048, rejected. It has <8 clusters, so stop. Uncompleted = 1 + (5−3) = 3. F is not examined.\n\nExpected: absolute list [0,2,3,4]; shader list [2,3,4]. Patches are unload A, load B, load D: 3 total, 1 unload. B and D are written at shader indices 1 and 2. The dirty copy writes value 2 at byte offset 4 from the unadvanced list base (shader index 0). After the update completes, A's storage and ID 1 become free.",
+  "test": "These are tests to run; none have been executed.\n\n**Normal:** run the fixture and read back addresses, records, both list views and counts. All must equal the expected values.\n\n**Age boundary:** with T=16, stop using a group after it was set to 0. Passes 1–16 emit nothing; pass 17 emits its key. A group touched every frame never emits.\n\n**Capacity:** generate more unload candidates than the limit. The counter may exceed it, only the limit's worth of slots is written, and guard words stay intact.\n\n**Lifetime:** delay the update fence, then request a load that needs A's space or ID. It must not receive either until the fence signals.\n\n**Regression:** unload a non-resident key and load an already resident key; neither changes anything. Remove the last active entry; no dirty range is created by that removal. Exhaust task slots; no slot leaks. Over random load and unload sequences, persistent entries never move, every address is either invalid-class or a live allocation, and allocator totals return to baseline after all non-persistent groups are unloaded and updates complete.",
+  "evidence": [
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 236,
+      "end": 242,
+      "symbol": "groupAddresses"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 372,
+      "end": 398,
+      "symbol": "lowDetailGroupsData"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 74,
+      "end": 83,
+      "symbol": "STREAMING_INVALID_ADDRESS_START"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 85,
+      "end": 102,
+      "symbol": "cmdRunTask"
+    },
+    {
+      "path": "shaders/streaming.glsl",
+      "start": 13,
+      "end": 16,
+      "symbol": "streamingRegisterTraversed"
+    },
+    {
+      "path": "shaders/streaming.glsl",
+      "start": 76,
+      "end": 100,
+      "symbol": "ageThreshold"
+    },
+    {
+      "path": "shaders/streaming.glsl",
+      "start": 119,
+      "end": 125,
+      "symbol": "unloadCounter"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 468,
+      "end": 484,
+      "symbol": "unloadHandles"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 496,
+      "end": 512,
+      "symbol": "popWithDependent"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 521,
+      "end": 535,
+      "symbol": "popRequestIndex"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 718,
+      "end": 723,
+      "symbol": "loadCounter"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 806,
+      "end": 823,
+      "symbol": "acquireTaskIndex"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 873,
+      "end": 905,
+      "symbol": "removeGroup"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 937,
+      "end": 939,
+      "symbol": "getLoadActiveGroupsOffset"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 1001,
+      "end": 1038,
+      "symbol": "canTransfer"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 441,
+      "end": 469,
+      "symbol": "m_groupIndicesUpdateRange"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 488,
+      "end": 495,
+      "symbol": "m_lowDetailGroupsCount"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 515,
+      "end": 548,
+      "symbol": "addGroup"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 550,
+      "end": 582,
+      "symbol": "m_removedGroups"
+    },
+    {
+      "path": "src/scene_streaming_utils.cpp",
+      "start": 1149,
+      "end": 1194,
+      "symbol": "stagingSize"
+    },
+    {
+      "path": "shaders/stream_update_scene.comp.glsl",
+      "start": 85,
+      "end": 103,
+      "symbol": "patchUnloadGroupsCount"
+    },
+    {
+      "path": "shaders/stream_update_scene.comp.glsl",
+      "start": 104,
+      "end": 144,
+      "symbol": "loadActiveGroupsOffset"
+    },
+    {
+      "path": "shaders/stream_update_scene.comp.glsl",
+      "start": 159,
+      "end": 168,
+      "symbol": "clusterResidentID"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 1922,
+      "end": 1933,
+      "symbol": "cmdRunTask"
+    },
+    {
+      "path": "src/scene_streaming.cpp",
+      "start": 2119,
+      "end": 2125,
+      "symbol": "activeGroupsCount"
+    }
+  ],
+  "files": [
+    "src/scene_streaming.cpp#L236-L242",
+    "src/scene_streaming.cpp#L372-L398",
+    "src/scene_streaming_utils.cpp#L74-L83",
+    "src/scene_streaming_utils.cpp#L85-L102",
+    "shaders/streaming.glsl#L13-L16",
+    "shaders/streaming.glsl#L76-L100",
+    "shaders/streaming.glsl#L119-L125",
+    "src/scene_streaming.cpp#L468-L484",
+    "src/scene_streaming.cpp#L496-L512",
+    "src/scene_streaming.cpp#L521-L535",
+    "src/scene_streaming.cpp#L718-L723",
+    "src/scene_streaming.cpp#L806-L823",
+    "src/scene_streaming.cpp#L873-L905",
+    "src/scene_streaming.cpp#L937-L939",
+    "src/scene_streaming.cpp#L1001-L1038",
+    "src/scene_streaming_utils.cpp#L441-L469",
+    "src/scene_streaming_utils.cpp#L488-L495",
+    "src/scene_streaming_utils.cpp#L515-L548",
+    "src/scene_streaming_utils.cpp#L550-L582",
+    "src/scene_streaming_utils.cpp#L1149-L1194",
+    "shaders/stream_update_scene.comp.glsl#L85-L103",
+    "shaders/stream_update_scene.comp.glsl#L104-L144",
+    "shaders/stream_update_scene.comp.glsl#L159-L168",
+    "src/scene_streaming.cpp#L1922-L1933",
+    "src/scene_streaming.cpp#L2119-L2125"
+  ],
+  "excerpted": [
+    "src/scene_streaming.cpp"
+  ],
+  "blobs": {
+    "src/scene_streaming.cpp": "3ee1e07e1033ce7fb75b71395236c0bf71ac3248",
+    "src/scene_streaming_utils.cpp": "690b09d4e2ccf25a180436f546a4873719f2a970",
+    "shaders/streaming.glsl": "2ad57cce9f6894f6524e0770fe79ada492fdc9c1",
+    "shaders/stream_update_scene.comp.glsl": "059a5547526a6dcd846440ceb77832b29d636486",
+    "shaders/stream_agefilter_groups.comp.glsl": "00a96aa222bd4ba27680587637dac04d5cc089bf"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 23,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:26:43.474Z"
+  },
+  "brief": "In-engine view of one colossal stone head, tinted by cluster patches. The side facing a small camera frustum is finely faceted; the far side stays chunky but complete. Thin overlay lines show a few fine patches flying from a dim storage stack into matching gaps outlined over the coarse surface, with thin request arrows running back. Behind the view, unused patches fade and drift back to storage. Dark background, strong silhouette, no text, numbers, logos or interface."
+}

@@ -1,0 +1,146 @@
+{
+  "id": "multi-draw-batching--cgerikj-binary-greedy-meshing",
+  "technique": "multi-draw-batching",
+  "variant": "Vertex-pulled voxel quad multidraw",
+  "repo": "cgerikj/binary-greedy-meshing",
+  "sha": "af8c688ed3af63e98f9631c05774f30e1350a021",
+  "tech": "C / VS / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Store each voxel rectangle as 8 bytes in one shared storage buffer, issue one indirect command per chunk face direction, and reconstruct the four corners in the vertex shader.",
+  "needs": "You need indexed multi-draw indirect, vertex-stage storage buffers, and shader access to the vertex index (including base vertex) and base instance. The observed shader is GLSL 4.60, while the demo window requests a 4.4 core context. Proposed: request 4.6, or use the shader draw parameters extension. You also need a depth buffer, a camera, a fragment shader and a source of voxel quads. The mesher, fragment shader and camera class were not supplied, so their behavior is not described here.",
+  "mechanism": "**Observed data flow.** A 500,000,000-byte storage buffer holds 8-byte quads. Each nonempty face direction of a chunk gets a contiguous slot and a 5-integer command:\n- index count = quads × 6\n- instance count = 1\n- first index = 0\n- base vertex = (startByte / 8) << 2\n- base instance = chunk coordinates and face\n\nA shared index buffer repeats, for quad i with v = 4i, the indices v+2, v, v+1, v+1, v+3, v+2. Base vertex is added to every index. So the shader gets the global quad number as vertexID >> 2 and the corner as vertexID & 3. No vertex attributes are needed.\n\n**Unpacking.** In word 0, bits 0–5, 6–11 and 12–17 are local x, y, z. Bits 18–23 are width w, and bits 24–29 are height h. The shader reads only the low 8 bits of word 1, as a 1-based colour type into 8 colours. Base instance holds chunk x, y, z in successive bytes and the face in the top byte. The chunk origin is those coordinates × 62 voxels.\n\n**Faces.** IDs 0..5 are +Y, −Y, +X, −X, +Z, −Z. The width axis is (face & 2) >> 1, giving x, x, y, y, x, x. The height axis is 2 − (face >> 2), giving z, z, z, z, y, y. Width signs are +1, −1, −1, +1, −1, +1. With widthBit = corner >> 1 and heightBit = corner & 1, the corner is origin + widthAxis·w·widthBit·sign + heightAxis·h·heightBit. These signs make every face counter-clockwise seen from outside.\n\n**Seams.** Each corner is pushed 0.0007 voxel outward on both in-plane axes: along width by 0.0007·sign·(2·widthBit−1), and along height by 0.0007·(2·heightBit−1). Adjacent rectangles then overlap very slightly, which targets the pinholes caused by T-junctions.\n\n**Precision.** The integer floor of the eye position is subtracted from the integer vertex position before the float offsets and matrices are applied.\n\n**Direction rejection.** The camera chunk is floor(position / chunk size). A positive-facing group is submitted when the camera chunk coordinate on that axis is ≥ the chunk's. A negative-facing group is submitted when it is ≤. Both pass in the same chunk slab. A group that fails this test lies entirely behind its own planes.\n\n**Submission.** Each frame the command list is uploaded to the indirect buffer, one indexed multidraw is issued with tightly packed stride, and the list is cleared. The demo's separate test chunk skips direction rejection.",
+  "differs": "The three.js batching entry packs ordinary vertex attributes and indices, rebases them, and looks up per-instance matrices, with sphere culling, sorting and compaction. This one stores no vertices or per-instance transforms: every draw shares one quad index pattern, base vertex selects 8-byte records, and base instance carries chunk position and face. Culling is a cheap six-direction chunk test, with no frustum test or sorting. Pick it for static, axis-aligned voxel rectangles; pick the general batcher for arbitrary meshes or moving instances.",
+  "contract": "**Quad record.** Two 32-bit unsigned words, 8 bytes, little-endian on the usual hosts. x, y, z, w and h are integers in 0..63, in voxel units. Bits 30–31 of word 0 and the upper 24 bits of word 1 are ignored by this shader. The type must be 1..8, because 0 underflows the colour lookup.\n\n**Chunk key.** Each coordinate is 0..255, with no negative values. The observed packing is x | y<<8 | z<<16 | face<<24. Chunk size is 62 in the shader. The CPU uses a constant CS defined outside the supplied files, so make both the same.\n\n**Origin convention (derived from the decoding).** For a unit voxel occupying [X,X+1]×[Y,Y+1]×[Z,Z+1], use w = h = 1 and these origins:\n- +Y: (X, Y+1, Z)\n- −Y: (X+1, Y, Z)\n- +X: (X+1, Y+1, Z)\n- −X: (X, Y, Z)\n- +Z: (X+1, Y, Z+1)\n- −Z: (X, Y, Z)\n\n**Ownership and lifetime.** The renderer owns the GPU buffers and the slot list. The caller keeps each returned command and submits a copy each visible frame. To replace a chunk, release its slots, destroy its commands, then allocate and upload new ones.\n\n**Spaces.** The stored data is chunk-local. Adding the chunk origin gives world voxel space. Clip position = projection × view × (world − floor(eye) ± inflation). The view matrix must therefore place the eye at eye − floor(eye). This is a requirement implied by the shader; the camera code was not supplied.\n\n**Outputs.** The shader emits the uninflated world position, a flat normal and a flat colour.",
+  "steps": [
+    "Create an empty vertex array, the quad storage buffer (dynamic-update storage), an indirect buffer and a static index buffer with the six-index pattern. Proposed: size the index upload as index count × 4 bytes and cover at least the largest single draw.",
+    "Define the quad and command layouts. Implement an allocator that returns 8-byte-aligned ranges, then upload each face group's quads at its byte offset.",
+    "For every nonempty face direction of a chunk, build a command with count = 6N, instances = 1, first index = 0, base vertex = 4 × quad offset, and base instance = packed chunk and face. Keep six optional commands per chunk.",
+    "Write the vertex shader: split the vertex ID into quad and corner, fetch both words, unpack the fields, choose axes and sign from the face, add the chunk origin, subtract floor(eye), inflate, and project.",
+    "Each frame, apply the direction test to each chunk's six groups, append survivors to a list, upload it, bind the index and storage buffers, and issue one multidraw. Skip the call if the list is empty.",
+    "Enable depth testing, counter-clockwise front faces and back-face culling. The demo also enables 2-sample multisampling."
+  ],
+  "integration": "**Update order.** Finish meshing, release old slots, allocate, upload quads, then publish the new commands. Do this before building the frame's draw list. In the observed load path, worker threads mesh and the main thread does allocation and upload.\n\n**Allocator, observed.**\n1. Append at a high-water mark while capacity − mark is strictly greater than the request.\n2. Otherwise, search the front gap and the gaps between sorted slots for the smallest fit.\n3. If nothing fits, append after the last slot.\n4. Removal is a linear search by start byte.\n\n**Observed hazards. Do not replicate them.**\n- The final fallback has no capacity check.\n- With one live slot, it ignores a front gap that it has already found.\n- With no live slots, the fallback path reads an empty list.\n- Fallback appends do not advance the high-water mark, so a later tail append can overlap them.\n- Removed slot records are never freed.\n- The index upload passes an element count as the byte size, so only one quarter of the generated indices reach the GPU.\n\n**Proposed allocator.** Keep a sorted free list that starts as one whole-buffer range. Allocate best-fit, split the remainder, and merge neighbours on release. On failure return an explicit error, then grow or evict. If the GPU may still be reading a released range, delay its reuse with a fence.\n\n**Values.** Observed: capacity 500,000,000 bytes, command buffer initially sized for 100,000 commands, inflation 0.0007, chunk scale 62. The per-frame upload reallocates the command buffer to the actual count. No tuning history is given. Proposed: start with a smaller capacity, such as 64 MiB, and expose the inflation as a setting.\n\n**Fallbacks.** Proposed: without a greedy mesher, emit unit quads using the origin table. Without multidraw, loop over indirect or base-vertex draws, supplying the chunk key as a per-draw uniform if base instance is unavailable.\n\n**Connecting outputs.** Feed the normal and colour into your lighting. Keep lighting positions in world space, or convert them consistently to the camera-relative space.",
+  "cost": "**Derived memory.**\n- Geometry: 8 bytes per quad, so the observed capacity holds 62,500,000 quads.\n- Commands: 20 bytes each, at most 6 per chunk. 10,000 chunks with all six groups is 1.2 MB of upload per frame before direction rejection.\n- Index buffer: 24 bytes per quad in the largest single draw. The observed generator covers 6·62³ = 1,429,968 quads, about 34.3 MB if fully uploaded.\n\n**Proposed bound.** For one face direction, a line of 62 voxels exposes at most 31 faces, assuming faces are culled against neighbours, including those across chunk borders. That gives 31·62² = 119,164 quads, or about 2.86 MB of indices.\n\n**Work.** CPU work per frame is linear in chunks × 6. The vertex shader runs roughly 4 times per quad if the post-transform cache reuses the shared indices, and at most 6. The observed allocator is linear in live slots.\n\n**Profiling plan (not executed).**\n- Record CPU time for list building and upload.\n- Take GPU timer queries around the multidraw.\n- Read pipeline statistics for vertex invocations.\n- Compare direction rejection on and off.\n- Track free bytes and the largest free range during chunk churn.",
+  "risks": "- **Chunks vanish or show another chunk's faces:** ranges overlap or were reused too early. Assert that live intervals are disjoint and within capacity.\n- **Large draws break:** the index buffer is too short. Check its byte size against 24 × the largest quad count.\n- **Holes or inside-out faces:** the origin does not match the sign table, or the winding is reversed. Render one unit cube with culling on and off.\n- **Geometry shifted by multiples of the camera position:** the view matrix translates by the full eye position after the shader has already subtracted its floor.\n- **Seams at chunk borders:** CPU chunk size and the shader's 62 differ.\n- **Sparkles or slight overdraw at edges:** the inflation is too small or too large for your scale and projection. Toggle it and compare. It does not guarantee watertight output at every distance.\n- **Wrong chunk position:** a coordinate fell outside 0..255.\n- **Wrong direction rejection:** the camera chunk was computed with integer truncation instead of floor, or quads extend outside their chunk's bounds.",
+  "fixture": "**Input.** Chunk (2,0,1), face +X (ID 2), one quad with x=10, y=20, z=5, w=3, h=4 and type 3, stored at byte 4096. Eye at (150.6, 30.2, 80.9).\n\n**Packing.**\n- word0 = 10 + 20·64 + 5·4096 + 3·262144 + 4·16777216 = 67,917,066\n- word1 = 3\n- base instance = 2·16777216 + 1·65536 + 2 = 33,619,970\n- quad index 512, so base vertex = 2048 and count = 6\n- submitted vertex IDs, in order: 2050, 2048, 2049, 2049, 2051, 2050\n\n**Decoding.** The chunk origin is (124,0,62), so the quad origin is (134,20,67). Width runs along −Y and height along +Z.\n\nWorld corners 0..3: (134,20,67), (134,20,71), (134,17,67), (134,17,71).\n\nThe camera chunk is (2,0,1). Since 2 ≥ 2, +X is submitted. floor(eye) is (150,30,80).\n\n**Expected pre-matrix positions.**\n- corner 0: (−16, −9.9993, −13.0007)\n- corner 1: (−16, −9.9993, −8.9993)\n- corner 2: (−16, −13.0007, −13.0007)\n- corner 3: (−16, −13.0007, −8.9993)\n\nThe normal is (1,0,0) and the colour is (0.278, 0.600, 0.141).",
+  "test": "These are proposed checks; none has been run.\n\n**Normal.** Run the fixture through a CPU version of the decode, or capture shader outputs. Accept exact integer fields and positions within 0.0001. Both triangle normals must point to +X.\n\n**Cube.** Draw one voxel as six unit quads using the origin table. From outside, on all sides, the visible faces must be solid with culling enabled.\n\n**Boundary.**\n- Pack w = h = 63 and chunk coordinate 255, then round-trip them.\n- Move the camera across a chunk boundary. The image with direction rejection must match the image without it, apart from no missing pixels or faces.\n- An empty frame must issue no draw.\n- One draw of 119,164 quads must render its last quad.\n\n**Allocator regression.**\n- Fill a tiny buffer, free the first slot with one slot left, and allocate again. The front range must be reused.\n- Free everything and allocate again without error.\n- Request more than the capacity and expect a clean failure.\n- Run random allocate and free cycles, asserting disjoint in-bounds ranges and full coalescing after all releases.\n\n**Seam regression.** Render a greedy-meshed surface with T-junctions against a bright clear colour from fixed viewpoints. Compare background-coloured pixel counts with inflation on and off.",
+  "evidence": [
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 8,
+      "end": 23,
+      "symbol": "DrawElementsIndirectCommand"
+    },
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 33,
+      "end": 59,
+      "symbol": "maxQuads"
+    },
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 64,
+      "end": 121,
+      "symbol": "getDrawCommand"
+    },
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 123,
+      "end": 141,
+      "symbol": "removeDrawCommand"
+    },
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 147,
+      "end": 184,
+      "symbol": "glMultiDrawElementsIndirect"
+    },
+    {
+      "path": "src/rendering/chunk_renderer.h",
+      "start": 187,
+      "end": 195,
+      "symbol": "createCommand"
+    },
+    {
+      "path": "src/shaders/main.vs",
+      "start": 1,
+      "end": 43,
+      "symbol": "flipLookup"
+    },
+    {
+      "path": "src/shaders/main.vs",
+      "start": 45,
+      "end": 73,
+      "symbol": "chunkOffsetPos"
+    },
+    {
+      "path": "src/main.cpp",
+      "start": 31,
+      "end": 35,
+      "symbol": "GLFW_SAMPLES"
+    },
+    {
+      "path": "src/main.cpp",
+      "start": 92,
+      "end": 100,
+      "symbol": "glFrontFace"
+    },
+    {
+      "path": "src/main.cpp",
+      "start": 394,
+      "end": 410,
+      "symbol": "faceVertexLength"
+    },
+    {
+      "path": "src/main.cpp",
+      "start": 483,
+      "end": 536,
+      "symbol": "cameraChunkPos"
+    }
+  ],
+  "files": [
+    "src/rendering/chunk_renderer.h#L8-L23",
+    "src/rendering/chunk_renderer.h#L33-L59",
+    "src/rendering/chunk_renderer.h#L64-L121",
+    "src/rendering/chunk_renderer.h#L123-L141",
+    "src/rendering/chunk_renderer.h#L147-L184",
+    "src/rendering/chunk_renderer.h#L187-L195",
+    "src/shaders/main.vs#L1-L43",
+    "src/shaders/main.vs#L45-L73",
+    "src/main.cpp#L31-L35",
+    "src/main.cpp#L92-L100",
+    "src/main.cpp#L394-L410",
+    "src/main.cpp#L483-L536"
+  ],
+  "blobs": {
+    "src/rendering/chunk_renderer.h": "f061789c76d2e2c877e51ed82b3830c11c130891",
+    "src/shaders/main.vs": "6cd94445518c245a82793bd2a6734b9ce4f1b38b",
+    "src/main.cpp": "a53a28f10978495f9fd887a196063f55c2fc7cec"
+  },
+  "verify": {
+    "score": 0.929,
+    "supported": 26,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "cost",
+        "claim": "The observed index generator covers 6·62³ = 1,429,968 quads.",
+        "verdict": "unsupported",
+        "note": "The generator uses CS*CS*CS*6, and the value of the CPU constant CS is not in the supplied lines."
+      },
+      {
+        "section": "fixture",
+        "claim": "The camera chunk for eye (150.6, 30.2, 80.9) is (2,0,1), so the +X group is submitted.",
+        "verdict": "unsupported",
+        "note": "The camera chunk divides by CS, whose value is not shown, so this holds only if CS equals the shader's 62."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:38:09.593Z"
+  },
+  "brief": "A voxel terrain mound in engine view, seen three-quarters from above, its visible faces merged into large rectangular quads. One side of the mound peels gently outward: thin glowing outlines show each rectangle as a single tile, all streaming along fine lines from one slim continuous strip below, implying one draw call. Faces turned away from a small camera cone are dimmed to faint wireframe. Clean, high-contrast, no text, numbers, logos or interface."
+}

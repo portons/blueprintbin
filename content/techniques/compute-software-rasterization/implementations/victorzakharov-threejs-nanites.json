@@ -1,0 +1,139 @@
+{
+  "id": "compute-software-rasterization--victorzakharov-threejs-nanites",
+  "technique": "compute-software-rasterization",
+  "variant": "32-bit atomic visibility buffer",
+  "repo": "VictorZakharov/threejs-nanites",
+  "sha": "33a38f68916bf9975ffa3769e3bf8c62aa86f4e5",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Compute shaders rasterize clusters with tiny triangles, and splat tiny impostors, into separate 32-bit depth and ID buffers that fullscreen passes then shade and depth-composite with hardware geometry.",
+  "needs": "You need compute shaders with 32-bit atomic min, max and load on storage buffers, indirect dispatch, and a fragment pass that can write depth and discard. You also need randomly addressable vertex, index and instance data, a culling pass that can divert clusters, and a view-projection matrix whose clip w is view depth. Alpha-tested foliage and impostors also need their textures, dither functions and coverage data.",
+  "mechanism": "**Observed: why two passes work.** A positive float's bit pattern orders like its value. Pass one keeps the nearest view depth per pixel with atomicMin. Pass two repeats the walk and, where the stored depth equals its own, applies atomicMax with an ID. This avoids needing a 64-bit atomic. Equal-depth ties go to the larger ID. All depth passes, clusters then splats, run before any ID pass.\n\n**Cluster selection.** With d the distance from camera to cluster centre and r = radius·projScale/d in pixels, a cluster diverts when the rasterizer is on, π·r² < swArea·triangleCount, r < 24, and d − radius > 4·near. swArea defaults to 4 pixels. An atomic counter allocates a list slot holding (instance, cluster). A second counter sums triangles. A slot at or beyond SW_CAP is not written. The culling code is not supplied, so any overflow fallback is unknown.\n\n**Dispatch.** n = min(count, SW_CAP). The indirect size is x = min(n, 65535), y = (n + 65534) div 65535, z = 1. One workgroup handles one cluster and one thread one triangle: slot = wg.x + wg.y·numWorkgroups.x, rejected if slot ≥ n. Workgroup size is MAX_TRIS; the 7-bit resolve shift and a header comment indicate 128.\n\n**Triangle setup.** Screen position is x = (cx/cw·0.5 + 0.5)·W and y = (−cy/cw·0.5 + 0.5)·H, y down. Define E(a,b,p) = (b.x−a.x)(p.y−a.y) − (b.y−a.y)(p.x−a.x), and A = E(P0,P1,P2). Non-leaf triangles need A < 0. Leaves are two-sided. All three w must exceed near and |A| > 1e-8. There is no clipping.\n\n**Coverage.** x0 = max(ceil(minX−0.5), 0) and x1 = min(floor(maxX−0.5), W−1, x0+47), likewise for y. At p = pixel + 0.5, b0 = E(P1,P2,p)/A, b1 = E(P2,P0,p)/A, b2 = E(P0,P1,p)/A. All must be ≥ 0; there is no top-left rule. With q_i = b_i/w_i and s = Σq_i, depth = 1/s and perspective weights are q_i/s.\n\n**Cut-outs, depth pass only.** A screen dither must be below the instance's geometry share (impostor cross-fade). Leaves then pass a coverage test against a second dither. Coverage is either filtered alpha times LEAF_COV, or smoothstep(0.5, 0.5 + max(fw, 1e-4), α), where α is coverage-adjusted and fw sums its absolute differences one pixel step in x and y. Mip = log2(max(max(|duv/dx|, |duv/dy|)·textureSize, 1e-6)) + mipBias. Slopes are affine: for corner j with opposite edge a→b, db_j/dx = (a.y−b.y)/A and db_j/dy = (b.x−a.x)/A.\n\n**Splats.** The instance pass diverts impostors already chosen as impostors whose width before minimum-size enlargement is under 3 pixels. The quad is projected into origin o and edge vectors ex, ey. With d = p−o and det = ex.x·ey.y − ex.y·ey.x, coordinates are u = (d.x·ey.y − d.y·ey.x)/det and v = (ex.x·d.y − ex.y·d.x)/det, inside when both are in [0,1]. The whole quad uses the pivot's view depth. The walk is limited to 16×16. It requires depth > near, |det| > 1e-6 and a stochastic keep test for sub-minimum trees. Splat IDs are SPLAT_BIT + k; its value is not supplied.\n\n**Reported status.** The idle flag is initialised false in this file. Its comment says the software path is off for now, set per frame by the application. It reports about 0.36 ms fixed cost per frame and vertices processed twice. It also says that after changes to the bark and leaf level-of-detail, few triangles are tiny, and the path was slower everywhere, including zoomed views. These are source-comment reports, not reproduced measurements. The application code is not supplied.",
+  "differs": "The listed Scthe/nanite-webgpu approach packs 16-bit depth and an octahedral normal into one word, so a single atomicMax pass resolves visibility. This version spends two buffers and two geometry walks to keep full float depth plus a primitive ID, letting the resolve rebuild UVs, materials, shadows and fog. It also handles alpha-tested leaves and impostor splats. Pick it when deferred material reconstruction matters; pick the packed word when depth and normal suffice and raster cost dominates.",
+  "contract": "**Buffers.** Depth and ID are linear u32 arrays indexed y·W + x, with capacity 3840×2160. They are cleared each active frame to 0xFFFFFFFF and 0 over W·H pixels. Depth holds the float bits of positive view depth in scene units.\n\n**IDs.** 0 is empty. A cluster hit is slot·128 + tri + 1. A splat is SPLAT_BIT + k. Proposed: require SPLAT_BIT > SW_CAP·128, and make SPLAT_BIT + maximum instances fit in u32.\n\n**Lists and lifetime.** The rasterizer owns the visibility buffers and cluster list. Splats borrow the buffers and store instance indices from the top of the impostor list downward: entry k is at n−1−k, where n is the instance capacity. Counters and lists must stay unchanged from raster through resolve.\n\n**Spaces.** Vertices arrive in world space. Screen space is drawing-buffer pixels, y down, sampled at centres with one sample per pixel. There is no MSAA on these pixels.\n\n**Output.** The cluster resolve rebuilds the triangle from the ID, recomputes weights at the fragment centre, interpolates world position, normal and UV, and writes projected clip z/w as fragment depth. Ordinary depth testing then composites it with hardware draws.",
+  "steps": [
+    "Allocate the depth, ID, list, counter and indirect-argument buffers. Add a clear kernel (workgroup 64) guarded by index < W·H, and a counter reset that runs before culling.",
+    "Add the selection predicate to culling and append (instance, cluster) atomically. Proposed: if the slot is at capacity, emit the normal hardware draw instead, so nothing disappears. Write indirect arguments after culling.",
+    "Write one shared triangle-fetch, projection and barycentric routine. Use it from a depth kernel, an ID kernel and the resolve, so that all three agree. The depth kernel applies cut-outs and atomicMin. The ID kernel compares atomically loaded depth bits and applies atomicMax.",
+    "Draw an oversized fullscreen triangle. Read the ID; discard if 0, if disabled, or if it is a splat. Decode e = id−1, slot = e >> 7, tri = e & 127. Rebuild attributes, shade, and write depth.",
+    "Add splats: list tiny impostors, size the dispatch as ceil(count/workgroupSize), run the splat depth and ID kernels against the same buffers, and add a splat resolve that recomputes the quad from the instance.",
+    "Add a runtime switch, hide the resolve draws when off, and profile against the pure hardware path before enabling by default."
+  ],
+  "integration": "**Observed frame order.**\n1. Begin: set size and near. Enable only if the switch is 1, idle is false and W·H fits. Reset counters.\n2. Splat begin, after that: enable only if the atlas is ready, splats are not idle and the cluster rasterizer is on.\n3. Culling appends to the lists.\n4. Batch: cluster arguments, splat arguments, clear, cluster depth, splat depth, cluster ID, splat ID.\n5. Render the resolves in the second-phase layer with hardware geometry.\n\n**Initial values.** The switch is 1 (URL parameter sw), swArea 4 (swarea), splat width 3 (splatpx) and near uniform 0.3 before the camera value replaces it. Splats can be disabled with splat=0.\n\n**Fallbacks.** An oversized screen turns the path off. Proposed: culling must then send everything to hardware, including both clusters and impostors.\n\n**Shading.** The source uses Lambert materials with overridden normal and shadow-receive position, and applies the same shadow and fog callbacks as hardware draws. Discarded pixels get a far off-map shadow position to skip shadow filtering. The splat resolve blends two elevation tiles from albedo and normal atlases and applies per-type gains.\n\n**Proposed adaptations.** Declare pass dependencies so storage writes are visible to each following dispatch and to the fragment stage. Use the same dither phase in compute and in hardware draws within a frame. In a minimal build, start with opaque triangles and omit leaves and splats.",
+  "cost": "**Memory (derived).** Two buffers × 8,294,400 pixels × 4 bytes = 66,355,200 bytes, about 63.3 MiB, plus 8·SW_CAP bytes for the list and small argument and counter buffers.\n\n**Work (derived).** C clusters give up to 128·C thread invocations per pass and two passes, so up to 768·C vertex transforms. Each covered resolve fragment transforms three more vertices. Add W·H clear iterations and about Σ(box area) pixel tests per pass. The worst box is 2304 pixels per triangle or 256 per splat.\n\n**Illustration (assumed load).** At 1920×1080 with C = 10,000 full clusters and 4 tests per triangle per pass: 2,073,600 pixels cleared, 7.68 million raster vertex transforms and 10.24 million pixel tests.\n\n**Profiling plan.** Time clear, each depth and ID kernel and both resolves with GPU timestamps. Compare on and off on the same camera path at close, mid and far range. Include an empty-list case to expose fixed cost, and record triangle counts and pixel-test histograms. Sweep swArea and the splat width.",
+  "risks": "- **Pixels with depth but no ID:** the two walks computed different depth bits. Share code and inputs; the source has a debug view that paints such pixels magenta.\n- **Wrong material on cut-outs (inferred):** the ID pass skips alpha and dither tests, so a rejected fragment with bit-identical depth could claim the pixel. Repeat the tests in the ID pass if this appears.\n- **Missing clusters at high load:** the list overflowed. Read back the counter against capacity.\n- **Holes near the camera:** there is no clipping. Check the near-distance predicate and w test.\n- **Truncated triangles or splats:** the box limit was exceeded. Log box sizes.\n- **Inverted or vanishing bark:** the y flip and winding sign disagree.\n- **Flickering foliage:** dither or mip choice. Freeze the dither phase to isolate it.\n- **Garbled shading:** the list changed before resolve, or the slot/triangle bit split does not match MAX_TRIS.\n- **Slower than hardware:** fixed clear and resolve costs exceed the savings. Disable it for that view.",
+  "fixture": "**Input.** 8×8 screen, near 0.1, opaque single-sided triangle in slot 3 with index 5, geometry share 1 (dither assumed in [0,1)). Screen points are P0 = (1,1), P1 = (1,5), P2 = (5,1) with w = 2, 4, 4.\n\n**Setup.** A = 0·0 − 4·4 = −16, so it is front-facing. The box is x and y from 1 to 4.\n\n**Pixel (2,2), p = (2.5,2.5).** b = (0.25, 0.375, 0.375). q = (0.125, 0.09375, 0.09375) and s = 0.3125. Depth = 3.2 (float bits near 0x404CCCCD). Perspective weights are (0.4, 0.3, 0.3). The ID is 3·128 + 5 + 1 = 390, at linear index 18.\n\n**Expected.** Exactly the 10 pixels with x, y ≥ 1 and x + y ≤ 5 get ID 390; those with x + y = 5 lie on the edge and are included. Every other pixel keeps depth 0xFFFFFFFF and ID 0. Decoding 389 gives slot 3, triangle 5.",
+  "test": "These are proposed tests; none were run.\n- **Fixture:** read back both buffers. Require the exact 10-pixel set and IDs, and depth at index 18 within 1e-5 of 3.2.\n- **Winding:** swap P1 and P2. A single-sided triangle writes nothing; a leaf with alpha forced to pass writes the same 10 pixels.\n- **Order independence:** overlap two triangles at different depths and permute slots. The nearer one must always win. At identical depth, the larger ID wins.\n- **Boundaries:** test partially off-screen boxes, a w at or below near, zero area, an empty list, n = 65,535 and 65,536 (if capacity allows), and W·H above the limit. Require no out-of-range access, correct dispatch sizes and clean fallback.\n- **Splat:** put a splat behind, then in front of, the triangle. The resolved ID must follow depth.\n- **Regression:** compare opaque scenes with hardware rendering on a fixed camera. Allow only documented edge-rule differences, and require no interior holes and no ID-less depth pixels.\n- **Temporal:** with a static camera and frozen dither, require identical buffers across frames.",
+  "evidence": [
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 98,
+      "end": 110,
+      "symbol": "swArea"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 119,
+      "end": 133,
+      "symbol": "depthW"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 144,
+      "end": 164,
+      "symbol": "_weights"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 167,
+      "end": 179,
+      "symbol": "_uvSlopes"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 189,
+      "end": 211,
+      "symbol": "inFront"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 215,
+      "end": 252,
+      "symbol": "atomicMin"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 256,
+      "end": 277,
+      "symbol": "computeBatch"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 283,
+      "end": 339,
+      "symbol": "buildResolveMesh"
+    },
+    {
+      "path": "src/nanite-lib/gpu/softraster.ts",
+      "start": 62,
+      "end": 68,
+      "symbol": "idle"
+    },
+    {
+      "path": "src/nanite-lib/gpu/splats.ts",
+      "start": 97,
+      "end": 145,
+      "symbol": "wPx"
+    },
+    {
+      "path": "src/nanite-lib/gpu/splats.ts",
+      "start": 155,
+      "end": 205,
+      "symbol": "atomicMax"
+    },
+    {
+      "path": "src/nanite-lib/gpu/splats.ts",
+      "start": 238,
+      "end": 291,
+      "symbol": "_buildResolve"
+    },
+    {
+      "path": "src/nanite-lib/gpu/splats.ts",
+      "start": 294,
+      "end": 297,
+      "symbol": "begin"
+    }
+  ],
+  "files": [
+    "src/nanite-lib/gpu/softraster.ts#L98-L110",
+    "src/nanite-lib/gpu/softraster.ts#L119-L133",
+    "src/nanite-lib/gpu/softraster.ts#L144-L164",
+    "src/nanite-lib/gpu/softraster.ts#L167-L179",
+    "src/nanite-lib/gpu/softraster.ts#L189-L211",
+    "src/nanite-lib/gpu/softraster.ts#L215-L252",
+    "src/nanite-lib/gpu/softraster.ts#L256-L277",
+    "src/nanite-lib/gpu/softraster.ts#L283-L339",
+    "src/nanite-lib/gpu/softraster.ts#L62-L68",
+    "src/nanite-lib/gpu/splats.ts#L97-L145",
+    "src/nanite-lib/gpu/splats.ts#L155-L205",
+    "src/nanite-lib/gpu/splats.ts#L238-L291",
+    "src/nanite-lib/gpu/splats.ts#L294-L297"
+  ],
+  "blobs": {
+    "src/nanite-lib/gpu/softraster.ts": "5690610da69384a13b791c1b43964a5f3f929bba",
+    "src/nanite-lib/gpu/splats.ts": "d32b8b8e77c0568c85d3498bb90d41ab9c38d184"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:30:31.187Z"
+  },
+  "brief": "In-engine view of one leafy tree in soft daylight, filling the right side. Thin cyan lines enlarge a tiny leaf clump into a big square inset: a coarse pixel grid under small wireframe triangles, filling only pixels whose centre dots fall inside. Show the inset as two offset sheets, joined by fine vertical guides: first, grayscale depth where the nearest triangle wins; second, the matching pixels in flat identity colours, one per winning triangle."
+}

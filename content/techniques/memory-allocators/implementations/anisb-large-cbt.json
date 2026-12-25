@@ -1,0 +1,169 @@
+{
+  "id": "memory-allocators--anisb-large-cbt",
+  "technique": "memory-allocators",
+  "variant": "GPU occupancy concurrent binary tree",
+  "repo": "AnisB/large_cbt",
+  "sha": "7351e6fc603b9b2c2ab4da399b13a9ab0f327398",
+  "tech": "HLSL / C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A 64-bit-word bitfield sits under a packed binary tree of population counts, rebuilt in staged compute passes, so a thread can find the k-th set or clear slot by descending the tree.",
+  "needs": "Compute shaders with group-shared memory, group barriers, 32-bit atomics, 64-bit integers, 64-bit atomic AND/OR on storage buffers, popcount, and storage barriers between dispatches. Assumed group size is 64.",
+  "mechanism": "**Observed layout (128K).** N = 131072 = 2^17. Heap IDs are 1-based. The root is 1, the children of i are 2i and 2i+1, depth d = floor(log2 i), and the index within a level is i − 2^d. Levels 0–10 are stored as packed counters:\n- Levels 0–6 use 32-bit fields.\n- Levels 7–9 use 16-bit fields.\n- Level 10 uses 8-bit fields.\n\nThe level start word offsets for levels 0–10 are 0, 1, 3, 7, 15, 31, 63, 127, 191, 319, 575. The total is 831 words. Levels 11–17 are virtual: a node's value is the popcount of a 64, 32, 16, 8, 4, 2 or 1-bit span of the bitfield (2048 words of 64 bits).\n\n**Observed reduction.**\n1. The prepass thread t popcounts bitfield words 8t through 8t+7 in four adjacent pairs. It packs the four sums (each at most 128) into the bytes of counter word 575+t.\n2. The 128K first pass copies level 10 into group memory, using even lanes. Each thread then sums one level-9 node (heap ID 512 + thread ID), writing with an atomic AND followed by an atomic OR because two fields share a word. It copies level 9 to the buffer. It also copies the level-8 words, which this pass never computes; the next pass overwrites them.\n3. The second pass loads the 256 words of level 9, four per lane. Each lane builds its own subtree for levels 8, 7 and 6 (4, 2, 1 nodes). Levels 5 down to 0 are built by halving the active lane count, with a group barrier after each level. Words 0–318 are then written out.\n\n**Observed queries.** To find the set bit of 0-based rank r, read the left child's count c at each node. If r < c, go left; otherwise subtract c and go right. After 11 steps the node is one bitfield word (word index = heap ID − 2048). Six more popcount steps, over 32 down to 1 bits, reach a leaf. The result is the leaf ID XOR N.\n\nThe clear-bit query uses the left child's capacity minus its count. The capacity starts at N/2 and halves at each step.\n\n**Observed variants.**\n- The 1M file uses N = 2^20, stored levels 0–13 (32-bit for 0–6, 16-bit for 7–12, 8-bit for 13) and first virtual level 14. Its first pass reduces down to level 9, so the same second pass applies.\n- The C++ file repeats the 128K size macros and tables, defines a class name and element-count macro, and includes a generic class implementation that was not supplied.\n\n**Limits.** The files do not show dispatch calls, CPU-side behavior, the claiming of slots, or what a set bit means.",
+  "differs": "OffsetAllocator serves variable-length ranges through size-class bins and merges neighbors on free. trecs hands out generational handles from per-class LIFO stacks. This design manages one fixed pool of equal slots with no free list or handles: a thread turns a distinct rank into a distinct slot by reading a count tree. The price is a batched tree rebuild and phase separation between queries and bit writes. Pick it for large numbers of GPU-side allocations.",
+  "contract": "**Buffers.**\n- B: 2048 uint64 words. Slot s is bit s mod 64 of word floor(s/64).\n- C: 831 uint32 words. Fields are packed little-end first within a word: field bit = levelStartBit + width × index.\n- Group-shared copy of C: 831 words per group.\n\nAll indices and counts are unitless; there are no coordinate spaces.\n\n**Lifetime (proposed).** The allocator owner creates B and C persistently and zeroes both before first use. Upper counts are a snapshot from the last reduction. Queries also read B live for the lowest levels, so **B must not change while queries run**.\n\n**Query preconditions.** For set-bit rank r, 0 ≤ r < C[0]. For clear-bit rank r, 0 ≤ r < N − C[0]. The observed functions do not check this. The output is a slot index in 0..N−1.\n\n**Observed helpers.** Plain bit set/clear is a non-atomic read-modify-write; atomic versions also exist. The clear routine zeroes the group copy and B, but does not itself write C.\n\n**Meaning of a bit (proposed).** 1 = occupied, 0 = free.",
+  "steps": [
+    "Define tables for depths 0–17. Stored levels have the widths and word offsets above. Virtual levels have span widths 64, 32, 16, 8, 4, 2, 1. Write get(i): for depth ≤ 10, shift and mask the counter word; otherwise popcount the span starting at bit (i − 2^d) × width in B. Write set(i, v) for stored levels only: clear the field, then OR in the masked value.",
+    "Build a CPU reference that recounts every node from B. Use it as the oracle for all GPU passes.",
+    "Write the prepass (256 thread IDs; with group size 64, 4 groups). Sum adjacent word pairs and pack four bytes per output word.",
+    "Write the level-9 pass (512 thread IDs, 8 groups). Load the required level-10 words into group memory and barrier. Sum heap IDs 512+t using atomic field writes, barrier, and copy the level-9 words to C. Omit the observed level-8 copy (proposed simplification).",
+    "Write the top pass (one group of 64). Load words 319–574. Lane l computes IDs 256+4l..+3, then 128+2l..+1, then 64+l. These need no intermediate barrier because each lane reads only its own children. Barrier. For s = 32, 16, 8, 4, 2, 1, lanes l < s compute ID s+l, then barrier. Write words 0–318 to C.",
+    "Write both rank queries, either loading C into group memory first (observed helper: 13 words per lane, bounds-checked) or reading C directly (proposed). Keep the 64-bit word in its own variable during the six in-word steps."
+  ],
+  "integration": "**Observed.** Root count is C[0], or word 0 of the group copy. The next section is a proposal, not shown by the files.\n\n**Proposed initial state.** B = 0 and C = 0, so the free count is N.\n\n**Proposed frame order.**\n1. Reset an allocation counter A to 0. Read F = N − C[0].\n2. Allocation requests each take r = atomicAdd(A, n). If r + n > F, reject the whole request. Do not decrement A.\n3. For each j < n, run the clear-bit query for rank r+j and store the slot in a request-local output buffer. Do not write B in this pass.\n4. Storage barrier.\n5. Atomically OR the claimed bits into B. Atomically AND-out the freed bits, each freed once by its owner.\n6. Storage barrier, then prepass, barrier, level-9 pass, barrier, top pass, barrier.\n\nSlots freed this frame become allocatable after the rebuild. Ranks are distinct against one unchanged snapshot, so the returned slots are distinct.\n\n**Fallback (proposed).** On rejection, output an invalid index such as 0xFFFFFFFF and retry next frame.\n\n**Alternative reduction.** The generic file also has a no-bitfield-load reduction. With the 128K constants, one group computes levels 10 through 6 directly from B (16 level-10 nodes per lane), then halves to the root. The caller must copy the result to C.\n\n**Avoid.** By derivation, the generic routine named reduce starts at depth 11 under the 128K constants. That is a virtual level the setter is not meant to write, and it would index past the array.\n\n**Tuning.** Group size 64 is the observed default. The lane ranges above assume it. A source comment reports that the best load-indexing pattern differs by GPU vendor; that is untested here.",
+  "cost": "**Derived memory, 128K.** B is 16,384 bytes, C is 3,324 bytes, and group memory is 3,324 bytes per group.\n\n**Derived memory, 1M.** B is 131,072 bytes. C is 6207 words, or 24,828 bytes. That exceeds the 16 KB group-memory figure mentioned in a source comment, so check your API limit.\n\n**Derived work, 128K rebuild.**\n- Prepass: 2048 popcounts, producing 1024 node sums in 256 words.\n- Level-9 pass: 512 sums.\n- Top pass: 511 sums.\n\nA query takes 17 descent steps (11 stored-tree, 6 in-word). Loading the whole tree into group memory costs 831 word reads per group, which may dominate small dispatches.\n\n**Profiling plan.** Timestamp each pass separately. Compare query throughput with group-memory loading against direct C reads at 64, 4096 and 100,000 requests. Measure atomic bit updates with clustered and scattered slots. No performance was measured for this guide.",
+  "risks": "- **Duplicate or wrong slots:** B was modified during queries. Separate the query and commit passes.\n- **Neighboring counts corrupted:** non-atomic writes to fields sharing a word, or a mask of the wrong width. Compare each level with the CPU oracle.\n- **Correct lower levels but wrong root:** missing group barrier in the halving stage, or missing storage barrier between dispatches.\n- **Level 9 partly zero:** too few groups in the level-9 pass; it needs thread IDs 0–511.\n- **Query returns garbage:** C was not loaded into group memory, or the rank is at least the available count.\n- **Leaks or double counting:** non-atomic bit writes from concurrent threads.\n- **Shader fails to compile:** 64-bit integer or atomic support is missing.",
+  "fixture": "**Input.** Set slots {0, 5, 70, 200, 131071}.\n\n**Bitfield.** Word 0 holds 2 bits, word 1 holds bit 6, word 3 holds bit 8, and word 2047 holds bit 63.\n\n**Prepass.**\n- Thread 0: pair sums are 3, 1, 0, 0, so C[575] = 3 + 1×256 = 259.\n- Thread 255: C[830] = 1×2^24 = 16777216.\n\n**Upper levels.** C[319] = 4, C[574] = 65536, C[191] = 4, C[1] = 4, C[2] = 1, C[0] = 5.\n\n**Set-bit query, rank 3.**\n1. Go left down to heap ID 512 (slots 0–255, count 4).\n2. Its left child has count 3. Since 3 is not < 3, go right with r = 0, to ID 1025 (slots 128–255).\n3. Word 2 has count 0, so go right to word 3 (slots 192–255).\n4. The in-word left counts for spans 32, 16, 8, 4, 2, 1 give directions left, left, right, left, left, left.\n\n**Expected slot: 200.**\n\n**Clear-bit queries.** Rank 0 gives 1. Rank 4 gives 6. Rank 131066 (the last, since free = 131067) gives 131070.",
+  "test": "These are tests to run; none were executed here.\n\n**Normal.** Run the fixture. All listed words and query results must match exactly.\n\n**Random.** For several seeded occupancies (about 0%, 1%, 50%, 99%, 100%), all 2047 stored nodes must equal the CPU recount. Query results for every valid rank must equal the sorted set and clear index lists.\n\n**Boundaries.**\n- Empty: C[0] = 0 and clear rank r returns r.\n- Full: C[0] = 131072 (every level-10 byte is 128) and set rank r returns r.\n- Single bit at 0, 63, 64 or 131071: set rank 0 returns it.\n\n**Allocation (proposed layer).** With F = 3, two concurrent requests for 2 slots must yield exactly one success, two distinct free slots and, after rebuild, C[0] = N − 1.\n\n**Regression.** Repeat the rebuild on dirty C contents and after clearing bits. The result must be identical to the oracle. Over 1000 random alloc/free frames, the live set must have no duplicates and its size must equal C[0].",
+  "evidence": [
+    {
+      "path": "shaders/shader_lib/ocbt_128k.hlsl",
+      "start": 26,
+      "end": 60,
+      "symbol": "OCBT_depth_offset"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_128k.hlsl",
+      "start": 64,
+      "end": 106,
+      "symbol": "OCBT_bit_mask"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_128k.hlsl",
+      "start": 110,
+      "end": 146,
+      "symbol": "reduce_first_pass"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 27,
+      "end": 57,
+      "symbol": "set_bit_atomic"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 59,
+      "end": 81,
+      "symbol": "get_heap_element"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 84,
+      "end": 117,
+      "symbol": "set_heap_element_atomic"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 131,
+      "end": 160,
+      "symbol": "decode_bit"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 162,
+      "end": 196,
+      "symbol": "heapElementID"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 199,
+      "end": 257,
+      "symbol": "decode_bit_complement"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 263,
+      "end": 288,
+      "symbol": "reduce"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 290,
+      "end": 313,
+      "symbol": "reduce_prepass"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 315,
+      "end": 360,
+      "symbol": "reduce_second_pass"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 362,
+      "end": 405,
+      "symbol": "reduce_no_bitfield"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_generic.hlsl",
+      "start": 407,
+      "end": 437,
+      "symbol": "load_buffer_to_shared_memory"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_1m.hlsl",
+      "start": 30,
+      "end": 69,
+      "symbol": "OCBT_NUM_ELEMENTS"
+    },
+    {
+      "path": "shaders/shader_lib/ocbt_1m.hlsl",
+      "start": 123,
+      "end": 176,
+      "symbol": "reduce_first_pass"
+    },
+    {
+      "path": "demo/src/cbt/ocbt_128k.cpp",
+      "start": 108,
+      "end": 111,
+      "symbol": "OCBT_CLASS"
+    }
+  ],
+  "files": [
+    "shaders/shader_lib/ocbt_128k.hlsl#L26-L60",
+    "shaders/shader_lib/ocbt_128k.hlsl#L64-L106",
+    "shaders/shader_lib/ocbt_128k.hlsl#L110-L146",
+    "shaders/shader_lib/ocbt_generic.hlsl#L27-L57",
+    "shaders/shader_lib/ocbt_generic.hlsl#L59-L81",
+    "shaders/shader_lib/ocbt_generic.hlsl#L84-L117",
+    "shaders/shader_lib/ocbt_generic.hlsl#L131-L160",
+    "shaders/shader_lib/ocbt_generic.hlsl#L162-L196",
+    "shaders/shader_lib/ocbt_generic.hlsl#L199-L257",
+    "shaders/shader_lib/ocbt_generic.hlsl#L263-L288",
+    "shaders/shader_lib/ocbt_generic.hlsl#L290-L313",
+    "shaders/shader_lib/ocbt_generic.hlsl#L315-L360",
+    "shaders/shader_lib/ocbt_generic.hlsl#L362-L405",
+    "shaders/shader_lib/ocbt_generic.hlsl#L407-L437",
+    "shaders/shader_lib/ocbt_1m.hlsl#L30-L69",
+    "shaders/shader_lib/ocbt_1m.hlsl#L123-L176",
+    "demo/src/cbt/ocbt_128k.cpp#L108-L111"
+  ],
+  "blobs": {
+    "shaders/shader_lib/ocbt_generic.hlsl": "cdfad0143e6720b384f081866d76a1c3b92bdf47",
+    "shaders/shader_lib/ocbt_128k.hlsl": "f2ca515c886fdd8d58683ace6d152df0ae05ed5d",
+    "shaders/shader_lib/ocbt_1m.hlsl": "d6b9a7dc1d6db1b431b51d5a01094c1c710850f8",
+    "demo/src/cbt/ocbt_128k.cpp": "abd7fe8ce0fab46f9f774e246ce976f67fed07d7"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:38:00.373Z"
+  },
+  "brief": "In-engine three-quarter view of one dark memory slab divided into a single row of chunky slots, occupied ones glowing as solid cubes, empty ones hollow. Above it, a thin cyan binary tree merges neighbouring slots upward to one root; thicker branches carry more occupied slots. One bright amber path descends from the root, turning left or right, and lands on a single glowing cube. Plain background, strong contrast, no text or interface."
+}

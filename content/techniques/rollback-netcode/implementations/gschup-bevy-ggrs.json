@@ -1,0 +1,155 @@
+{
+  "id": "rollback-netcode--gschup-bevy-ggrs",
+  "technique": "rollback-netcode",
+  "variant": "Selective per-type ECS snapshots",
+  "repo": "gschup/bevy_ggrs",
+  "sha": "b2c42e8e1e197f7daeaaa0e589cde96256788245",
+  "tech": "Rust",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A fixed-step loop executes a rollback session's save, load and advance requests, while each registered type keeps its own frame-tagged snapshot queue and copy, clone or reflection strategy.",
+  "needs": "You need: a deterministic fixed-step simulation; a source of ordered requests (Save(frame), Load(frame), Advance(inputs)), either a rollback session library or a test driver; stable rollback IDs on entities, independent of engine handles; deferred structural commands with explicit flush points; and ordered update phases. Input prediction, networking, entity recreation, despawn handling and checksum computation are outside this guide. For bevy_ggrs they are either delegated to GGRS or live in files that were not supplied.",
+  "mechanism": "Why it works: restore registered state at an earlier frame, then replay deterministic steps with the session's inputs. Only registered data is snapshotted, so you pay only for what you register. Anything that affects simulation and is left unregistered can diverge.\n\nObserved loop. Each engine update adds the frame delta to an accumulator. The period in integer nanoseconds is 1,000,000,000 / fps, or 1,000,000,000 × 11 / (fps × 10) when slowed. P2P and spectator sessions are polled once, before the loop. While accumulator ≥ period, subtract the period and take one step. A P2P step sets the slow flag from frames_ahead > 0, which takes effect when the period is next computed. It reads inputs and advances only while Running. A prediction-threshold error skips the step, and the time stays consumed. Sync-test steps read inputs and advance. Spectator steps advance only while Running. A step with no session clears the accumulator and slow flag, sets frame 0, confirmed −1 and window 8, and resets local players.\n\nRequests run in order. Save runs the save phase, then hands the session the frame and optional checksum, with no state buffer. Load sets the frame counter to the target and then runs the load phase. Advance increments the counter, exposes the inputs, runs the simulation, and removes them.\n\nBefore each request the window and confirmed frame are refreshed. The window is the session's maximum prediction for P2P and sync test, and 0 for spectators. Confirmed is the session value for P2P, the current frame for spectators, and current − check_distance for sync test, updated only if non-negative.\n\nQueues. Each type holds parallel newest-first deques of frames and snapshots. A save chains three operations: set depth to the window, drop back entries with frame < confirmed, push. Push first removes front entries at or after the new frame. With wrapped = |stored − new| > u32::MAX/2 (computed without overflow), an entry is removed if (stored ≥ new and not wrapped) or (new ≥ stored and wrapped). It then trims the back to the depth. A depth of 0 therefore retains nothing. Rollback pops the front until the frame matches exactly, and panics if the queue runs out. Confirm uses an ordinary signed comparison, not the wrap-aware one.\n\nComponents. Save builds a new map from rollback ID to stored value for every entity that has both. Load compares live entities with the map: present and saved updates in place; present and not saved removes; absent and saved inserts; neither does nothing. Immutable components are re-inserted whenever saved, which triggers hooks.\n\nStrategies. Copy duplicates the value. Clone clones it, and uses clone-into for in-place update. Reflection stores a dynamic representation and panics if conversion fails. It restores by patching, then recursively shortens lists that are longer than the saved ones, because patching keeps stale tails. Re-creation starts from the type's from-world constructor on an empty world. Reflection-ignored fields are left alone by in-place restore.\n\nLoad order: resurrect despawn-marked entities, restore the entity set, flush, restore data, flush, restore resources again, flush, remap references. Hooks and observers run during the data flush. What they write to resources is overwritten by the second resource pass. What they write to components is NOT restored again, so registered components are not guaranteed to match the saved frame after a load. Resource snapshot code itself was not supplied.\n\nSave order: checksum, then snapshot. Advance order: first, confirmed despawns, main, last, with command flushes between first and main and between main and last.",
+  "differs": "The listed GGRS, GGPO and GekkoNet summaries mainly cover input prediction and when to roll back. This implementation covers what those decisions act on: ECS state, saved per registered type with a chosen strategy, not one opaque blob. Unlike netfox's summarized per-object history and selective re-simulation, every advance request runs the whole rollback step. Pick it for ECS worlds where only part of the state needs rollback; the cost is registration discipline and load-order hazards.",
+  "contract": "Frame: signed 32-bit integer. The counter names the state after that many advances from 0, subject to wrap. Accumulator and period: nanoseconds. Depth: number of snapshots, not of bytes or time.\n\nOwner: each registered type owns one queue. Its entries are values independent of the live world. A component entry is a map RollbackID → Stored; a resource entry is an optional Stored, where empty means absent. An entry lives until it is confirmed away, replaced by a re-save, popped by rollback, or evicted by depth. Changing depth does not trim until the next push.\n\nCoordinate spaces: none. Values are restored as stored. Engine entity handles may change on re-creation, so references need remapping after data restore.\n\nBoundaries: Load(f) requires f to be in every registered queue. A confirmed entry equal to the confirmed frame is kept. After Load(f), newer entries are gone and f is at the front.\n\nOutput: the live world with the target's registered resources and component presence and values, except for hook or observer writes to components during the data flush, ignored reflection fields, unregistered data, and intentional remapping.",
+  "steps": [
+    "Build the snapshot queue with set_depth, push, confirm, rollback, front and lookup-by-frame. Unit-test it without any engine code, including depth eviction, re-save and integer wrap.",
+    "Define a Strategy interface: store(live) → saved, load(saved) → new live, update(live, saved). Implement value copy and deep clone first. Add reflection only if your engine has it, and make update remove surplus list and map elements.",
+    "Write a generic component registration and a resource registration. Save collects ID → stored value. Load rolls the queue back and applies the four presence cases, deferring inserts and removals.",
+    "Build the phase schedule: save = checksum then snapshot; load = entity restore, flush, data, flush, resources again, flush, remap; advance = one deterministic step with flushes between sub-phases.",
+    "Write the request executor and the accumulator loop. Test with a scripted driver that saves, advances, loads an older frame and replays, before connecting a real session."
+  ],
+  "integration": "Per engine update (observed order): add delta; poll the network; while accumulator ≥ period, subtract, run one session step and execute its requests in order. Do not sort or merge requests.\n\nSave(f): assert counter == f (proposed check). For each type: depth = D; confirm(C); push(counter, capture). Return the checksum.\n\nLoad(f): counter = f, then restore in phase order. Advance(inputs): counter = counter + 1, install inputs, simulate, remove inputs.\n\nObserved values: D = the session's maximum prediction window P, which holds P entries including the newest. The no-session window is 8. A queue's initial depth is a default-FPS constant whose value was not supplied. The slowdown factor is 11/10.\n\nProposed choices, not observed:\n- Use D = P + 1 if your driver may request frame current − P. The supplied files do not show which loads the session can issue.\n- Cap catch-up steps per update, for example at 8. The observed loop has no cap, and a cap changes pacing under stalls.\n- On a missing load frame, check availability in all queues before mutating, then end or resync the match. The observed code panics, after popping that queue.\n- Make confirm wrap-aware with the same ordering test as push.\n- Keep insertion hooks from writing registered components, or make those writes a pure function of restored data. Alternatively add a second component pass after the data flush. That pass needs its own check for further hook side effects.\n\nConnecting outputs: render and audio read the world after all requests have run. Keep their state unregistered, and do not emit one-shot effects from replayed steps without de-duplication (proposed). The observed loop also publishes the period and remaining accumulator as timing data, which you can use for interpolation.",
+  "cost": "Derived estimates, not measurements. Save costs O(sum of N_t) stores plus map construction, where N_t is the number of instances of type t. Load visits live rollback entities once per type and pops at most D queue entries. Frame lookup is O(D). A rollback of k frames costs one load, k simulation steps and as many saves as the driver requests.\n\nMemory ≈ D × sum over types of N_t × B_t, plus resource copies and heap data owned by clones. Assume D = 9, three component types, 1,000 entities each, and 40 bytes per map entry including overhead. This gives 9 × 3 × 1,000 × 40 = 1,080,000 bytes. Per save it writes 120,000 bytes, after which the oldest map may be freed.\n\nEach component save allocates a new map. Preallocating the deques does not prevent that.\n\nProfiling plan: time save, load and advance separately; count allocations per save; record per-type bytes and counts; force rollbacks of 1 to P frames with a scripted driver; compare the worst update against the frame period. Change strategies or pool maps only where the profile shows cost.",
+  "risks": "- Panic or failure on load: the depth is too small (spectator depth 0 keeps nothing), a type was registered late, or confirm overtook the target. Log target, D, confirmed and each queue's frames.\n- Desync after a load only: unregistered state, or a hook or observer wrote a component during the data flush. Checksum immediately after load against the saved checksum, then diff components type by type.\n- Stale list elements: patch-style restore without truncation. Test with shorter saved lists.\n- Cache fields differ after restore: ignored fields are kept in place but default on re-creation. Recompute them after load.\n- Dangling references: entities got new handles. Remap after data restore.\n- Old snapshots accumulate or vanish near integer wrap: confirm is not wrap-aware.\n- Spiral after a stall: uncapped catch-up loop. Log steps per update.\n- Divergent replay: nondeterministic iteration, randomness or wall-clock reads inside the step. Replay twice from one snapshot and compare.",
+  "fixture": "Timing: fps = 60, accumulator 0, delta 50,000,000 ns. Normal period = 16,666,666 ns. 50,000,000 − 3 × 16,666,666 = 2, so 3 steps with 2 ns left. Slow period = 11,000,000,000 / 600 = 18,333,333 ns. That gives 2 steps with 13,333,334 ns left (assuming the flag was already set when the period was computed).\n\nQueue: D = 3, push frames 0, 1, 2, 3, 4. Newest-first result is [4, 3, 2]. rollback(3) gives [3, 2]. Push 3 again with a new value: the old 3 is removed, giving [3, 2] with the new value at the front. confirm(3) gives [3].\n\nComponent restore to frame 3: the saved map is {A: hp 10}. Live state is A: hp 7, B: hp 5, both entities existing at frame 3. Expected: A is updated to 10 and B's component is removed. If A lacked the component, it would be inserted with 10. If an insertion hook then set hp to 99 during the data flush, the final value would be 99, not 10.",
+  "test": "These are tests to write and run; none has been executed here.\n\nNormal: with a counter component incremented by input, save and advance five frames with inputs of 1. Load frame 2 and expect value 2. Replay with inputs 1, 2, 1 and expect 6 at frame 5.\n\nBoundary: run the fixture exactly. Load a missing frame and expect your defined failure. Set D = 0 and expect an empty queue after push. Push i32::MAX and then i32::MIN and expect both retained. Push i32::MIN and then i32::MAX and expect only MAX. Apply a shorter nested list and expect equality with the snapshot. Test all four presence cases, for mutable and immutable types.\n\nRegression: register an insertion hook that writes both a registered resource and a registered component. After load, the resource must equal the saved value. The component shows the hook's value under the observed ordering; if you add the proposed fix, require the saved value instead. Check that an ignored field survives in-place restore. Feed a prediction-threshold failure and confirm the frame counter does not change.\n\nAcceptance: exact equality for integer and structural state, matching checksums between first execution and replay for identical inputs, and no missing-frame errors for every rollback distance your driver permits.",
+  "evidence": [
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 31,
+      "end": 57,
+      "symbol": "fps_delta"
+    },
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 59,
+      "end": 80,
+      "symbol": "MaxPredictionWindow"
+    },
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 86,
+      "end": 136,
+      "symbol": "run_spectator"
+    },
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 138,
+      "end": 169,
+      "symbol": "PredictionThreshold"
+    },
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 196,
+      "end": 221,
+      "symbol": "confirmed_frame"
+    },
+    {
+      "path": "src/schedule_systems.rs",
+      "start": 223,
+      "end": 269,
+      "symbol": "LoadGameState"
+    },
+    {
+      "path": "src/snapshot/mod.rs",
+      "start": 121,
+      "end": 177,
+      "symbol": "current_after_frame_wrapped"
+    },
+    {
+      "path": "src/snapshot/mod.rs",
+      "start": 181,
+      "end": 222,
+      "symbol": "rollback"
+    },
+    {
+      "path": "src/snapshot/mod.rs",
+      "start": 256,
+      "end": 270,
+      "symbol": "sync_depth"
+    },
+    {
+      "path": "src/snapshot/component_snapshot.rs",
+      "start": 66,
+      "end": 123,
+      "symbol": "snapshots"
+    },
+    {
+      "path": "src/snapshot/component_snapshot.rs",
+      "start": 133,
+      "end": 146,
+      "symbol": "discard_old_snapshots"
+    },
+    {
+      "path": "src/snapshot/component_snapshot.rs",
+      "start": 216,
+      "end": 245,
+      "symbol": "has_component"
+    },
+    {
+      "path": "src/snapshot/strategy.rs",
+      "start": 133,
+      "end": 182,
+      "symbol": "truncate_lists"
+    },
+    {
+      "path": "src/snapshot/set.rs",
+      "start": 26,
+      "end": 58,
+      "symbol": "DataFlush"
+    },
+    {
+      "path": "src/snapshot/set.rs",
+      "start": 106,
+      "end": 159,
+      "symbol": "ApplyDeferred"
+    }
+  ],
+  "files": [
+    "src/schedule_systems.rs#L31-L57",
+    "src/schedule_systems.rs#L59-L80",
+    "src/schedule_systems.rs#L86-L136",
+    "src/schedule_systems.rs#L138-L169",
+    "src/schedule_systems.rs#L196-L221",
+    "src/schedule_systems.rs#L223-L269",
+    "src/snapshot/mod.rs#L121-L177",
+    "src/snapshot/mod.rs#L181-L222",
+    "src/snapshot/mod.rs#L256-L270",
+    "src/snapshot/component_snapshot.rs#L66-L123",
+    "src/snapshot/component_snapshot.rs#L133-L146",
+    "src/snapshot/component_snapshot.rs#L216-L245",
+    "src/snapshot/strategy.rs#L133-L182",
+    "src/snapshot/set.rs#L26-L58",
+    "src/snapshot/set.rs#L106-L159"
+  ],
+  "blobs": {
+    "src/schedule_systems.rs": "39f2b4fbaba68ce9a23511620ae5632b3252afd0",
+    "src/snapshot/mod.rs": "8fafdb19e532f56e72a88b7a5d14e7908ef8974a",
+    "src/snapshot/component_snapshot.rs": "c33f6fc8b7345950612853a022c67a652f94720a",
+    "src/snapshot/strategy.rs": "0e188dcab8d6b9a17278afcf3a7a8d1aa5111cb2",
+    "src/snapshot/set.rs": "92cfcac73910db630216cc4db3fe6294e7f96594"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:32:29.298Z"
+  },
+  "brief": "In-engine side view of one armoured fighter mid-leap in a dim arena. A faded dashed trail shows the mispredicted jump. A fine cyan arc snaps back to a wireframe ghost at an earlier pose, then evenly spaced ghosts replay forward along a corrected path into the solid fighter. Only the fighter gets cyan tracing; surrounding sparks and dust have none, showing unregistered things are never rewound. High contrast, uncluttered, no text, numbers, logos or interface."
+}

@@ -1,0 +1,183 @@
+{
+  "id": "epipolar-light-shafts--takram-design-engineering-three-geospatial",
+  "technique": "epipolar-light-shafts",
+  "variant": "Epipolar sampling with min/max shadow mips",
+  "repo": "takram-design-engineering/three-geospatial",
+  "sha": "b012ad06d858fc035d88aacfd73f092f93c994e4",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "March a small grid of view rays along screen-space epipolar lines, skip uniformly lit or shadowed shadow-map spans with per-slice min/max trees, and depth-aware upsample shadow length to screen resolution.",
+  "needs": "You need:\n- A perspective camera and a linear, filterable view-depth image.\n- A directional light with orthographic shadow maps (cascades optional).\n- Float render targets, texel loads, 2×2 gather and comparison sampling.\n- Ray/sphere intersection for an atmosphere, or your own near/far ray limits.\n\nSymbols: N = slices, S = samples per slice, R = shadow-map size (power of two), C = active cascades, W×H = screen, k = engine-length to working-unit factor.\n\nThe supplied files omit the slice shadow-direction pass and the shared helpers (screen bounds, validity test, depth and shadow transforms). It also omits light screen position, cascade ranges and default N, S, step limit and first cascade. Replacements below are marked PROPOSED.",
+  "mechanism": "**Why it works.** All camera rays through one screen line that passes through the light's vanishing point lie in one plane containing the light direction. An orthographic light camera sees that plane edge-on, as one line in the shadow map. So each screen slice needs only a 1D depth sequence and a 1D min/max binary tree.\n\n**Slices (observed).** Slice i has s=i/N. b=min(floor(4s),3) and t=fract(4s) select an exit point on the screen rectangle: left (top to bottom), bottom (left to right), right (bottom to top), top (right to left). The rectangle runs through the outermost pixel centres in NDC.\n- A slice is rejected if the light is on or beyond its own exit side.\n- The entry is the light if it is on screen. Otherwise, along the unit direction from light to exit, intersect the four boundary lines. Ignore components with |direction|≤1e-5 and keep distances below distanceToExit−1e-4. Take the largest.\n- With a valid entry and pixel length L, the exit becomes entry+(exit−entry)·max(S/L,1). Short lines therefore keep about one sample per pixel and may extend off screen.\n\n**Samples.** Sample j sits at mix(entry, exit, j/(S−1)). It stores NDC xy and camera depth z. Invalid samples store (−2,−2,0).\n\n**Ray limits.** A depth at or beyond far·k·0.999999 counts as sky, with a huge length. The length is capped at the atmosphere-top exit and at a positive ground hit. A ray whose top exit is not positive contributes nothing. z is scaled by clippedLength/fullLength.\n\nFor each cascade [zn,zf] from the first active one, stop once z<zn. The distances are length·zn/z and length·min(z,zf)/z, both raised to at least the atmosphere entry distance. Spans ≤10k are skipped.\n\n**Tree.** Each slice and cascade has a UV origin o and a per-sample UV step q. Level 1 node c covers samples 2c and 2c+1. It gathers 2×2 depths at o+2cq and at o+(2c+1)q, then stores the minimum and maximum of up to eight values. A UV outside [0,1] is skipped, so a fully outside node keeps (min=1,max=0). Each higher level combines two children. Levels for steps 2, 4, … R/4 are packed side by side horizontally.\n\n**March.** Light-space depth is linear along the ray, so a span's two end depths decide it. With standard depth, a span is lit if both ends ≤ node min, and shadowed if both ends > node max. With reversed depth, lit is both ≥ max and shadowed is both < min. A mixed node descends a level. Level 0 uses the hardware comparison, so visibility may be fractional. The lit test sets visibility, so the outside sentinel reads as lit.\n\n**First moment.** The march also sums shadowed length times its midpoint distance, m. For one contiguous shadow of length x starting at y, m=yx+x²/2, so y=m/x−x/2. With several segments this is only an equivalent start.\n\n**Unwarp.** Each pixel finds its two neighbouring slices and two samples on each, then blends four values with slice, position and depth weights. The supplied files contain no fallback ray march for rejected pixels.",
+  "contract": "**Spaces.** Screen positions are NDC [−1,1], y up. PROPOSED bounds are x=±(1−1/W), y=±(1−1/H). PROPOSED validity is those bounds expanded by 0.2 pixel (0.4/W, 0.4/H). Flip texture v wherever your API needs it.\n\n**Depth and length.** z is positive axial view depth in working units, not ray length. Distances are measured from the camera. Planet centre is the origin.\n\n**Textures (row = slice unless noted).**\n- Endpoints: N×1, float32 RGBA = entry.xy, exit.xy. Rejected value is (−1000,−1000,−100,−100).\n- Samples: S×N, RGBA = x, y, z, unused. Source uses half float; PROPOSED float32.\n- Directions (PROPOSED layout): N×C, float32 RGBA = q.xy, o.xy.\n- Tree: R×(C·N), RG = min, max. Row = slice + relativeCascade·N. Source uses half float and notes a precision problem; PROPOSED float32.\n- Shadow length: S×N, RG16F = shadowed length x, equivalent first-shadow distance y.\n- Output: W×H, RG16F, same meaning.\n\nAll are transient per view, owned by their pass, resized when N, S, R, C or the screen changes, and disposed with the effect. Nothing uses temporal history. The consumer must apply x and y in its own scattering integral.",
+  "steps": [
+    "Build the endpoint pass from the slice rules, then the S×N sample pass. Draw the endpoints and sample positions as an overlay and confirm the lines fan out from the light and cover the screen.",
+    "PROPOSED direction pass: for each slice and cascade, form the view ray through the unclamped perimeter exit. Project the camera (A) and a point far along that ray (B) to shadow UV. Set v=B−A, q=v/(R·max(|v.x|,|v.y|)) and o=A. If A is outside [0,1]², move o to where the line first enters the square. If it never enters or v≈0, use q=(1/R,0) and flag the row invalid (brute-force it).",
+    "Build a brute-force march first (level 0 only) for one cascade and compare it with a dense per-pixel reference. Then add cascades and atmosphere clipping.",
+    "Build tree level 1 from gathers, then reduce pairwise into offsets 0, R/2, R/2+R/4, … down to four columns. Alternate two targets and copy odd-pass results back so one texture holds every level. In compute, one storage buffer can replace this.",
+    "Add hierarchical traversal and check that it matches brute force within the tolerance in the tests.",
+    "Add the depth-aware unwarp, then connect (x,y) to your atmosphere shader."
+  ],
+  "integration": "**Frame order:** scene depth and shadow maps → light NDC position → endpoints → samples → directions → tree → march → unwarp → atmosphere composite.\n\nPROPOSED light position: project the direction toward the light with w=0 and divide by w, keeping its sign and clamping |w|≥1e-6. Set onScreen if it lies inside the bounds.\n\n**March per cascade.** Transform both clipped ends to (UV,depth): a and e. Let len be the ray span, T=max(|e.uv−a.uv|,1e-7), h=len·|q|/T, and Δ=(e−a)·|q|/T (all three components). Let p=round(|a.uv−o|/|q|). PROPOSED: compute p signed along q, and use level 0 only while p<0. Start with level=0, step=1, marched=0.\n\nLoop while marched<len:\n1. If 2·step<maxStep and p is divisible by 2^(level+1), promote exactly one level and double step. PROPOSED: also require level+1 to be a stored level.\n2. While level>0, read node (p>>level) of that level. The end depths are a.z_current and a.z_current+Δz·(step−1), each clamped to [0,1]. If the span is all lit or all shadowed, stop. Otherwise halve step and drop a level.\n3. At level 0, compare at the current UV with depth clamped to [1e-7,1], giving visibility V.\n4. Set d=min(h·step, len−marched). Add d(1−V) to x, and d(1−V)(startDistance+marched+d/2) to m.\n5. Advance UV and depth by Δ·step, p by 2^level and marched by h·step.\n\nAccumulate x and m over cascades. If x>1e-6, set y=clamp(m/x−x/2, 0, max(sceneRayLength−x,0)) and zero y when it is below k. Otherwise y=sceneRayLength, the unclipped distance to scene depth. Invalid samples give (0,0).\n\n**Unwarp.** Find the exit side of the ray from the light through pixel P. Its perimeter coordinate s is side/4 plus the fraction along that side divided by 4, using the slice ordering. Set i=min(floor(sN),N−1), slice weights (1−g,g) with g=sN−i, and neighbour (i+1) mod N.\n\nFor each of those slices:\n- a=dot(P−entry,exit−entry)/max(|exit−entry|²,1e-8), r=a(S−1), j=floor(r), f=r−j.\n- For samples j and j+1, compute δ=|zp−zs|/max(zp,zs,1). The weight is (1−f or f)·sliceWeight·(τ/max(δ,τ))⁴, with observed τ=0.03. The floor of 1 is in working units.\n- Zero the slice if |a−0.5|≥0.5+1/(S−1).\n\nOutput the weighted mean, or 0 if total weight ≤1e-6. The source folds each pair into one bilinear fetch at offset wRight/max(wLeft+wRight,0.001) texels. Explicit loads are clearer.\n\nPROPOSED: give invalid samples zero weight explicitly, and clamp j to valid columns. Starting values are N=512, S=256, maxStep=16 (largest step 8). Cap iterations at about 2R per cascade. If the pass cannot run, output (0,0).",
+  "cost": "**Assumptions (PROPOSED):** N=512, S=256, R=2048, C=3, 1920×1080.\n\n**Memory:**\n- Samples: 2 MiB as RGBA32F (1 MiB half float).\n- Shadow length: 0.5 MiB.\n- Tree: R·CN = 3,145,728 texels. Two RG32F targets take 48 MiB (RG16F, 24 MiB). A single packed buffer halves this.\n- Output: about 7.9 MiB.\n\n**Tree work per frame:** level 1 has 1024 columns × 1536 rows × 2 gathers ≈ 3.15M gathers. Higher levels (steps 4 to 512) have 1020 texels per row, so about 1.57M texels and 3.13M loads, plus any copies.\n\n**March:** there are 131,072 rays. Cost is the sum of traversal iterations plus node reads, not a fixed number. A brute-force crossing of 1024 texels on every ray would be 134M compares per cascade. A fully uniform span at step 8 needs about one eighth as many iterations. Ragged occluders approach or exceed brute force because of descent reads.\n\n**Unwarp:** at most two slices per pixel, each with a gather and a filtered fetch.\n\n**Profiling plan:** time each pass with GPU timestamps. Output heatmaps of iterations and node reads. Sweep maxStep 1, 4, 16, 32 and N, S over a factor of two in open sky, foliage and grazing-light scenes. No performance has been measured here.",
+  "risks": "- **Wrong shafts only when the first cascade >0.** The source's tree builder reads the direction row by absolute cascade index, while the march uses the relative index. Use the relative row in both, and test first cascade=1.\n- **Banding or wrong skips.** Half-float tree depths can round past the receiver. Use float32 or round min down and max up.\n- **Sky treated as geometry.** Half-float z near far may round below the sky threshold. Log stored z and use float32.\n- **Halos or zeros at silhouettes.** All four samples are rejected. Visualise total weight, raise S or N, or add a per-pixel march (PROPOSED).\n- **Dark near-camera fringe.** An invalid z=0 sample can get full depth weight when the pixel z<τ. Mask it explicitly.\n- **Hierarchy differs from brute force.** Check offsets, alignment, outside sentinels and the reversed-depth tests. The 2×2 gather footprint must cover your comparison filter; wider filters need wider bounds.\n- **Streaks when looking along the light.** The UV trace is nearly zero, so one sample can represent the whole ray. Log T and fall back to a direct march.\n- **Cascade seams.** Check that cascade ranges use the same units as z and do not overlap.",
+  "fixture": "**March fixture.** Inject tree values directly. R=16, maxStep=8, k=0.001, standard depth. len=8, h=1, start distance 0, constant receiver depth 0.5, p=0.\n\nLevel 1 (offset 0) columns 0–3: (0.8,0.8), (0.8,0.8), (0.2,0.2), (0.2,0.2). Level 2 (offset 8) columns 0–1: (0.8,0.8), (0.2,0.2).\n\n1. p=0: promote to level 1, step 2. Node 0 is lit. d=2; p=2; marched=2.\n2. p=2: it is not divisible by 4, so no promotion. Node 1 is lit. d=2; p=4; marched=4.\n3. p=4: promote to level 2, step 4. Column 1 (packed column 9) is shadowed. d=4, midpoint=6, so x=4 and m=24. marched=8, stop.\n\ny=24/4−4/2=4; the clamp limit is 8−4=4. **Expected output: (4,4) in three iterations.**\n\n**Geometry fixture.** W=H=100, N=8, S=100, light (0,0), slice 5. s=0.625, so the right side with t=0.5 gives exit (0.99,0). L=49.5 pixels, so the extended exit is (2,0). Samples j=0…49 are on screen; j=50 (x≈1.0101) is invalid.\n\nPixel (0.5,0) maps to s=0.625, i=5, g=0, a=0.25, r=24.75, j=24, f=0.75.",
+  "test": "These are acceptance criteria to run; none has been executed here.\n\n**Normal:**\n- Both fixtures match within 1e-5.\n- With no occluders, x≤1e-6 everywhere.\n- A single slab occluder gives x and y within two shadow-sample spacings of a dense reference.\n\n**Traversal:** compare against level-0-only marching on random binary and ramp depth rows. On constant and cleanly separated data, require relative error ≤1e-5. On boundary data, allow at most two sample spacings per transition and inspect anything larger.\n\n**Boundary:**\n- Light at centre, on an edge, at a corner, far off screen and behind the camera: no NaN or Inf.\n- Ray parallel to the light.\n- Camera above the atmosphere, both missing and hitting it.\n- Sky pixels.\n- Span ≤10k gives no shadow.\n- Wrap from slice N−1 to slice 0 shows no seam.\n- A camera projection outside the shadow map matches brute force.\n\n**Regression:**\n- First cascade 0 and 1 give matching results in regions covered by both.\n- Standard and reversed depth agree.\n- A thin foreground post against sky shows no bleed beyond one pixel in reference difference images.\n- A one-unit-deep near surface with an invalid neighbouring sample is not darkened by it.",
+  "evidence": [
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts",
+      "start": 192,
+      "end": 205,
+      "symbol": "posOnBoundary"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts",
+      "start": 237,
+      "end": 292,
+      "symbol": "isInvalidBoundary"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts",
+      "start": 126,
+      "end": 178,
+      "symbol": "distanceToExitBoundary"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts",
+      "start": 299,
+      "end": 317,
+      "symbol": "epipolarSliceScreenLength"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/CoordinateNode.ts",
+      "start": 121,
+      "end": 163,
+      "symbol": "samplePositionOnEpipolarLine"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts",
+      "start": 129,
+      "end": 172,
+      "symbol": "prevOffsetX"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts",
+      "start": 211,
+      "end": 260,
+      "symbol": "currentUV"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts",
+      "start": 268,
+      "end": 279,
+      "symbol": "minMaxDepth1"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 222,
+      "end": 253,
+      "symbol": "rayEndRatio"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 283,
+      "end": 325,
+      "symbol": "relativeCascadeIndex"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 339,
+      "end": 394,
+      "symbol": "levelDataOffset"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 401,
+      "end": 458,
+      "symbol": "isInShadow"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 460,
+      "end": 475,
+      "symbol": "firstShadowMoment"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 523,
+      "end": 569,
+      "symbol": "rayTopIntersection"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts",
+      "start": 582,
+      "end": 598,
+      "symbol": "distanceToFirstShadow"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts",
+      "start": 200,
+      "end": 258,
+      "symbol": "precedingSliceIndex"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts",
+      "start": 324,
+      "end": 372,
+      "symbol": "depthWeights"
+    },
+    {
+      "path": "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts",
+      "start": 376,
+      "end": 398,
+      "symbol": "subpixelUOffset"
+    }
+  ],
+  "files": [
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts#L192-L205",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts#L237-L292",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts#L126-L178",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts#L299-L317",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/CoordinateNode.ts#L121-L163",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts#L129-L172",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts#L211-L260",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts#L268-L279",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L222-L253",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L283-L325",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L339-L394",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L401-L458",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L460-L475",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L523-L569",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts#L582-L598",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts#L200-L258",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts#L324-L372",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts#L376-L398"
+  ],
+  "blobs": {
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/EpipolarShadowLengthNode.ts": "30831242c58ad183d70bee1ce68591c5bb727a4f",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/SliceEndpointsNode.ts": "b23ca518a5de73fd6d8f82e975e2714e3269ef27",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/MinMaxLevelsNode.ts": "1aa96540106e8372f7edd9713bd3ee8f98c016c7",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/UnwarpEpipolarNode.ts": "3f9d1e8effcdf23adfe25b6af47baf49272f1d29",
+    "packages/atmosphere/src/webgpu/ShadowLengthNode/CoordinateNode.ts": "46ef865c0e028abca1383e59ee95fab478f3017d"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The frame runs scene depth and shadow maps, light position, endpoints, samples, directions, tree, march, unwarp and then atmosphere composite.",
+        "verdict": "unsupported",
+        "note": "No supplied file orchestrates the passes; only data dependencies and an after-CSM comment are visible."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:30:12.841Z"
+  },
+  "brief": "In-engine view: a low sun, off-centre, behind one bold ruined stone arch in a dusky, hazy valley, casting broad light shafts and dark shadow wedges. Overlay: a sparse fan of hair-thin cyan lines radiating from the sun's centre to the frame edges, running along the shafts, each beaded with evenly spaced dots. Dots are solid amber where lit and hollow where shadowed. Strong contrast, uncluttered background. No text, numbers, logos or interface."
+}

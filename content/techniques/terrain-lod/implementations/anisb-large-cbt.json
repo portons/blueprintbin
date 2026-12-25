@@ -1,0 +1,234 @@
+{
+  "id": "terrain-lod--anisb-large-cbt",
+  "technique": "terrain-lod",
+  "variant": "CBT-driven GPU longest-edge bisection",
+  "repo": "AnisB/large_cbt",
+  "sha": "7351e6fc603b9b2c2ab4da399b13a9ab0f327398",
+  "tech": "HLSL / C++",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each frame, compute passes classify live triangles by projected area, split or merge them while repairing three-way adjacency, and rebuild the indirect work lists.",
+  "needs": "- Compute shaders with storage buffers, atomic add and OR, indirect dispatch and draw, and barriers. A serial CPU version is a good first step.\n- 64-bit integers, or two 32-bit words.\n- A slot allocator: a bitfield of capacity N plus a count tree that returns the r-th free slot.\n- A conforming base mesh with adjacency.\n- A vertex evaluator for your surface, camera matrices and frustum planes.\nThe allocator internals, frustum test, vertex generation, base mesh setup and default settings are not in the supplied files. Designs for them below are marked PROPOSED.",
+  "mechanism": "OBSERVED\n\nEach slot holds a heap ID h (0 means free) and three neighbor slots (n0,n1,n2). 4294967295 means no neighbor. n2 is the twin across the refinement edge. Depth d is the bit length of h. Children take IDs 2h and 2h+1.\n\nWhy it works: a triangle may split its longest edge only when the triangle across that edge splits it too. A request against a coarser twin therefore walks up the chain of coarser twins, giving each an extra split, until it reaches a same-depth twin or a boundary. No hanging vertices remain.\n\n**Classify.** It visits only the live slots listed by the previous frame. Vertices p0,p1,p2 are tested, and a fourth point p3 rebuilds the parent area. The camera is at the origin, F is the update camera forward, V = normalize(-centroid), and n = normalize((p2-p1)×(p0-p1)).\n- Result -3 (back face) if V·F<0 and V·n < -0.001.\n- Else -2 if the triangle's AABB misses the frustum.\n- Else project to NDC, map xy by 0.5·x+0.5, take the triangle area and multiply by screen width and height, giving pixels². Multiply by k = lerp(2,1,(V·n)^0.2).\n- With target T and maximum depth D: split (1) if area>T and d<D.\n- Else, if area<0.5T or d>D, compute the parent area from (p0,p2,p3) with the same k. Return -1 if parent area ≤T or d>D, else 0.\n- Otherwise 0.\n\nA negative result above the base depth requests a merge. Only even h is queued. Results -3 and -2 clear the visible flag.\n\n**Split reservation.** Free count M starts each frame as N minus allocated bits. For a requester c:\n- Skip if X=n0 or n1 exists, X.n2 = c, and X's state is not unchanged.\n- Reserve R = 2(d - base) - 1. Use R=1 with no twin, and R=2 if the twin's n2 is c.\n- If the old M<R, refund and stop.\n- Atomically OR the center bit (1) into c's pattern. If it was already nonzero, refund and stop.\n- Walk the twins. A same-depth twin gets bit 1 and the walk ends.\n- A coarser twin gets pattern 3 if its n0 is the current element, else pattern 5. If its pattern was already nonzero, the walk ends. Otherwise continue with its n2.\n- Refund the unused reservation.\n\nThe popcount of a pattern is the number of new slots it needs. Possible patterns are 1, 3, 5 and 7.\n\n**Merge.** Candidate c (even h) needs its partner q=c.n0 at the same depth and marked for merge. Let L=q.n0 and H=c.n1. If L exists, require h(c) ≤ h(L), and require L and H at the same depth and both marked. If L does not exist, the pair merges alone at the boundary.",
+  "differs": "The listed quadtree method selects instanced grid patches on the CPU each frame and morphs vertices between levels. The other entry caches terrain material rather than geometry. Here, triangle topology persists on the GPU and changes incrementally through explicit adjacency, with a fixed slot pool and no morphing in these files. Pick it for arbitrary base meshes, such as planets, with per-triangle screen-area adaptation. Accept more synchronization, adjacency bookkeeping and possible popping.",
+  "contract": "**Buffers per slot (observed layout).**\n- h: u64.\n- Neighbors: two uint3 buffers, current and next.\n- Record: pattern, three new-slot indices, problematicNeighbor, state, flags and propagationID, all u32.\n- States: unchanged 0, split 1, merge requested 2, merged 3.\n- Flags: visible 1, modified 2.\n\n**Scratch lists.**\n- Classification: two counters, split IDs from offset 2, merge IDs from offset 2+N.\n- Allocate list and merge list: a count followed by IDs.\n- Propagation: two counters (split, merge) with one shared ID area from offset 2. Merge entries reuse it after split propagation has finished.\n- Memory: an allocation cursor and the free count.\n\n**Coordinates.** Classification positions are camera-relative. Vertex buffer entries 3s, 3s+1, 3s+2 belong to slot s. Entry 3N+s is the parent point p3. Screen area is in pixels².\n\n**Ownership and lifetime.** The GPU owns all state, and it persists across frames. Allocator bits change during the frame. The count tree is rebuilt at the end, so slots freed this frame are not reused until later.\n\n**Outputs.**\n- Three slot lists: live, visible and modified.\n- Draw arguments: counts at words 0 and 4 (3 per triangle), and at word 8 (4 per modified triangle). Words 1 and 5 are 1.\n- Word 9 is the live count. It survives the per-frame reset.\n- Dispatch arguments for ceil(live/64), ceil(4·live/64) and ceil(word8/64) groups.",
+  "steps": [
+    "Build the state and a serial validator. PROPOSED vertex convention, consistent with the neighbor rules: a triangle is (v0,v1,v2) with v1 opposite the longest edge. n0 is across v0v1, n1 across v1v2, n2 across v2v0. With M the midpoint of v0v2, child 2h is (v1,M,v0) and child 2h+1 is (v2,M,v1). Give all base triangles the same depth. The validator checks that every live neighbor is live and points back.",
+    "Build the allocator. PROPOSED: N bits plus a sum tree of free counts. Descend the tree to find the r-th zero bit. Set and clear bits atomically, and rebuild the tree after all changes.",
+    "Implement Reset, Classify and Split reservation as given in the mechanism. Each new split marker appends its slot to the allocate list exactly once. In Allocate, atomically advance the cursor by popcount(pattern) and map each rank to a free slot s0, s1, s2.",
+    "Copy current adjacency to next. For a split neighbor B seen from element me, define E(B) = (x,y) from B's pattern, its old neighbors and its new slots b0,b1,b2. Pattern 1: (b0,B). Pattern 3: (b1,B) if B.n0=me, else (b0,b1). Pattern 5: (b1,b0) if B.n1=me, else (b0,B). Pattern 7: (b1,B) if B.n0=me; (b2,b0) if B.n1=me; else (b0,b1).",
+    "Bisect using the old neighbors P0,P1,P2 of C. Write to next; a missing P2 gives invalid E results.\nPattern 1: (x,y)=E(P2). IDs C=2h, s0=2h+1. C=(s0,x,P0), s0=(y,C,P1).\nPattern 3: (a,b)=E(P0), (c,d)=E(P2). IDs C=4h, s0=2h+1, s1=4h+1. C=(s1,a,s0), s0=(d,C,P1), s1=(b,C,c).\nPattern 5: (a,b)=E(P1), (c,d)=E(P2). IDs C=2h, s0=4h+2, s1=4h+3. C=(s1,c,P0), s0=(s1,a,d), s1=(b,s0,C).\nPattern 7: (a,b)=E(P0), (c,d)=E(P1), (e,f)=E(P2). IDs C=4h, s0=4h+2, s1=4h+1, s2=4h+3. C=(s1,a,s2), s0=(s2,c,f), s1=(b,C,e), s2=(d,s0,C).\nCopy the record to the new slots, set visible and modified, set propagationID=C, and set their allocator bits.",
+    "Propagate splits, only for patterns 1 and 3. The entry is s0, with parent C and target t = old P1. If t is unsplit, replace C with s0 in any of t's neighbors. If t has pattern 1, replace n2==C in t (and in t's propagationID slot) with s0. Pattern 3: set n2 of t's b1 to s0. Pattern 5: set t.n2=s0. PROPOSED: skip an invalid t; the observed pass has no guard.",
+    "Merge. Set h(c)=h(c)/2, h(q)=0, c's neighbors = (c.n2, q.n2, L). Store propagationID=q, problematicNeighbor=q.n2, state merged, flags visible and modified. Mark q merged, clear its flags and free its bit. If L exists, do the same with L surviving and H freed: L's neighbors = (L.n2, H.n2, c). Queue each survivor whose problematicNeighbor is valid.",
+    "Propagate merges. For survivor s, deleted slot q and target t: if t was not merged, or is merged but still live, replace q with s in t's neighbors. If t was freed, apply that replacement to t's old n1, which is its surviving sibling."
+  ],
+  "integration": "**Observed update order.**\n1. Reset the counters.\n2. Classify (indirect, live count).\n3. Write dispatch arguments for the split and merge-candidate counts.\n4. Split reservation on current adjacency.\n5. Write arguments, then Allocate.\n6. Copy current adjacency to next.\n7. Bisect, reading current and writing next.\n8. Write arguments, then propagate splits on next.\n9. Prepare merges, write arguments, merge, write arguments, propagate merges, all on next.\n10. Rebuild the allocator tree.\n11. Swap the adjacency buffers.\n12. Scan all N slots into the live, visible and modified lists, then write the draw and dispatch arguments.\n\nGroup counts are ceil(count/64).\n\n**Connecting outputs.** After step 12, evaluate vertices for new and changed triangles, using the modified list (four points each, including p3). Draw from the visible list, fetching vertex 3·slot+corner. The next Classify reads the live list and those vertices. Vertex evaluation and drawing are outside the supplied code.\n\n**Fallbacks (observed).** A split that cannot reserve memory is dropped and reclassified next frame. There is no priority order.\n\n**PROPOSED starting values.** N=131072 (the source has 128K, 256K, 512K and 1M variants), T=100 px², D = base depth + 20, never above 63. Raise T if the pool saturates. Use full storage barriers between all passes first, then narrow them. Initialize the live list, word 9, dispatch arguments, vertices and allocator tree from the base mesh before frame 1.\n\n**PROPOSED hardening.**\n- Clamp V·n to [0,1] before the power.\n- Set state to unchanged on every split output. The observed code copies the parent state, which I infer could let a forced split be merged back in the same frame.\n- Guard invalid propagation targets.",
+  "cost": "Derived estimate; list and buffer sizes are assumptions, since their allocation is not supplied.\n\n**Bytes per slot.**\n- h: 8.\n- Two adjacency buffers: 24.\n- Record: 32.\n- Classification: about 8.\n- Allocate, merge and propagation lists: about 12.\n- Three output lists: 12.\n\nThat is 96 B per slot, or 12 MiB at N=131072. Four float3 points per slot add 48 B per slot (6 MiB), for about 18 MiB before the allocator tree.\n\n**Work.** Classify is O(live). Split, bisect and merge are O(changes), with a split walk bounded by the depth above base. The final indexation is O(N) every frame even when nothing changes, followed by the tree rebuild.\n\n**Profiling plan.** Time each pass with GPU timestamps under a static camera, a fast descent and a fast turn. Record live count, free count, split and merge queue lengths, and failed reservations, at several N and T.",
+  "risks": "- **Cracks or a failing validator:** wrong vertex convention, wrong E lookup, or bisect reading the next buffer. Run the validator after each pass group and log the first one-way link.\n- **Random corruption at open edges:** split propagation indexes the invalid sentinel. Guard it.\n- **Flicker or NaN at grazing angles:** V·n can be slightly negative before the 0.2 power. Clamp it.\n- **A nearby triangle never refines:** the pool is full, or (inferred) a finer neighbor stays marked for merge but cannot merge, so the skip rule blocks the split every frame. Count the two rejection reasons separately. PROPOSED fix for the second: skip only when that neighbor is marked to split.\n- **Missing or duplicated slots:** a missing barrier, or a count tree rebuilt before bit updates finish.\n- **Oscillating detail:** split and merge thresholds are too close for a deforming surface. Compare child and parent areas, and add hysteresis.\n- **Jitter at planet scale:** absolute float positions. Evaluate and classify camera-relative.",
+  "fixture": "PROPOSED serial trace on a unit square with N=8, base depth 2.\n\n**Start.**\n- Slot 0: h=2, v0=(1,0), v1=(0,0), v2=(0,1), neighbors (–,–,1).\n- Slot 1: h=3, v0=(0,1), v1=(1,1), v2=(1,0), neighbors (–,–,0).\n- Free count is 6.\n\n**Frame A: split slot 0.** Its twin is mutual, so R=2. Both get pattern 1, and the free count becomes 4. New slots are 2 (for slot 0) and 3 (for slot 1).\n- h0=4, h2=5, h1=6, h3=7.\n- Neighbors: 0:(2,3,–), 2:(1,0,–), 1:(3,2,–), 3:(0,1,–).\n- Triangle 0 is ((0,0),(.5,.5),(1,0)).\n\n**Frame B: split slot 0 again.** It has no twin, so R=1, and the new slot is 4.\n- h0=8, h4=9.\n- 0:(4,–,2), 4:(–,0,3).\n- Propagation changes 3 to (4,1,–).\n- Free count becomes 3.\n\n**Frame C: split slot 4** (depth 4). Its twin, slot 3, is at depth 3. R = 2·2−1 = 3, which equals the free count. Slot 3 gets pattern 3 and has no further twin, so 3 slots are used. Order: slot 5 for slot 4, then 6 and 7 for slot 3.\n- h4=18, h5=19, h3=28, h6=15, h7=29.\n- 4:(5,7,–), 5:(3,4,0).\n- 3:(7,5,6), 6:(–,3,1), 7:(4,3,–).\n- Propagation gives 0:(5,–,2) and 1:(6,2,–).\n- Eight slots are live, none are free, and every link is reciprocal.\n\n**Area check.** NDC-mapped points (.4,.4), (.5,.4), (.4,.5) on a 1000×1000 screen give 5000 px². With V·n=0.5, k = 2 − 0.5^0.2 ≈ 1.1294, so the area is about 5647 and it splits for T=100.",
+  "test": "These are tests to run; none have been executed.\n- **Normal:** run the three-frame trace serially. Heap IDs and adjacency must match exactly. In parallel runs slot numbers may differ, so compare by heap ID.\n- **Merge regression:** after frame A, mark all four for merge. Only slot 0 should queue the diamond. The result is h0=2, h1=3, slots 2 and 3 free, 0:(–,–,1), 1:(–,–,0).\n- **Partial diamond:** leave one of the four unmarked. Nothing may change.\n- **Boundaries:** check no-twin splits and merges, no merge at base depth, and no split at depth D when D is fixed.\n- **Exhaustion:** run frame C with only 2 free slots. No heap ID, adjacency or allocator bit may change, and the free count stays 2.\n- **Threshold:** with k=1, T=100 and child area 40, parent area 80 gives -1 and parent area 120 gives 0.\n- **Stress:** move the camera randomly for many frames. Require zero one-way links, live count equal to allocated bits, unique heap IDs, and no live leaf that is an ancestor of another. Covered surface area must stay constant.",
+  "evidence": [
+    {
+      "path": "shaders/shader_lib/bisector.hlsl",
+      "start": 20,
+      "end": 39,
+      "symbol": "BisectorData"
+    },
+    {
+      "path": "shaders/shader_lib/bisector.hlsl",
+      "start": 52,
+      "end": 55,
+      "symbol": "HeapIDDepth"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 44,
+      "end": 70,
+      "symbol": "ResetBuffers"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 72,
+      "end": 116,
+      "symbol": "ClassifyElement"
+    },
+    {
+      "path": "shaders/UpdateMesh.compute",
+      "start": 32,
+      "end": 73,
+      "symbol": "FrustumAABBIntersect"
+    },
+    {
+      "path": "shaders/UpdateMesh.compute",
+      "start": 71,
+      "end": 95,
+      "symbol": "areaOverestimation"
+    },
+    {
+      "path": "shaders/UpdateMesh.compute",
+      "start": 108,
+      "end": 125,
+      "symbol": "_CurrentVertexBuffer"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 118,
+      "end": 177,
+      "symbol": "SplitElement"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 188,
+      "end": 246,
+      "symbol": "RIGHT_DOUBLE_SPLIT"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 254,
+      "end": 279,
+      "symbol": "AllocateElement"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 284,
+      "end": 337,
+      "symbol": "evaluate_neighbors"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 362,
+      "end": 399,
+      "symbol": "CENTER_SPLIT"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 400,
+      "end": 452,
+      "symbol": "RIGHT_DOUBLE_SPLIT"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 453,
+      "end": 500,
+      "symbol": "LEFT_DOUBLE_SPLIT"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 501,
+      "end": 560,
+      "symbol": "TRIPLE_SPLIT"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 571,
+      "end": 614,
+      "symbol": "PropagateBisectElement"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 626,
+      "end": 683,
+      "symbol": "twinLowID"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 686,
+      "end": 735,
+      "symbol": "SimplifyElement"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 737,
+      "end": 777,
+      "symbol": "twinHighID"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 780,
+      "end": 830,
+      "symbol": "PropagateElementSimplify"
+    },
+    {
+      "path": "shaders/shader_lib/update_utilities.hlsl",
+      "start": 832,
+      "end": 870,
+      "symbol": "BisectorElementIndexation"
+    },
+    {
+      "path": "shaders/UpdateMesh.compute",
+      "start": 141,
+      "end": 147,
+      "symbol": "PrepareIndirect"
+    },
+    {
+      "path": "shaders/UpdateMesh.compute",
+      "start": 250,
+      "end": 270,
+      "symbol": "PrepareBisectorIndirect"
+    },
+    {
+      "path": "demo/src/mesh/mesh_updater.cpp",
+      "start": 219,
+      "end": 278,
+      "symbol": "reset_buffers"
+    },
+    {
+      "path": "demo/src/mesh/mesh_updater.cpp",
+      "start": 320,
+      "end": 378,
+      "symbol": "copy_graphics_buffer"
+    },
+    {
+      "path": "demo/src/mesh/mesh_updater.cpp",
+      "start": 485,
+      "end": 517,
+      "symbol": "prepare_indirection"
+    }
+  ],
+  "files": [
+    "shaders/shader_lib/bisector.hlsl#L20-L39",
+    "shaders/shader_lib/bisector.hlsl#L52-L55",
+    "shaders/shader_lib/update_utilities.hlsl#L44-L70",
+    "shaders/shader_lib/update_utilities.hlsl#L72-L116",
+    "shaders/UpdateMesh.compute#L32-L73",
+    "shaders/UpdateMesh.compute#L71-L95",
+    "shaders/UpdateMesh.compute#L108-L125",
+    "shaders/shader_lib/update_utilities.hlsl#L118-L177",
+    "shaders/shader_lib/update_utilities.hlsl#L188-L246",
+    "shaders/shader_lib/update_utilities.hlsl#L254-L279",
+    "shaders/shader_lib/update_utilities.hlsl#L284-L337",
+    "shaders/shader_lib/update_utilities.hlsl#L362-L399",
+    "shaders/shader_lib/update_utilities.hlsl#L400-L452",
+    "shaders/shader_lib/update_utilities.hlsl#L453-L500",
+    "shaders/shader_lib/update_utilities.hlsl#L501-L560",
+    "shaders/shader_lib/update_utilities.hlsl#L571-L614",
+    "shaders/shader_lib/update_utilities.hlsl#L626-L683",
+    "shaders/shader_lib/update_utilities.hlsl#L686-L735",
+    "shaders/shader_lib/update_utilities.hlsl#L737-L777",
+    "shaders/shader_lib/update_utilities.hlsl#L780-L830",
+    "shaders/shader_lib/update_utilities.hlsl#L832-L870",
+    "shaders/UpdateMesh.compute#L141-L147",
+    "shaders/UpdateMesh.compute#L250-L270",
+    "demo/src/mesh/mesh_updater.cpp#L219-L278",
+    "demo/src/mesh/mesh_updater.cpp#L320-L378",
+    "demo/src/mesh/mesh_updater.cpp#L485-L517"
+  ],
+  "blobs": {
+    "shaders/shader_lib/update_utilities.hlsl": "4295da603f91b8421cb15f4bcb84434991d819bf",
+    "shaders/UpdateMesh.compute": "68483c59232167732981c77f4fb1d46f99a4beaf",
+    "shaders/shader_lib/bisector.hlsl": "320da1d51c6cc5970776c1ff66aaf70cfcf6550a",
+    "demo/src/mesh/mesh_updater.cpp": "17e409691502d3677141d4b30e61aff7028b6841"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:36:16.260Z"
+  },
+  "brief": "In-engine view of one craggy mountain ridge in soft overcast light, filling the frame. A thin cyan wireframe of right triangles drapes it: large on distant slopes, repeatedly halved into fine triangles near the camera. On the foreground flank, one bright amber cut splits a small triangle's longest edge, forcing matching cuts through progressively larger neighbors in a short chain. Every vertex meets cleanly, with no cracks. Sparse, crisp lines. No text, numbers, logos or interface."
+}

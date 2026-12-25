@@ -1,0 +1,103 @@
+{
+  "id": "gpu-text-rendering--ericlengyel-slug",
+  "technique": "gpu-text-rendering",
+  "variant": "Slug perspective-correct dynamic glyph dilation",
+  "repo": "EricLengyel/Slug",
+  "sha": "e8c5f6dfdf04c7d855cd4a6d00325a96e72e701d",
+  "tech": "HLSL",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A vertex shader solves for the object-space distance that would move a corner half a pixel on screen along its unit normal, scales the stored, unnormalized normal by that scalar, and shifts the em-space sample coordinate by the same displacement, so the shift is exactly half a pixel only for unit-length normals.",
+  "needs": "You need a programmable vertex stage and a flat glyph or shape quad in the object z=0 plane. You also need a 4x4 model-view-projection matrix, the viewport size in pixels, per-corner outward normals, and a per-vertex inverse Jacobian from object units to em units. A coverage fragment shader that accepts em coordinates is required for visible text. It is not part of this guide or of the supplied file.",
+  "mechanism": "**Why it works.** A quad drawn tightly around a shape can miss pixels that the shape only partly covers, because rasterization tests sample points. Growing the quad by an amount measured in screen pixels adds that margin at any scale. Under perspective, the object-to-pixel ratio differs from vertex to vertex, so the distance is solved per vertex.\n\n**Observed solve.** P is the corner position, N the stored normal, n = N/|N|. M0, M1 and M3 are matrix rows 0, 1 and 3. For a row M, L(M,q) = M.x·q.x + M.y·q.y is the linear part. W and H are the viewport width and height.\n\n- w = L(M3,P) + M3.w is the clip w at the corner.\n- t = L(M3,n) is the change in w per object unit along n.\n- X = L(M0,P) + M0.w and Y = L(M1,P) + M1.w.\n- u = (w·L(M0,n) − t·X)·W.\n- v = (w·L(M1,n) − t·Y)·H.\n- q = u² + v².\n- a = w²·(w·t + √q) / (q − w²t²).\n- Displacement D = N·a. This uses the stored N, not n.\n\n**Derivation of a.** Moving a units along n changes NDC x by a·(w·L(M0,n) − t·X) / (w·(w + a·t)), and y likewise. A pixel is NDC times half the viewport, so the screen shift has length a·√q / (2w(w + a·t)). Setting this to 1/2 gives a = w² / (√q − w·t), which is algebraically the expression above.\n\n**Consequence of using N.** The displacement along n has length a·|N|. It equals a, and the shift equals half a pixel, only if |N| = 1. With t = 0 the shift is |N|/2 pixels. With t ≠ 0 the shift is not simply proportional to |N|. For example, N = (1,1) under a uniform, axis-aligned, affine view moves the corner half a pixel on each axis, about 0.707 pixel in total. The file says only that pos.zw is the object-space normal. It does not state its length.\n\n**Sample coordinates.** The new em coordinate is E' = E + (J00·D.x + J01·D.y, J10·D.x + J11·D.y). Because it uses the same D as the position, the object-to-em mapping stays consistent for any normal length.\n\n**Position.** The displaced point P' = P + D is multiplied by all four matrix rows, using only the x, y and translation terms.\n\n**Pass-through data.** The bits of the third and fourth tex components are reinterpreted as two 32-bit unsigned integers. Each is split into low and high 16 bits, giving four integers. Per the file comments, these hold the glyph data x and y locations, then band max x, and band max y with a flag E at bit 28 of the fourth component. The band vector and colour are forwarded unchanged. How they are consumed is not shown.",
+  "differs": "The listed msdfgen entry builds multi-channel distance fields from outlines and resolves shape through a median of channels. The supplied Slug file generates no distance data. It is a vertex stage that pads glyph geometry by a view-dependent amount and forwards references to glyph data for a later shader that is not shown. Pick this dilation when quads must keep a screen-space margin under changing scale or perspective. Pick msdfgen's approach when you want to precompute a distance representation of each shape.",
+  "contract": "**Vertex input (observed),** five 4-float attributes:\n1. Object position xy and object normal zw.\n2. Em coordinate xy, then two bit-packed words.\n3. Inverse Jacobian J00, J01, J10, J11.\n4. Band scale xy and band offset xy.\n5. RGBA colour.\n\n**Uniforms.** Four matrix rows, applied as row dot (x, y, 0, 1), and a viewport vector whose xy is in pixels.\n\n**Spaces and units.** P and D are in object units. N is a direction whose length multiplies D. E is in em units. J is em units per object unit. a is in object units. w is clip w.\n\n**Outputs.** Clip position, colour, interpolated E', and two non-interpolated values: the band 4-vector and the glyph 4-integer vector. Flat values come from one provoking vertex, so give all corners of a glyph the same data (proposed).\n\n**Lifetime and owners.** D is recomputed for every vertex invocation and nothing is stored. The CPU side owns the geometry, normals, Jacobians and uniforms, and must update the uniforms when the camera or viewport changes.\n\n**Boundary conditions.** The observed code has no guards. N = 0 makes normalization invalid. √q = w·t makes the solve divide by zero. √q < w·t gives a negative a, so the corner moves inward. w ≤ 0 (at or behind the eye) is not handled.",
+  "steps": [
+    "Build the geometry: for each glyph, emit a tight quad with an outward normal per corner and the em coordinate of each corner. Store J, the inverse of the 2x2 matrix that maps em offsets to object offsets. Decide on the normal length. Unit length gives the half-pixel shift along the normal. Other lengths scale the displacement.",
+    "Upload the four matrix rows and the viewport width and height in pixels. Confirm your row or column convention by projecting a known point on the CPU and comparing.",
+    "In the vertex shader, compute n, w, t, X, Y, u, v, q and a as in the mechanism. Form D = N·a, adding the guards listed under integration.",
+    "Compute P' = P + D and E' = E + J·D. Project P' with the full matrix.",
+    "Unpack the integer words with a bit reinterpretation, not a numeric conversion. Forward the band data and glyph integers without interpolation, and forward colour and E' normally.",
+    "Verify on the CPU: project P and P' to pixels, then check the shift length and E' against the fixtures."
+  ],
+  "integration": "**Order per frame (proposed).** Update the camera, then the matrix and viewport uniforms, then draw. The vertex shader runs dilation, projection and unpacking. The coverage fragment shader then evaluates the shape at interpolated E'.\n\n**Decision rules.** The observed target is half a pixel, built into the algebra. There is no tunable parameter. To use a margin of m pixels (proposed), replace u and v by u/(2m) and v/(2m) before forming q. At m = 0.5 this changes nothing.\n\n**Proposed normal policy, a choice rather than an observation.**\n- To keep the observed behaviour, use D = N·a and choose N's length deliberately. Corner normals (±1,±1) give a per-axis margin in the uniform affine case.\n- For an exact half-pixel shift along the normal for any input length, use D = n·a instead. This departs from the observed code.\n\n**Proposed fallbacks.** Choose ε relative to your w and pixel scales, starting at 1e-6 in normalized test scenes.\n- If |N| < ε or w ≤ ε, set D = 0.\n- If √q − w·t ≤ ε, set D = 0, or clamp a to a maximum object distance chosen by your content.\n- Using a = w²/(√q − w·t) after the guard avoids the second squared-difference form.\n\nNear-plane clipping still applies to the projected vertex.\n\n**Limits.** The half-pixel length is measured along the projected normal direction. Under skew or perspective that direction need not be perpendicular to the projected edge, so the edge margin can be smaller. Test strongly tilted text.",
+  "cost": "**Derived, counting source-level scalar operations.** Dilation and em offset take about 34 multiplies, 21 adds or subtracts, one inverse square root, one square root and one divide. Projection adds 8 multiplies and 8 adds. The compiler may fuse or vectorize these.\n\n**Memory.** Five 4-float attributes are 80 bytes per vertex. Assuming four unique vertices per glyph (proposed), that is 320 bytes per glyph, or about 3.2 MB for 10,000 glyphs, excluding indices. The uniforms are 80 bytes.\n\n**Profiling plan.** Time the draw with GPU timestamps, with dilation on and with D forced to zero, at several glyph counts. Separately measure fragment cost at small text sizes, where a fixed pixel margin is a large share of quad area. Nothing here has been measured.",
+  "risks": "- **Margin too large or too small.** The stored normal is not unit length. Log |N| and the CPU-measured pixel shift.\n- **Margin wrong by a factor of 2 or with aspect.** The viewport holds half extents, stale sizes or swapped width and height. Print the uniforms.\n- **Glyph swims or stretches when dilated.** J is transposed or not inverted. Check that E' − E matches J·D, including an em axis that is flipped relative to object y.\n- **Edges clipped on tilted text.** The projected normal is not perpendicular to the edge. Visualize the quad outline against the coverage.\n- **Exploding or inverted corners near the horizon.** √q − w·t is near zero or negative. Colour such vertices and apply a guard.\n- **NaNs.** The normal is zero.\n- **Wrong glyph data.** The packed words were converted numerically, or were altered by a denormal or NaN flush on the way. Round-trip known bit patterns, or use integer attributes (proposed).",
+  "fixture": "**Perspective case.** Matrix rows used: M0 = (0.01, 0, ·, 0), M1 = (0, 0.01, ·, 0), M3 = (0.5, 0, ·, 1). Viewport 200×200. P = (2,0), N = (1,0), E = (0.2, 0), J = (0.1, 0, 0, 0.1).\n\n- w = 2, t = 0.5, X = 0.02, Y = 0.\n- u = (2·0.01 − 0.5·0.02)·200 = 2, v = 0, q = 4.\n- a = 4·(1 + 2)/(4 − 1) = 4.\n- D = (4,0), P' = (6,0), E' = (0.6, 0).\n- Screen x, measured from the viewport centre: before, 100·0.02/2 = 1.0 px; after, 100·0.06/4 = 1.5 px. The shift is exactly 0.5 px.\n\n**Non-unit normal.** Set N = (2,0). a is still 4, so D = (8,0) and E' = (1.0, 0). Screen x = 100·0.10/6 = 1.6667 px, a shift of 0.6667 px, neither 0.5 nor 1.0.",
+  "test": "These are tests to run; none have been executed here.\n\n1. **Fixtures.** Reproduce both cases above within 1e-5.\n2. **Affine diagonal.** Use M0.x = 0.0025, M1.y = 1/300, M3.w = 1 and viewport 800×600. With N = (1,1), expect a = 0.5, D = (0.5, 0.5) and a shift of about 0.7071 px. With N = (0.7071, 0.7071), expect a shift of 0.5 px.\n3. **Random views.** For unit normals with w > 0 and √q − w·t comfortably positive, the CPU-projected shift must be 0.5 px within 0.001 px in double precision.\n4. **Consistency.** At every corner, E' − E must equal J·(P' − P).\n5. **Boundaries.** Zero normal, w near zero and √q ≤ w·t must give finite output and the chosen fallback.\n6. **Regression.** Resize the viewport and zoom the camera; the unit-normal shift must stay 0.5 px. Round-trip packed words 0x00020001 and 0x10030004, expecting (1, 2) and (4, 4099).",
+  "evidence": [
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 16,
+      "end": 19,
+      "symbol": "pos"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 21,
+      "end": 37,
+      "symbol": "jac"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 40,
+      "end": 45,
+      "symbol": "SlugUnpack"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 47,
+      "end": 54,
+      "symbol": "SlugDilate"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 56,
+      "end": 59,
+      "symbol": "uv"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 61,
+      "end": 62,
+      "symbol": "vpos"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 65,
+      "end": 78,
+      "symbol": "slug_viewport"
+    },
+    {
+      "path": "SlugVertexShader.hlsl",
+      "start": 87,
+      "end": 99,
+      "symbol": "slug_matrix"
+    }
+  ],
+  "files": [
+    "SlugVertexShader.hlsl#L16-L19",
+    "SlugVertexShader.hlsl#L21-L37",
+    "SlugVertexShader.hlsl#L40-L45",
+    "SlugVertexShader.hlsl#L47-L54",
+    "SlugVertexShader.hlsl#L56-L59",
+    "SlugVertexShader.hlsl#L61-L62",
+    "SlugVertexShader.hlsl#L65-L78",
+    "SlugVertexShader.hlsl#L87-L99"
+  ],
+  "blobs": {
+    "SlugVertexShader.hlsl": "fa0629dc685187e92e2ec486a7a17cbc00abb8eb"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:33:38.253Z"
+  },
+  "brief": "In-engine view of one bold, abstract curved shape, not a letter, glowing on a wall that recedes sharply in perspective. A thin dashed quad hugs it tightly; a solid, slightly larger quad surrounds that, with short arrows pushing each corner outward. The gap appears equally wide on screen at near and far ends. Where the curve touches one edge, a few oversized pixel squares show a partly covered pixel whose centre dot falls between the two quads."
+}

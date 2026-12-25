@@ -1,0 +1,153 @@
+{
+  "id": "particle-fluid-simulation--holtsetio-flow",
+  "technique": "particle-fluid-simulation",
+  "variant": "MLS-MPM in TSL compute",
+  "repo": "holtsetio/flow",
+  "sha": "5bdbacc9d2659b9f5e98c405663d7da572d5cceb",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A particle-and-grid fluid runs five compute passes per step (clear, mass and momentum scatter, pressure and viscosity scatter, grid solve, gather), accumulating on the grid with integer atomics and steering particles with forces applied during the gather.",
+  "needs": "- A GPU compute API with storage buffers, 32-bit signed atomic add, uniforms, and ordered dispatches whose writes are visible to the next dispatch.\n- 3×3 matrix and vector math in shaders.\n- Basic MPM and quadratic B-spline knowledge.\n- A renderer that can instance particles from a buffer (not covered here).\n- A smooth 3D time-varying noise. The upstream noise function, configuration values, renderer and call site were not supplied.",
+  "mechanism": "**Why it works.** Particles carry motion. A temporary grid lets neighbours interact without neighbour search. Each particle stores an affine velocity matrix C, which keeps local shear, rotation and expansion through the transfers. Density is read back from scattered mass, and a stiff equation of state pushes compressed regions apart.\n\n**Observed space and stencil.** The grid is 64×64×64 with cell size 1. Positions are in cell units and node i sits at i+0.5. For each axis, f = fract(p) − 0.5 and the base node is trunc(p) − 1. The three weights are 0.5(0.5−f)², 0.75−f² and 0.5(0.5+f)². A 3D weight w is their product over 27 nodes, and d = node position − p. These weights give Σw=1, Σwd=0 and Σwdd^T = I/4, hence the factor 4 in reconstruction.\n\n**Passes, in order.**\n1. Clear the integer momentum and mass, and the float velocity/mass grid.\n2. Scatter 1: mass += w and momentum += w(v + C·d). Every particle has unit transfer mass.\n3. Scatter 2: ρ = Σ w·m_node. Pressure is P = max(0, k((ρ/ρ0)^5 − 1)). Stress is σ = −P·I + μ(C + C^T). With V = 1/ρ, add (−4·V·dt·σ)·(w·d) to node momentum. A second particle value, stored density, moves 5% toward ρ each step. It only drives colour, while the pressure uses the current ρ.\n4. Grid: where mass > 0, velocity = momentum/mass. The x component is zeroed if the x index is <2 or >62, and likewise for y and z. So indices 0, 1 and 63 are affected, which is asymmetric.\n5. Gather: rebuild velocity from forces plus Σw·v_node, set C = 4·Σ w·v_node·d^T, then move the particle.\n\n**Fixed point.** Each contribution is multiplied by 1e7 and converted to a signed int (truncating toward zero) before the atomic add. This gives resolution 1e-7 and a node range of about ±214.7. There is no overflow check.\n\n**Binding detail.** The same cell struct is declared atomic or plain per kernel by toggling a flag on the layout before each kernel builds. Scatter 2 keeps momentum atomic and reads mass as plain. This depends on the shader library's internals. In your engine, declare separate bindings or types as your API allows.\n\n**Forces (gather only).** Velocity starts at zero each step. It then receives gravity·dt, or in central mode −0.3·dt·normalize(p/63 − 0.5). Next it receives −s·dt·n, where s is the noise strength and n = 0.28·normalize(N − 0.285). N is an external 3D noise sampled at 0.015·p with current time and a third argument 0.11. Its range and behaviour are not visible. The grid gather is then added.\n\nA pointer term follows. Distance is the length of rayDir × (p∘(1,1,0.4) − rayOrigin), falloff is F = max(0, 1 − 0.1·dist)², and F·pointerForce is added without dt. Finally velocity is multiplied by the particle's own \"mass\", drawn from (0.998, 1]. This slightly differentiates particles and damps them. C uses grid velocity only.",
+  "differs": "WebGPU-Ocean is the closest listed entry, with the same two-scatter MLS-MPM and fixed-point structure. This version is written as TSL kernels, uses a 1e7 scale, gives every particle unit transfer mass, and applies gravity, noise steering and pointer pushes during the gather rather than on the grid. It suits stylised, directable flows. The large scale buys precision at the cost of a node range near ±214. The other listed entries use height fields, SPH or Eulerian grids.",
+  "contract": "**Particle (observed).** position (3 floats, cells), density (1), velocity (3, cells per simulation time unit), mass (1), C (mat3, 1/time, padded to 12 floats), direction (3), color (3, padded). The stride is 28 words, or 112 bytes. All start at zero except position and mass.\n\n**Initial positions.** Rejection-sample a unit ball, then map q to (0.8q+1)/2·64. This is a ball of radius 25.6 centred at 32.\n\n**Grid.** Per cell, four signed ints (momentum x, y, z and mass) and a float4 (velocity, mass). The linear index is (x·64 + y)·64 + z. The grid lives for one step; particles persist.\n\n**Owners.** The host owns uniforms (dt, ρ0, k, μ, noise strength, gravity type and vector, particle count, pointer values). The GPU owns particle and grid state after upload.\n\n**Boundaries.** Positions are clamped to [2, 62] per axis. That keeps stencil indices within 1..63, so no index test is needed. Soft walls sit at 3 and 61.\n\n**Time.** dt = min(frame interval, 1/60)·6·speed, one step per frame. The interval is presumably seconds; the caller was not supplied. At 60 Hz and speed 1, dt = 0.1.\n\n**Output.** Position, velocity, smoothed direction (10% toward velocity per step) and HSV-derived color. Hue = 0.25·storedDensity/ρ0 + 0.05·time. Saturation = 0.7 + 0.3·clamp(0.5|v|, 0, 1). Value = 0.7 + 0.3F. The gather reads stored density as last updated in scatter 2.",
+  "steps": [
+    "Allocate the particle and grid buffers. Initialise the ball, the random mass and zeros. Add a clear kernel over all 262,144 cells that zeroes both grid buffers.",
+    "Write one shared routine for base node, f, the per-axis weights and d. Scatter 1 loops over 27 nodes and atomically adds fixed-point momentum and mass. Check total decoded mass against particle count.",
+    "Scatter 2: first loop over 27 nodes to decode mass and form ρ. Then compute P, σ and T = −4σ·dt/ρ. Loop again and atomically add T·(w·d) to momentum only.",
+    "Grid kernel: skip empty cells, divide momentum by mass, zero the wall components and write the float4.",
+    "Gather kernel: apply forces, gather velocity and the 3×3 matrix B = Σ w·v·d^T (entry ij is v_i·d_j), add the pointer term, scale by mass, set C = 4B, advect, clamp and apply the soft walls. Write position, velocity, direction and color.",
+    "Dispatch in the order clear, scatter 1, scatter 2, grid, gather. Make particle dispatch size follow the live particle count, guard surplus invocations, then validate the fixtures with forces off."
+  ],
+  "integration": "**Observed update order.** Set uniforms, resize particle dispatches if the count changed, compute dt, update the pointer force, then submit all five passes together if running.\n\n**Observed motion rule after gather.**\n1. p ← clamp(p + v·dt, 2, 62).\n2. Predict q = p + 3·v·dt, using the clamped p.\n3. On each axis, if q < 3 add 0.3(3 − q) to v. If q > 61 add 0.3(61 − q).\n\nThis correction changes stored velocity for the next scatter, not the current position.\n\n**Observed gravity modes.** 0 is (0,0,0.2). 1 is (0,−0.2,0). 2 is the central pull. 3 is the sum of two device sensor vectors.\n\n**Observed pointer input.** Ray origin and target are scaled by 64, the origin is shifted by +32 in x, and the direction is normalised. The last three targets are kept, one pushed per update. With at least two, pointerForce = (newest − oldest)/count. The 0.4 z scaling and the offset depend on the upstream view, so adapt them.\n\n**Proposed starting values (not upstream).** 32,768 particles, ρ0 = 4, k = 3, μ = 0.1, speed = 1, noise strength 1, gravity mode 1. Rest sound speed is about sqrt(5k/ρ0) ≈ 1.94 cells per time unit, or 0.19 cell per step at dt 0.1. Tune k upward for less compression and lower dt if particles jitter. Tune μ for thickness, and noise strength from 0 to 3.\n\n**Proposed noise fallback.** Take the vector (sin(0.094p_y + 0.7t), sin(0.094p_z + 0.9t + 2), sin(0.094p_x + 1.1t + 4)). If its length exceeds 1e-6, normalise it and scale by 0.28; otherwise use zero. Omit the 0.285 offset, which belongs to the upstream noise.\n\n**Proposed safety guards.** Use zero instead of normalising a zero vector (central gravity at p = 31.5). Without a pointer, set pointerForce to zero. In debug builds, flag NaNs and node mass above 150.\n\n**Connecting output.** Render instances from the particle buffer. Map grid coordinates to world space by subtracting 32 and applying your scale. Orient instances along the smoothed direction if desired, with a fallback axis when it is near zero.",
+  "cost": "**Derived per particle per step.** Scatter 1 does 27×4 = 108 atomic adds. Scatter 2 does 27 mass loads and 27×3 = 81 atomic adds. Gather does 27 float4 loads. Total: 189 atomics and 54 grid loads. At 32,768 particles that is about 6.19 million atomics per step.\n\n**Grid work.** Clear and grid solve each visit 262,144 cells, regardless of how many are occupied.\n\n**Memory.** The grid is 262,144×(16+16) bytes = 8 MiB. Particles cost 112 B each, or 3.5 MiB at 32,768, plus any host-side upload copy.\n\n**Profiling plan (not executed).** Timestamp each pass. Sweep particle counts 8k, 32k and 128k, and compare a spread cloud with a settled pool, where atomic contention should be higher. Record the maximum decoded node mass alongside timings.",
+  "risks": "- **Explosions or sign flips in a dense spot:** integer overflow. Log the node maximum, then lower the scale, raise k or reduce particle count.\n- **Jitter or particles flung outward:** pressure or viscosity too large for dt. Halve speed or k.\n- **Weak pressure or drift:** truncation of tiny contributions. Compare with a float CPU reference.\n- **Momentum lost or garbage:** concurrent writes without atomics, or missing visibility between passes. Test total mass after scatter 1.\n- **Different behaviour across frame rates:** frames longer than 1/60 s are capped, and pointer, wall and mass-scaling terms are per step rather than per time. Use a fixed step for tests.\n- **Fluid never compresses back:** pressure is clamped non-negative, so there is no cohesion. This follows from the rule.\n- **Shader errors about atomic types:** access types do not match between kernels. Check each pass's declaration.\n- **NaNs:** normalising a zero vector, or zero ρ0.",
+  "fixture": "**Input.** One particle at p=(10.5,10.5,10.5), v=(1,0,0), C=0, mass 1, stored density 0. dt=0.1, ρ0=0.1, k=0.03, μ=0. Gravity, noise and pointer are zero.\n\n**Intermediate.** f=0, the base node is 9, the axis weights are (0.125, 0.75, 0.125) and d is in {−1,0,1}. The centre node mass is 0.75³ = 0.421875.\n- ρ = (0.125² + 0.75² + 0.125²)³ = 0.59375³ ≈ 0.209320.\n- ρ/ρ0 ≈ 2.09320 and its fifth power is ≈ 40.1841.\n- P ≈ 1.17552.\n- T = 4·P·dt/ρ ≈ 2.2464 (times I).\n\nEach node velocity is therefore (1,0,0) + 2.2464·d.\n\n**Expected.** Gathered v = (1,0,0). C = T·I, so the diagonal is ≈ 2.2464 and the rest ≈ 0. p = (10.6, 10.5, 10.5). The wall prediction of 10.9 causes no change. Direction = (0.1,0,0). Stored density ≈ 0.010466. Allow 1e-3 for fixed-point truncation.",
+  "test": "These are tests to run; none have been executed.\n- **Normal:** run the fixture and meet its values within 1e-3.\n- **Zero pressure:** repeat with ρ0=4. Expect P=0, C≈0 and the same position.\n- **Soft wall:** one particle at (3.0,10.5,10.5) with v=(−1,0,0), ρ0=4, dt=0.1, forces off. Expect x=2.9, prediction 2.6 and final v_x = −0.88 (±1e-3).\n- **Grid walls:** inject mass 1 and momentum (1,1,1) at x indices 1, 2, 62 and 63, with y=z=10. Expect v_x = 0, 1, 1, 0, with v_y=v_z=1.\n- **Conservation:** after scatter 1 with 1,000 particles, decoded total mass is 1,000 within 0.01.\n- **Clamp:** a huge velocity leaves every position in [2,62].\n- **Regression:** with fixed dt, seed and particle mass 1, forces off, compare 100 steps against your float CPU reference. Accept bounded drift that you set from a first reviewed run. Require no NaNs and no node magnitude above 150.",
+  "evidence": [
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 44,
+      "end": 56,
+      "symbol": "particleStruct"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 58,
+      "end": 79,
+      "symbol": "cellStruct"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 97,
+      "end": 125,
+      "symbol": "encodeFixedPoint"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 130,
+      "end": 168,
+      "symbol": "velContrib"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 171,
+      "end": 201,
+      "symbol": "densityStore"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 203,
+      "end": 227,
+      "symbol": "eq16Term0"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 230,
+      "end": 264,
+      "symbol": "updateGrid"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 266,
+      "end": 283,
+      "symbol": "gravityType"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 285,
+      "end": 312,
+      "symbol": "weightedVelocity"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 314,
+      "end": 322,
+      "symbol": "particleMass"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 324,
+      "end": 343,
+      "symbol": "wallStiffness"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 346,
+      "end": 353,
+      "symbol": "setMouseRay"
+    },
+    {
+      "path": "src/mls-mpm/mlsMpmSimulator.js",
+      "start": 355,
+      "end": 397,
+      "symbol": "mousePosArray"
+    },
+    {
+      "path": "src/mls-mpm/structuredArray.js",
+      "start": 40,
+      "end": 45,
+      "symbol": "setAtomic"
+    },
+    {
+      "path": "src/mls-mpm/structuredArray.js",
+      "start": 83,
+      "end": 119,
+      "symbol": "_parse"
+    }
+  ],
+  "files": [
+    "src/mls-mpm/mlsMpmSimulator.js#L44-L56",
+    "src/mls-mpm/mlsMpmSimulator.js#L58-L79",
+    "src/mls-mpm/mlsMpmSimulator.js#L97-L125",
+    "src/mls-mpm/mlsMpmSimulator.js#L130-L168",
+    "src/mls-mpm/mlsMpmSimulator.js#L171-L201",
+    "src/mls-mpm/mlsMpmSimulator.js#L203-L227",
+    "src/mls-mpm/mlsMpmSimulator.js#L230-L264",
+    "src/mls-mpm/mlsMpmSimulator.js#L266-L283",
+    "src/mls-mpm/mlsMpmSimulator.js#L285-L312",
+    "src/mls-mpm/mlsMpmSimulator.js#L314-L322",
+    "src/mls-mpm/mlsMpmSimulator.js#L324-L343",
+    "src/mls-mpm/mlsMpmSimulator.js#L346-L353",
+    "src/mls-mpm/mlsMpmSimulator.js#L355-L397",
+    "src/mls-mpm/structuredArray.js#L40-L45",
+    "src/mls-mpm/structuredArray.js#L83-L119"
+  ],
+  "blobs": {
+    "src/mls-mpm/mlsMpmSimulator.js": "ad59111016fb1b5d9313a7243822f215393c6a83",
+    "src/mls-mpm/structuredArray.js": "104826fc5a6a939538db81c31afa367862f05636"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:39:42.042Z"
+  },
+  "brief": "In-engine view of a thick blue fluid made of thousands of particles, crashing into one corner of a glass cube, compressed regions glowing brighter. Overlay a sparse, thin white wireframe grid. At the wave's crest, one oversized particle lifts clear, linked by fine lines to its surrounding 3×3×3 grid nodes, nearer nodes drawn larger to show weighting. Small arrows on those nodes bend together, showing motion shared through the grid. Dark background, strong silhouette."
+}
