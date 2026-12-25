@@ -3,173 +3,178 @@
   "technique": "asset-streaming",
   "variant": "Channel and lane scheduling",
   "repo": "floooh/sokol",
-  "sha": "6658226af31cb10cc5857b188a10925a30409350",
+  "sha": "5dbd803c64d44a7371af06c7c9c7419e698dba05",
   "tech": "C",
   "license": "Zlib",
   "origin": "pipeline",
-  "verified_at": "2026-12-13",
-  "needs": "An owner-thread event loop, bounded FIFO queues, a request pool, a local-file backend that can report size and read at a byte offset, and caller-owned writable buffers. Use one worker per channel for native I/O and a manually stepped fake backend for tests.",
-  "mechanism": "Submitting a request validates it, obtains a pool slot, and queues its ID on the selected channel; it does not assign a lane. The allocator body is omitted: the call and subsequent field reads do not establish how request metadata is stored. Only the aligned POD user-data copy is documented. A channel admits at most the smaller of its waiting count and free-lane count, sampled at the start of the pass. An early-cancelled entry consumes one admission attempt but no lane. Admitted requests keep their lane across chunks and pauses, bounding buffer demand independently of backlog. A native worker processes one queued ID at a time and returns it to the pump, so extra lanes permit more active requests, not more simultaneous reads on that worker. Separate channels let callers isolate workloads; there is no cross-channel priority comparison in the shown pump. The observed web backend substitutes asynchronous HTTP callbacks for worker handoff and tracks HTTP range bytes separately from decoded bytes; it is not required for the offline build.",
-  "contract": "Use nonzero opaque handles local to the owner context; zero means submission failed. Channels and lanes are zero-based indices. Requests carry a path, callback, channel, chunk size K in bytes, and a writable pointer with capacity B in bytes. K=0 means whole-file mode. The documented optional POD payload is copied into request-associated storage aligned to 8 bytes, with a default limit of 128 bytes. The caller owns the buffer and must keep it alive through I/O; callbacks can bind an absent buffer or unbind and replace it before the next read. Treat the response as callback-scoped and consume or copy fetched bytes before reusing the buffer. It reports handle, channel, lane, path, user data, status flags, error, buffer capacity and a fetched span. The span starts at buffer index zero; its file-relative byte offset is cumulative fetched bytes minus the last read size. Only consume the span when fetched is true. Finished is independent of fetched and can accompany success, failure or cancellation.",
+  "verified_at": "2026-12-25",
+  "summary": "A fixed request pool feeds one I/O worker per channel, lanes cap admitted requests, and a per-frame pump delivers chunks and terminal results to callbacks on the calling thread.",
+  "needs": "You need threads, a mutex, a condition variable (or event), and file open, size, seek and read calls. You also need fixed-capacity FIFO rings, callbacks, and an application loop that calls a pump regularly. No third-party libraries are needed. This guide follows the native threaded path. The browser fetch path uses different I/O and is not covered.",
+  "mechanism": "**Why it works (observed).** Blocking reads run on workers, and all callbacks run inside the pump. A request holds one lane from dispatch until it finishes, including while paused. So at most L requests per channel are admitted, and caller buffers indexed by (channel, lane) are never shared by two live requests. Excess requests wait in a FIFO.\n\n**Pool.** For M requests there are M+1 slots, with slot 0 invalid. A free stack supplies indices, and a per-slot generation counter is incremented on each allocation. The handle is (generation << 16) | index, truncated to 32 bits. Lookup compares the whole handle. Freeing zeroes the item, so stale handles fail until the 16 surviving generation bits wrap.\n\n**Rings.** A ring holding n entries has n+1 slots. Each channel has these rings: free lanes (L), sent (M), and incoming and outgoing on the user side and on the worker side (L each). Free lanes start as 0..L−1 and are reused FIFO.\n\n**Worker.** There is one per channel. It sleeps until work or stop arrives, handles one request at a time, and returns it. Lanes therefore give queueing and pipelining, not parallel reads inside a channel.\n\n**Pump.** It makes two passes, each visiting every channel in index order. In one pass a channel does the following:\n1. Moves min(waiting, free lanes) requests out of the sent ring. A request already cancelled gets its terminal callback and is freed without taking a lane. Others become DISPATCHED and take a lane. A callback fires now only if no buffer is bound.\n2. For each incoming item, applies pause (to PAUSED), then continue (PAUSED to FETCHED), then cancel (to FAILED, finished). DISPATCHED and FETCHED then become FETCHING.\n3. Hands items to the worker and collects whatever has already come back.\n4. For each returned item, copies offset, size and error. Cancel overrides the result. A worker failure gives FAILED, and otherwise FETCHING becomes FETCHED. It then calls back. Finished items return their lane and slot. Others go back to incoming.\n\nSo a streaming request advances at most one chunk per pass, two per pump. Paused items also circulate through the worker, which ignores them, so their callback repeats.\n\n**Read step (FETCHING only).** An empty buffer is an error. The file is opened on first use and its size S is stored. With chunk size K = 0, S must fit the buffer and the whole file is read. Otherwise K must fit the buffer, and n = min(K, S − offset) bytes are read at the current offset. A short read is an error. Success adds n to the offset. On failure or offset = S, the file is closed and the request is marked finished.",
+  "differs": "The miniaudio entry streams decoded audio through two consumer pages, orders jobs per object with execution counters, and shares cached buffers. This loader moves raw bytes into caller-owned buffers, fixes one worker per channel, limits admission with lanes, and reports through pumped callbacks. It has no decoding, caching or refill-ahead paging. Pick it for general asset loading with a fixed buffer budget. Pick the miniaudio approach for continuous audio playback.",
+  "contract": "**Request.** It holds a path, a callback, a channel index, K in bytes, an optional buffer (pointer and byte size), and an optional plain-data blob that is copied in.\n\n**Observed limits and defaults.**\n- M = 128, C = 1 and L = 1 when zero is passed.\n- C is clamped to 16.\n- M must be below 65535.\n- The userdata limit is 128 bytes.\n- The path buffer is 1024 bytes, and a path of length 1023 or more is rejected.\n- Send also rejects a bad channel, a missing callback, inconsistent userdata, or K greater than the buffer size. So K > 0 requires a buffer at send time, even though the documentation describes late binding.\n\n**Ownership.** The context is thread-local, and handles are used only on its thread. The caller owns data buffers and keeps them alive until the finished callback or shutdown. While an item is with the worker, the worker writes its thread-side fields. The user side sets only pause, continue and cancel flags. Bind and unbind only inside a callback, and (PROPOSED rule) only for the request being reported.\n\n**Units and output.** Offsets and sizes are unsigned 32-bit bytes. There are no spatial coordinates. A response carries the handle, channel, lane, path, userdata, state flags, error, the buffer, data size n, and data offset = total fetched − n. Read data only when the fetched flag is set. A single response can be both fetched and finished. Failed and cancelled responses are also finished.\n\n**Boundaries.** An exhausted pool returns handle 0. A request cancelled before dispatch reports lane 0xFFFFFFFF. Shutdown stops and joins the workers, abandons queued work, and sends no callbacks.",
   "steps": [
-    "1. Preallocate a shared request pool and per-channel FIFO queues. Seed each free-lane FIFO in ascending order. Give the waiting FIFO capacity equal to the pool limit and each active-stage FIFO capacity equal to the lane count. Proposed: use generation-checked handles and store the path and callback explicitly in each target record.",
-    "2. Validate and enqueue without invoking callbacks. Match the observed checks for channel range, non-null callback and path, path byte length strictly below 1023 at the default limit, K no larger than B, and consistent user-data pointer and length within the configured limit. Return zero on invalid input, pool exhaustion or enqueue failure; recycle any slot obtained before an enqueue failure.",
-    "3. Admit the pass's fixed batch from the waiting FIFO. Report early cancellation and recycle without taking a lane. Otherwise assign the next free lane and mark dispatched. Invoke a dispatch callback only if the buffer pointer is null, then stage the ID for I/O.",
-    "4. Apply controls at handoff, publish work under synchronization, and let the worker publish one completion per ID. On the owner thread, deliver the callback before recycling a terminal slot and lane. Put unfinished IDs back into the active input FIFO, not the waiting FIFO.",
-    "5. On shutdown, stop accepting submissions, wake and join workers before destroying queues or slots. Proposed: make the target backend close every retained file on all terminal paths, including cancellation and shutdown; the excerpt does not establish upstream file cleanup on cancellation."
+    "Build the FIFO ring with one spare slot, then the generation-checked pool with slot 0 reserved. Fill the free stack from M down to 1 so index 1 is allocated first. Test full, empty and stale-handle behaviour.",
+    "Build send: validate, allocate, copy path and userdata, and append the slot to the channel's sent ring. Allocate every ring and item at setup only.",
+    "Write the read step as a pure function of the item and a file interface. Cover no buffer, open failure, buffer too small, chunk clipping, exact-read checking, and close on completion or error.",
+    "Build the pump's four stages with the worker replaced by a synchronous call. This makes state transitions deterministic.",
+    "Add one worker per channel. Guard the incoming and outgoing rings with separate mutexes, signal after enqueue, and re-check the stop flag after each wake. To stop, set the flag under the incoming mutex, signal, and join.",
+    "Add pause, continue, cancel, buffer bind and unbind, and shutdown cleanup, then run the threaded tests."
   ],
-  "integration": "Observed defaults are 128 live requests, one channel and one lane per channel; the default channel ceiling is 16, with excess clamped. Pump channels in ascending order twice per application update. Within each pass, admit, prepare and hand off, collect available completions, then deliver them. Pause and continue clear each other's pending flags; preparation applies pause, continue, then cancellation. Continue takes a paused request back to fetching via the fetched state. Paused work makes no native read and retains its lane; callback count depends on which completions are available across the two passes. Cancellation becomes terminal at preparation or completion, not by interrupting a blocking read. A cancelled waiting request can remain queued when no lane is free. For native I/O, reject a null or zero-capacity buffer, open on first fetch and obtain a 32-bit file size S. For K=0 require B≥S and request S bytes at offset zero. For K>0 require B≥K even at the tail. The observed native code starts with count K and trims to S−o only if the 32-bit sum o+K exceeds S; wrap can leave count K past the tail. A successful read advances the offset by the count; a failed read maps to unexpected EOF. The shown fetching path finishes and closes on failure or when the offset reaches S. Proposed: validate 0≤o≤S and use min(K,S−o) without addition; supply streaming buffers upfront for strict submission parity, or explicitly add a deferred-buffer option that checks capacity after dispatch. Start at the observed defaults; try two lanes per channel only if profiling shows idle worker time between chunks, and use a separate channel when bulk traffic delays urgent assets. Feed fetched spans to the decoder at the reported offset and use finished for cleanup.",
-  "cost": "For R pool slots, C channels and L lanes per channel, the native queue layout has C(R+5L) logical entries. At four bytes per entry with no sentinel padding, R=128, C=2 and L=2 use 1,104 bytes for queue payloads, plus records, counters and worker stacks. Four 64 KiB lane buffers add 256 KiB. Pump work scales with channel visits and IDs admitted, transferred or completed, plus callback work. Measure queue high-water marks, submission-to-dispatch latency, worker idle time, bytes per read and callback time.",
-  "risks": "If new work stalls, inspect free-lane counts and paused requests before assuming the worker is slow. Corrupt chunks suggest aliased buffers or retained views; trace buffer addresses and callback-to-resubmission order. Unexpected EOF on a stable large file warrants logging S, o, K and the requested count to distinguish wrap from a short read. For lost completions, assert that each occupied lane has exactly one active ID and that completion queues have room.",
-  "fixture": "Use one channel, one lane and two pool slots. Queue A containing ASCII ABCDEFGHIJ with K=B=4, then queue whole-file B containing Z with capacity 1. Gate worker completions to make the order deterministic and attach both buffers upfront. A receives lane 0 and reports (offset, size, data, finished) of (0,4,ABCD,false), (4,4,EFGH,false), then (8,2,IJ,true): the last count is min(4,10−8)=2. Only after A's terminal callback can B acquire lane 0 in a subsequent admission pass. B reports (0,1,Z,true). No dispatch callbacks occur.",
-  "test": "Run the fixture with a stepped fake worker and require exactly those four fetched callbacks in order, no failures and no remaining live handles. With one occupied lane, pause A and cancel waiting B: require no reads while A is paused, no admission or callback for B until a lane is available, and a terminal cancellation for B without a read. Require submission rejection for K=4 and B=3, and terminal buffer-too-small for a whole file of size 5 with capacity 4. For the arithmetic regression use a fake file with S=4294967295, o=4294967292 and K=B=4: the observed sum wraps to zero and leaves count 4, whereas the target must request exactly 3 and finish at S. These are proposed checks, not executed results.",
+  "integration": "**Update order.** Call the pump once per frame on the setup thread. Run two passes over channels 0..C−1, with the four stages in the order above. A send made from a callback may be picked up by the second pass.\n\n**Buffers.** Either pass a buffer with the request, or, for whole-file loads only, bind buffer[channel][lane] in the dispatched callback. If nothing is bound, the read fails with no-buffer. Consume or copy each chunk before the callback returns, because the next read overwrites the buffer. Alternatively pause, or unbind and bind another buffer. Do cleanup on the finished flag.\n\n**Tuning.** Start with the observed defaults. PROPOSED: use separate channels for streaming and urgent small files, L = 4 to 8 for bulk loads, and K = 64 KiB. Measure before changing them.\n\n**PROPOSED deviations.**\n- On cancel, have the worker close any open file before the slot is freed. The observed path closes only inside the FETCHING read step, so cancelling a partly streamed file leaves its handle open.\n- At shutdown, close all open handles after joining the workers.\n- Use 64-bit sizes, and compute the chunk as min(K, S − offset) without forming offset + K.\n- Treat a failed size query as an error.\n- Cancel waiting requests even when no lane is free.\n\n**Fallback.** Errors are file-not-found (any open failure), no-buffer, buffer-too-small, unexpected-EOF and cancelled. There is no automatic retry. The application may send a new request.",
+  "cost": "**Derived memory.** Ring entries are 4-byte integers, about 5(L+1) + (M+1) per channel. The pool adds M+1 generation counters and M free indices. Each item is dominated by a 1024-byte path and 128 bytes of userdata, so assume about 1.2 KiB. Data buffers cost C·L·B bytes.\n\n**Example** (M=1024, C=4, L=8, B=64 KiB):\n- Rings are 4 × 1070 × 4 = 17,120 bytes.\n- Items are about 1.2 MiB.\n- Buffers are 2 MiB.\n- Thread stacks and OS file buffers are extra.\n\n**Work.** A pump is 2 passes over C channels, proportional to the items dispatched or returned (at most 2·C·L dispatch or return visits of each kind). A successful stream needs one open, one size query and ceil(S/K) seek-and-read pairs (one read if S = 0).\n\n**Throughput ceiling.** It is 2·K·L bytes per channel per pump. With K=64 KiB, L=1 and 60 pumps per second this is 7,864,320 B/s. It is a scheduling bound, not a measurement. Disk speed and the single worker may lower it.\n\n**Profiling plan.** Record pump duration, callback duration, time waiting for a lane, read time per chunk, lane occupancy and chunks delivered per pump. Sweep L and K on the target storage.",
+  "risks": "- **Loads trickle one by one.** Cause: L = 1. Check lane occupancy and raise L with matching buffers.\n- **More lanes do not speed reads.** Cause: one serial worker per channel. Measure read time, and split the work across channels.\n- **Stream is capped below disk speed.** Cause: two chunks per pump at most. Raise K or pump more often.\n- **Waiting requests never start or cancel.** Cause: paused requests hold every lane, and cancel is only examined at dispatch. Log lane owners.\n- **Corrupted data.** Cause: a buffer shared between lanes, or reused after the callback without a copy. Fill buffers with a pattern and check (channel, lane) indexing.\n- **Out-of-range index in cleanup.** Cause: an early cancel reports the invalid lane. Check for it.\n- **Open-file count grows.** Cause: cancel or shutdown during a stream. Count opens against closes.\n- **Memory leaks at exit.** Cause: shutdown sends no callbacks. Track caller allocations separately.\n- **No response at all.** Cause: the pump is not being called.\n- **Stale handle accepted.** Cause: 65,536 reuses of one slot. Do not retain dead handles.",
+  "fixture": "**Setup.** Use M=4, C=1, L=1 and a synchronous test worker (PROPOSED harness), so results return in the same pass.\n\n**Requests.** Send A, a 10-byte file with bytes 0..9, K=4 and a 4-byte buffer. Then send B, a 3-byte file with K=0 and an 8-byte buffer.\n\n**Handles.** The indices are 1 and 2 at generation 1, so A = 65537 and B = 65538.\n\n**Pump 1.**\n- Pass 1: A takes lane 0 and gets offset 0, n = min(4, 10) = 4, bytes 0..3. B waits.\n- Pass 2: A gets offset 4, n = min(4, 6) = 4, bytes 4..7.\n\n**Pump 2.**\n- Pass 1: A gets offset 8, n = min(4, 2) = 2, bytes 8..9, fetched and finished. Its lane and slot are released.\n- Pass 2: B takes lane 0 and gets offset 0, n = 3, fetched and finished.\n\n**Expected.** There are exactly four callbacks in that order and no dispatched callbacks. Both handles are then invalid. A third send reuses index 2, the last one freed, at generation 2, giving handle 131074. Handle 65538 stays invalid.",
+  "test": "These are acceptance checks to run. None has been executed for this guide.\n\n**Normal.** Run the fixture and assert the callback order, offsets, sizes, bytes, lane and handles. With real threads, assert the same per-request byte sequence, but not which pump delivers it.\n\n**Boundaries.**\n- An empty file finishes successfully with n = 0.\n- A file exactly filling the buffer succeeds, and one byte larger fails with buffer-too-small.\n- S = 8 with K = 4 gives two chunks, the second one finished.\n- A missing file gives one failed, finished callback.\n- A whole-file load with no buffer and no bind fails with no-buffer.\n- The send after M live requests returns 0.\n- K greater than the buffer size is rejected.\n- A truncated read from a fake file gives unexpected-EOF.\n\n**Control.**\n- Cancel before dispatch: one cancelled callback, invalid lane, no open.\n- Cancel between chunks: one terminal callback, no later data, and, with the proposed fix, opens equal closes.\n- Pause after chunk 1: the offset does not advance, paused callbacks repeat, and the lane stays held. After continue, the next offset is 4.\n\n**Regression.**\n- Submit many requests with L=4. No two live requests may share (channel, lane), and at most 4 may be admitted per channel.\n- Run repeated setup and shutdown with work queued under thread and address sanitizers. Require no hangs, races or leaks of loader memory or file handles.\n- Assert that no allocations happen after setup in the loader itself.",
   "evidence": [
     {
       "path": "sokol_fetch.h",
-      "start": 23,
-      "end": 27,
-      "symbol": "SFETCH_MAX_PATH"
+      "start": 2693,
+      "end": 2699,
+      "symbol": "_sfetch_desc_defaults"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 242,
-      "end": 278,
-      "symbol": "user_data"
+      "start": 1605,
+      "end": 1617,
+      "symbol": "_sfetch_make_id"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 361,
-      "end": 373,
-      "symbol": "sfetch_bind_buffer"
+      "start": 1643,
+      "end": 1693,
+      "symbol": "_sfetch_pool_init"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 1794,
-      "end": 1809,
-      "symbol": "_sfetch_thread_join"
+      "start": 1695,
+      "end": 1744,
+      "symbol": "_sfetch_pool_item_lookup"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 1823,
-      "end": 1876,
-      "symbol": "_sfetch_thread_enqueue_incoming"
+      "start": 1540,
+      "end": 1560,
+      "symbol": "_sfetch_ring_init"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 1926,
-      "end": 1941,
-      "symbol": "_sfetch_file_read"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2071,
-      "end": 2111,
-      "symbol": "_sfetch_request_handler"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2112,
-      "end": 2159,
-      "symbol": "bytes_to_read"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2162,
-      "end": 2181,
-      "symbol": "_sfetch_channel_thread_func"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2277,
-      "end": 2294,
-      "symbol": "_sfetch_emsc_get_response"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2390,
-      "end": 2431,
+      "start": 2469,
+      "end": 2496,
       "symbol": "_sfetch_channel_init"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 2433,
-      "end": 2487,
-      "symbol": "_sfetch_invoke_response_callback"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2489,
-      "end": 2533,
-      "symbol": "_sfetch_thread_dequeue_outgoing"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2535,
-      "end": 2576,
-      "symbol": "_sfetch_pool_item_free"
-    },
-    {
-      "path": "sokol_fetch.h",
-      "start": 2578,
-      "end": 2621,
+      "start": 2657,
+      "end": 2691,
       "symbol": "_sfetch_validate_request"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 2630,
-      "end": 2672,
-      "symbol": "sfetch_shutdown"
+      "start": 2541,
+      "end": 2597,
+      "symbol": "_sfetch_channel_dowork"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 2693,
-      "end": 2746,
+      "start": 2599,
+      "end": 2655,
+      "symbol": "user_outgoing"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2805,
+      "end": 2822,
       "symbol": "sfetch_dowork"
     },
     {
       "path": "sokol_fetch.h",
-      "start": 2748,
-      "end": 2804,
-      "symbol": "sfetch_cancel"
+      "start": 2150,
+      "end": 2190,
+      "symbol": "_sfetch_request_handler"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2191,
+      "end": 2238,
+      "symbol": "fetched_offset"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2243,
+      "end": 2260,
+      "symbol": "_sfetch_channel_thread_func"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 1928,
+      "end": 1942,
+      "symbol": "_sfetch_thread_dequeue_incoming"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 1884,
+      "end": 1899,
+      "symbol": "_sfetch_thread_join"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2512,
+      "end": 2538,
+      "symbol": "_sfetch_invoke_response_callback"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2734,
+      "end": 2748,
+      "symbol": "sfetch_shutdown"
+    },
+    {
+      "path": "sokol_fetch.h",
+      "start": 2824,
+      "end": 2880,
+      "symbol": "sfetch_bind_buffer"
     }
   ],
   "files": [
-    "sokol_fetch.h#L23-L27",
-    "sokol_fetch.h#L242-L278",
-    "sokol_fetch.h#L361-L373",
-    "sokol_fetch.h#L1794-L1809",
-    "sokol_fetch.h#L1823-L1876",
-    "sokol_fetch.h#L1926-L1941",
-    "sokol_fetch.h#L2071-L2111",
-    "sokol_fetch.h#L2112-L2159",
-    "sokol_fetch.h#L2162-L2181",
-    "sokol_fetch.h#L2277-L2294",
-    "sokol_fetch.h#L2390-L2431",
-    "sokol_fetch.h#L2433-L2487",
-    "sokol_fetch.h#L2489-L2533",
-    "sokol_fetch.h#L2535-L2576",
-    "sokol_fetch.h#L2578-L2621",
-    "sokol_fetch.h#L2630-L2672",
-    "sokol_fetch.h#L2693-L2746",
-    "sokol_fetch.h#L2748-L2804"
-  ],
-  "excerpted": [
-    "sokol_fetch.h"
+    "sokol_fetch.h#L2693-L2699",
+    "sokol_fetch.h#L1605-L1617",
+    "sokol_fetch.h#L1643-L1693",
+    "sokol_fetch.h#L1695-L1744",
+    "sokol_fetch.h#L1540-L1560",
+    "sokol_fetch.h#L2469-L2496",
+    "sokol_fetch.h#L2657-L2691",
+    "sokol_fetch.h#L2541-L2597",
+    "sokol_fetch.h#L2599-L2655",
+    "sokol_fetch.h#L2805-L2822",
+    "sokol_fetch.h#L2150-L2190",
+    "sokol_fetch.h#L2191-L2238",
+    "sokol_fetch.h#L2243-L2260",
+    "sokol_fetch.h#L1928-L1942",
+    "sokol_fetch.h#L1884-L1899",
+    "sokol_fetch.h#L2512-L2538",
+    "sokol_fetch.h#L2734-L2748",
+    "sokol_fetch.h#L2824-L2880"
   ],
   "blobs": {
-    "sokol_fetch.h": "f0373296ecf49898f01996272ef97f9f023c2b54"
+    "sokol_fetch.h": "b665393ee5db1272ac89a4db9c7c1604d6de7280"
   },
   "verify": {
-    "score": 1,
-    "supported": 30,
-    "unsupported": 0,
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
     "contradicted": 0,
-    "flagged": [],
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The miniaudio entry streams decoded audio through two consumer pages, orders jobs with per-object execution counters and shares cached buffers.",
+        "verdict": "unsupported",
+        "note": "No miniaudio source is among the supplied lines."
+      }
+    ],
     "overlap": 0,
-    "auditor": "openai:gpt-6.2-sol@medium",
-    "at": "2026-12-13T23:00:22.099Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:29:04.837Z"
   },
-  "brief": "An elevated engine viewport of a weathered stone and timber gatehouse centered on a matte slate floor. Its main masonry and clay roof render in realistic PBR, while outer wall sections and stacked crates materialize chunk by chunk from thin pale mint wireframe bounds. On the foreground floor, two isolated parallel channels cross crisp white admission gates, transitioning from queued wireframe cubes into two fixed lanes carrying segmented chunk dashes into the loading geometry.",
-  "summary": "Bound asynchronous file loading with per-channel queues and fixed lanes, then deliver chunks and terminal results on the application's pump thread.",
-  "upstream": "changed"
+  "brief": "An elevated engine viewport of a weathered stone and timber gatehouse centered on a matte slate floor. Its main masonry and clay roof render in realistic PBR, while outer wall sections and stacked crates materialize chunk by chunk from thin pale mint wireframe bounds. On the foreground floor, two isolated parallel channels cross crisp white admission gates, transitioning from queued wireframe cubes into two fixed lanes carrying segmented chunk dashes into the loading geometry."
 }
