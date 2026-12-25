@@ -1,0 +1,177 @@
+{
+  "id": "rigid-body-solver--avianphysics-avian",
+  "technique": "rigid-body-solver",
+  "variant": "Graph-coloured soft-step contact solver",
+  "repo": "avianphysics/avian",
+  "sha": "85e38751db4028363d02c683a8905da41f4edbaf",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Contact manifolds are greedily edge-coloured so that no body repeats within a colour, then solved on compact delta-pose bodies with warm start, a biased pass, position integration, an unbiased relax pass and a final restitution pass.",
+  "needs": "Vector and rotation maths; collision detection giving per manifold a unit normal (body 1 toward body 2), world anchors from each centre of mass, penetration depth, pre-solve normal speed, friction, restitution and persisted impulses; inverse mass and inertia; a persistent contact ID; optionally a job system with a barrier.",
+  "mechanism": "**Limits of the source.** The supplied files do not contain the normal or friction impulse kernels, effective-mass formulas, integrators, the loop that dispatches colours, or the softness, speed-cap, threshold and warm-start values. Everything under Integration marked PROPOSED fills those gaps.\n\n**Colouring (observed).** Each manifold is one graph edge. There are 24 colours; index 23 is overflow, meant for serial solving. Each colour has a bitset of body indices.\n- Two non-static bodies: take the first colour in 0..19, ascending, where both bits are clear, and set both.\n- One static body: scan 22 down to 1 and test and set only the non-static body's bit.\n- If no colour fits, use overflow.\nStatic bodies therefore never block parallelism. Kinematic bodies count as non-static, so they are not shared across parallel jobs. The source states that solving static contacts later gives them priority and reduces tunnelling.\n\nEach contact keeps a list of (colour, local index), and each colour keeps (contact ID, manifold index). Removal pops the contact's last manifold, clears the bits unless in overflow, swap-removes from the colour, and repairs the moved entry's local index.\n\n**Solver state (observed).** A body holds linear velocity v, angular velocity w, delta position dp, delta rotation dR and flags. Static or sleeping bodies have an invalid index and use a zero-velocity, identity-delta dummy with zero inverse mass and inertia. Delta poses reduce round-off far from the origin.\n\n**Dominance (observed).** D = dom1 - dom2. Static and kinematic bodies have dominance 128; dynamic bodies default to 0. If D>0, body 1 is treated as infinitely massive during preparation; if D<0, body 2 is. D≠0 selects the non-dynamic softness, otherwise the dynamic one. The warm-start, solve and restitution routines read whatever inertia they are passed. The caller that would enforce dominance there is not supplied.\n\n**Softness (observed).** With damping ratio z, frequency f in Hz, w0 = 2πf and substep h in seconds: a1 = 2z + w0·h; a2 = w0·h·a1; a3 = 1/(1+a2). Then biasRate = w0/a1 (1/s), impulseScale = a3 and massScale = a2·a3.\n\n**Geometry (observed).** Point velocity is v + w×r (2D: v + w·(-r.y, r.x)). Initial separation s0 = -penetration - (r2-r1)·n. Current separation is s = (dp2 - dp1 + dR2·r2 - dR1·r1)·n + s0. Rotated anchors are used only for s. Velocities and impulse lever arms use the fixed prepare-time anchors.\n\n**Order (observed).** A physics step has substep count S (default 6) and h = dt/S. Each substep runs velocity integration, warm start, biased solve, position integration, relax, then damping. Restitution runs once after all substeps, and impulses are stored at the end.\n\nWithin a manifold, all normal points are solved sequentially with immediate velocity updates. Friction follows only in the unbiased pass, and only for manifolds with friction > 0.",
+  "differs": "Compared with the solver2d entry's family of PGS, TGS, SoftStep and XPBD solvers, this is one soft-step pipeline built for parallel execution: greedy 24-colour edge colouring with overflow, static contacts coloured from the top down, delta-pose compact bodies, dominance-selected softness, friction only in relax, and a separate restitution pass. Choose it for large contact graphs on multiple threads. The supplied files omit the impulse kernels, so solver2d is the better reference for their formulas.",
+  "contract": "**Units.** Metres, seconds, kg. Impulses are N·s and separation is negative when penetrating. Normals, anchors, tangents, velocities and inertia are in world space. In 2D, angular quantities are scalars; in 3D, inverse inertia is a symmetric 3×3 matrix. Locked axes zero the matching inverse-mass components and inertia rows and columns.\n\n**Constraint.** Two body indices (possibly invalid), D, friction, restitution, normal n, tangents, target surface velocity (defined as body 2 minus body 1, default zero), contact ID, manifold index, and points. Each point holds r1, r2, s0, pre-solve normal speed, accumulated normal impulse J, total impulse T, and tangent impulse.\n\n**Ownership and lifetime.** The graph owns the handles and colour arrays. Bodies live in contiguous arrays; if one is swap-removed, update the moved body's index. Constraint data and delta poses are rebuilt each step. Contact impulses persist in the contact graph.\n\n**Boundaries.** Never add a static-static pair. Two valid solver indices must differ. A manifold index within a contact is not stable across manifold changes, so remove and re-add its handles when the manifold set changes.\n\n**Output.** Updated v, w, dp and dR, plus per-point impulses for the next step.",
+  "steps": [
+    "Build the body arrays and a static dummy. Gather only awake dynamic and kinematic bodies, zero dp, set dR to identity, and compute world inverse inertia with locks applied. Give each worker its own local dummy.",
+    "Build the graph: 24 colour records, per-contact handle lists, the ascending and descending greedy searches, overflow, and swap-remove with index repair. Assert that no non-overflow colour repeats a non-static body.",
+    "Prepare constraints: compute D and zero the dominant side's inverse mass and inertia. Compute s0 and the tangents. 2D tangent is (n.y, -n.x). In 3D take d=-n, project v1-v2 (linear velocities) onto the plane normal to d, and normalise to t1, with any unit perpendicular as fallback; t2=d×t1.",
+    "Implement warm start: P = k·(J·n + tangent impulses along the tangents). Subtract invM1·P and invI1·(r1×P) from body 1, and add the corresponding terms to body 2.",
+    "Implement the normal and friction kernels from the PROPOSED rules below, using the observed order: all normals, then friction only when bias is off.",
+    "Implement the substep loop, restitution, pose write-back and impulse storage. Validate serially first, then parallelise within each colour with a barrier between colours."
+  ],
+  "integration": "**Per step.** Update graph membership, prepare bodies and constraints, run S substeps, apply restitution, write back x += dp and R = dR·R, then store impulses.\n\n**PROPOSED substep.**\n1. v += h·(gravity + F·invM), and integrate torque similarly, for dynamic bodies.\n2. Warm start with k = 1.\n3. Biased solve.\n4. dp += h·v; dR = exp(h·w)·dR, renormalised.\n5. Unbiased solve.\n6. Optional damping.\n\n**PROPOSED dispatch.** Run overflow serially first, then colours 0 to 22 in order, parallel inside each. Static colours then tend to run late. Use this order for every pass.\n\n**PROPOSED normal rule.** K = n·(invM1+invM2)·n + (r1×n)·invI1·(r1×n) + (r2×n)·invI2·(r2×n), and m = 1/K (0 if K=0). Start with b=0, cm=1, ci=0.\n- If s>0: b=s/h (speculative).\n- Else if biased: b=max(biasRate·s, -vmax), cm=massScale, ci=impulseScale.\n\nWith vn = (vp2-vp1)·n: dJ = -m·cm·(vn+b) - ci·J. Set Jnew=max(0,J+dJ), apply (Jnew-J)·n, store J=Jnew, and add Jnew to T.\n\n**PROPOSED friction.** e = tangential (vp2-vp1) minus the target surface velocity. Solve the 1×1 (2D) or 2×2 (3D) tangent effective-mass system for the impulse change that cancels e. Clamp the accumulated vector's length to friction·J and apply the difference. Store the 3D impulse as a world vector and reproject it, because t1 can change between steps.\n\n**Restitution (observed rule).** Skip a point if its pre-solve speed u > -threshold, or if T equals 0. Otherwise dJ = -m·(vn + e_rest·u), clamp J+dJ to at least 0, apply the difference, and add that difference to T.\n\n**PROPOSED tuning.** S=6. Dynamic pairs z=10, f=30 Hz; non-dynamic pairs z=10, f=60 Hz; keep f ≤ 0.25/h. vmax=4 m/s; restitution threshold 1 m/s. Raise S before raising f.\n\n**PROPOSED dominance handling.** Pass zero inertia for the dominant body to every kernel, while still reading its velocity.\n\n**Fallbacks.** Overflow contacts are solved serially. If warm starting is off or a point is new, its impulses start at zero.",
+  "cost": "Let P be the number of contact points and S=6. With the proposed kernels, each step costs 6P warm-start visits, 12P normal visits (biased and relax), up to 6P friction visits, and up to P restitution visits: about 25P. For P=40,000 that is at most 1.0 million point visits per step. These are counts, not timings.\n\nObserved documented body size is 32 bytes (2D) or 56 bytes (3D), plus 16 or 32 bytes of inertia. 10,000 3D bodies are therefore about 0.88 MB. Colour bitsets take 24·N bits, about 30 kB for N=10,000 indices. Bit indices cover entity indices, including static and sleeping ones, so sparse IDs enlarge them.\n\n**Profiling plan.** Time prepare, warm start, biased solve, relax, restitution and barriers separately. Record the contact count of each colour and of overflow. Compare one thread with several on a box stack, a wide pile and one hub body. Small colours may cost more in synchronisation than they gain.",
+  "risks": "- **Race or thread-dependent results:** a colour repeats a body, a kinematic body was treated as static, or a shared dummy is written. Assert per-colour uniqueness.\n- **Wrong contact updated after removal:** the moved handle's local index was not repaired. Cross-check both mappings after random add and remove runs.\n- **Parallel speed-up vanishes:** a hub body fills the colours and spills to overflow. Log overflow size.\n- **Sinking into static ground:** static contacts run early, or the non-dynamic softness is not selected. Log D and the dispatch order.\n- **Dominant body still moves:** raw inertia was passed to the kernels.\n- **Bouncing or energy gain:** relax still has bias, warm-start impulses are stale, or T is never set correctly. Log J before and after each pass.\n- **Friction drift in 3D:** tangent impulses were reused in a changed basis. Store world vectors.\n- **Fast spinners penetrate:** anchors and normal are fixed for the whole step. Use smaller dt or refresh manifolds.",
+  "fixture": "2D, one substep, using the PROPOSED kernels and values. Gravity is zero.\n\n**Setup.** Static ground is body 1; body 2 has mass 1 kg. n=(0,1), r1=(0,1), r2=(0,-0.5), penetration 0.01 m, v2=(0,-1), w2=0, J=0, friction 0.5, restitution 0.5, pre-solve speed u=-1. dt=1/60 and h=1/360.\n\n**Preparation.** D=128, so body 1 is immovable and the non-dynamic softness applies. s0 = -0.01+1.5 = 1.49, so s=-0.01. r2×n=0, so m=1.\n\n**Softness (z=10, f=60).** w0=376.99112; w0·h=1.047198; a1=21.047198; a2=22.04058; a3=0.043402. So biasRate=17.91170, massScale=0.956598 and impulseScale=0.043402.\n\n**Biased pass.** b=-0.179117. dJ=0.956598×1.179117=1.127941. J=1.127941 and v2.y=+0.127941.\n\n**Integrate.** dp2.y=0.000355, so s=-0.009645.\n\n**Relax.** b=0, so dJ=-0.127941. J=1.000000 and v2.y=0. Friction impulse is 0.\n\n**Restitution.** u=-1 sits exactly on the threshold and is not skipped. dJ=-(0+0.5×(-1))=0.5. The expected result is J=1.5, v2=(0,0.5) and w2=0, within 1e-5.",
+  "test": "These are tests to run; none have been executed here.\n\n**Normal.** Run the fixture and match every value within 1e-5. A dynamic pair of equal masses with no external force must conserve linear momentum within floating-point tolerance.\n\n**Colouring.** Add, in order, dynamic A-B, dynamic B-C, static contacts for A, B and C, then a second static manifold for A. Expect colours 0, 1, 22, 22, 22, 21.\n\n**Boundaries.**\n- A hub with 21 dynamic contacts to distinct bodies gets colours 0–19, then 23.\n- A fresh hub with 23 static contacts gets colours 22 down to 1, then 23.\n- friction=0 produces no tangent impulse.\n- u=-0.999 skips restitution; T=0 also skips it.\n- Zero tangential velocity in 3D yields finite orthonormal tangents.\n\n**Regression.** Randomly add and remove manifolds, including the middle of a colour. After each operation, every handle must point back to its own contact ID and manifold index, and non-overflow bitsets must match the live constraints. Compare serial and multithreaded states over 1,000 steps with identical inputs; require identical results if the colour order and build flags are fixed. For a resting box stack, require finite state, non-negative J, and penetration that does not keep growing.",
+  "evidence": [
+    {
+      "path": "src/dynamics/solver/constraint_graph.rs",
+      "start": 52,
+      "end": 64,
+      "symbol": "DYNAMIC_COLOR_COUNT"
+    },
+    {
+      "path": "src/dynamics/solver/constraint_graph.rs",
+      "start": 209,
+      "end": 264,
+      "symbol": "push_manifold"
+    },
+    {
+      "path": "src/dynamics/solver/constraint_graph.rs",
+      "start": 266,
+      "end": 287,
+      "symbol": "ContactManifoldHandle"
+    },
+    {
+      "path": "src/dynamics/solver/constraint_graph.rs",
+      "start": 298,
+      "end": 338,
+      "symbol": "pop_manifold"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 119,
+      "end": 150,
+      "symbol": "relative_dominance"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 157,
+      "end": 189,
+      "symbol": "initial_separation"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 214,
+      "end": 255,
+      "symbol": "warm_start"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 258,
+      "end": 307,
+      "symbol": "USE_BIAS"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 309,
+      "end": 345,
+      "symbol": "friction_part"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 350,
+      "end": 399,
+      "symbol": "apply_restitution"
+    },
+    {
+      "path": "src/dynamics/solver/contact/mod.rs",
+      "start": 419,
+      "end": 441,
+      "symbol": "compute_tangent_directions"
+    },
+    {
+      "path": "src/dynamics/solver/softness_parameters/mod.rs",
+      "start": 64,
+      "end": 79,
+      "symbol": "compute_coefficients"
+    },
+    {
+      "path": "src/dynamics/solver/schedule.rs",
+      "start": 53,
+      "end": 71,
+      "symbol": "SubstepSolverSystems"
+    },
+    {
+      "path": "src/dynamics/solver/schedule.rs",
+      "start": 191,
+      "end": 212,
+      "symbol": "run_substep_schedule"
+    },
+    {
+      "path": "src/dynamics/solver/solver_body/mod.rs",
+      "start": 98,
+      "end": 121,
+      "symbol": "velocity_at_point"
+    },
+    {
+      "path": "src/dynamics/solver/solver_body/mod.rs",
+      "start": 278,
+      "end": 289,
+      "symbol": "DUMMY"
+    },
+    {
+      "path": "src/dynamics/solver/solver_body/mod.rs",
+      "start": 438,
+      "end": 464,
+      "symbol": "effective_inv_mass"
+    }
+  ],
+  "files": [
+    "src/dynamics/solver/constraint_graph.rs#L52-L64",
+    "src/dynamics/solver/constraint_graph.rs#L209-L264",
+    "src/dynamics/solver/constraint_graph.rs#L266-L287",
+    "src/dynamics/solver/constraint_graph.rs#L298-L338",
+    "src/dynamics/solver/contact/mod.rs#L119-L150",
+    "src/dynamics/solver/contact/mod.rs#L157-L189",
+    "src/dynamics/solver/contact/mod.rs#L214-L255",
+    "src/dynamics/solver/contact/mod.rs#L258-L307",
+    "src/dynamics/solver/contact/mod.rs#L309-L345",
+    "src/dynamics/solver/contact/mod.rs#L350-L399",
+    "src/dynamics/solver/contact/mod.rs#L419-L441",
+    "src/dynamics/solver/softness_parameters/mod.rs#L64-L79",
+    "src/dynamics/solver/schedule.rs#L53-L71",
+    "src/dynamics/solver/schedule.rs#L191-L212",
+    "src/dynamics/solver/solver_body/mod.rs#L98-L121",
+    "src/dynamics/solver/solver_body/mod.rs#L278-L289",
+    "src/dynamics/solver/solver_body/mod.rs#L438-L464"
+  ],
+  "blobs": {
+    "src/dynamics/solver/constraint_graph.rs": "e3304da8dfa03a9c89448466897adec5b1c2f56f",
+    "src/dynamics/solver/contact/mod.rs": "8a21c56b0125729a98d15faab22fc348dbdf54f5",
+    "src/dynamics/solver/softness_parameters/mod.rs": "1341311916cf8a43e9c6c89dc4ce8a70a243f20a",
+    "src/dynamics/solver/schedule.rs": "5e067e9c5882b742076ca7302cfe4a5814850791",
+    "src/dynamics/solver/solver_body/mod.rs": "46421a4c5ada2dfaa7cc93103b733dbae93b8629"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "Pose write-back is x += dp and R = dR·R.",
+        "verdict": "unsupported",
+        "note": "The supplied lines name a finalize stage but do not show the write-back formulas."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:58:19.031Z"
+  },
+  "brief": "Close three-quarter in-engine view of six large grey crates stacked three, two, one on a dark floor, with slight gaps between side neighbours. Overlay thin glowing links through contact points, joining touching crates and anchoring the bottom crates to the floor. Use four vivid colours, never repeating one on the same crate. All three floor links share one colour, showing that the static floor causes no conflict. No text, numbers, logos or interface."
+}

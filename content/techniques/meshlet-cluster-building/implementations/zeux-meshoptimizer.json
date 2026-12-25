@@ -1,0 +1,181 @@
+{
+  "id": "meshlet-cluster-building--zeux-meshoptimizer",
+  "technique": "meshlet-cluster-building",
+  "variant": "Cone-weighted greedy and spatial clustering",
+  "repo": "zeux/meshoptimizer",
+  "sha": "67a14bf4845963b35b67f857234ab3baf62260d9",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Partition an indexed triangle mesh into bounded clusters, either by growing them across shared vertices or by recursively splitting sorted triangle orders.",
+  "needs": "You need:\n- Indexed triangles and float xyz positions.\n- Arrays, a square root and recursion. SIMD and a GPU are not needed.\n- Limits Vmax (3..256 unique vertices) and Tmax (1..512 triangles), with 1 ≤ Tmin ≤ Tmax.\n\nThe greedy builder also takes cone_weight w in [0,1] and split_factor ≥ 0. The spatial builder takes fill_weight ≥ 0.",
+  "mechanism": "All of this section is observed behaviour. The public type and allocator declarations were not available, and bounding-sphere and cone culling code is outside this guide.\n\n**Why greedy growth works.** Triangles that reuse vertices pack more surface under the vertex limit. Distance keeps a cluster compact, and normal alignment keeps its normal cone narrow.\n\n**Precomputation.**\n- Each triangle gets a centroid (mean of its three positions) and a unit normal (zero if degenerate).\n- A is the mean true triangle area. The expected radius is R = 0.5·sqrt(A·Tmax), in position units.\n- Vertex-to-triangle adjacency is built. A vertex's *live count* is the number of unemitted triangles in its list. Emission swap-removes the triangle from each corner's list.\n\n**Candidate choice.** Every live triangle touching a current meshlet vertex is a candidate. `extra` is the number of its corners not yet in the meshlet. The first matching rule gives its priority (lower wins):\n1. extra = 0 gives 0.\n2. Any corner with live count 1 gives 1.\n3. At least two corners with live count 2 gives 1 + extra.\n4. Otherwise 2 + extra.\n\nEqual priorities are ranked by the lower score = (1 + (d/R)(1−w)) · max(0.001, 1 − w·dot(n_t, n_m)).\n\nHere d is the distance from the triangle centroid to the mean meshlet centroid, and n_m is the normalized sum of member normals.\n\n**Running out of neighbours.** A KD-tree returns the nearest unemitted centroid to the meshlet centroid. A *split* flag is set only here, when the meshlet has at least Tmin triangles, split_factor > 0 and distance > R·split_factor.\n\n**Seeds.** If split is set, or the candidate does not fit, a seed replaces the candidate. Seeds favour a low sum of corner live counts, then proximity to the componentwise minimum of all centroids.\n\nThe split flag is still passed to the append step. That step starts a new meshlet if the chosen triangle overflows a limit **or** split is set. So a fitting seed joins the current meshlet only when split is false. After a forced split it always starts a new one.\n\n**Spatial alternative.** Recursive cuts of axis-sorted triangle lists minimize a surface-area-times-count cost, plus a penalty for underfilled parts. It uses no adjacency or normals.",
+  "contract": "**Inputs.** 32-bit indices (count divisible by 3, each below the vertex count) and positions in any consistent model-space unit. The observed API takes a byte stride of 12..256, divisible by 4.\n\n**Output.**\n- A uint32 `meshlet_vertices` array of global vertex ids.\n- A byte `meshlet_triangles` array, three local ids per triangle.\n- One record per meshlet with named fields vertex_offset, vertex_count, triangle_offset and triangle_count. triangle_offset counts bytes (3 per triangle). The supplied files do not show the record's declared field order, so define your own layout.\n- The return value is the meshlet count.\n\n**Capacity (caller-owned).** `meshlet_vertices` and `meshlet_triangles` need at most index_count entries each. The record bound is max(ceil(index_count/(Vmax−2)), ceil(T/Tmax)), where T is the triangle count. For the greedy flexible and spatial builders, size it with Tmin in place of Tmax.\n\n**Scratch.** Scratch lives only for one build. `used[v]` is a signed 16-bit local id, or −1 when v is absent from the open meshlet.\n\n**Boundaries.** Zero indices returns 0. Disconnected components are reached through the KD-tree. A meshlet may then span a gap if split is disabled or the meshlet is below Tmin.",
+  "steps": [
+    "**Append and flush.** Count corners with used = −1. Flush if vertex_count + extra > Vmax, or triangle_count = Tmax, or split is set. To flush: store the record, reset that meshlet's used entries to −1, advance vertex_offset by vertex_count and triangle_offset by 3·triangle_count, and zero both counts. Then assign local ids to new vertices and write three bytes. Return whether a flush occurred. After the last triangle, store any non-empty meshlet.",
+    "**Geometry and adjacency.** Compute centroids, unit normals and summed area. Count triangles per vertex, prefix-sum the offsets and fill the lists. Keep the counts mutable as live counts. Allocate one emitted byte per triangle.",
+    "**Nearest-centroid KD-tree (leaf size 8).** Split on the axis of largest variance at its mean, with values below the mean going left. Make a leaf if a side would be empty or depth reaches 50. Also make a leaf if a side has at most 4 items (or at least count−4) and count ≤ 64. Query the side holding the point first. Visit the other only if the plane distance is ≤ the best distance. Skip emitted items and accept only strictly closer ones. Optionally mark exhausted nodes inactive.",
+    "**Greedy loop.** The first triangle is the one whose centroid is nearest the minimum corner. Each later iteration: find the best neighbour, else query the KD-tree and set split, else stop. Re-seed if needed, then append. If the append flushed, zero the centroid and normal sums. Remove the triangle from adjacency, add its centroid and normal to the sums, and mark it emitted.",
+    "**Seed pool.** Keep up to 256 seeds. On re-seed: drop emitted ones, truncate to at most 252, and add up to 4 from the open meshlet. For each meshlet vertex, take its live neighbour with the lowest live-count sum (first wins ties). Offer it to a 4-slot unsorted table. It overwrites the first slot with a larger sum, or an equal sum and distance ≥ its own. Then pick the pool entry with the smallest (sum, corner distance), keeping the first on exact ties. If the pool is empty, keep the original candidate.",
+    "**Spatial preparation.** For each triangle build an AABB and use its centre as the sort key. Make three id orders sorted by x, y and z. The observed code uses a 3-pass, 10-bit radix sort that ignores the lowest 2 key bits.",
+    "**Spatial recursion and packing.** Apply the rules under integration. At each cut, stably partition the other two orders by side and recurse left, then right. Mark a 1 at the start of each leaf in a boundary array. Finally, feed triangles in x-order through the append step, with split = boundary and i > 0."
+  ],
+  "integration": "**Greedy order (observed).** Candidate, optional KD fallback, optional re-seed, append and flush, adjacency removal, accumulation. Re-seeding therefore sees live counts that still include the chosen triangle. The non-flexible entry point is the flexible one with Tmin = Tmax and split_factor = 0.\n\n**Spatial leaf.** Stop when count ≤ Tmax and unique vertices ≤ Vmax.\n\n**Spatial parameters.**\n- m = floor(Vmax/3) if count ≤ Tmax and that value is below Tmin; otherwise m = Tmin.\n- F = Vmax if count ≤ Tmax; otherwise F = Tmax.\n- The cut step is Tmax when Tmin = Tmax and count > Tmax; otherwise 1.\n\n**Divisible(n).** If 2m ≤ Tmax, require n ≥ m. Otherwise require n mod m ≤ floor(n/m)·(Tmax − m).\n\n**Admissible cuts.** aligned means count ≥ 2m and Divisible(count). Left size L runs from m in increments of step, while L−1 < count−m if aligned, else L−1 < count−1. L must be Divisible. If aligned, the right size Rn = count−L must be too.\n\n**Cost.** cost = a_L·L + a_R·Rn + fill_weight·(a_L·rest_L + a_R·rest_R).\n- a = sx·sy + sy·sz + sz·sx of each side's box.\n- rest = ceil(f/F)·F − f.\n- When count > Tmax, f is the side's triangle count.\n- When count ≤ Tmax, the observed code uses the left prefix's unique-vertex count as f for **both** sides.\n\nTake the lowest cost over cuts and axes.\n\n**Fallback.** If no cut is admissible or depth ≥ 50, chunk the x-order into up to Tmax triangles. If a chunk exceeds Vmax vertices, emit floor(Vmax/3) triangles instead.\n\n**Over-bound guard (observed).** Let B be the record bound using Tmin, N the number of boundary marks, and P the marks not yet processed. Ignore a mark if N > B and written + P ≥ B. Limit-driven flushes still apply.\n\n**Connecting output.** Upload the three arrays. A consumer reads global id = meshlet_vertices[vertex_offset + meshlet_triangles[triangle_offset + k]].\n\n**Proposed starting values (not from the source).** Vmax 64, Tmax 96, Tmin 32, w 0.25, split_factor 2, fill_weight 0.5. Tune them on your own assets.\n\n**Proposed safeguards.** Reject non-finite positions and triangles with repeated indices before building. A linear nearest-centroid scan can replace the KD-tree in a first prototype, but tie results may differ and it is quadratic on highly disconnected input.",
+  "cost": "These are derived estimates, not measurements. T is triangles and V is vertices.\n\n**Greedy work.** Each neighbour search visits about meshlet_vertices × average live valence entries. With 64 × 6 that is at most about 384 candidates per emitted triangle. High-valence fans are much worse. KD queries add roughly log T each on well-spread data, with no guaranteed bound.\n\n**Greedy scratch, bytes.**\n- Adjacency: 12T + 8V.\n- Centroid and normal: 24T.\n- Emitted flags: T.\n- KD ids: 4T.\n- KD nodes (2T × 8): 16T.\n- used: 2V.\n\nTotal is 57T + 10V, about 62 MB for T = 1e6 and V = 0.5e6.\n\n**Spatial scratch.** With scratch 16T, boxes 24T, orders 12T, boundary T and used 2V, the total is about 53T + 2V. Balanced recursion costs O(T log T). Very uneven cuts cost more, limited by the depth cap.\n\n**Profiling plan.** Time adjacency and geometry, neighbour search, KD queries and re-seeding separately. Record candidates per triangle, KD calls, mean vertex and triangle fill, and meshlet count, across a grid, a high-valence fan and many disjoint triangles.",
+  "risks": "| Symptom | Likely cause | Diagnostic |\n|---|---|---|\n| Wrong or garbled triangles | used not reset on flush, or triangle_offset treated as a triangle index | Reconstruct global triples and compare them as a multiset with the input |\n| Many underfilled meshlets | split_factor too small, fragmented mesh, or vertex-bound topology | Log the flush reason |\n| Scattered clusters | split disabled across disconnected parts | Plot each meshlet's bounds |\n| Poor normal cones | w too low, or inconsistent winding | Histogram dot(n_t, n_m) |\n| Crash with seeds | Pool not truncated to 252 before adding 4 | Assert pool size ≤ 256 |\n| Slow build | High valence, or emitted triangles not removed from adjacency | Count candidate visits |\n| Different results between ports | Adjacency order after swap-remove, tie comparisons or float rounding | Trace the chosen triangle per step |\n| Record overflow | Buffer sized with Tmax while clusters may stop at Tmin | Size with Tmin |",
+  "fixture": "**Input.** Greedy builder, Vmax = 4, Tmin = Tmax = 2, w = 0, split_factor = 0.\n- Vertices 0..5: (0,0,0), (1,0,0), (0,1,0), (1,1,0), (2,0,0), (2,1,0).\n- Triangles: T0 (0,1,2), T1 (2,1,3), T2 (1,4,3), T3 (3,4,5).\n\n**Setup.**\n- Each true area is 0.5, so R = 0.5·sqrt(0.5·2) = 0.5.\n- The corner is (1/3, 1/3, 0), so T0 starts.\n- Initial live counts for v0..v5 are 1,3,2,3,2,1.\n\n**Step 1.** Emit T0. Live counts become 0,2,1,3,2,1.\n\n**Step 2.** T1 has a corner with live count 1, so priority 1. T2 has two corners with count 2 and extra = 2, so priority 3. T1 wins and fits. Live counts become 0,1,0,2,2,1.\n\n**Step 3.** The meshlet centroid is (0.5, 0.5).\n- T2 and T3 both have priority 1.\n- T2: d = 0.850, score 2.700.\n- T3: d = 1.179, score 3.357.\n- T2 is chosen but overflows, so re-seed.\n- v1 offers T2 with sum 5 and corner distance 1.000.\n- v3 sees T3 first after swap-removal. It offers T3 with sum 5 and distance 1.374.\n- The seed is T2. The append flushes.\n\n**Step 4.** T3 joins the new meshlet. Then no live triangles remain.\n\n**Expected output.**\n- Count 2.\n- meshlet_vertices = [0,1,2,3, 1,4,3,5].\n- meshlet_triangles = [0,1,2, 2,1,3, 0,1,2, 2,1,3].\n- Record 0: vertex_offset 0, vertex_count 4, triangle_offset 0, triangle_count 2.\n- Record 1: vertex_offset 4, vertex_count 4, triangle_offset 6, triangle_count 2.",
+  "test": "These are proposed tests. None have been run, and no test files were supplied.\n\n**Normal.** Run the fixture and require exact equality. On a 100×100 quad grid, run both builders and require:\n- every input triangle appears exactly once with its winding;\n- every meshlet is within Vmax and Tmax;\n- local ids are below vertex_count;\n- offsets are contiguous;\n- the count is within the bound.\n\n**Boundary.**\n- Empty input returns 0.\n- One triangle gives one meshlet.\n- Vmax 3 with Tmax 1 gives one meshlet per triangle.\n- Vmax 256 keeps local ids at most 255.\n- Coincident centroids and zero-area triangles terminate.\n\n**Split regression.** Use two 2-triangle quads far apart, with Vmax 64, Tmax 96, Tmin 1 and w 0.\n- With split_factor 2, expect two meshlets, even though the seed would fit.\n- With split_factor 0, expect one.\n\n**Spatial regression.** Use the same two quads with Vmax 4, Tmax 2, Tmin 2 and fill_weight 0. Expect two meshlets, each holding one quad.\n\n**Determinism.** Two runs on identical input must produce identical bytes.",
+  "evidence": [
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 173,
+      "end": 179,
+      "symbol": "getMeshletScore"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 181,
+      "end": 199,
+      "symbol": "getMeshletCone"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 201,
+      "end": 240,
+      "symbol": "computeTriangleCones"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 243,
+      "end": 299,
+      "symbol": "appendMeshlet"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 320,
+      "end": 357,
+      "symbol": "best_priority"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 377,
+      "end": 429,
+      "symbol": "kMeshletAddSeeds"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 447,
+      "end": 470,
+      "symbol": "selectSeedTriangle"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 557,
+      "end": 569,
+      "symbol": "kMeshletMaxTreeDepth"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 586,
+      "end": 642,
+      "symbol": "kdtreeNearest"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 720,
+      "end": 734,
+      "symbol": "radixFloat"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 833,
+      "end": 860,
+      "symbol": "bvhDivisible"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 886,
+      "end": 933,
+      "symbol": "bvhPivot"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 952,
+      "end": 998,
+      "symbol": "bvhPackTail"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1040,
+      "end": 1044,
+      "symbol": "max_vertices_conservative"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1084,
+      "end": 1094,
+      "symbol": "meshlet_expected_radius"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1155,
+      "end": 1193,
+      "symbol": "split"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1198,
+      "end": 1227,
+      "symbol": "emitted_flags"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1238,
+      "end": 1241,
+      "symbol": "meshopt_buildMeshletsFlex"
+    },
+    {
+      "path": "src/clusterizer.cpp",
+      "start": 1345,
+      "end": 1369,
+      "symbol": "meshlet_pending"
+    }
+  ],
+  "files": [
+    "src/clusterizer.cpp#L173-L179",
+    "src/clusterizer.cpp#L181-L199",
+    "src/clusterizer.cpp#L201-L240",
+    "src/clusterizer.cpp#L243-L299",
+    "src/clusterizer.cpp#L320-L357",
+    "src/clusterizer.cpp#L377-L429",
+    "src/clusterizer.cpp#L447-L470",
+    "src/clusterizer.cpp#L557-L569",
+    "src/clusterizer.cpp#L586-L642",
+    "src/clusterizer.cpp#L720-L734",
+    "src/clusterizer.cpp#L833-L860",
+    "src/clusterizer.cpp#L886-L933",
+    "src/clusterizer.cpp#L952-L998",
+    "src/clusterizer.cpp#L1040-L1044",
+    "src/clusterizer.cpp#L1084-L1094",
+    "src/clusterizer.cpp#L1155-L1193",
+    "src/clusterizer.cpp#L1198-L1227",
+    "src/clusterizer.cpp#L1238-L1241",
+    "src/clusterizer.cpp#L1345-L1369"
+  ],
+  "blobs": {
+    "src/clusterizer.cpp": "d4c373508657d0f7f671f388ebcd79e521be0d8e",
+    "src/meshletutils.cpp": "7f1c5b85e50e66a47e3288b6d1b9b79d2e9abcbd"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:54:52.192Z"
+  },
+  "brief": "In-engine view of a weathered stone creature bust, filling the frame against a dark backdrop. Its surface splits into compact coloured meshlet patches. On the cheek, one patch is still growing: a bright rim marks its edge, a few adjacent triangles glow faintly as candidates, and the best one lifts slightly toward it. Thin fine lines show aligned surface normals fanning in a narrow cone above the patch. Unclaimed triangles remain bare grey wireframe. No text."
+}

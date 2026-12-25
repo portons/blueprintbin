@@ -1,0 +1,201 @@
+{
+  "id": "gaussian-splatting--sparkjsdev-spark",
+  "technique": "gaussian-splatting",
+  "variant": "globally sorted WebGL2 splats",
+  "repo": "sparkjsdev/spark",
+  "sha": "71fa92749a8036ba8ff9d067a2e629b222645add",
+  "tech": "GLSL / TypeScript / Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Splats from all objects go into one indexed texture set, a CPU worker orders them far-to-near from GPU-read depth keys, and instanced screen-space ellipses are alpha-blended with Gaussian falloff.",
+  "needs": "WebGL2 or equivalent: integer textures, texelFetch, instancing, multiple render targets, array textures (or your own layout), asynchronous pixel readback, and a worker thread. Knowledge of 3D covariance, quaternions and premultiplied blending. Camera looks down -z in view space, with a perspective or orthographic projection matrix P.",
+  "mechanism": "OBSERVED. Why it works: alpha compositing depends on order. One index space across all objects lets one sort interleave their splats correctly.\n\nAccumulation: each visible object gets a contiguous range, its start padded to a texture-row multiple. A GPU pass writes splat data and a per-splat depth key into an extra RGBA8 attachment (4 bytes per splat). The compact format stores centres relative to the camera position and stores half the opacity.\n\nSorting: keys are read back and sorted descending, so farthest is drawn first. 16-bit keys are half-float bit patterns. A counting sort accepts only values below 0x7C00. 32-bit keys are float bit patterns. Only values below 0x7F800000 are accepted, which rejects +infinity, NaN and anything with the sign bit set. Accepted keys are bit-inverted and sorted by two stable 16-bit radix passes. Ties keep index order. The count of accepted keys becomes the instance count.\n\nDrawing: instance i reads texel x=(i>>2)&4095, y=i>>14, channel i&3 of a 4096-wide RGBA32UI ordering texture. Index 0xFFFFFFFF means skip.\n\nProjection: the 3D covariance Σ (from RS·RSᵀ, where S holds linear standard deviations) is projected by the Jacobian at the centre. Its 2×2 eigen-decomposition gives the quad axes, in pixels.\n\nLimits of the supplied files: the depth-key shader, packed encodings, quad geometry, shader helper functions, texture width constants and the worker's JavaScript wrapper are absent. Radial versus view-Z sorting is an option (radial by default), but its arithmetic is not shown.",
+  "differs": "Brush projects, sorts visible IDs by camera z, then builds per-tile intersection lists. This design instead draws one instanced quad per splat and leaves compositing to hardware blending, with a CPU radix sort fed by GPU readback. It fits WebGL2 and mixing with an existing raster scene, but the order can lag the camera and overdraw is uncontrolled. Its quad extent is a fixed k-sigma (sqrt 8, wider for expanded opacity), whereas Brush derives support from peak opacity.",
+  "contract": "Inputs per splat: centre (world units), linear standard deviations (3), unit quaternion, RGB, opacity a. Compact storage holds a/2; a>1 is an expanded level-of-detail range (decoded 1..2). Alternatively a symmetric covariance replaces scale and quaternion.\n\nSpaces: accumulator space is world, or world minus the accumulation camera position. View space has visible points at z<0. Covariance after projection is in pixel². Offsets are converted to NDC by 2/(renderSize·focalAdjustment).\n\nOwnership and lifetime: the renderer owns three accumulators. 'display' is what is drawn, 'current' is the newest generated (possibly the same object), and the rest are free. It also owns the ordering texture, which grows in 16384-index rows, and a reusable readback buffer. Disposal releases all of these and the worker.\n\nOutput: premultiplied RGBA (default), depth-tested, with no depth write, in the transparent pass. Colour is converted sRGB to linear when the output space is not sRGB.\n\nPROPOSED minimal storage (not the upstream packing): four RGBA32F texels per splat: (centre, a), (scales, 0), (quaternion xyzw), (rgb, 0). Store a directly. Use quad corners (±1, ±1).",
+  "steps": [
+    "Sorter first. 32-bit: for each index with unsigned key < 0x7F800000, invert the key. Histogram both 16-bit halves (65536 bins each) and take exclusive prefix sums. Scatter (inverted key, index) by the low half into scratch, then scatter the index by the high half. Return the order and the accepted count. 16-bit option: 0x7C01 bins, offsets assigned from the highest key down, one stable scatter.",
+    "Shared store: concatenate objects into one index range, recording (object, base, count, contentVersion, mappingVersion). Write splat data in one space. PROPOSED: compute the key d as distance from the eye (or dot(p - eye, forward)) as float bits. Write 0xFFFFFFFF for padding, hidden splats and d<0, so they are never drawn.",
+    "Ordering draw: upload the order to the 4096-wide RGBA32UI texture with height max(1, ceil(N/16384)). Draw a quad with instance count equal to the accepted count and fetch the splat index as described.",
+    "Vertex stage: transform the centre, cull, build Σ, project, add blur, rescale alpha, eigen-decompose and offset the corners (equations in integration).",
+    "Fragment stage: discard outside the k-sigma circle, apply falloff, discard low alpha, premultiply.",
+    "Scheduling: add change detection, the three-buffer handoff and asynchronous readback so that only a sort matching the drawn index mapping is ever used."
+  ],
+  "integration": "OBSERVED defaults: k0=sqrt(8), minPx=0, maxPx=512, minAlpha=0.5/255, preBlur=0, blur=0.3, clipXY=1.4, falloff=1, focalAdjustment=1, aperture=0, sortPrecision=32, min sort interval 0 ms. The source suggests sqrt(4) to sqrt(9) for k0.\n\nDecode: stored compact alpha is doubled. Discard if zero or below minAlpha. Clamp RGB to ≥0. k=k0. If a>1: a=min(4a-3,5) and k=k0+0.7(a-1). With optional LoD inflation: multiply scales by cbrt(exp((a²-1)/e)) and set a=1, applied before k is widened, so k=k0.\n\nCull if view z≥0, |clip.z|≥clip.w, or |clip.x| or |clip.y| > clipXY·clip.w.\n\nProjection: fx=0.5·W·fa·P00, fy=0.5·H·fa·P11. Perspective rows: gu=(fx/z, 0, -fx·x/z²), gv=(0, fy/z, -fy·y/z²). Orthographic: gu=(fx,0,0), gv=(0,fy,0). A=guᵀΣgu, D=gvᵀΣgv, B=guᵀΣgv. A+=preBlur, D+=preBlur.\n\nB_full=blur. If focal distance F>0 and aperture θ>0: rho=|(-z-F)/z|·fx·tan(θ/2) and B_full=clamp(rho², blur, maxPx²). det0=AD-B². Add B_full to A and D. det=AD-B². a*=sqrt(max(0,det0/det)). Cull if a<minAlpha.\n\nAxes: m=(A+D)/2, h=(A-D)/2, q=sqrt(h²+B²), l1=m+q, l2=max(0,det/l1). v1=normalize(h≥0 ? (q+h,B) : (B,q-h)), or (1,0) if zero. v2=(v1.y,-v1.x). ri=min(maxPx, k·sqrt(li)). Cull if both ri<minPx. NDC = centre_ndc + 2·(cx·v1·r1 + cy·v2·r2)/(fa·(W,H)). Emit clip position (NDC.xy·w, clip.z, w). uv=k·(cx,cy).\n\nFragment: s=|uv|²; discard if s>k². If a≤1: alpha=mix(a, a·exp(-s/2), falloff). Else E=exp((a²-1)/e) and alpha=mix(1, 1-(1-exp(-s/2))^E, falloff). Discard if alpha<minAlpha. Blend (proposed explicit state): ONE, ONE_MINUS_SRC_ALPHA.\n\nUpdate order (observed):\n1. Camera changed if it moved >0.001 units from the last sorted position, or dot(forward, sortedForward)<0.999.\n2. Take a free buffer. The mapping changes if range count, object, base, count or object mappingVersion differs. A content version change alone keeps the mapping.\n3. On automatic updates, skip if neither camera nor content changed. Skip if the mapping differs from display while a sort is running. A skipped buffer returns to the free list.\n4. Generate. If its mapping equals display's, swap it into display at once and reuse the old order (briefly stale). Otherwise keep display and free the old current if it is not display. The new buffer becomes current and the sort is marked dirty.\n5. Sort only when dirty, idle and the mapping is still valid, honouring the minimum interval (the source also yields 1 ms before readback). After upload, if current still has the sorted mapping version, make it display. Request a redraw and repeat if dirty.\n\nPROPOSED: wrap the sort in try/finally so a worker or readback failure cannot leave the busy flag set. The supplied code has no such guard. Until the first sort finishes, draw zero instances.",
+  "cost": "DERIVED for N splats, 32-bit sort: 4N bytes of keys, 8N scratch, 4N order, plus 512 KiB of histograms, so about 16N bytes + 0.5 MiB (about 16.5 MB at N=1e6), excluding copies. Work is two passes over the keys (histogram, scatter), one over accepted entries, and 131072 prefix steps. The 16-bit path needs about 8N bytes plus about 124 KiB, at coarser depth resolution.\n\nGPU: ordering costs 4 bytes per slot, rounded to 64 KiB rows. Readback moves 4N bytes per sort. PROPOSED storage is 64 bytes per splat plus a 4-byte key, about 204N bytes across three buffers. Vertex work is 4 per accepted splat if the quad is indexed. Fragment work is about 4·r1·r2 pixels per visible quad and usually depends strongly on overdraw.\n\nProfile separately: generation GPU time, readback latency, worker sort time, upload time and draw time. Sweep N, resolution, k0 and maxPx. A draw time that falls with resolution indicates a fill-rate limit. No timings were measured here.",
+  "risks": "Popping or wrong layering after fast rotation: the order lags the data, or view-Z keys are used. Log sort latency and try radial keys.\nGarbage or missing splats after adding or removing objects: an order was applied to a different mapping. Assert the mapping versions match.\nUpdates stop for good: the busy flag stayed set after an error. Add the guard.\nJitter far from the origin: compact centres lack precision. Store them relative to the camera.\nDim or doubly bright splats: the half-alpha encode and decode are mismatched.\nWashed-out colour: wrong sRGB/linear choice or blend state.\nNaNs with blur=0 and a degenerate Σ: det or l1 is zero. PROPOSED: cull when det≤0.\nHard-edged large splats: maxPx clamps the quad while uv still spans k, compressing the Gaussian.\n16-bit banding or swapping: distances share a half-float value. Use 32-bit.\nPadding drawn as splats: padding keys were not invalid.",
+  "fixture": "Viewport 1000×1000, P00=P11=2, fa=1, so f=1000. Splat at view (0,0,-10), isotropic σ=0.02, a=0.8, RGB (1,0.5,0), default settings.\n\nProjection: gu=(-100,0,0), so A=D=10000·0.0004=4 and B=0. det0=16. After blur A=D=4.3 and det=18.49. The alpha factor is 4/4.3=0.93023, so a=0.744186.\n\nAxes: l1=l2=4.3, q=h=0, so v1=(1,0) and v2=(0,-1). r=sqrt(8·4.3)=5.8652 px, which is 0.011730 NDC.\n\nFragment at uv=(1,0): alpha=0.744186·e^-0.5=0.451372. Premultiplied output is (0.451372, 0.225686, 0, 0.451372). At the quad corner s=16>8, so it is discarded.\n\nSort: depths [2, 5, +inf, 3, 5] give order [1,4,3,0] and count 4, in both 16-bit (0x4000, 0x4500, 0x7C00, 0x4200, 0x4500) and 32-bit modes.",
+  "test": "These are tests to run; none were executed here.\nNormal: reproduce the fixture with tolerance 1e-4 on CPU math and 2/255 on rendered pixels at the matching uv.\nSort: compare with a stable descending reference on random keys, including ties, 0, +inf, NaN, negative values and -0.0. Output and count must match exactly. Test lengths 0, 1, 7, 8, 9 and above 16384.\nAddressing: instance 16385 must read row 1, texel 0, channel 1.\nExpanded opacity: stored compact 0.75 decodes to 1.5 and remaps to 3, so k=4.2284. E≈18.973, and at s=8 alpha≈0.296.\nCulling: z=0 and a centre beyond 1.4·w are culled. A centre at 1.3·w survives.\nRegression: two interleaved objects composite the same as when merged into one. Add or remove an object during an artificially delayed sort: no frame may pair an order with another mapping. Inject a worker error: the next sort must still run.",
+  "evidence": [
+    {
+      "path": "src/shaders/splatVertex.glsl",
+      "start": 52,
+      "end": 57,
+      "symbol": "orderingCoord"
+    },
+    {
+      "path": "src/shaders/splatVertex.glsl",
+      "start": 99,
+      "end": 147,
+      "symbol": "adjustedStdDev"
+    },
+    {
+      "path": "src/shaders/splatVertex.glsl",
+      "start": 177,
+      "end": 216,
+      "symbol": "cov2D"
+    },
+    {
+      "path": "src/shaders/splatVertex.glsl",
+      "start": 218,
+      "end": 245,
+      "symbol": "blurAdjust"
+    },
+    {
+      "path": "src/shaders/splatVertex.glsl",
+      "start": 247,
+      "end": 278,
+      "symbol": "eigenDelta"
+    },
+    {
+      "path": "src/shaders/splatFragment.glsl",
+      "start": 28,
+      "end": 64,
+      "symbol": "falloff"
+    },
+    {
+      "path": "rust/spark-rs/src/sort.rs",
+      "start": 25,
+      "end": 65,
+      "symbol": "sort_internal"
+    },
+    {
+      "path": "rust/spark-rs/src/sort.rs",
+      "start": 120,
+      "end": 169,
+      "symbol": "sort32_internal"
+    },
+    {
+      "path": "rust/spark-rs/src/sort.rs",
+      "start": 196,
+      "end": 255,
+      "symbol": "place2"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 501,
+      "end": 512,
+      "symbol": "premultipliedAlpha"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 531,
+      "end": 549,
+      "symbol": "sortPrecision"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 880,
+      "end": 892,
+      "symbol": "accumToWorld"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1001,
+      "end": 1003,
+      "symbol": "viewChanged"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1049,
+      "end": 1091,
+      "symbol": "mappingUpdated"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1099,
+      "end": 1158,
+      "symbol": "driveSort"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1187,
+      "end": 1238,
+      "symbol": "orderingTexture"
+    },
+    {
+      "path": "src/SparkRenderer.ts",
+      "start": 1857,
+      "end": 1899,
+      "symbol": "subReadback"
+    },
+    {
+      "path": "src/SplatAccumulator.ts",
+      "start": 185,
+      "end": 192,
+      "symbol": "rounded"
+    },
+    {
+      "path": "src/SplatAccumulator.ts",
+      "start": 308,
+      "end": 332,
+      "symbol": "halfAlpha"
+    },
+    {
+      "path": "src/SplatAccumulator.ts",
+      "start": 826,
+      "end": 846,
+      "symbol": "checkVersions"
+    }
+  ],
+  "files": [
+    "src/shaders/splatVertex.glsl#L52-L57",
+    "src/shaders/splatVertex.glsl#L99-L147",
+    "src/shaders/splatVertex.glsl#L177-L216",
+    "src/shaders/splatVertex.glsl#L218-L245",
+    "src/shaders/splatVertex.glsl#L247-L278",
+    "src/shaders/splatFragment.glsl#L28-L64",
+    "rust/spark-rs/src/sort.rs#L25-L65",
+    "rust/spark-rs/src/sort.rs#L120-L169",
+    "rust/spark-rs/src/sort.rs#L196-L255",
+    "src/SparkRenderer.ts#L501-L512",
+    "src/SparkRenderer.ts#L531-L549",
+    "src/SparkRenderer.ts#L880-L892",
+    "src/SparkRenderer.ts#L1001-L1003",
+    "src/SparkRenderer.ts#L1049-L1091",
+    "src/SparkRenderer.ts#L1099-L1158",
+    "src/SparkRenderer.ts#L1187-L1238",
+    "src/SparkRenderer.ts#L1857-L1899",
+    "src/SplatAccumulator.ts#L185-L192",
+    "src/SplatAccumulator.ts#L308-L332",
+    "src/SplatAccumulator.ts#L826-L846"
+  ],
+  "excerpted": [
+    "src/SparkRenderer.ts"
+  ],
+  "blobs": {
+    "src/shaders/splatVertex.glsl": "2f9cc211f0de0d87bd238b2758f98b64f488ea56",
+    "src/shaders/splatFragment.glsl": "6a15a0d2905056379f2bdd68770ebc2cdb3bb1fe",
+    "src/SparkRenderer.ts": "f916bbac80c4165870edc01e3a94428322099f26",
+    "rust/spark-rs/src/sort.rs": "757a0d36317943c3632fec674ba93dea83a26377",
+    "src/SplatAccumulator.ts": "13d0d9ff0e1abdf276d8c49978a1e30012225c12"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Disposal releases the accumulators, the ordering texture, the reusable readback buffer and the worker.",
+        "verdict": "unsupported",
+        "note": "The dispose method releases the accumulator targets, ordering texture and sort worker but never touches the readback32 buffer."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:00:23.006Z"
+  },
+  "brief": "In-engine view of a small garden statue built from soft, translucent elliptical splats, standing just behind a glassy shrub whose splats interweave with it correctly. Splats crisp up toward one edge into finished form and loosen on the other, revealing individual ellipsoids. A thin overlay shows a camera frustum, fine depth rays, and splats from both objects strung along one shared line, coloured from deep blue (farthest) to warm amber (nearest). Dark, uncluttered background."
+}

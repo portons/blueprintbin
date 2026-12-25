@@ -1,0 +1,169 @@
+{
+  "id": "noise-generation--auburn-fastnoise2",
+  "technique": "noise-generation",
+  "variant": "progressive and independent domain warping",
+  "repo": "Auburn/FastNoise2",
+  "sha": "c35d6041ce7efc05bc84e26d762f6a38d2dcc71e",
+  "tech": "INL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Displace a sample position with a seeded vector-noise field, optionally over several octaves that look up either the running warped position or the original one, then evaluate the source noise there.",
+  "needs": "You need 32-bit integer and float arithmetic, floor, square root, and a scalar source function S(seed, position). The supplied files do not include the upstream hash, the Hermite, Lerp and fast square-root helpers, node defaults, or much of the simplex code. Everything marked PROPOSED below replaces them, so results will not be bit-identical to upstream.",
+  "mechanism": "A warp field W(seed, q) returns a vector with the same dimension as the position. The field is read at a lookup point q = position × warp frequency. The result, times amplitude and a per-axis scale, is added to an unscaled output position. So frequency controls feature size and amplitude controls displacement distance, independently.\n\nSingle warp (observed): amplitude is evaluated at the unwarped position. The source is then evaluated at the displaced position.\n\nGradient warp (observed): floor each lookup axis to get a cell. Take Hermite-blended weights of the fractions. Hash all 2^d corners, with a per-node seed offset added to the seed. Each hash is split into one unsigned field per axis:\n- 2D: low 16 bits for x, high 16 for y.\n- 3D: 10-bit fields starting at bits 0, 11 and 22.\n- 4D: four bytes.\n\nFields are blended with the product weights, then mapped by v·2/M − 1, where M is 65535, 1023 or 255. Each component therefore lies in [−1, 1]. The warp returns the squared length of this vector, taken before amplitude and axis scale.\n\nFractal (observed): amplitude, gain and weighted strength are read once at the input position. The frequency starts at the warp node's frequency. Both modes keep a running output position P, initialised to the input p. Progressive looks up at P × frequency, so earlier offsets change later lookups. Independent looks up at p × frequency. Both add to P. Each later octave uses seed + 1, frequency × lacunarity, and an amplitude reduced by the previous vector's length. The source finally gets P and the original seed. No amplitude normalisation across octaves appears in this file.\n\nSimplex and SuperSimplex (partly observed): 2D skews by (x+y)/(√3+1), floors, and unskews the fractions by −(sum)/(√3+3). Squared falloff radius is 0.5 for simplex and 2/3 for SuperSimplex. The latter picks extra lattice points by testing fx+fy>1 and then skew-side inequalities. The shown 3D simplex code uses four vertices with weight max(0, R² − |d|²)^4; its R² value is omitted.\n\nTwo per-vertex vector schemes exist, and the orthogonal matrix one is the default. In 2D it picks a vector g and outputs w·(g·d) on x and ±w·(gx·dy − gy·dx) on y. The sign comes from the lowest hash bit. The outer-product scheme outputs w·(g·d)·h, with g and h chosen from 12 directions of length 2 spaced 30° apart. The final normalisation constants and most of the SuperSimplex kernel are not supplied.",
+  "differs": "Unlike the FastNoiseLite entries' simplex and BasicGrid descriptions, this gradient warp cuts one hash into a separate bit field per axis instead of looking up corner vectors, and extends to 4D. Its fractal driver feeds each octave's squared displacement length into optional weighted-strength damping of the next amplitude, and shows no amplitude normalisation. Simplex variants offer orthogonal-matrix or outer-product vectors. Pick it for cheap box-lattice warping with strength feedback; choose a fully documented simplex port when isotropy or exact reproduction matters.",
+  "contract": "Positions are d floats (d = 2, 3 or 4) in the source's input units. P is per-sample, temporary state owned by the caller. The warp adds to it and never resets it. Lookup coordinates are passed by value, so all axes of one octave see the same pre-octave position. That matters in progressive mode.\n\nParameters are warp frequency (lookup cycles per input unit), amplitude (input units), a unitless scale per axis, octaves (integer ≥ 1), gain, lacunarity, weighted strength (unitless) and integer seeds. Seed and lattice arithmetic should wrap modulo 2^32.\n\nCells use mathematical floor, so −0.25 falls in cell −1 with fraction 0.75. The output of the full node is the scalar S(seed, P). Expose P as well for testing.\n\nPROPOSED limits: require finite inputs and lookup coordinates that fit in a signed 32-bit integer. Precision degrades far from the origin.",
+  "steps": [
+    "Write the hash (PROPOSED). Start with h = seed. XOR in each cell index times its own odd constant, for example 0x8DA6B343, 0xD8163841, 0xCB1AB31F, 0x165667B1. Finish with: h ^= h>>16; h *= 0x7FEB352D; h ^= h>>15; h *= 0x846CA68B; h ^= h>>16. Use unsigned wrapping arithmetic. Every bit must be well mixed because each bit field drives an axis. Keep the hash injectable for tests.",
+    "Write the 2D gradient field. Floor q and take fractions t. Apply h(t)=t²(3−2t) (PROPOSED fade). Form the four corner weights as products of h or 1−h. Accumulate the two 16-bit channels, then map each with v·2/65535 − 1. Return the vector and its squared length.",
+    "Write warp_add(seed, amp, q, P): compute W at seed + node offset, then P_i += W_i·amp·axisScale_i. Return |W|². Build the single warp by calling it once with q = p·frequency and P = p, then evaluate S(seed, P).",
+    "Add the fractal driver with a progressive flag, following the update order under integration. Snapshot q from P or p before calling warp_add.",
+    "Extend to 3D with eight corners and the 10-bit fields, and to 4D with sixteen corners and bytes. Unroll or use bitmask loops over corners.",
+    "Optional (PROPOSED completion): add a 2D simplex field. Use base offsets d0 from the unskewed fractions, with u = −1/(√3+3). The middle vertex is (1,0) if fx ≥ fy, else (0,1); subtract its index and also u from each axis of d0. The last vertex is d0 − (2u+1) on both axes. Weight each by max(0, 0.5 − |d|²)^4, apply the orthogonal output above with your own 12 unit vectors, and calibrate a scale by dense sampling so components stay within [−1, 1]."
+  ],
+  "integration": "Observed update order:\n\n1. P = p, f = warp frequency, s = seed.\n2. A = amplitude(seed, p), g = gain(seed, p), k = weightedStrength(seed, p).\n3. m2 = warp_add(s, A, (progressive ? P : p)·f, P).\n4. For i = 1 to octaves − 1:\n   - m = sqrt(m2)\n   - s = s + 1\n   - f = f × lacunarity\n   - A = A × (1 + ((1 − m) − 1)·k), which is A × (1 − k·m), using the standard lerp (PROPOSED helper definition)\n   - A = A × g\n   - m2 = warp_add(s, A, (progressive ? P : p)·f, P)\n5. Return S(original seed, P).\n\nThe amplitude reduction accumulates across octaves. Since m can reach √d, a large k can make A negative. Upstream shows no clamp there. A PROPOSED guard is to clamp the factor to at least 0; treat that as a deliberate change in behaviour.\n\nPROPOSED starting values, not observed defaults: frequency 0.5, amplitude 1, axis scale 1, octaves 3, gain 0.5, lacunarity 2, k = 0. Tune amplitude against frequency: the product of the two indicates how strongly space folds.\n\nPROPOSED fallbacks: treat octaves < 1 as 1 (the shown code always runs the first warp). Amplitude 0 should leave P equal to p. Feed the final P into any existing scalar noise, texture or density function.",
+  "cost": "Derived per sample for gradient warp with O octaves: O·2^d hashes, which is 4O in 2D, 8O in 3D and 16O in 4D. Each corner needs d field extractions and d multiply-adds, plus d−1 multiplies for its weight. Each octave adds d final remaps and d position updates. Each later octave adds one square root. Total also includes one evaluation of S and any amplitude, gain or strength sources.\n\nState is O(d) per sample. A batch of N 2D samples holding p and P as floats needs 16N bytes. Independent octaves have no data dependency on each other's positions, but their amplitudes still chain through |W| when k ≠ 0. Progressive octaves are serial within a sample.\n\nProfiling plan: benchmark S alone, then add 1, 3 and 5 octaves for both modes at a fixed batch size. Count hash calls and time the hash separately. Vectorise across samples only after scalar tests pass. No performance has been measured here.",
+  "risks": "- Seams at negative coordinates: truncation was used instead of floor. Plot across x = 0 and print cell and fraction.\n- x and y offsets look correlated: the hash mixes poorly or the fields overlap. Scatter-plot the channel values.\n- Progressive looks sheared differently per axis order: P was modified before q was snapshotted.\n- Both modes give the same image: octaves is 1, or the mode flag is ignored.\n- Detail explodes or aliases: amplitude × frequency grows because gain × lacunarity is high. Log both per octave.\n- Sudden reversed offsets with weighted strength: 1 − k·m went negative.\n- Scale differs between simplex and gradient: normalisation is uncalibrated. Measure the component range.\n- Mismatch with upstream output is expected, because the hash and helpers are replacements.",
+  "fixture": "Gradient single warp. Inputs: p = (2.5, 1.0), frequency 0.5, amplitude 4, axis scale (1,1). Inject these (x field, y field) corner values for cell (1,0): c00 = (65535, 0), c10 = (0, 65535), c01 = (65535, 65535), c11 = (0, 0).\n\nq = (1.25, 0.5), giving fractions (0.25, 0.5). The faded values are (0.15625, 0.5). The weights are w00 = 0.421875, w10 = 0.078125, w01 = 0.421875, w11 = 0.078125.\n\nThe x blend is 65535 × 0.84375, so Wx = 0.6875. The y blend is 65535 × 0.5, so Wy = 0. Expected P = (5.25, 1.0) and |W|² = 0.47265625.\n\nFractal driver, with a mock field W(q) = (qy/8, qx/8) replacing noise: p = (1,2), frequency 1, A = 1, gain 0.5, lacunarity 2, two octaves, k = 0. Octave 0 gives W = (0.25, 0.125) and P = (1.25, 2.125).\n- Progressive: q = (2.5, 4.25), W = (0.53125, 0.3125), final P = (1.515625, 2.28125).\n- Independent: q = (2, 4), W = (0.5, 0.25), final P = (1.5, 2.25).\n\nWith k = 1, independent mode: m = √0.078125 ≈ 0.2795085 and the second amplitude is ≈ 0.3602458. Final P ≈ (1.4301229, 2.2150614).",
+  "test": "These tests are specified, not executed.\n- Normal: run the fixtures with a tolerance of 1e-6. Check that the mock field receives seed, then seed+1.\n- Range: over 10^6 random 2D lookups, every component lies in [−1, 1].\n- Boundary: q = −0.25 selects cell −1 with fraction 0.75. Values at integer q ± 1e-4 differ by less than 0.01.\n- Identity: amplitude 0 leaves P = p, and output equals S(seed, p).\n- One octave: progressive, independent and single warp match exactly.\n- Source seed: after several octaves, S still receives the original seed.\n- Regression: after accepting your hash, store P for a fixed grid including negative coordinates in 2D, 3D and 4D, for both modes. Require exact equality on the same build, or 1e-5 across platforms.",
+  "evidence": [
+    {
+      "path": "include/FastNoise/Generators/DomainWarp.inl",
+      "start": 10,
+      "end": 15,
+      "symbol": "mWarpAmplitude"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarp.inl",
+      "start": 34,
+      "end": 59,
+      "symbol": "InterpHermite"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarp.inl",
+      "start": 67,
+      "end": 73,
+      "symbol": "mAxisScale"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarp.inl",
+      "start": 97,
+      "end": 110,
+      "symbol": "normalise"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarp.inl",
+      "start": 159,
+      "end": 174,
+      "symbol": "HashPrimesHB"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpFractal.inl",
+      "start": 13,
+      "end": 24,
+      "symbol": "warpPos"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpFractal.inl",
+      "start": 26,
+      "end": 36,
+      "symbol": "weightedStrength"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpFractal.inl",
+      "start": 46,
+      "end": 60,
+      "symbol": "GenWarpFractal"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 9,
+      "end": 24,
+      "symbol": "indexOuterVector"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 196,
+      "end": 207,
+      "symbol": "kSkew2f"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 737,
+      "end": 742,
+      "symbol": "OrthogonalGradientMatrix"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 775,
+      "end": 799,
+      "symbol": "kUnskew2"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 885,
+      "end": 907,
+      "symbol": "falloff0"
+    },
+    {
+      "path": "include/FastNoise/Generators/DomainWarpSimplex.inl",
+      "start": 1137,
+      "end": 1159,
+      "symbol": "forwardXY"
+    }
+  ],
+  "files": [
+    "include/FastNoise/Generators/DomainWarp.inl#L10-L15",
+    "include/FastNoise/Generators/DomainWarp.inl#L34-L59",
+    "include/FastNoise/Generators/DomainWarp.inl#L67-L73",
+    "include/FastNoise/Generators/DomainWarp.inl#L97-L110",
+    "include/FastNoise/Generators/DomainWarp.inl#L159-L174",
+    "include/FastNoise/Generators/DomainWarpFractal.inl#L13-L24",
+    "include/FastNoise/Generators/DomainWarpFractal.inl#L26-L36",
+    "include/FastNoise/Generators/DomainWarpFractal.inl#L46-L60",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L9-L24",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L196-L207",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L737-L742",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L775-L799",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L885-L907",
+    "include/FastNoise/Generators/DomainWarpSimplex.inl#L1137-L1159"
+  ],
+  "excerpted": [
+    "include/FastNoise/Generators/DomainWarpSimplex.inl"
+  ],
+  "blobs": {
+    "include/FastNoise/Generators/DomainWarpSimplex.inl": "4d00b5a6aafc2af13c72fedb9a91716a420235f0",
+    "include/FastNoise/Generators/DomainWarp.inl": "96079115d5b4b8b5fb138b6ba32f3f6d2df1696f",
+    "include/FastNoise/Generators/DomainWarpFractal.inl": "b29eaf803ed256539adffd77e56fcc10030f67c6"
+  },
+  "verify": {
+    "score": 0.889,
+    "supported": 24,
+    "unsupported": 3,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The previous octave's magnitude m equals sqrt(m2), listed within the observed update order.",
+        "verdict": "unsupported",
+        "note": "The code calls FastLengthSqrt, whose definition is not among the supplied lines."
+      },
+      {
+        "section": "fixture",
+        "claim": "With q = (1.25, 0.5) the faded fractions are (0.15625, 0.5), using t^2(3-2t).",
+        "verdict": "unsupported",
+        "note": "InterpHermite is called but its formula is not supplied."
+      },
+      {
+        "section": "fixture",
+        "claim": "With k = 1 in independent mode the second amplitude is about 0.3602458 and final P is about (1.4301229, 2.2150614).",
+        "verdict": "unsupported",
+        "note": "The arithmetic is consistent but relies on Lerp and FastLengthSqrt definitions that are not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:56:26.690Z"
+  },
+  "brief": "High oblique in-engine view of one island terrain against dark water, its bold coloured bands straight and orderly on the left, then twisting into deep swirls and hooked ridges towards the right. Overlay a thin pale lattice: square on the left, increasingly bent on the right. Add a few short arrows from faint original grid points to their displaced positions, showing that shifted sampling coordinates create the shapes. No text, numbers, logos or interface."
+}
