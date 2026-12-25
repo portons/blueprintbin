@@ -1,0 +1,222 @@
+{
+  "id": "terrain-displacement-buffer--tokisangames-terrain3d",
+  "technique": "terrain-displacement-buffer",
+  "variant": "Camera-following offscreen displacement pass",
+  "repo": "TokisanGames/Terrain3D",
+  "sha": "ea9067bfcecf8f91d2db0cf96697b4ff7010f5a7",
+  "tech": "GLSL / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "When the target moves far enough, render blended texture height as a normal-directed XYZ offset into a small multi-density atlas centred on it, then have clipmap vertices sample the tile matching their grid step.",
+  "needs": "- An offscreen colour target with linear (non-sRGB) values and bilinear sampling in the vertex stage.\n- A fullscreen pass.\n- A Y-up terrain height grid, a per-grid-vertex material map (base ID, overlay ID, blend 0..1), and tiling material textures with a height channel and optional normals.\n- A geometry clipmap. A minimal one is proposed under integration.\n\nSymbols:\n- M: mesh size, an even integer.\n- L: tessellation level.\n- d: world units per base grid cell.\n- q = target.xz / d: target in grid units.\n- s: tile index, 0..L-1.\n- p = 2^s.\n- g: a mesh level's vertex step in grid units.",
+  "mechanism": "OBSERVED\n\nAtlas layout. The target is 4M·L pixels wide and 4M high: L square tiles in a row. Tile s spans 2M/p grid units, so its texel is 1/(2p) units: 1/2, 1/4, 1/8 and so on. Every tile has the same pixel count, so density doubles as coverage halves, matching clipmap levels.\n\nWriter mapping. For atlas UV (U,V), s = floor(U·L), and grid position = ((fract(U·L), V) - 0.5)·2M/p + round(q·p)/p. The centre therefore moves in steps of 1/p, exactly two texels. Texel centres stay on a fixed world lattice, so recentring does not resample at new phases.\n\nTerrain basis. The pass reads eight heights around the cell. Each corner normal is normalize(H(x,z)-H(x+1,z), d, H(x,z)-H(x,z+1)). Corner normals and heights are bilinearly combined; the combined normal is not renormalised.\n\nMaterial blend. For each corner with bilinear weight w, and each of its texture IDs:\n- W is that ID's blend weight summed over all four corners using the bilinear weights.\n- t is the texture height from albedo alpha at mip 0.\n- k = 60·blend_sharpness·displacement_sharpness + 4. Defaults 0.5 and 0.25 give 11.5.\n- Contribution weight c = w·(w + W + t)^k.\n- For the overlay ID, t is first multiplied by the clamped world-Y of the base texture's normal, or by 1 if the base was skipped.\n- The base is skipped at blend 1. The overlay is skipped at blend 0 or when both IDs match.\n\nHeight remap happens after c is calculated: a = 0.04·strength/(controlScale·uvScale), and t' = clamp(0.5 + a·(t - 0.5 + offset), 0, 1). Final T = sum(c·t') / max(sum(c), 1e-8).\n\nOutput. RGB = clamp(0.5 + N·(T - 0.5), 0, 1). The reader decodes 2·RGB - 1 and multiplies by a scale limited to 0..2. T = 0.5 is neutral.\n\nState. Each physics tick, a refresh occurs if the larger absolute X or Z movement since the last refresh is at least d·2^-L. It stores the position, sets the buffer pass target, requests one render, then snaps the terrain mesh. Otherwise neither buffer nor mesh is snapped. General material updates and explicit snaps reset the stored position to a huge value, forcing a refresh.\n\nLIMITS\nThe mesher, main vertex shader, projection, autoshader and background inserts are not supplied. How the main material receives its target position, and how the offset is finally added, are not visible. Projection and automatic material assignment are therefore excluded from the minimal build.",
+  "contract": "OBSERVED\n- Texture content: RGB is a world-axis XYZ offset encoded from [-1,1] to [0,1]. Alpha is documented as unusable because of premultiplication.\n- Units: the decoded vector times displacement scale is in world units. Atlas mapping uses grid units; the target arrives in world units and is multiplied by 1/d.\n- Lifetime: the terrain owns the viewport and full-size rectangle, creates them on tree entry and destroys them on exit. The material object owns the separate buffer shader/material.\n- Resize on changes to M, L, d or region size. L is clamped to 0..6, M to an even 8..256, and d to 0.25..100.\n- L = 0 sets the target size to zero and removes displacement code from the main shader.\n- Target position is the clipmap target, or the camera in the editor or when no target exists; otherwise the origin.\n- Control word bits: base 27-31, overlay 22-26, blend 14-21, angle 10-13, scale 7-9. The scale code decodes to 0.1..0.8; code 0 gives 0.5.\n- Region map entries are layer+1. Out-of-map or empty cells give layer -1.\n- The reader returns zero outside the whole atlas, not outside the individual tile.\n\nThe supplied setup does not state the pixel format.\n\nPROPOSED\n- Use RGBA16F with alpha 1 and clamp addressing.\n- Treat missing terrain as height 0, normal up and T = 0.5, instead of fetching layer -1.\n- Reject samples outside the individual tile.",
+  "steps": [
+    "Create state: the atlas (4ML by 4M), a committedTarget shared by both passes, lastTarget set to infinity, and a dirty flag. Recreate the atlas and set dirty whenever M, L or d changes. For L = 0, allocate nothing and compile out sampling.",
+    "Implement one shared snap function, floor(x + 0.5), and use it in writer, reader and mesh code. Implement the writer mapping from pixel centres. First output a colour derived from grid position and verify it against the fixture.",
+    "Add terrain evaluation: cell = floor(position), f = fract(position); fetch the eight heights; build four corner normals; combine with weights (1-fx)(1-fz), fx(1-fz), (1-fx)fz and fx·fz.",
+    "Add material evaluation: read four corner material records, calculate W per texture ID, sample heights at explicit mip 0, accumulate c and c·t', then encode the offset. Start with planar UV = world.xz·controlScale·uvScale - 0.5 on both axes, which is what the source UV reduces to at zero detile and zero angle; add rotation, detiling and normal-map attenuation only after this passes.",
+    "Implement the reader: choose the tile from g, compute local UV, reject outside that tile, convert to atlas UV, sample mip 0, decode and scale.",
+    "Build the clipmap levels and morph rule from integration. Sample displacement at the fine and coarse positions, interpolate by the morph factor, and add the result to the world vertex.",
+    "Add movement-triggered refresh and explicit invalidation for height, material, texture and parameter edits. Add a debug atlas view and a refresh counter."
+  ],
+  "integration": "OBSERVED READER\nWith g = level world step / d, n = floor(log2(1/g)), s = n - 1 and p = 2^s:\n- local = (p·x - round(q·p)) / (2M) + 0.5, where x is the vertex position in grid units (units inferred from the arithmetic).\n- atlas = ((local.x + s)/L, local.y).\n\nA step of 1/2 uses tile 0, and 2^-L uses tile L-1. A step of 1 gives s = -1 and normally falls outside the atlas, giving zero. The vertex offset interpolates between the start position at the current step and the end position at twice that step. Displacement is skipped for the mouse-picking camera.\n\nPROPOSED FRAME ORDER\n1. Read the target. Refresh if dirty or max(|dx|,|dz|) >= d·2^-L.\n2. On refresh, set committedTarget and lastTarget together, clear dirty, and update both materials and mesh centres from committedTarget.\n3. Draw the atlas and issue a render-target-to-vertex-read barrier.\n4. Draw the terrain in the same frame. If the atlas is delayed, delay the reader and mesh target equally.\n\nPROPOSED MINIMAL CLIPMAP\n- Level r has g = 2^(r-L), for r = 0..R-1. Start with R = L + 4.\n- Centre C = 2g·floor(q/(2g) + 0.5). For displaced levels this equals the tile centre.\n- Each level is a square of cells with half-width N = 2M - 4 cells. Level r > 0 omits cells wholly covered by level r-1. The four-texel margin protects against filtering into neighbouring tiles.\n- Coarse position: xe = 2g·floor(x/(2g)) per axis.\n- Morph: m = clamp((max(|x-q|)/(g·N) - 0.65)/0.20, 0, 1), using the larger axis distance.\n- Grid XZ = mix(x, xe, m). World position = (XZ.x·d, bilinearHeight(XZ), XZ.y·d) + mix(D(x,g), D(xe,2g), m), where D is the reader and q comes from committedTarget.\n- On the outermost level, m may remain active; no coarser neighbour is required.\n\nInitial values: M = 48, L = 2, d = 1, displacement scale 1, blend sharpness 0.5 and displacement sharpness 0.25. L and R are proposed starting choices; the others match shader defaults. Extend culling bounds by the maximum displacement length, conservatively 1.8·scale when each decoded axis can reach 1.\n\nFallback: return zero displacement if the atlas is absent, L = 0 or s is outside 0..L-1. If sum(c) is too small, use T = 0.5 (a deliberate difference from the source).",
+  "cost": "DERIVED, NOT MEASURED\nPixels per refresh = 16·M²·L. For M = 48 and L = 3, the atlas is 576×192 = 110,592 pixels: 442,368 bytes at 4 bytes per texel or 884,736 bytes for RGBA16F, before alignment or extra buffering.\n\nBase-path texture reads per pixel are at most 8 heights + 4 materials + 4·(2 heights + 1 normal) = 24, or 2,654,208 per refresh in this example. This excludes region lookup data and optional projection, autoshader or background work. At M = 256 and L = 6, the atlas is 6144×1024 = 6,291,456 pixels, so the same bound is 150,994,944 reads.\n\nThe reader makes at most two bilinear fetches per vertex. A stationary, unchanged target needs no atlas draw.\n\nProfiling plan: use GPU timestamps around the atlas and terrain passes. Record refreshes per second, atlas time per refresh and terrain vertex time while stationary, moving slowly and moving fast. Sweep L from 1 to 6 at fixed M, then M at fixed L. Compare the scaling with 16·M²·L.",
+  "risks": "- Surface swims during movement: writer, reader or mesh use different target values or rounding. Log round(q·p) in all three; they must match in the same rendered frame.\n- One-frame pops at recentring: the atlas was rendered later than its consumer. Capture the frame and check pass order and the barrier.\n- Spikes at tile borders: the source's whole-atlas test permits a local X overrun to read a neighbouring tile. Colour tiles uniquely, apply the per-tile test and keep the four-texel margin.\n- Flat areas drift or show steps: 8-bit storage cannot represent 0.5 exactly. One code is about 0.00784·scale world units per axis. Compare with RGBA16F.\n- Terrain sinks sharply at high sharpness: sum(c) can fall below 1e-8, driving T towards 0. For example, k = 64 with every w = W = 0.25 and t = 0 gives 0.5^64. Visualise sum(c); use neutral fallback or divide all powers by their largest base before exponentiation.\n- Edits appear only after movement: an update path did not invalidate the atlas. Log edit events and refresh count. In the source, direct parameter assignment itself does not snap, whereas the general material update does when L > 0.\n- Plateaus: t' is clamping because a is large. Display a; reduce strength or increase the UV/control scale.\n- Fine detail looks softened: mesh vertices lie halfway between texel centres, so bilinear filtering averages four texels. This follows from the observed mapping. Confirm with a checker pattern before changing alignment.\n- Physics disagrees with visuals: this pass provides no collision data. Compare collision with undisplaced height, or evaluate displacement separately on the CPU.",
+  "fixture": "Input: M = 8, L = 2, d = 1, target XZ = (3.3, -1.2), displacement scale = 1. Terrain height is zero everywhere. One material covers all corners: blend 0, texture height 0.75, strength 1, offset 0, uvScale 0.1, controlScale 0.5.\n\nAtlas: 64×32 pixels, with two 32-pixel tiles.\n\nReader for vertex (4.25, -0.5) at g = 0.25:\n- n = 2, s = 1, p = 2.\n- Snapped target = round(6.6, -2.4) = (7, -2), so the centre is (3.5, -1).\n- local.x = (8.5 - 7)/16 + 0.5 = 0.59375.\n- local.y = (-1 + 2)/16 + 0.5 = 0.5625.\n- atlas = ((0.59375 + 1)/2, 0.5625) = (0.796875, 0.5625).\n- Pixel-edge coordinate = (51, 18), equally weighting columns 50, 51 and rows 17, 18.\n\nWriter inverse: columns 50 and 51 have X = 4.125 and 4.375; rows 17 and 18 have Z = -0.625 and -0.375. Their average is exactly (4.25, -0.5).\n\nValue: a = 0.04/(0.5·0.1) = 0.8. T = 0.5 + 0.8·0.25 = 0.7. N = (0,1,0), so RGB = (0.5, 0.7, 0.5), decoding to (0, 0.4, 0). At morph 0, the exact mathematical final vertex is (4.25, 0.4, -0.5).\n\nBlend unit case with ideal, unquantised inputs: one corner has w = 1; two IDs have W = 0.5 each, t = 0.75 and 0.25, k = 11.5, flat normals and a = 0.8. Relative overlay weight = (1.75/2.25)^11.5 ≈ 0.05557. T = (0.7 + 0.3·0.05557)/1.05557 ≈ 0.6789, giving upward displacement of about 0.3579.",
+  "test": "These checks are proposed and have not been run.\n\nNormal:\n- Reproduce the fixture. Require UV error <= 1e-6 in CPU float64, and displacement within 0.002 per axis with RGBA16F.\n- Reproduce the two-ID case with T within 0.0001 on the CPU.\n- For a slope H = 0.5x, d = 1 and constant T = 0.7, expect N ≈ (-0.44721, 0.89443, 0) and displacement ≈ (-0.17889, 0.35777, 0), within 0.002.\n\nBoundary:\n- With L = 2, steps 0.25 and 0.5 must select tiles 1 and 0. Step 1 must return exactly zero.\n- Query local.x = -0.01 and 1.01 in both tiles; the proposed per-tile check must return zero.\n- L = 0 must issue no atlas draw and match the undisplaced mesh.\n- Missing terrain and zero material weight must return neutral displacement.\n- From last target X = 3.3 with threshold 0.25, moving to 3.5 must not refresh; moving to 3.56 must refresh once.\n\nRegression:\n- Move the target 100 steps of 0.1 unit along X with procedural material height. For a fixed grid position inside the same tile throughout, sampled displacement must vary by no more than 0.002 with RGBA16F.\n- At level borders, compare every morphed fine vertex with its coarse counterpart. Position differences must be <= 0.002 world units at coordinates near the origin.\n- Hold still for 300 frames: the refresh count must stay constant. Then edit material strength: exactly one refresh must follow.\n- Capture a moving frame and verify that writer, reader and mesh report identical committed targets.",
+  "evidence": [
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 5,
+      "end": 28,
+      "symbol": "DECODE_SCALE"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 66,
+      "end": 80,
+      "symbol": "_displacement_sharpness"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 98,
+      "end": 114,
+      "symbol": "get_index_coord"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 133,
+      "end": 188,
+      "symbol": "id_uv"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 190,
+      "end": 232,
+      "symbol": "height_scale"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 243,
+      "end": 269,
+      "symbol": "p_scale"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 271,
+      "end": 309,
+      "symbol": "index_normal"
+    },
+    {
+      "path": "src/shaders/displacement_buffer.glsl",
+      "start": 321,
+      "end": 374,
+      "symbol": "t_weights"
+    },
+    {
+      "path": "src/shaders/displacement.glsl",
+      "start": 7,
+      "end": 28,
+      "symbol": "get_displacement"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 90,
+      "end": 117,
+      "symbol": "_last_buffer_position"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 223,
+      "end": 261,
+      "symbol": "_update_displacement_buffer"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 282,
+      "end": 287,
+      "symbol": "_destroy_displacement_buffer"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 580,
+      "end": 595,
+      "symbol": "set_region_size"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 680,
+      "end": 691,
+      "symbol": "get_clipmap_target_position"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 732,
+      "end": 745,
+      "symbol": "V2_MAX"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 765,
+      "end": 803,
+      "symbol": "set_tessellation_level"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 1175,
+      "end": 1193,
+      "symbol": "_setup_displacement_buffer"
+    },
+    {
+      "path": "src/terrain_3d.cpp",
+      "start": 1303,
+      "end": 1321,
+      "symbol": "_destroy_displacement_buffer"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 224,
+      "end": 228,
+      "symbol": "DISPLACEMENT_VERTEX"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 742,
+      "end": 755,
+      "symbol": "_subdiv"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 814,
+      "end": 821,
+      "symbol": "_buffer_material"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 856,
+      "end": 883,
+      "symbol": "set_displacement_scale"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 959,
+      "end": 966,
+      "symbol": "set_shader_param"
+    },
+    {
+      "path": "src/terrain_3d_material.cpp",
+      "start": 1334,
+      "end": 1360,
+      "symbol": "_shader_params"
+    }
+  ],
+  "files": [
+    "src/shaders/displacement_buffer.glsl#L5-L28",
+    "src/shaders/displacement_buffer.glsl#L66-L80",
+    "src/shaders/displacement_buffer.glsl#L98-L114",
+    "src/shaders/displacement_buffer.glsl#L133-L188",
+    "src/shaders/displacement_buffer.glsl#L190-L232",
+    "src/shaders/displacement_buffer.glsl#L243-L269",
+    "src/shaders/displacement_buffer.glsl#L271-L309",
+    "src/shaders/displacement_buffer.glsl#L321-L374",
+    "src/shaders/displacement.glsl#L7-L28",
+    "src/terrain_3d.cpp#L90-L117",
+    "src/terrain_3d.cpp#L223-L261",
+    "src/terrain_3d.cpp#L282-L287",
+    "src/terrain_3d.cpp#L580-L595",
+    "src/terrain_3d.cpp#L680-L691",
+    "src/terrain_3d.cpp#L732-L745",
+    "src/terrain_3d.cpp#L765-L803",
+    "src/terrain_3d.cpp#L1175-L1193",
+    "src/terrain_3d.cpp#L1303-L1321",
+    "src/terrain_3d_material.cpp#L224-L228",
+    "src/terrain_3d_material.cpp#L742-L755",
+    "src/terrain_3d_material.cpp#L814-L821",
+    "src/terrain_3d_material.cpp#L856-L883",
+    "src/terrain_3d_material.cpp#L959-L966",
+    "src/terrain_3d_material.cpp#L1334-L1360"
+  ],
+  "excerpted": [
+    "src/terrain_3d.cpp",
+    "src/terrain_3d_material.cpp"
+  ],
+  "blobs": {
+    "src/shaders/displacement_buffer.glsl": "5f3e4811c97b9e840689b90489da1d448ea0f0ab",
+    "src/shaders/displacement.glsl": "e295074a458c6125832854f6ebcffaee6b6c2f09",
+    "src/terrain_3d.cpp": "c456390d0e21188bcd46063a504c1985eace13a0",
+    "src/terrain_3d_material.cpp": "4dee2987a742be0a68d1277a4607684b5650a204"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:59:32.104Z"
+  },
+  "brief": "In-engine view of editable Godot terrain: a rover crossing sand and pebbles, its fresh tracks pressed into crisp relief, pebbles poking through where materials blend by height. Low three-quarter camera, raking light. Thin overlay: nested square frames on the ground, centred on the rover, each twice as wide as the last, with equal cell counts so grids coarsen outward; a short arrow shows them stepping along with it."
+}

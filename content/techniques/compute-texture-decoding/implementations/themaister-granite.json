@@ -1,0 +1,323 @@
+{
+  "id": "compute-texture-decoding--themaister-granite",
+  "technique": "compute-texture-decoding",
+  "variant": "Compute fallback for ASTC/BCn/ETC",
+  "repo": "Themaister/Granite",
+  "sha": "bf5f1bc42f9d3d44ab3aaefe9c575a9f32574241",
+  "tech": "C++ / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Upload each compressed block as one integer texel, then use a compute shader to decode every output texel independently into an uncompressed, sampleable image.",
+  "needs": "Compute shaders with 32-bit integer operations; 2D integer sampled textures with one, two or four 32-bit channels; integer storage writes; an image whose storage view may use a different format from its sampled view; barriers; and per-mip, per-layer views. The observed Vulkan path also requires storage-image writes without a declared format.\n\nProvenance limits: the host code, ASTC, BC7, BC6H and ETC2 shaders were available. The bit-extraction include and the BC1-3, BC4/5 and EAC shaders were not, so only their host-side selection is observed. The extraction function below is a proposed definition.\n\nProposed minimal profile:\n- BC7 mode 6.\n- BC6H mode 3.\n- ETC2 RGB8, all five encodings.\n- A bounded ASTC LDR subset.\n\nThe profile needs no large tables. Full conformance also needs the remaining modes and partition/anchor/alpha tables from the format specifications.",
+  "mechanism": "Observed design: a fixed-rate block is self-contained, so any texel can be decoded from one payload fetch plus its position in the block. An 8-byte block becomes a two-channel uint32 texel; a 16-byte block becomes a four-channel one. Hardware support for the compressed format is therefore unnecessary.\n\nWorkgroups cover 2x2 blocks. The local size is block width x block height x 4. Local z bit 0 selects the right block and bit 1 the lower block. BC and ETC2 dispatch ceil(width/8) x ceil(height/8) groups; ASTC dispatches ceil(width/(2*bw)) x ceil(height/(2*bh)). Invocations outside the mip resolution return before writing.\n\nCommon reconstruction: extract endpoints and a selector, turn the selector into weight w in 0..64, then compute ((64-w)*e0 + w*e1 + 32) >> 6 per channel. ETC2 instead adds signed modifiers to base colours, or evaluates a plane.\n\nBC7 finds its mode from the lowest set bit; an invalid mode writes zero in all channels. BC6H selects on the low five bits (two modes need only two bits), unquantizes, interpolates, then scales into half-float bit patterns with alpha 0x3C00.\n\nASTC decodes the block mode, weights, partition, endpoint range and endpoint mode in that order. Weights are packed from the top of the block downward in reversed bit order. The endpoint quantizer is not stored: it is the largest range that fits the leftover bits. CPU-built lookup tables cover this choice, unquantization, trit/quint unpacking and a 32x32-seed partition atlas. Malformed ASTC blocks emit an error colour: 8-bit magenta (255,0,255,255), or 0xFFFF in every channel on the HDR path.\n\nState flow: destination undefined -> general for compute writes -> read-only for sampling. The payload images are uploaded read-only.",
+  "contract": "Input: format, dimensions, mip count, layer count, and tightly described block data. Rows are stored top-down in block order. A block is little-endian uint32 words W0..W3; bit k is bit (k mod 32) of W[k/32]. Define U(o,n) as n bits from bit o, least significant first, crossing word boundaries if necessary. S(o,n) is the same field sign-extended.\n\nCoordinates: texel (X,Y), origin at the first row; block = (X/bw, Y/bh) using integer division; local x = X mod bw, y = Y mod bh. BC pixel index is i = 4y+x. ETC2 pixel index is p = 4x+y (column-major).\n\nOutput, as observed:\n- BC7 and ETC2 colour: RGBA8 UNORM or sRGB, written through an RGBA8 UINT view. Values are already encoded bytes; do not apply an sRGB transfer function.\n- BC6H: RGBA16 float, written through RGBA16 UINT.\n- ASTC UNORM: RGBA8, or RGBA16 float when the caller prefers it. ASTC sRGB is RGBA8 and ASTC SFLOAT is RGBA16 float.\n- SNORM BC4/BC5/EAC is rejected.\n\nLifetime: the caller owns the returned image. Payload images, views and staging must survive until the GPU finishes. Pure decoding tables may be cached for the process. Each mip has its own payload image, because a payload mip chain computed from block counts can end too early. The observed views are 2D, one layer each; depth-slice decoding is not shown.\n\nProposed errors: return null for unsupported formats, and count unsupported block modes instead of presenting them as valid colour.",
+  "steps": [
+    "Classify the format. Record bw, bh, bytes per block, sampled format, storage-view format and shader variant. Reject unknown formats, missing storage capability and non-block formats before recording commands.",
+    "Create the destination with all original mips and layers, with sampled and storage usage and mutable views. For each mip, create a separate UINT payload image of ceil(mipWidth/bw) x ceil(mipHeight/bh), retaining the array layers. Copy 8 or 16 bytes per payload texel, converting texel-based row lengths and heights to blocks with ceiling division.",
+    "Implement U and S and test them at bit offsets crossing 32, 64 and 96. Implement the 2x2-block coordinate mapping and resolution guard, first writing a coordinate pattern instead of colour.",
+    "Add the BC7 mode 6 and BC6H mode 3 decoders, then ETC2 RGB8, then the ASTC subset, using the rules in the integration section. Run the same integer functions on the CPU as a reference.",
+    "Transition the destination for compute writes. For every mip and layer bind its payload and storage view, push the texel resolution, and dispatch. Different dispatches write disjoint subresources, so no barrier between them is needed.",
+    "Make compute writes visible to sampled reads, move the destination to its read-only state, and return it. Retire temporary resources only after the submission completes."
+  ],
+  "integration": "Order: validate, upload, barrier to write, dispatch all mips/layers, barrier to sample, bind to materials. Block formulas below are observed unless labelled proposed.\n\nBC weights: calculate them instead of storing a list. For an n-bit selector q, M = 2^n - 1 and w = floor((128*q + M)/(2*M)). This is 64*q/M rounded to nearest and reproduces the shader weights for n = 2, 3 and 4.\n\nBC7 mode 6 (six zero bits, then a one): 7-bit R0,R1,G0,G1,B0,B1,A0,A1 start at bit 7 and advance by 7. P0 is bit 63 and P1 bit 64. Endpoint = 2*raw + its P bit. Selector 0 is U(65,3); selector i>0 is U(64+4*i,4).\n\nBC6H mode 3 (low five bits equal 3): 10-bit R0,G0,B0,R1,G1,B1 start at bit 5 and advance by 10; selectors match BC7 mode 6. Unsigned unquantization: 0 -> 0, 1023 -> 65535, otherwise ((e<<15)+16384)>>9. Interpolate, then output (v*31)>>6. For signed data, sign-extend the endpoint; zero stays zero, magnitude >=511 becomes 32767, otherwise use the same expression on the magnitude and restore the sign. After interpolation the magnitude is (abs(v)*31)>>5; set bit 15 for negatives, but turn negative zero into zero.\n\nETC2 RGB8: H is bytes 0-3 and L bytes 4-7, each read big-endian. h(o,n) and l(o,n) extract from H and L. lsb = bit p of L; msb = bit 16+p of L. f = H bit 0; subblock s = 1 when (f ? y : x) >= 2.\n- If H bit 1 is 0 (individual): R,G,B nibbles start at 28-4s, 20-4s, 12-4s; multiply by 17.\n- Otherwise read 5-bit R,G,B at 27,19,11 and signed 3-bit deltas at 24,16,8. Test base+delta outside 0..31 in order R, G, B: these select T, H, planar respectively. With no overflow, use base+s*delta and expand v to (v<<3)|(v>>2).\n- Individual/differential: table t = h(5,3) for s=0, h(2,3) for s=1. Small/large magnitudes: t0 has 2 and 8; t1 has 5 and 17; t2 has 9 and 29; t3 has 13 and 42; t4 has 18 and 60; t5 has 24 and 80; t6 has 33 and 106; t7 has 47 and 183. lsb chooses large; msb chooses subtraction. Clamp to 0..255.\n- T/H distance by index: d0=3; d1=6; d2=11; d3=16; d4=23; d5=32; d6=41; d7=64.\n- T: C1=(h(24,2)+4*h(27,2), h(20,4), h(16,4)); C2=(h(12,4),h(8,4),h(4,4)); distance index=2*h(2,2)+h(0,1). For q=2*msb+lsb, q=0 gives 17*C1; otherwise clamp 17*C2+(2-q)*distance.\n- H: C1=(h(27,4), 2*h(24,3)+h(20,1), h(15,3)+8*h(19,1)); C2=(h(11,4),h(7,4),h(3,4)). Distance index=4*h(2,1)+2*h(0,1)+(C1>=C2 lexicographically). msb selects C2, lsb selects subtraction; multiply colours by 17 before adjustment and clamp.\n- Planar: O=(h(25,6), h(17,6)+64*h(24,1), h(7,3)+8*h(11,2)+32*h(16,1)); A=(h(0,1)+2*h(2,5), l(25,7), l(19,6)); V=(l(13,6),l(6,7),l(0,6)). Expand 6 bits by (v<<2)|(v>>4), 7 bits by (v<<1)|(v>>6). Result=clamp(O+((x*(A-O)+y*(V-O)+2)>>2)). Alpha is 255.\n\nASTC proposed 8-bit subset: accept void extent, or one partition, one plane, U(0,2)!=0, colour mode 0, 8 or 12, and power-of-two ranges. Reject others.\n- Void extent: low nine bits equal 0x1FC; bits 10-11 must be ones. Four 13-bit extents start at 12 (min S, max S, min T, max T). Unless all are 8191, each minimum must be below its maximum. RGBA are 16-bit fields from bit 64; output the high byte. Reject bit 9 (HDR) in this subset.\n- Otherwise require bit 10=0 and U(11,2)=0; colour mode c=U(13,4). Weight-range index r=U(4,1)+2*U(0,2)+8*U(9,1). Accept r=2,4,7,12,15, meaning 1,2,3,4,5 bits respectively.\n- Grid (gw,gh), using k=U(2,2): k=0 -> (U(7,2)+4,U(5,2)+2); k=1 -> (U(7,2)+8,U(5,2)+2); k=2 -> (U(5,2)+2,U(7,2)+8); k=3 with bit 8 set -> (U(7,1)+2,U(5,2)+2); otherwise (U(5,2)+2,U(7,1)+6). Reject a grid larger than the footprint, more than 64 weights, or total weight bits B outside 24..96.\n- For b-bit weight j, output bit m comes from block bit 127-(j*b+m). Unquantize b=1,2,3 by multiplying by 63,21,9; b=4 uses (v<<2)|(v>>2); b=5 uses (v<<1)|(v>>4). Add one if the result exceeds 32.\n- On each axis, D=floor((1024+floor(size/2)+0.5)/(size-1)); g=(D*coordinate*(gridSize-1)+32)>>6; cell=g>>4 and fraction=g&15. For fractions a,b: w11=(a*b+8)>>4, w10=a-w11, w01=b-w11, w00=16-a-b+w11. The filtered weight is (weighted sum+8)>>4; do not fetch a neighbour whose fraction is zero.\n- Endpoint count N=2*(floor(c/4)+1); available bits=111-B. Test level counts in descending order from this set: 2^n for n=3..8, 3*2^n for n=1..6, 5*2^n for n=1..5. Cost is n*N, plus ceil(8N/5) for the 3-family or ceil(7N/3) for the 5-family. Select the first fit; reject it in this subset if it is not a power of two. Read N n-bit values from bit 17 and replicate their high bits to eight bits.\n- Mode 0 maps v0,v1 to grey endpoints, alpha 255. Modes 8 and 12 use even-numbered values for E0 and odd-numbered for E1 (mode 8 alpha is 255). If the RGB sum of E1 is less than that of E0, swap the endpoints and replace R,G by floor((R+B)/2), floor((G+B)/2). Convert each endpoint to 256*e+128, interpolate, then shift right eight.\n\nFallback, proposed: use native sampling when supported; otherwise this path; otherwise CPU decode or a visible placeholder. There are no temporal parameters or tuned quality values.",
+  "cost": "Derived, not measured. A 1024x1024 16-byte 4x4 format has 65,536 blocks: 1 MiB payload, 4 MiB RGBA8 output, or 8 MiB RGBA16F. A full mip chain is approximately 4/3 of those values. The base dispatch is 128x128 groups with 64 invocations each: 1,048,576 invocations, each making one payload fetch and one store. This repeats block-header decoding for every texel.\n\nObserved full-ASTC tables: endpoint selection 9*128*4*2 = 9,216 bytes; endpoint values 1,192; weight descriptors 64; weight values 142; trit/quint values 768; partition atlas 1,024*bw*bh, or 65,536 bytes for 8x8. CPU tables are cached, but the shown setup creates their GPU resources on each decode. Caching those GPU resources is a proposed improvement.\n\nProfile GPU timestamps around all dispatches, separately by format, resolution, mip count and block mode. Also record upload time, transient peak memory and barrier wait. Compare against CPU decoding on identical blocks before selecting a load-time budget.",
+  "risks": "- Colours look too bright or dark: sRGB conversion was applied twice. Inspect raw output bytes and use an integer storage view.\n- 4x4 tiles are transposed: ETC2 used row-major indexing. Write p as a debug colour.\n- Every selector after pixel 0 is wrong: the shortened anchor selector was ignored. Print extracted bit offsets for pixels 0, 1 and 15.\n- Small mips are missing or corrupted: payload mips were derived from halved block counts. Recompute each payload extent from its original texel mip.\n- Right or bottom edges overwrite or lack data: check ceiling division and the resolution guard with non-multiple sizes.\n- Scattered ASTC error blocks: distinguish malformed blocks from features outside the proposed subset; log mode, weight bits and endpoint bits.\n- ASTC sRGB alpha differs slightly from a reference: the observed decoder assumes 8-bit UNORM decoding semantics, and its source notes that this is not exact in all cases. Compare using that decode mode.\n- Flicker or stale texels: verify the compute-write to sampled-read barrier and the lifetime of temporary payloads.\n- Full-format conversion fails despite this subset passing: scan content for unsupported modes before shipping; never silently substitute black.",
+  "fixture": "BC7, 4x4, mode 6. Words W0..W3 are 0xF01FC040, 0x7F01FC07, 0x00000081, 0xF0000000.\n\nThe lowest set bit is 6. All four raw E0 channels are 0 and P0 is 0, so E0=(0,0,0,0). All raw E1 channels are 127 and P1 is 1, so E1=(255,255,255,255).\n\nSelectors:\n- Pixel 0: U(65,3)=0, w=0, output (0,0,0,0).\n- Pixel 1: U(68,4)=8. w=floor((1024+15)/30)=34. Channel=(34*255+32)>>6=8702>>6=135, output (135,135,135,135).\n- Pixel 15: U(124,4)=15, w=64, output (255,255,255,255).\n- Pixels 2 to 14 have selector 0 and output zero.\n\nExpected storage bytes are exact, for both UNORM and sRGB sampled formats. Dispatch is 1x1x1.",
+  "test": "These are proposed checks; none has been executed.\n\nNormal:\n1. Decode the BC7 fixture on CPU and GPU. Accept only byte-exact equality.\n2. Unsigned BC6H mode 3 with all six endpoints 512: unquantized 32800, output RGB bits 15887 and alpha bits 15360 for any selectors. Require exact equality.\n3. ETC2 RGB8 with H=0x88888800 and L=0 (file bytes 88 88 88 00, then four zeros): every texel is 8*17+2=138 in RGB, alpha 255.\n4. ASTC 4x4 LDR void extent with words 0xFFFFFDFC, 0xFFFFFFFF, 0x00008000, 0xFFFFFFFF: every texel is (128,0,255,255).\n\nBoundary:\n1. Decode a 5x3 BC7 image made of two fixture blocks. Payload is 2x1, dispatch is 1x1, and exactly 15 texels are written. At (4,0) expect zero. Bounds-check every store in the CPU emulator.\n2. Decode 9x9: dispatch must be 2x2. For ASTC 5x5 at 11x10, dispatch must be 2x1.\n3. Decode mips down to 1x1 and at least two layers with different constant blocks; every subresource must match its own source.\n4. An all-zero BC7 block must yield four zero channels.\n5. Changing ASTC W0 above to 0xFFFFF1FC clears both reserved bits; expect (255,0,255,255).\n\nRegression: generate at least 10,000 seeded blocks per implemented mode, with separate ETC2 cases for each overflow path and ASTC grids both equal to and smaller than the footprint. Require zero CPU/GPU byte differences. Also compare against an independent conforming decoder when one is available, because a shared CPU/GPU formula error would otherwise pass. Run with API validation enabled and accept no layout, hazard or lifetime errors.",
+  "evidence": [
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 28,
+      "end": 75,
+      "symbol": "compressed_format_to_decoded_format"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 77,
+      "end": 129,
+      "symbol": "preferred_decode_format"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 131,
+      "end": 185,
+      "symbol": "compressed_format_to_payload_format"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 192,
+      "end": 232,
+      "symbol": "build_astc_unquant_weight_lut"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 261,
+      "end": 316,
+      "symbol": "build_astc_unquant_endpoint_lut"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 407,
+      "end": 446,
+      "symbol": "astc_quantization_modes"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 450,
+      "end": 491,
+      "symbol": "ASTCLutHolder"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 569,
+      "end": 617,
+      "symbol": "PartitionTable"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 626,
+      "end": 668,
+      "symbol": "init_color_endpoint"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 780,
+      "end": 814,
+      "symbol": "setup_astc_lut_color_endpoint"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 1031,
+      "end": 1086,
+      "symbol": "dispatch_kernel_astc"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 1300,
+      "end": 1338,
+      "symbol": "decode_compressed_image"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 1340,
+      "end": 1394,
+      "symbol": "split_staging"
+    },
+    {
+      "path": "vulkan/texture/texture_decoder.cpp",
+      "start": 1396,
+      "end": 1424,
+      "symbol": "mip_width"
+    },
+    {
+      "path": "assets/shaders/decode/bc7.comp",
+      "start": 25,
+      "end": 48,
+      "symbol": "build_coord"
+    },
+    {
+      "path": "assets/shaders/decode/bc7.comp",
+      "start": 429,
+      "end": 452,
+      "symbol": "decode_bc7_mode6"
+    },
+    {
+      "path": "assets/shaders/decode/bc7.comp",
+      "start": 488,
+      "end": 510,
+      "symbol": "interpolate_endpoint"
+    },
+    {
+      "path": "assets/shaders/decode/bc7.comp",
+      "start": 512,
+      "end": 567,
+      "symbol": "findLSB"
+    },
+    {
+      "path": "assets/shaders/decode/bc6.comp",
+      "start": 106,
+      "end": 143,
+      "symbol": "unquantize_endpoint"
+    },
+    {
+      "path": "assets/shaders/decode/bc6.comp",
+      "start": 274,
+      "end": 295,
+      "symbol": "decode_bc6_mode3"
+    },
+    {
+      "path": "assets/shaders/decode/bc6.comp",
+      "start": 686,
+      "end": 720,
+      "symbol": "part_index"
+    },
+    {
+      "path": "assets/shaders/decode/bc6.comp",
+      "start": 751,
+      "end": 775,
+      "symbol": "rgba_result"
+    },
+    {
+      "path": "assets/shaders/decode/etc2.comp",
+      "start": 37,
+      "end": 87,
+      "symbol": "etc1_color_modifier_table"
+    },
+    {
+      "path": "assets/shaders/decode/etc2.comp",
+      "start": 104,
+      "end": 160,
+      "symbol": "color_payload"
+    },
+    {
+      "path": "assets/shaders/decode/etc2.comp",
+      "start": 162,
+      "end": 220,
+      "symbol": "etc2_distance_table"
+    },
+    {
+      "path": "assets/shaders/decode/etc2.comp",
+      "start": 221,
+      "end": 257,
+      "symbol": "pixel_coord"
+    },
+    {
+      "path": "assets/shaders/decode/etc2.comp",
+      "start": 258,
+      "end": 290,
+      "symbol": "etc1_table_index"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 57,
+      "end": 101,
+      "symbol": "interpolate_endpoint"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 177,
+      "end": 218,
+      "symbol": "decode_block_mode"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 281,
+      "end": 335,
+      "symbol": "primary_config_bits"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 431,
+      "end": 485,
+      "symbol": "decode_weight_bilinear"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 487,
+      "end": 537,
+      "symbol": "decode_weights"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 604,
+      "end": 612,
+      "symbol": "blue_contract"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 650,
+      "end": 665,
+      "symbol": "decode_endpoint_ldr_rgb_direct"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 839,
+      "end": 855,
+      "symbol": "decode_endpoint_ldr_rgba_direct"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 1114,
+      "end": 1145,
+      "symbol": "void_extent_color"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 1147,
+      "end": 1194,
+      "symbol": "block_mode"
+    },
+    {
+      "path": "assets/shaders/decode/astc.comp",
+      "start": 1196,
+      "end": 1243,
+      "symbol": "endpoint_quant"
+    }
+  ],
+  "files": [
+    "vulkan/texture/texture_decoder.cpp#L28-L75",
+    "vulkan/texture/texture_decoder.cpp#L77-L129",
+    "vulkan/texture/texture_decoder.cpp#L131-L185",
+    "vulkan/texture/texture_decoder.cpp#L192-L232",
+    "vulkan/texture/texture_decoder.cpp#L261-L316",
+    "vulkan/texture/texture_decoder.cpp#L407-L446",
+    "vulkan/texture/texture_decoder.cpp#L450-L491",
+    "vulkan/texture/texture_decoder.cpp#L569-L617",
+    "vulkan/texture/texture_decoder.cpp#L626-L668",
+    "vulkan/texture/texture_decoder.cpp#L780-L814",
+    "vulkan/texture/texture_decoder.cpp#L1031-L1086",
+    "vulkan/texture/texture_decoder.cpp#L1300-L1338",
+    "vulkan/texture/texture_decoder.cpp#L1340-L1394",
+    "vulkan/texture/texture_decoder.cpp#L1396-L1424",
+    "assets/shaders/decode/bc7.comp#L25-L48",
+    "assets/shaders/decode/bc7.comp#L429-L452",
+    "assets/shaders/decode/bc7.comp#L488-L510",
+    "assets/shaders/decode/bc7.comp#L512-L567",
+    "assets/shaders/decode/bc6.comp#L106-L143",
+    "assets/shaders/decode/bc6.comp#L274-L295",
+    "assets/shaders/decode/bc6.comp#L686-L720",
+    "assets/shaders/decode/bc6.comp#L751-L775",
+    "assets/shaders/decode/etc2.comp#L37-L87",
+    "assets/shaders/decode/etc2.comp#L104-L160",
+    "assets/shaders/decode/etc2.comp#L162-L220",
+    "assets/shaders/decode/etc2.comp#L221-L257",
+    "assets/shaders/decode/etc2.comp#L258-L290",
+    "assets/shaders/decode/astc.comp#L57-L101",
+    "assets/shaders/decode/astc.comp#L177-L218",
+    "assets/shaders/decode/astc.comp#L281-L335",
+    "assets/shaders/decode/astc.comp#L431-L485",
+    "assets/shaders/decode/astc.comp#L487-L537",
+    "assets/shaders/decode/astc.comp#L604-L612",
+    "assets/shaders/decode/astc.comp#L650-L665",
+    "assets/shaders/decode/astc.comp#L839-L855",
+    "assets/shaders/decode/astc.comp#L1114-L1145",
+    "assets/shaders/decode/astc.comp#L1147-L1194",
+    "assets/shaders/decode/astc.comp#L1196-L1243"
+  ],
+  "blobs": {
+    "vulkan/texture/texture_decoder.cpp": "94e6461505f0df7766ce3be8cf843312b7f33820",
+    "assets/shaders/decode/astc.comp": "28494a9bcdda02db1b2dd5ff43eb418a66c90ff6",
+    "assets/shaders/decode/bc7.comp": "9afdc74888a90934dfcdfe719b6dcda4919dc3de",
+    "assets/shaders/decode/bc6.comp": "6172732a2b90ba4c0e7a37349e66ca9c62694015",
+    "assets/shaders/decode/etc2.comp": "859ddab154239b3f9914b6b91b77a3152afd492d"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Input block rows are stored top-down.",
+        "verdict": "unsupported",
+        "note": "The supplied lines map block coordinates to texel coordinates but never establish a vertical orientation for the input data."
+      }
+    ],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T12:00:00.527Z"
+  },
+  "brief": "In-engine close-up of a rendered, richly textured stone sphere filling the frame against a plain dark backdrop. On its front, thin cyan lines outline one large two-by-two group of square texture blocks. A small solid tile, representing one compressed block, floats beside it and fans fine rays into a crisp four-by-four mosaic of coloured texels in one quadrant. The other quadrants show the same decoded grid faintly. No text, numbers, logos or interface."
+}

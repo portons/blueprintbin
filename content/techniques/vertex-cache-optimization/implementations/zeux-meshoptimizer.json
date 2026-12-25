@@ -1,0 +1,183 @@
+{
+  "id": "vertex-cache-optimization--zeux-meshoptimizer",
+  "technique": "vertex-cache-optimization",
+  "variant": "Tuned score-table greedy triangle reordering",
+  "repo": "zeux/meshoptimizer",
+  "sha": "67a14bf4845963b35b67f857234ab3baf62260d9",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Reorder an indexed triangle list so nearby draws reuse recently transformed vertices, by repeatedly emitting the best-scoring triangle next to a simulated 16-entry recency cache, or by a cheaper vertex-fanning pass for a known FIFO size.",
+  "needs": "Inputs: a triangle-list index buffer with I indices (I divisible by 3) and a vertex count V, every index < V. Let F = I/3. You need 32-bit unsigned arrays, 32-bit floats and scratch memory. Vertex positions are not needed. Vertices that should be shared must already have the same index; merge duplicates first, or there is no reuse to find. The value NONE below is the maximum unsigned 32-bit integer.",
+  "mechanism": "OBSERVED: SCORE-TABLE VARIANT\nA GPU can skip vertex shading when an index was processed recently. The pass models this with a list of 16 vertices, most recent first. Each vertex score is\nS(v) = C[p+1] + L[min(n,8)],\nwhere p is its cache position (0..15, or -1 when absent) and n is its number of unemitted (live) triangles. A triangle's score is the sum of its three vertex scores. C rewards reuse. L generally rewards vertices with few triangles left, which finishes them off rather than leaving isolated triangles for later. Scores are unitless.\n\nDefault tables, commented as tuned for ACMR (average cache misses per triangle) on an NVIDIA/AMD-like cache profile:\nC = 0, .779, .791, .789, .981, .843, .726, .847, .882, .867, .799, .642, .613, .600, .568, .372, .234\nL = 0, .995, .713, .450, .404, .059, .005, .147, .006\n\nStrip tables, commented as tuned for encoded index size:\nC = 0, 1, 1, 1, .453, .561, .490, .459, .179, .526, 0, .227, .184, .490, .112, .050, .131\nL = 0, .956, .786, .577, .558, .618, .549, .499, .489\n\nThe curves are not monotonic, so do not replace them with a smooth falloff and expect the same order.\n\nState transition per emission: the triangle's corners move to the cache front in corner order; older entries follow, without those corners. The triangle is removed from each corner's adjacency list, which also lowers n. Only vertices in the new list, including those just pushed past slot 15, are rescored. Each score change is added to that vertex's live triangles, and the best triangle seen during this walk is emitted next. The search is therefore local, not a global maximum. If nothing is found, a forward-only cursor finds the first unemitted input triangle.\n\nOBSERVED: FIFO VARIANT\nThis variant takes a cache size K >= 3 and uses no score tables. It emits all remaining triangles around one vertex, then picks another vertex from the corners just emitted. Timestamps represent FIFO entry time: hits do not refresh them. It prefers the oldest cached candidate that is predicted to survive its own fan.\n\nOBSERVED: TUNER\nA separate offline tool searches the 16 cached and 8 live values with differential evolution, holding both zero entries at 0. Its enabled profiles measure encoded index bytes per triangle, before and after deflate; its hardware-cache profiles are commented out. It only calls the encoder, fetch optimizer and cache analyzer, so their internals are not established here. The files also do not show which exact run or mesh set produced the shipped tables.",
+  "contract": "Representation: input and output are flat unsigned 32-bit arrays of I entries. Output holds exactly the same triangles, each with its original corner order, so winding is preserved. Vertex indices are not renumbered.\n\nOwnership and lifetime: the caller owns input and output, with output capacity >= I. All scratch belongs to one call and is released at its end. If output and input are the same array, the pass first copies the input. Partial overlap is not handled by the observed code; forbid it.\n\nCoordinate spaces: none, since the work is purely topological.\n\nBoundaries: I = 0 or V = 0 returns without writing. I not divisible by 3, an index >= V, or K < 3 is guarded only by assertions in the source; a port should return an error before allocating (proposed). Unreferenced vertices are allowed. A repeated corner in a degenerate triangle contributes one adjacency entry per occurrence and must be removed once per occurrence.\n\nGuarantee: a deterministic greedy order for fixed input, tables and floating-point behavior. It is not guaranteed optimal.",
+  "steps": [
+    "Validate and protect input. Check I mod 3, index range and (FIFO only) K >= 3. Return on empty input. Copy the indices if the output aliases them.",
+    "Build compact adjacency. Count corner occurrences per vertex into count[v]; prefix-sum them into offset[v]; scan triangles in ascending order and append each triangle ID to the list of each corner. Keep offset[v] pointing to the list start afterwards, either by using separate write cursors or by subtracting the counts.",
+    "Initialize the table variant. Set vertexScore[v] = C[0] + L[min(count[v],8)] and triScore[t] to the sum over its three corners. Clear emitted flags. Start with an empty cache, current triangle 0 and restart cursor 1.",
+    "Emit and update the cache. Write the current triangle's corners unchanged and mark it emitted. Build a new list from its three corners followed by old cache entries that match none of them. Let W be the full new length (at most 19). Retain min(W,16) entries for the next iteration, but keep all W available for the rescoring step.",
+    "Remove adjacency. For each corner occurrence, find the emitted triangle in that vertex's live range, overwrite it with the last live entry and decrement count. Finish all three removals before rescoring anything.",
+    "Rescore and select. Set best = NONE and bestScore = 0. Walk list slots i = 0..W-1, skipping vertices with count 0. Use position i if i < 16, otherwise -1. Compute the new vertex score and its delta, store the score, and add the delta to every live adjacent triangle. After each addition, replace best only if the updated score is strictly greater than bestScore.",
+    "Handle dead ends. If best is NONE, advance the restart cursor past emitted triangles and use the first unemitted one. Stop when the cursor reaches F. Check that exactly F triangles were written.",
+    "Build the FIFO variant as a separate function. Reuse the adjacency builder but leave its lists and counts intact; use a separate live[v] copy, timestamps initially 0, emitted flags and a stack with capacity I. Apply the fan, timestamp and candidate rules given under integration.",
+    "Add a cache simulator and permutation checker as test tools, then compare original and reordered index buffers on real assets before enabling the pass in the asset pipeline."
+  ],
+  "integration": "PIPELINE ORDER (proposed): merge duplicate vertices, split by material or draw range, run this pass independently on each range, optionally renumber vertices by first use, then encode or upload. Renumbering must update both vertex and index buffers. Any later pass that reorders triangles can undo the gain. Do not use this pass where submission order affects the image, such as order-dependent transparency.\n\nTABLE VARIANT, OBSERVED RULES\n- newScore = C[p+1] + L[min(n,8)]\n- delta = newScore - vertexScore[v]\n- triScore[t] += delta for each live t adjacent to v\n- Selection compares running scores during the walk. A triangle sharing several cached vertices is visited several times. Because a partial score can become best before later deltas arrive, and best is not re-evaluated if that score later falls, a separate final maximum scan may choose differently.\n- Ties keep the first triangle visited. Swap-removal changes adjacency order, so it affects ties.\n\nFIFO VARIANT, OBSERVED RULES\nInitial values: current vertex 0, time = K + 1, vertex restart cursor 1, empty stack.\n1. Remember the stack top. For each unemitted triangle in current's adjacency list, output it, push its three corners, decrement live for each, and process corners in order: if time - stamp[v] > K, set stamp[v] = time and then increment time.\n2. Examine only corners pushed during this fan, in push order, ignoring those with live = 0. Let age = time - stamp[v]. Priority is age if 2*live[v] + age <= K, otherwise 0. Start the best priority at -1 and replace it only on a strictly larger priority. The factor 2 is a conservative estimate of two new vertices per remaining triangle.\n3. With no candidate, pop the whole stack from the top until a vertex with live > 0 appears. If none does, advance the vertex cursor to the next live vertex. If none remains, stop.\n\nCHOOSING (proposed): use the default table for general rendering; use the strip table when compressed index size matters more; use FIFO when build time dominates or the target cache is well modeled as FIFO. K = 16 is a proposed starting value, not a source default. Keep the original order if your chosen metric does not improve.\n\nRETUNING, OBSERVED SETTINGS\nPopulation 95, crossover 0.8803, differential weight 0.4717, values clamped to [0,1], and a built-in 50 by 50 quad grid plus user meshes. For distinct members a, b, c that also differ from the current member, a changed value is clamp(a + 0.4717*(b-c),0,1). At least one value in each table is always changed. Fitness is the weighted mean of baselineMetric/candidateMetric, so larger is better; a child replaces its parent only when strictly better. The baseline is the current default table. For a port, substitute your own metric and hold out meshes for validation (proposed).",
+  "cost": "Derived scratch, assuming 4-byte integers and floats, 1-byte flags and no allocator overhead:\n- Table variant: 12V + 17F bytes, plus two small fixed cache lists (160 bytes in the source).\n- FIFO variant: 16V + 25F bytes.\n- In-place operation adds 12F bytes to either.\nFor V = 50,000 and F = 100,000, the totals are 2.3 MB for table, 3.3 MB for FIFO; in place, 3.5 MB and 4.5 MB.\n\nTable work per emission visits at most 19 vertices and all their live triangles. At an average of 6 live triangles each, that is at most about 114 score additions; real counts shrink as triangles are consumed. Adjacency removal is linear in each corner's live valence, so very high-valence hubs can make this pass much slower than linear. FIFO fans each vertex at most once with live triangles, and its stack receives exactly 3F entries in total, giving O(V+F) work.\n\nProfiling plan: on a grid, a scanned mesh, a high-valence fan and many disconnected parts, record build time, peak scratch, score additions per triangle, maximum valence and dead-end restarts. Separately record simulated misses, encoded bytes and target-GPU time. No timings were measured for this guide.",
+  "risks": "- Little or no improvement: vertices may be duplicated per triangle. Compare V with 3F and count referenced unique indices; merge identical vertices first.\n- Stale high scores after eviction: the rescoring loop probably stops at 16. Log W and confirm slots 16..18 receive position -1.\n- Missing or repeated triangles: adjacency removal or restart is wrong. Check that sum(count) equals 3 times the number of unemitted triangles after each table-variant step.\n- Crash on degenerates: only one occurrence of a repeated corner was removed. Test (0,0,1) and compare counts.\n- Different order from a reference: check strict comparison, swap-removal order, selection during the walk and float precision. Incremental float sums also accumulate rounding; compare against freshly summed scores in debug builds with a tolerance.\n- FIFO quality is poor: timestamps may be refreshed on hits, or K may not match the target. Trace insertions and sweep K.\n- FIFO skips triangles: live counts may have been aliased to the adjacency lengths. That variant needs intact list lengths while it fans.\n- Simulated misses improve but frame time does not: vertex shading may not be the bottleneck. Check GPU counters and test with a trivial pixel shader.\n- Custom tables cause excessive restarts: zero or negative totals cannot beat the initial best score 0. Keep live entries positive and table values nonnegative.",
+  "fixture": "Input: V = 6, I = 12, default tables.\nT0 = (0,1,2), T1 = (4,3,5), T2 = (2,1,3), T3 = (2,3,4)\n\nInitial live counts for vertices 0..5: 1, 2, 3, 3, 2, 1.\nInitial vertex scores: .995, .713, .450, .450, .713, .995.\nInitial triangle scores: T0 = 2.158, T1 = 2.158, T2 = 1.613, T3 = 1.613.\n\n1. Emit T0. List is [0,1,2]. Vertex 0 is finished. Vertex 1 becomes .791+.995 = 1.786 (delta 1.073). Vertex 2 becomes .789+.713 = 1.502 (delta 1.052). T2 = 1.613+1.073+1.052 = 3.738; T3 = 2.665. Choose T2.\n2. Emit T2. List is [2,1,3,0]. Vertex 2 becomes .779+.995 = 1.774 (delta .272). Vertex 3 becomes .789+.713 = 1.502 (delta 1.052). T3 = 3.989; T1 = 3.210. Choose T3.\n3. Emit T3. List is [2,3,4,1,0]. Vertex 3 becomes 1.786 (delta .284). Vertex 4 becomes .789+.995 = 1.784 (delta 1.071). T1 = 4.565. Choose T1.\n4. Emit T1. List is [4,3,5,2,1,0]. No live vertices remain; the cursor advances from 1 to 4 and the pass stops.\n\nExact output: 0,1,2, 2,1,3, 2,3,4, 4,3,5.\n\nIndependent check with a 3-entry FIFO, inserting only on a miss: the input order misses 3+3+3+1 = 10 times (ACMR 2.5); the output misses 3+1+1+1 = 6 times (ACMR 1.5).\n\nFIFO variant on the same input with K = 3 selects vertices 0, 1, 2, 4 and gives the same output. Final time is 10, from an initial 4 plus 6 insertions. At the third selection, vertex 3 has 2*1+2 = 4 > 3, so priority 0; vertex 4 has 2*1+1 = 3, so priority 1 and wins.",
+  "test": "These are proposed checks; none were executed here.\n\nNORMAL\n1. Run the fixture with both variants. Require the exact 12 output indices. Compare intermediate table scores with tolerance 0.00001.\n2. Build an N by N quad grid with N = 50 (2,601 vertices, 5,000 triangles), shuffle its triangles with a recorded seed, and run each variant. Require the output triangle multiset to equal the input, including corner order, and require fewer misses than the shuffled input in a 16-entry FIFO simulator.\n\nBOUNDARY\n3. Empty input: a sentinel-filled output remains unchanged.\n4. One triangle: output equals input.\n5. Two disconnected triangles (0,1,2),(3,4,5): order is unchanged and the table variant makes one successful restart.\n6. Unreferenced vertex 0 with triangle (1,2,3), V = 4: both variants output that triangle.\n7. Degenerate (0,0,1) followed by (0,1,2): both appear once and all live counts finish at 0.\n8. Give the cache-update helper 16 distinct old entries and three unrelated corners. Require W = 19, 16 retained entries, and position -1 for the last three.\n9. A vertex with 20 live triangles must use L[8]. Invalid index, I = 4 and FIFO K = 2 must return the port's defined error.\n\nREGRESSION\n10. In-place and separate-output runs must be identical for every mesh.\n11. Repeat each run and require identical bytes on the same build. Store output hashes by platform and table version.\n12. For 1,000 seeded random meshes, including degenerates, check triangle multisets and zero final live counts. Do not require fewer misses on every random mesh, because the method is greedy.\n13. On a fixed asset corpus, store aggregate misses and encoded size; investigate any increase above a project-chosen limit, with 1% as a proposed start.",
+  "evidence": [
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 13,
+      "end": 32,
+      "symbol": "kVertexScoreTableStrip"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 41,
+      "end": 88,
+      "symbol": "buildTriangleAdjacency"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 90,
+      "end": 111,
+      "symbol": "getNextVertexDeadEnd"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 113,
+      "end": 142,
+      "symbol": "getNextVertexNeighbor"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 144,
+      "end": 165,
+      "symbol": "live_triangles_clamped"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 169,
+      "end": 221,
+      "symbol": "meshopt_optimizeVertexCacheTable"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 223,
+      "end": 268,
+      "symbol": "cache_holder"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 270,
+      "end": 291,
+      "symbol": "neighbors_size"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 293,
+      "end": 343,
+      "symbol": "score_diff"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 345,
+      "end": 353,
+      "symbol": "meshopt_optimizeVertexCacheStrip"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 355,
+      "end": 403,
+      "symbol": "meshopt_optimizeVertexCacheFifo"
+    },
+    {
+      "path": "src/vcacheoptimizer.cpp",
+      "start": 405,
+      "end": 464,
+      "symbol": "next_candidates_begin"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 43,
+      "end": 53,
+      "symbol": "profiles"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 216,
+      "end": 260,
+      "symbol": "compute_metric"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 262,
+      "end": 280,
+      "symbol": "fitness_score"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 306,
+      "end": 346,
+      "symbol": "crossover"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 348,
+      "end": 370,
+      "symbol": "bestfit"
+    },
+    {
+      "path": "tools/vcachetuner.cpp",
+      "start": 449,
+      "end": 486,
+      "symbol": "gridmesh"
+    }
+  ],
+  "files": [
+    "src/vcacheoptimizer.cpp#L13-L32",
+    "src/vcacheoptimizer.cpp#L41-L88",
+    "src/vcacheoptimizer.cpp#L90-L111",
+    "src/vcacheoptimizer.cpp#L113-L142",
+    "src/vcacheoptimizer.cpp#L144-L165",
+    "src/vcacheoptimizer.cpp#L169-L221",
+    "src/vcacheoptimizer.cpp#L223-L268",
+    "src/vcacheoptimizer.cpp#L270-L291",
+    "src/vcacheoptimizer.cpp#L293-L343",
+    "src/vcacheoptimizer.cpp#L345-L353",
+    "src/vcacheoptimizer.cpp#L355-L403",
+    "src/vcacheoptimizer.cpp#L405-L464",
+    "tools/vcachetuner.cpp#L43-L53",
+    "tools/vcachetuner.cpp#L216-L260",
+    "tools/vcachetuner.cpp#L262-L280",
+    "tools/vcachetuner.cpp#L306-L346",
+    "tools/vcachetuner.cpp#L348-L370",
+    "tools/vcachetuner.cpp#L449-L486"
+  ],
+  "blobs": {
+    "src/vcacheoptimizer.cpp": "e4ecc71d36e5acb28752c03d0e28df33175f497b",
+    "tools/vcachetuner.cpp": "34079e05a5a5d89dd29590ba4830cac0a8b82ecc"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "The factor 2 in the FIFO priority test is a conservative estimate of two new vertices per remaining triangle.",
+        "verdict": "unsupported",
+        "note": "The code shows the factor but its comment only asks whether the vertex will remain in cache and gives no such rationale."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T12:01:36.636Z"
+  },
+  "brief": "In-engine view of a game-ready stone gargoyle, large and centred against a plain dark backdrop, lit to read its silhouette. A thin wireframe covers it. One broad, compact patch of triangles is filled in, fading from dim to bright along the emission order. At its leading edge, exactly sixteen glowing vertex dots mark the recently used cache. The next triangle, outlined boldly, reuses two dots and adds one new corner. No text or interface."
+}

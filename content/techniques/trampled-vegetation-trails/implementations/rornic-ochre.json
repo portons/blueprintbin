@@ -1,0 +1,141 @@
+{
+  "id": "trampled-vegetation-trails--rornic-ochre",
+  "technique": "trampled-vegetation-trails",
+  "variant": "Persistent trodden paths and parting",
+  "repo": "rornic/ochre",
+  "sha": "10a4461fe9460741358d2d1ed2bc1e1fe2df200f",
+  "tech": "Rust / WESL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Record footsteps as strength plus lean direction in camera-centred wrapping textures, then have the foliage vertex shader lay down, pale and part plants from those textures and a short list of nearby bodies.",
+  "needs": "- A CPU array you can upload to an RGBA8 linear (not sRGB) texture, with repeat addressing and bilinear filtering.\n- Vertex-stage texture sampling at explicit mip 0.\n- Per-vertex plant data: world position, height in world units, bend (0 at root, 1 at tip), and a plant class.\n- The main camera position available in every pass, including shadow passes.\n- Mover positions, travel directions and feet heights.\n\nUnits: one block is one world unit. Y is up and the ground plane is (x, z). Time is in seconds.\n\nHelper: S(a,b,v) = t·t·(3−2t), with t = clamp((v−a)/(b−a), 0, 1).",
+  "mechanism": "**Observed: two layers of pressing**\n- A persistent field stores where ground was walked on.\n- A per-frame list of bodies parts plants radially around whatever is there now.\n\n**Observed: field layout**\n\n| Field | Texels | Texel size | Span |\n|---|---|---|---|\n| Near | 256² | 0.5 block | 128 blocks |\n| Far | 512² | 2 blocks | 1024 blocks |\n\nWorld cell c = floor(position / texelSize). Its storage slot is c mod N, using the non-negative remainder. A cell therefore keeps its slot while the camera moves, so nothing is copied when scrolling. Only slots that change owner are cleared.\n\n**Observed: stamping**\n1. Normalize the direction and clamp strength s to 0..1. If either is zero, do nothing.\n2. Raise the radius R to at least one texel.\n3. For each cell in the bounding box that is inside the window, h = distance(cell centre, stamp centre) / R. Skip if h ≥ 1.\n4. Weight w = 1 − S(0.4, 1, h): full to 40% of the radius, then easing to zero.\n5. Max mode replaces the texel, strength and direction together, only if s·w exceeds the held strength H.\n6. Blend mode sets strength to H + (s−H)·w. Its direction is normalize(heldDir·H·(1−w) + stampDir·s·w), or the stamp direction if that sum is zero.\n\n**Observed: rising again**\nNear strength falls linearly, 1/60 per second by default, so a full press lasts about 60 s. One byte level is 1/255, so sub-level loss accumulates in a carry until a whole level is due. A texel that runs out returns to the clear value. The far field gets no automatic decay.\n\n**Observed: shader response**\nThe field strength and direction become a horizontal lean and a downward drop, both scaled by bend² · height. The square makes multi-segment clumps curve rather than tip rigidly. Pressed blades are also mixed toward white. The far field pales the tint toward straw.\n\n**Why filtering is safe**\nClear texels decode to almost zero direction. Filtering across a trail edge shortens the lean vector, as does filtering between opposing directions. Strength is multiplied by S(0, 0.1, length(lean)), which suppresses bending where no direction is meaningful.\n\n**Limits of the supplied files**\n- They do not show what calls the stamp function, how bodies are gathered into the list, how systems are ordered, or which passes call the tint functions.\n- The body-press default (0.5) is declared here, but its consumer is not shown.\n- \"Persistent\" means only while ground stays inside the window. Ground that scrolls out is forgotten, even with decay set to 0.",
+  "contract": "**Texel (observed), 4 bytes**\n- R: strength, 0 standing to 255 flat.\n- G, B: lean direction x and z, encoded as round((d·0.5+0.5)·255).\n- A: 0, unused.\n- Clear value: (0,128,128,0). Byte 128 decodes to about 0.004, not exactly 0.\n\n**Storage (observed)**\n- Row-major along x: index = slot(z)·N + slot(x).\n- Texture coordinate = world.xz / span, relying on repeat addressing.\n\n**Window (observed)**\n- Valid cells on each axis are centre−N/2 inclusive to centre+N/2 exclusive.\n- Writes outside are skipped. CPU reads outside return zero strength and zero direction.\n\n**Ownership and lifetime**\n- The CPU array is authoritative, and the texture is a copy refreshed when a dirty flag is set. The flag starts true.\n- Each field owns its centre cell, dirty flag, carry and decay rate.\n- Fields start blank and centred on cell (0,0).\n\n**Parting list (observed)**\n- Up to 128 entries of (x, z, radius, strength 0..1), a parallel feet height for each, and a count in use.\n\n**Shader outputs**\n- A world-space vertex offset in blocks and an RGB tint.\n- Apply the offset before any curvature or projection.\n\n**Proposed simplification**\nThe source packs plant class and height into vertex alpha, and carpet identity and fade distances into UVs. Use explicit attributes instead: class {carpet, woodyCarpet, stem, branch, other}, height, bend and stemMiddleOffset.",
+  "steps": [
+    "Build a Field type parameterized by N and texel size, holding a byte array filled with the clear value, an integer centre, dirty=true, carry=0 and a decay rate. Add cell(), a non-negative modulo slot(), index(), an inside-window test, and direction encode/decode. Create near (256, 0.5) and far (512, 2.0) instances.",
+    "Add stamp(position, radius, strength, direction, mode) using the rules in mechanism. Test the window before wrapping, otherwise an edge stamp marks the opposite side. Add a nearest-cell sample() for gameplay and tests.",
+    "Add recentre(eye). For each axis compare new centre cell n with old centre o. If |n−o| ≥ N, clear everything. If n>o, clear cells o+N/2 up to but excluding n+N/2. Otherwise clear n−N/2 up to but excluding o−N/2. Clearing a cell line means clearing all N slots across it. When clearing cell lines, set dirty only if a cleared texel had strength; the clear-everything case (|n−o| ≥ N) sets dirty unconditionally, even on a blank field. Store the new centre after both axes.",
+    "Add decay with a carry: carry += rate·dt; levels = floor(carry·255); if levels ≥ 1, subtract levels/255 from carry and subtract levels from each non-zero strength byte, writing the full clear value when it would reach zero or below. Set dirty only when something changed.",
+    "Create two RGBA8 unorm textures with repeat addressing and linear filtering. Once per frame, upload each field whose dirty flag is set, then reset that flag.",
+    "In the vertex shader, sample near and far at mip 0, apply the distance fades, choose the stronger, and decode strength and direction. Output the carpet offset, and pass strength to the fragment stage for tinting.",
+    "Upload the body list each frame and add radial parting for carpet, plus the height-dependent parting for stems and branches. Run the same deformation in the depth, shadow and main passes.",
+    "Connect movers: stamp near and, for lasting tracks, far as each mover travels. Then run the fixture and tests before tuning."
+  ],
+  "integration": "**Update order (proposed; the source's registration is not supplied)**\n1. Move the camera and bodies.\n2. Recentre both fields.\n3. Decay near.\n4. Stamp.\n5. Upload dirty fields and the body list.\n6. Render.\n\nWithin its upkeep function the source recentres and then decays. If there is not exactly one camera, it skips recentring but still decays.\n\n**Field lookup (observed)**\nLet a = max(|x−eye.x|, |z−eye.z|).\n- nearR = near.r · (1 − S(48, 60, a))\n- farR = far.r · S(48, 60, a) · (1 − S(430, 500, a))\n- Use the far texel only if farR > nearR, otherwise near.\n- lean = 2·(g,b) − 1; L = length(lean)\n- P = chosenR · S(0, 0.1, L); D = lean / max(L, 0.0001)\n\nThe fades finish inside the window half-widths of 64 and 512, so wrapped ground is hidden.\n\n**Carpet offset (observed)**\nStart with push = D·P and flat = P. For each body with centre c, radius r and strength q:\n- v = world.xz − c; d = length(v)\n- k = q·(1 − S(0.3r, r, d))\n- If k > 0: push += v/max(d, 0.05) · k · S(0, 0.2r, d), and flat = max(flat, k)\n\nThen push /= max(length(push), 1), and\noffset = (push.x·lean, −flat·drop, push.z·lean) · bend² · height.\n\n- Grass: lean 1.2, drop 0.75.\n- Woody shrub: lean 0.36, drop 0.075.\n\nMultiply the offset by (1−shrink), where shrink is the plant's distance fade. Use 0 if you have none. The source gives stand-in cards that grow in with distance no pressing.\n\n**Stem and branch parting (observed)**\nFor each body, u = vertex y − feet height and reach = 2.6r. Only if d < reach and 0 < u < 8:\n- gap = 1.15r · (1−d/reach) · q · S(0, 2.4, u) · (1 − S(3, 8, u))\n- sum += v/max(d, 0.05) · S(0, 0.5, d) · gap²\n- weight += gap\n\naside = sum / max(weight, 0.0001), and offset = (aside.x, −0.12·length(aside), aside.z). Evaluate stems at the stem's middle, not at each side vertex, so the two sides stay together. These plants ignore the persistent field.\n\n**Tint (observed)**\n- Near: mix(tint, white, P · mix(0.2, 0.3, bend)).\n- Far: mix(tint, max(tint, (1, 0.9, 0.62)), farR · 0.85). The source describes this as applying to both ground and carpet. Call sites are not supplied.\n\n**Proposed starting values**\n- Every 0.25 blocks travelled, stamp near with radius 0.6, strength 0.5, direction = normalized horizontal velocity, Max mode.\n- Every 1 block travelled, stamp far with radius 2, strength 0.4. A source comment advises radius 2 or more there.\n- Skip stamps when speed is near zero or the body is airborne.\n- Body list entry: radius 1, strength 1, feet at ground contact. If there are more than 128 bodies, keep those nearest the camera.\n- Use Blend to redirect or weaken a trail. A zero-strength stamp is ignored, so add a separate erase operation if you need one.\n\n**Fallbacks (proposed)**\n- Bind a 1×1 clear texture until the fields exist, and use a body count of 0.\n- For trails that survive leaving the window, save texels per world chunk before clearing and restore them on entry. The source does not do this.",
+  "cost": "**Derived memory**\n- Near: 256²·4 = 262,144 bytes (256 KiB).\n- Far: 512²·4 = 1,048,576 bytes (1 MiB).\n- About 1.25 MiB on the CPU and the same for GPU textures, before engine staging copies.\n- Body list: 128·(16+4) = 2,560 bytes.\n\n**Derived CPU work**\n- Stamp: about (2R/texel + 1)² cell visits. R = 2 near is about 81.\n- Scroll: N texels per cell crossed per axis.\n- Decay: a full 65,536-texel near pass each time a level is due. At 1/60 per second that is about 4.25 passes per second.\n- Upload: the source replaces the whole image when dirty. Near changing every frame at 60 fps moves 15 MiB/s; far doing so would add 60 MiB/s.\n\n**Derived GPU work**\nEach carpet vertex, except on grow-in stand-in cards, takes two texture samples plus one loop step per active body, up to 128. Grow-in stand-in cards return before either sample and never run the carpet parting loop. For the carpet vertices that do run it, 100,000 vertices × 128 = 12.8 million steps per pass in the worst case.\n\n**Profiling plan**\nNothing here was measured. Time stamp, scroll, decay and upload separately on the CPU. Capture GPU vertex time with 0, 8, 32 and 128 bodies, in both shadow and main passes. If uploads dominate, send dirty rectangles, split at wrap edges. If the loop dominates, cull bodies per chunk.",
+  "risks": "- **Trails repeat every 128 blocks, or appear on the far side:** wrapping happened before the window test, or the distance fade is missing. Stamp at the edge and count marked texels.\n- **Errors only at negative coordinates:** truncating division or a signed remainder was used. Check that cell(−0.1) = −1 and slot(−1) = N−1.\n- **Slow decay never happens:** each frame's loss rounds to zero bytes. Log the carry and levels.\n- **Plants lean diagonally or brightness looks wrong:** the texture is sRGB, or G and B were not remapped from 0..1 to −1..1. Read back a clear texel and expect about 0.502 in G and B.\n- **Trail weakens 48–60 blocks away:** the shader takes the stronger of two complementary fades, not their sum. With equal strengths, both contribute 0.5 at 54 blocks. View nearR and farR separately. Summing them is a possible change, but differs from the source.\n- **Trail vanishes past 60 blocks:** the far field was never stamped; near stamps do not feed it.\n- **Shadows detach from plants:** a pass omits the offset or uses the light's position as eye. Compare offsets between passes.\n- **Blades flip at a body's centre:** the S(0, 0.2r, d) factor is missing. Plot push against d through zero.\n- **Stems widen into slabs:** the two sides were evaluated separately. Use the shared middle.\n- **Constant uploads while idle:** dirty is set by blank scrolling. The source also sets it for any covered cell in Max mode, even if the weaker stamp changes nothing. Stop stamping stationary bodies, or mark dirty only on a real change.",
+  "fixture": "**Input**\nNear field, eye (0,0,0). Stamp at (3.25, 3.25), radius 2, strength 1, direction (0,5), Max mode. The direction normalizes to (0,1).\n\n**Texels**\n\n| Cell (x,z) | Centre | h | Working | Bytes |\n|---|---|---|---|---|\n| (6,6), index 1542 | (3.25,3.25) | 0 | w = 1 | (255,128,255,0) |\n| (9,6), index 1545 | (4.75,3.25) | 0.75 | t = 0.35/0.6 = 0.583333; S = 0.623843; w = 0.376157; ·255 = 95.92 | (96,128,255,0) |\n| (10,6), index 1546 | (5.25,3.25) | 1 | skipped | (0,128,128,0) |\n\nDirection x = 0 encodes to 127.5, rounded half up to 128.\n\n**Shader at (3.25, 3.25)**\n- Carpet grass, height 0.8, bend 1, no bodies, shrink 0, far field blank.\n- uv = 3.25/128 = 0.025390625, exactly a texel centre. a = 3.25, so there is no fade.\n- P = 1 and D ≈ (0.0039, 1).\n- Offset ≈ (0.0038, −0.75·0.8, 1.2·0.8) = (0.0038, −0.600, 0.960).\n- At bend 0.5, one quarter of that: (0.0009, −0.150, 0.240).\n- Tint (0.4,0.6,0.2) mixed 0.3 toward white = (0.58,0.72,0.44).\n\n**After decay of 0.2** (12 s at the default rate)\n- 51 levels are removed: 255→204 and 96→45.\n- P = 0.8, so the tip offset ≈ (0.0030, −0.480, 0.768).\n- Tint = (0.544,0.696,0.392).\n\n**Body parting only, blank field**\n- Body at (0,0), r = 1, q = 1; vertex at (0.65,0), height 0.8, bend 1.\n- S(0.3, 1, 0.65) = 0.5, so k = 0.5 and push = (0.5,0).\n- Offset = (0.480, −0.300, 0).",
+  "test": "These are proposed checks and have not been run. The Rust source includes unit tests for similar field behaviour, but none that evaluates foliage deformation.\n\n**Normal**\n1. Reproduce the fixture. Bytes must match exactly; offsets and tints within 0.002.\n2. Max: stamp 0.8 along +x, then 0.3 along +z at the same place. Strength stays within 0.01 of 0.8 and direction stays +x.\n3. Blend: hold 0.8 along +x and apply 0.2 along +z where w = 0.5 (h = 0.7). Expect strength 0.5 within 0.005 and direction about (0.970, 0.243) within 0.02.\n\n**Boundary**\n1. Eye at origin, stamp (63.5, 0.25), radius 0.5, strength 1. Exactly two texels are marked, cells x = 126 and 127 at z = 0, each with strength 236. Slot 128 stays clear.\n2. Zero direction or zero strength changes no bytes and leaves dirty unchanged.\n3. With a full press at (10.25, −3.75), recentre to x = 30: it survives. Recentre to x = 138.25, then return: it reads zero at every stage after the move.\n4. Jump 5000 blocks: every strength byte is 0.\n\n**Regression**\n1. Start at strength 255 with rate 0.01/s and run 100 steps of 0.05 s. Expect 12 levels removed, leaving 243, allowing ±1 for floating-point accumulation.\n2. Clear dirty on a blank field, scroll it by fewer than N cells per axis and decay it. Dirty must remain false.\n3. Assert that shader spans equal N·texelSize: 128 and 1024.\n4. Place a body exactly at a vertex. The offset must be finite with zero horizontal push, and with q = 1 the drop is full.\n5. Render a pressed clump in the main and shadow passes with a fixed camera. World-space offsets must agree within 0.001 block.",
+  "evidence": [
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 24,
+      "end": 82,
+      "symbol": "FIELD_TEXELS"
+    },
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 84,
+      "end": 105,
+      "symbol": "rem_euclid"
+    },
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 107,
+      "end": 147,
+      "symbol": "stamp"
+    },
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 149,
+      "end": 177,
+      "symbol": "decay"
+    },
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 179,
+      "end": 220,
+      "symbol": "recentre"
+    },
+    {
+      "path": "crates/ochre-terrain/src/trodden.rs",
+      "start": 223,
+      "end": 277,
+      "symbol": "tend_field"
+    },
+    {
+      "path": "assets/shaders/foliage.wesl",
+      "start": 131,
+      "end": 168,
+      "symbol": "PART_LEAN"
+    },
+    {
+      "path": "assets/shaders/foliage.wesl",
+      "start": 170,
+      "end": 201,
+      "symbol": "far_trodden"
+    },
+    {
+      "path": "assets/shaders/foliage.wesl",
+      "start": 203,
+      "end": 223,
+      "symbol": "parted"
+    },
+    {
+      "path": "assets/shaders/foliage.wesl",
+      "start": 225,
+      "end": 260,
+      "symbol": "plant_parted"
+    },
+    {
+      "path": "assets/shaders/foliage.wesl",
+      "start": 275,
+      "end": 309,
+      "symbol": "swayed"
+    },
+    {
+      "path": "assets/shaders/curvature.wesl",
+      "start": 18,
+      "end": 35,
+      "symbol": "parting_feet"
+    },
+    {
+      "path": "assets/shaders/curvature.wesl",
+      "start": 58,
+      "end": 79,
+      "symbol": "partings"
+    }
+  ],
+  "files": [
+    "crates/ochre-terrain/src/trodden.rs#L24-L82",
+    "crates/ochre-terrain/src/trodden.rs#L84-L105",
+    "crates/ochre-terrain/src/trodden.rs#L107-L147",
+    "crates/ochre-terrain/src/trodden.rs#L149-L177",
+    "crates/ochre-terrain/src/trodden.rs#L179-L220",
+    "crates/ochre-terrain/src/trodden.rs#L223-L277",
+    "assets/shaders/foliage.wesl#L131-L168",
+    "assets/shaders/foliage.wesl#L170-L201",
+    "assets/shaders/foliage.wesl#L203-L223",
+    "assets/shaders/foliage.wesl#L225-L260",
+    "assets/shaders/foliage.wesl#L275-L309",
+    "assets/shaders/curvature.wesl#L18-L35",
+    "assets/shaders/curvature.wesl#L58-L79"
+  ],
+  "blobs": {
+    "crates/ochre-terrain/src/trodden.rs": "716c8553ee0ea6533ec48a814b73a31866193220",
+    "assets/shaders/foliage.wesl": "f447cf267afad644771ab9601bc950495a3eea33",
+    "assets/shaders/curvature.wesl": "2b38482f96bed7d0421677e53906d9a646221d4d"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:55:07.657Z"
+  },
+  "brief": "In-engine view from a high three-quarter angle: a lone voxel deer wades through tall blocky grass in a procedural wilderness. Blades part radially around its body, and behind it a winding trail stays pressed flat and pale, slowly standing back up toward the far end. A thin overlay shows a ground grid under the trail, small arrows along the stored lean directions fading with age, and a ring around the deer with outward arrows."
+}

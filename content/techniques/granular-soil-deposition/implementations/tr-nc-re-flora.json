@@ -1,0 +1,195 @@
+{
+  "id": "granular-soil-deposition--tr-nc-re-flora",
+  "technique": "granular-soil-deposition",
+  "variant": "Random-grain voxel column piling",
+  "repo": "tr-nc/re-flora",
+  "sha": "ec5e76d52d75724cd2d85a2b152d33fc9273f27a",
+  "tech": "Rust",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Drop each soil voxel at a random disk position, slide it downhill through cached local air columns using a source-anchored slope test, and commit it only where the base is broad enough to prevent needles.",
+  "needs": "You need a readable and writable 3D byte grid with +Y up, a type mask that separates material from per-voxel state bits, one byte value for soil, and zero as the empty type. You also need 32-bit wrapping integer arithmetic, f32 maths, a monotonic clock for continuous pouring, and a way to publish a changed voxel box to rendering and collision.\n\nThe supplied file is the CPU planner, its emission budget and its tests. The caller, GPU readback/upload, mesh publication and numeric mask definition are not in it. Its tests show soil type 2 and use 7 as a non-soil solid. Proposed for a new engine: type = low 4 bits, state = high 4 bits, soil = 2, rock = 7.",
+  "mechanism": "OBSERVED BEHAVIOUR\n\nEach unit of volume is one attempted voxel. Randomness chooses where it lands; a deterministic downhill walk chooses where it rests.\n\n1. Clump sampling. When the current clump is exhausted, choose a uniformly random point on the start-to-end stroke and add a soft disk offset. With uniform u in [0,1) and brush radius R, the soft radius is r = R·sqrt(1 − cbrt(1 − u)). Derived consequence: areal density is proportional to (1 − r²/R²)², so it fades to zero at the rim. The clump radius is c = C·(0.5 + 0.5u), where C is the requested clump radius. The clump holds max(1, round(4c³)) grains. C = 0 therefore gives a new centre for every grain.\n\n2. Grain sampling. Offset each grain inside the clump by r = c·sqrt(u), which is uniform by area, at angle 2πu using a fresh u. Floor X and Z to get a column.\n\n3. Column lookup. A column stores next (the first free cell) and ceiling (the exclusive top of that air interval). It describes only the air reachable from the anchor height, not the world's highest surface. That is why caves fill inside instead of on their roofs.\n\n4. Slide. Record the source column and source height H = next + 1 once. At each hop compare H with a neighbour's next over the straight-line distance from the source, not from the current cell. Resetting the comparison at every hop would quantise the slope and favour grid-aligned pyramids. Among eligible neighbours, the largest immediate drop per step length wins. A random starting direction breaks ties.\n\n5. Broad-base rule. A cell is supported if it is at local height 0, on the explicit floor, or above a non-soil solid. Above soil, the layer below must also have a solid neighbour on at least one X side and at least one Z side. On an unsupported cell the slope threshold is ignored, so any strict downhill neighbour will do. If the grain ends unsupported, it is discarded.\n\n6. Commit. Write one soil byte into an empty cell, then advance that cached column by one. Later grains see the new height without rescanning. Existing voxels are never changed.\n\nEvery accepted hop strictly lowers an integer height, so the walk terminates; the loop is also bounded by grid height.",
+  "contract": "UNITS AND SPACES\nPositions, radii and heights are in voxels; volume is a voxel count; slope is rise/run (dimensionless). Request positions are world voxel coordinates. The working crop has integer world offset O and size D. Local = world − O. The byte index is x + D.x·(y + D.y·z).\n\nREQUEST\nFields: start, end, R (radius), volume, C (integer clump radius), S (repose slope), seed. Valid when positions and scalars are finite, R ≥ 0, C ≤ 4, S ≥ 0.25 and volume ≤ 32,768. An invalid request, empty crop or mismatched byte length returns an empty result with no writes.\n\nOWNERSHIP AND LIFETIME\nThe caller owns the bytes and the planner mutates them in place. The column cache lives for one call, keyed by X/Z. The random state is also per call; seed 0 becomes 1. Because the cache key omits height, the first anchor to visit a column fixes its interval for the call. This matters for strokes with different end heights.\n\nBOUNDARIES\nThe optional floor is a world Y whose cell is the first supported air cell. It is ignored if it falls outside the crop. With no solid and no floor, nothing is deposited. Legal bounds are half-open and separate from the crop: a legal edge is final, whereas a crop edge inside legal space may mean more data is needed.\n\nOUTPUT\nAdded count, exact list of written world cells, inclusive changed box (absent if nothing was added), needs-more-space and needs-more-height flags. A sampling-halo field also exists, but this planner does not fill it. Added may be less than volume, so charge inventory only for added.",
+  "steps": [
+    "Create the grid accessors: local index, masked type read, solid test (type not zero) and soil test. Validate the request and byte length before any write. Keep the original bytes, or plan on a scratch copy, so a flagged result can be discarded.",
+    "Implement the random source. Observed: a 32-bit xorshift with left 13, logical right 17, left 5; the unit value is the upper 24 bits divided by 2^24. Draw in this fixed order. New clump: stroke position, soft-disk radius, soft-disk angle, clump scale. Every grain: disk radius, disk angle. Every slide iteration: one direction-start draw.",
+    "Implement column discovery from anchor A = clamp(ceil(center.y − O.y), 0, D.y − 1). If A is air, descend until the cell below is solid or A reaches the floor; reject if height 0 is reached without a floor at 0. If A is solid, reject when the cell below is air and A is not the floor, since this is a ceiling underside. Otherwise ascend to air, but reject if a non-soil solid appears after any soil has been crossed. Then scan up from next to the first solid, or D.y, to get ceiling.",
+    "Cache the discovery result per X/Z, including failures. Use either a hash map or a dense D.x·D.z array with an unread state distinct from known-empty. Both must give identical results.",
+    "Implement the broad-base predicate for a candidate cell: accept local height 0, the floor plane, or a non-soil solid below. For soil below, require (left or right solid) AND (front or back solid) in the layer beneath. Treat out-of-crop shoulders as absent.",
+    "Implement the slide. Fix the source column and H, then repeatedly examine the eight horizontal neighbours from a random starting direction, choose the steepest eligible drop, and stop when none qualifies. Record crop-edge expansion requests during the same scan.",
+    "Commit. Reject if next ≥ ceiling or the base is not broad. Otherwise write soil, set cached next to next + 1, append the world cell, and grow the inclusive changed box.",
+    "Add the emission budget and the retry wrapper, then connect accepted output to inventory, collision and rendering."
+  ],
+  "integration": "PER-UPDATE ORDER\n(1) Take the emission budget. (2) Read a fresh crop. (3) Plan. (4) If either expansion flag is set, discard all plan output and retry from original bytes with the same seed. (5) Commit accepted bytes. (6) Debit added. (7) Republish the changed box.\n\nNEIGHBOUR RULE (observed)\nVisit the full ring of eight surrounding columns in 45° increments, beginning at floor(8u) steps from +X and rotating toward +Z. Step length L is 1 along an axis and √2 on a diagonal. For current column a, neighbour b and straight-line source distance d:\ngrade = max(0, a.next − b.next) / L.\nb is eligible only if all of these hold:\n• a is unsupported, or H − b.next > S·d\n• b.next ≤ a.next\n• grade is strictly greater than the best so far, which starts at 0\n• b.next < b.ceiling\n• a.next ≤ b.ceiling\nThe last test stops a grain entering a cave through its roof. Test the cheap integer conditions before computing d.\n\nCROP EXPANSION (observed)\nLet m be the local floor, or 0 if none. When a neighbour is outside the crop but inside legal X/Z, flag more space if a is unsupported or H − m > S·d. When the crop top is below the legal top and a column reaches it, flag more height.\nInitial horizontal halo = R + C + 32 + 1. The basic bounds use the full legal Y range. The optional initial sampled height is clamp(ceil(max(start.y, end.y)) + 2, legalMin.y + 1, legalMax.y) − legalMin.y.\nThe tests double the halo or height on failure; the production retry policy is not shown.\nA halo hint may be reused when the legal box is unchanged and the new endpoint is within 32 voxels on both X and Z. It must never replace fresh occupancy.\n\nEMISSION (observed)\nThe first call after reset emits one whole batch. Later calls add min(elapsed, 250 ms)·rate to fractional credit and emit whole batches only, limited to floor(32,768/batch). Excess whole events are dropped and the fraction is retained. Credit is integer: rate is scaled by 2^23 and time is in nanoseconds, so one event equals 2^23·10^9 units. An invalid rate or batch size emits nothing and clears the fraction. Each call increments a serial, multiplied by hexadecimal 9e3779b9 with wrapping to form the seed. Reset clears time and fraction but keeps the serial.\n\nPROPOSED STARTING VALUES\nR = 8, C = 0 for loose sand or 2 for clods, S = 1, rate = 20 batches/s, batch = 10. The first three resemble test fixtures; none is confirmed as a shipped default. Double the failed dimension, clamp it to legal space, and abandon the plan with no debit if your memory limit is reached. Prefer dense columns for compact crops and sparse for few grains in a very wide crop.",
+  "cost": "DERIVED, NOT MEASURED\nLet V = volume, K = average slide iterations and Y = crop height. Work is approximately O(V·K·8) column lookups, plus one vertical scan of up to O(Y) cells per newly visited column. The base predicate reads at most five cells. An extreme bound at V = 32,768, Y = 64 and eight neighbours is 16,777,216 neighbour visits; normal slides end when no drop qualifies.\n\nA 96×64×96 crop uses 589,824 voxel bytes. Its dense cache has 9,216 slots; assuming 12 bytes per slot, that is 110,592 bytes. The output list at 12 bytes per position is at most 393,216 bytes for 32,768 grains. A scratch copy adds another crop-sized allocation.\n\nPROFILING PLAN\nRecord attempted and added grains, slide iterations (mean, 95th percentile, maximum), unique columns scanned, retries by cause, bytes read, and separate planning, transfer and publication times. Compare sparse and dense caches on identical bytes and seeds. Test an empty plane, a mature pile, a cave and an undersized crop. Set the batch limit from target-hardware results.",
+  "risks": "• Square or diamond piles: distance is measured from the current cell, or diagonal drops are not divided by √2. Log source, d and grade for one grain.\n• Needles: the final base check is missing, or only one axis is required. Assert both shoulder axes for every soil-on-soil write.\n• Soil on a cave roof: discovery uses a global heightmap, or the ceiling-crossing test is absent. Print anchor, next and ceiling.\n• Overwritten voxels or repeated positions: the cache did not advance after a write. Assert the target is empty before writing.\n• Wall at the crop edge: an expansion flag was ignored. Compare against a larger crop with the same seed.\n• Duplicate material after retry: a speculative plan was committed. Always restart from untouched bytes.\n• Non-repeatable results: random draws were reordered or skipped. Log the draw count per grain. Different trigonometric libraries may also change boundary samples across platforms.\n• Wrong layer on a sloping stroke: the X/Z cache retained the first anchor's interval. Proposed remedy: split the stroke into calls with similar anchor heights, or key by air interval.\n• Inventory drift: volume was debited instead of added. Rejected grains are not retried by this planner.\n• Burst after a stall: elapsed time was not capped, or excess whole batches were kept.",
+  "fixture": "Hand-derived example, not an executed run. Use an 8×8×8 grid, zero offset, legal bounds equal to the crop, no explicit floor. Fill the plane y = 1 with rock (7); all else is empty. Set start = end = (4.5, 2, 4.5), R = 0, C = 0, S = 1, volume = 11 and any seed.\n\nEvery grain samples column (4,4). The anchor is 2; initially next = 2 and ceiling = 8.\n\nGrain 1: all neighbours are level, so write (4,2,4).\n\nGrains 2–5: the centre has next = 3, H = 4. An open axis neighbour has next = 2, so grade = 1 and H − next = 2 > 1. It beats an open diagonal, whose grade is 1/√2 ≈ 0.707. The four axis cells fill in seed-dependent order.\n\nGrains 6–9: axis neighbours are now level with the centre. Diagonals have grade 0.707 and 2 > 1.414, so the four corners fill.\n\nGrain 10: the 3×3 layer is complete. No neighbour is lower and both shoulder axes are solid, so write (4,3,4).\n\nGrain 11: the centre has next = 4 and H = 5. Its top soil lacks shoulders, so it moves to an axis neighbour with next = 3. That cell is supported. The next outward axis cell has next = 2 and d = 2; 5 − 2 = 3 > 2 and grade = 1, so it slides again and rests at y = 2.\n\nExact result after 10 grains: added = 10; soil fills x = 3..5, z = 3..5 at y = 2, plus (4,3,4). The inclusive changed box is (3,2,3) to (5,3,5), and both expansion flags are false.\nAfter 11 grains: added = 11, and the extra cell is exactly one of (6,2,4), (2,2,4), (4,2,6), (4,2,2), chosen by the seed. Rock remains unchanged.",
+  "test": "These are checks to run in the new implementation; none was executed for this guide.\n\nNORMAL\n1. Run the fixture with volumes 10 and 11 over 100 seeds. Require the exact 10-grain set and one of the four permitted eleventh cells.\n2. Repeat one request on identical bytes. Require identical bytes, position list and changed box.\n3. On a 48³ grid with floor 2, pour eight batches of 2,048 at (24,2,24), R = 0, C = 0, S = 1, seeds 1–8. Require 16,384 soil voxels. At one-third and one-half of pile height, project the section onto 16 directions spaced π/16 apart; require maximum width / minimum width < 1.15.\n\nBOUNDARY\n4. Empty grid with no floor: require zero added.\n5. Single rock pedestal at (24,1,24): pour one grain at (24.5,2,24.5) with R = C = 0 and S = 2; require one added. Pour eight more; require zero added.\n6. Rock planes at y = 1 and y = 8, four pours of 4,096: require no soil at y ≥ 8 and total soil equal to summed added.\n7. Crop size (16,64,16) at offset (40,0,40) inside legal size (128,64,128), floor 2, 8,192 grains at (48,2,48), R = C = 0, S = 1: require needs-more-space. Repeat with legal equal to crop: require that flag false.\n\nREGRESSION\n8. Compare sparse and dense caches over varied seeds; require byte-identical grids and equal results.\n9. Compare a full-height plan with a cropped plan that doubles height and restarts; require identical merged bytes and at least one retry.\n10. Pre-fill cells with varied state bits; require every originally nonempty byte to be unchanged.\n11. At 20 batches/s and batch 1, sample at 0, 49, 50, 100 and 250 ms, then after a 100 s stall. Require emissions 1, 0, 1, 1, 3 and 5.",
+  "evidence": [
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 12,
+      "end": 46,
+      "symbol": "INITIAL_SETTLE_HALO"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 48,
+      "end": 83,
+      "symbol": "sampling_bounds_with_halo"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 85,
+      "end": 113,
+      "symbol": "DepositionSamplingHint"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 115,
+      "end": 144,
+      "symbol": "DepositionResult"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 145,
+      "end": 187,
+      "symbol": "get_or_find"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 189,
+      "end": 210,
+      "symbol": "disk"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 259,
+      "end": 312,
+      "symbol": "deposit_impl"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 313,
+      "end": 372,
+      "symbol": "supported_base"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 374,
+      "end": 412,
+      "symbol": "best_grade"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 413,
+      "end": 443,
+      "symbol": "deposited_voxels"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 445,
+      "end": 459,
+      "symbol": "soil_base_is_broad"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 461,
+      "end": 505,
+      "symbol": "find_column"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 507,
+      "end": 558,
+      "symbol": "DepositionFlow"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 624,
+      "end": 665,
+      "symbol": "anisotropy"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 667,
+      "end": 696,
+      "symbol": "any_solid_substrate_works_without_overwriting_old_soil_state"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 751,
+      "end": 771,
+      "symbol": "repeated_cavity_fill_never_crosses_a_fixed_ceiling"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 961,
+      "end": 1002,
+      "symbol": "initial_sampling_height"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 1041,
+      "end": 1073,
+      "symbol": "unread_space_requests_a_retry_but_world_edges_do_not"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 1098,
+      "end": 1141,
+      "symbol": "needs_more_space"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 1211,
+      "end": 1231,
+      "symbol": "sub_period_holds_do_not_repeat_and_bad_rates_cannot_create_material"
+    },
+    {
+      "path": "src/terrain_deposition.rs",
+      "start": 1256,
+      "end": 1271,
+      "symbol": "a_narrow_soil_pedestal_is_not_allowed_to_grow_into_a_needle"
+    }
+  ],
+  "files": [
+    "src/terrain_deposition.rs#L12-L46",
+    "src/terrain_deposition.rs#L48-L83",
+    "src/terrain_deposition.rs#L85-L113",
+    "src/terrain_deposition.rs#L115-L144",
+    "src/terrain_deposition.rs#L145-L187",
+    "src/terrain_deposition.rs#L189-L210",
+    "src/terrain_deposition.rs#L259-L312",
+    "src/terrain_deposition.rs#L313-L372",
+    "src/terrain_deposition.rs#L374-L412",
+    "src/terrain_deposition.rs#L413-L443",
+    "src/terrain_deposition.rs#L445-L459",
+    "src/terrain_deposition.rs#L461-L505",
+    "src/terrain_deposition.rs#L507-L558",
+    "src/terrain_deposition.rs#L624-L665",
+    "src/terrain_deposition.rs#L667-L696",
+    "src/terrain_deposition.rs#L751-L771",
+    "src/terrain_deposition.rs#L961-L1002",
+    "src/terrain_deposition.rs#L1041-L1073",
+    "src/terrain_deposition.rs#L1098-L1141",
+    "src/terrain_deposition.rs#L1211-L1231",
+    "src/terrain_deposition.rs#L1256-L1271"
+  ],
+  "blobs": {
+    "src/terrain_deposition.rs": "fa25a1e5fd9cb78aadbf508df43f0e8d82424038"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T12:00:29.812Z"
+  },
+  "brief": "In-engine view of a voxel island: a soil mound mid-pour, loose cubes falling from a soft cluster and tumbling down its stepped flanks into a broad, gently rounded cone. Thin overlay: a faint circular brush ring above, and one highlighted grain tracing its hop-by-hop downhill path from impact to resting cell, with a fine line back to its starting height. Warm light, simple water backdrop. No text or interface."
+}

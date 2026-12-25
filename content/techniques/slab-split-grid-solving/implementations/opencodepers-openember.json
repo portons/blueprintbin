@@ -1,0 +1,155 @@
+{
+  "id": "slab-split-grid-solving--opencodepers-openember",
+  "technique": "slab-split-grid-solving",
+  "variant": "Slabbed multigrid for large volumes",
+  "repo": "opencodepers/openember",
+  "sha": "12dd07b3130dc6aed47b3548d89aecf0dc250def",
+  "tech": "Rust / WGSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Split a large 3D grid into runs of z planes, copy two neighbour planes into each end, and run smoothing, restriction and prolongation in global coordinates so that seams do not change the result.",
+  "needs": "You need compute shaders or a CPU equivalent, float32 storage buffers, buffer-to-buffer copies with pass ordering, and the device's maximum binding size in bytes. You should know the 7-point Laplacian and semi-Lagrangian advection.\n\nNot in the supplied files: the V-cycle driver, level allocation, dispatch sizes, the GPU halo copy, divergence, gradient subtraction and advection. Everything given here for those is marked PROPOSED.",
+  "mechanism": "OBSERVED: planning\n- The slab cap is 200 MiB (209,715,200 bytes), lowered to the device limit when that is smaller. A limit of 0 means the cap.\n- The generic planner cuts by cells: cellsPerSlab = max(1, floor(limit/bytesPerCell)) and count = max(1, ceil(cells/cellsPerSlab)).\n- A second planner rounds down to whole planes, with a minimum of one plane.\n- Each run has an index, first plane and depth. The pass loop calls bounds, halo, then dispatch for each run.\n\nOBSERVED: addressing\n- Shaders keep global cell indices and translate them only on buffer access.\n- A slab buffer holds its body, then two low-halo planes (nearest the seam first), then two high-halo planes (ascending).\n- If the slab is the whole level, the address is the unchanged global index.\n\nOBSERVED: smoothing\n- The update is p = (S - b)/6, where S is the sum of the six neighbours. It therefore solves S - 6p = b.\n- A missing neighbour at either x wall, either z wall or the low y wall is replaced by the cell itself (zero gradient). Beyond the high y face the value is 0 (open boundary).\n- If relax < 1, the result is old + relax*(new - old). Values of 1 or more give the plain update.\n- Results are clamped to ±1e6, and non-finite values become 0.\n- There is a Jacobi pass and two colour passes. Colour 0 updates cells where x+y+z is even.\n\nOBSERVED: grid transfer\n- Restriction averages a residual-like value over up to 2x2x2 fine children, skipping children outside the grid.\n- A coarse plane c belongs to the fine slab containing plane 2c. Fine slab [s,e) therefore writes coarse planes [ceil(s/2), ceil(e/2)).\n- This explains the need for two halo planes: if 2c is the slab's last plane, the stencil of child 2c+1 reads 2c+2, the second plane past the seam.\n- Prolongation adds a trilinear coarse sample at g = 0.5*i - 0.25 on each axis, with indices clamped to the grid.\n\nOBSERVED: sign discrepancy\n- Restriction accumulates b - (6p - S), while the smoother's equation has residual b - (S - 6p) = b + 6p - S.\n- At the smoother's fixed point the restricted expression equals 2b, not 0.\n- No factor for the doubled cell size appears either. The absent caller might compensate, so check it before reproducing this expression. The build below uses the consistent form.",
+  "contract": "OBSERVED representation\n- The global index is i = x + nx*(y + ny*z). Let P = nx*ny, slab start s and depth d.\n- The grid uniform is eight 4-byte words: nx, ny, nz, pad, slab_start, slab_depth, pad2, relax. Start is at byte 16, depth at 20 and relax at 28. A depth of 0 means nz.\n- For plane z and in-plane offset q = x + nx*y, the local address is:\n  - body, s <= z < s+d: (z-s)*P + q\n  - low halo: d*P + (s-1-z)*P + q\n  - high halo: d*P + 2P + (z-s-d)*P + q\n- Only planes s-2 through s+d+1 are valid. The shader does not check this.\n- Planner entries for velocity and curl take 12 bytes per cell. Pressure, divergence, density, temperature, fuel and age take 4.\n\nPROPOSED ownership and lifetime\n- The solver owns persistent p and b buffers for every level and slab. Each split buffer holds (d+4)*P elements.\n- Body cells are authoritative. Halos are disposable copies, stale after any write to their source body.\n- Unused halo planes at the domain ends are zero-filled. Boundary rules stop them being read.\n\nPROPOSED units\n- h is cell size in metres, u is velocity in m/s, and phi = dt*pressure/density in m²/s.\n- b = h²*div(u), also in m²/s, so S - 6phi = b has consistent units.\n- Output is phi on the finest level and a corrected velocity field.",
+  "steps": [
+    "Plan slabs (PROPOSED, reserving halo space). Let L = min(device limit, 209715200) and B = bytes per cell. If nz*P*B <= L, use one buffer with no halo. Otherwise cap = floor(L/(P*B)) - 4. Report an unsupported grid if cap < 3. Set count = ceil(nz/cap), give each slab floor(nz/count) planes, and give one extra plane to each of the first nz mod count slabs. Plan p and b identically.",
+    "Build levels (PROPOSED). Halve each dimension with ceil(n/2) while all three dimensions are at least 4; prefer dimensions with several factors of two. If a coarse level fits L, store it in one buffer. Otherwise derive one coarse slab per fine slab with range [ceil(s/2), ceil(e/2)). Reject the configuration if a derived slab has fewer than 2 planes or exceeds L including halos.",
+    "Implement the address function from the contract and the halo exchange. For each slab and each global plane s-1, s-2, s+d, s+d+1 inside the grid, find the slab that owns that plane and copy P elements into the matching halo slot. Look up the owner per plane; do not assume the adjacent slab owns both.",
+    "Write the red-black smoother. PROPOSED: bind p once as read-write, so the untouched colour is preserved. For each colour, exchange p halos, then dispatch every slab, then place a storage barrier. A cell's in-grid neighbours all have the other colour. The cell also reads its own value where a wall neighbour is missing (its own index is substituted) and when relax < 1. It never reads a different cell of its own colour, so slab order does not matter.",
+    "Write restriction. Exchange fine p and fine b halos; b is needed because child plane 2c+1 can lie in a halo. For each fine slab, visit only its owned coarse planes, average r = b + 6p - S over valid children, multiply by 4, and store it as coarse b. Clear all coarse p, including halos.",
+    "Write prolongation. Exchange coarse p halos if the coarse level is split. Dispatch each fine slab exactly once with its matching coarse slab, or with the single coarse buffer. Add the trilinear sample to fine p body cells.",
+    "Assemble the V-cycle, residual measurement, divergence and gradient passes in the order given under integration. Verify the unsplit solver first, then force a tiny L and compare."
+  ],
+  "integration": "PROPOSED frame order: advect velocity and scalars, apply forces, enforce wall velocities, compute b, run V-cycles, subtract the gradient, then render or advance.\n\nVelocity coupling\n- Use staggered face velocities. Each cell stores its low x, y and z face values.\n- High x and z wall faces are 0. Store the open high-y faces in a separate nx*nz array.\n- b = h*[(uHigh-uLow) + (vHigh-vLow) + (wHigh-wLow)]. The high z face is the next plane's low face, so exchange w halos first.\n- After the solve, each interior face velocity loses (phiHigh - phiLow)/h. For the open top face phiHigh = 0. Closed wall faces stay 0. Exchange phi halos before this pass.\n\nV-cycle at level l\n1. On the coarsest level, run 32 red-black sweeps and return.\n2. Run 2 red-black sweeps.\n3. Restrict: bCoarse = 4*average(b + 6p - S). The 4 is (2h)²/h², because the stencil omits h.\n4. Set coarse p = 0 and recurse.\n5. Prolong and add.\n6. Run 2 more sweeps.\n\nProlongation weights on each axis, with fine index i and coarse size m: g = 0.5*i - 0.25, k = floor(g), t = g - k. Use indices clamp(k,0,m-1) and clamp(k+1,0,m-1) with weights 1-t and t.\n\nStarting values: relax = 1, a zero initial guess on the first frame, the previous phi afterwards, and at most 10 cycles. Stop when max|r| <= max(1e-3*max|b|, 8*2^-23*max|phi|). The second term allows for float32 round-off. Tune sweeps only after the checks pass.\n\nFallback: if max|r| grows for two consecutive cycles, or a non-finite value was replaced, reset phi to 0 and run 100 red-black sweeps. Report the final residual. Never treat the ±1e6 clamp as success.\n\nAdvection: the source's two-cell halo is described as sufficient for one-neighbour reads, but no advection shader was supplied. PROPOSED: split dt into max(1, ceil(max|u|*dt/h)) substeps, so a backtrace moves at most one cell per axis. Exchange the halos of every sampled field before each substep, write to separate destination buffers, clamp samples at domain walls, then swap.\n\nGive each slab its own uniform allocation or dynamic offset. If one uniform is reused, submit between slabs so later bounds cannot overwrite earlier ones. Dispatch only d planes and add s to the local z index. The observed shaders instead test global z and return outside the slab, so dispatching the full grid for each slab would multiply invocations by the slab count.",
+  "cost": "All figures are derived, not measured.\n\nMemory: with full coarsening, p and b use about 8*(8/7) = 9.14 bytes per finest cell. At 256³ that is about 153.4 MB before halos. Each split slab adds 4*P*B bytes, so a 512x512 plane of float32 costs 4 MiB of halo per slab per field.\n\nReads: a red-black sweep performs about 7 per cell (six neighbours and b), plus one when relax < 1. Four sweeps cost 28, restriction 8, and prolongation 8 coarse reads plus 1 destination read. That gives 45 reads per fine cell, or about 51.4 per V-cycle across levels, excluding the extra coarsest sweeps.\n\nHalo traffic: each exchange copies up to 4*P*B bytes per interior slab and half that per end slab. A colour pass needs only the nearest plane, so copying one plane per side is a valid optimisation there.\n\nProfiling plan: time each level's smooth, exchange, restrict and prolong passes with GPU timestamps. Compare 1, 2 and 4 forced slabs on the same grid. Record bytes copied, submissions, dispatched versus accepted invocations, and residual after each cycle.",
+  "risks": "- Overlapping or duplicated planes. Cause: the generic planner cuts mid-plane while run conversion floors the start and rounds the depth up. At 256³ and 24 bytes per cell, it yields runs [0,134) and [133,256). Assert that starts and depths tile nz exactly, and use a whole-plane planner.\n- Binding validation failure near the limit. Cause: the observed planners budget the body only, and the per-field halo helper counts two planes, not four. Compare (d+4)*P*B with the limit. The one-plane minimum can also exceed it.\n- Residual stalls or grows after coarse correction. Cause: mismatched residual sign or missing factor 4. Test an exact solution; its restricted residual must be zero.\n- Visible seam at slab boundaries. Cause: stale halos, reversed low-halo order, or a missing b halo. Fill p with its global index and compare every halo plane.\n- Wrong halo at the grid bottom. The CPU helper's comment says the low halo is empty there, but saturating subtraction returns layer 0 repeatedly. Its reader also exposes only the first high layer. Do not use these helpers as the full two-plane reference.\n- Correction added twice. Cause: prolongation dispatched once per coarse slab for the same fine slab. Count writes per fine cell; expect one.\n- Checkerboard corruption. Cause: separate source and destination buffers where the destination lacks the other colour. Use in-place storage or copy first.\n- Hidden instability. Cause: the clamp or non-finite replacement masks errors. Count both events in debug builds.",
+  "fixture": "A. Addressing. Let nx=ny=4, nz=16, P=16, s=4, d=4. The buffer holds (4+4)*16 = 128 floats (512 bytes). For x=1, y=2, q=9:\n- z=5: global 89, local (5-4)*16+9 = 25\n- z=3: global 57, local 64+0+9 = 73\n- z=2: global 41, local 64+16+9 = 89\n- z=8: global 137, local 64+32+0+9 = 105\n- z=9: global 153, local 64+32+16+9 = 121\n\nB. Residual sign. Use a 1x1x1 grid with b=-1 and p=1. Five neighbours equal the cell and the top is 0, so S=5. The smoother returns (5+1)/6 = 1, a fixed point. The consistent residual is -1+6-5 = 0. The observed restriction expression gives -1-(6-5) = -2.\n\nC. Restriction. Use a 4x4x4 grid with p=1 and b=0. Cells with y<3 have r=0. Cells with y=3 have S=5 and r=1. Coarse cells at y=0 receive 0. Those at y=1 average four zeros and four ones to 0.5, then the factor 4 gives exactly 2.\n\nD. Prolongation. Coarse planes z=0 and z=1 hold 1 and 3, constant in x and y. Fine planes 0 to 3 receive 1, 0.75*1+0.25*3 = 1.5, 0.25*1+0.75*3 = 2.5, and 3.\n\nE. Seam ownership. Fine slabs [0,3) and [3,6) write coarse planes [0,2) and [2,3). Coarse plane 1 reads fine children 2 and 3 and stencil plane 4, which is the first slab's second high-halo plane.",
+  "test": "These are specified checks; none has been run here. The upstream tests shown cover planning, run order, uniform bytes and CPU halo reads, not multigrid convergence.\n\nNormal\n1. Reproduce fixtures A to E. Integers must match exactly and floats within 1e-6.\n2. On 32x32x32 with h=1, set b=1 at (8,8,8), b=-1 at (23,20,23) and 0 elsewhere. Starting from phi=0, require max|r| <= 1e-3 within 10 V-cycles. This is a design target.\n3. Apply the gradient to a staggered field and recompute b. It must match the solver residual within 1e-5*max(1, max|phi|).\n\nBoundary\n1. Plan nz=1, an exact-limit grid, one plane over the limit, and cap<3. Accepted plans must cover every plane once and stay within L including halos; cap<3 must be rejected when splitting is needed.\n2. Test slabs with odd starts and odd nz. Every coarse cell must be written once, with only valid children averaged.\n3. With uniform p=1 and b=0, one Jacobi update must give 5/6 in the top y layer and 1 elsewhere.\n\nRegression\n1. Run 16x16x16 unsplit, then with forced two-, three- and four-slab plans. Use fixed random p and b in [-1,1]. After each smooth, restrict, prolong and full cycle, compare all body cells. Require bit equality in a deterministic CPU version, or absolute error <= 1e-5*max(1, max|p|, max|b|) on GPU.\n2. Skip one halo exchange deliberately; the split comparison must fail.\n3. Restore the inconsistent residual sign; fixture B must fail.\n4. Inspect a pass trace: bounds and halo copy must precede each slab's dispatch, with fresh halos before each colour.",
+  "evidence": [
+    {
+      "path": "crates/openember-gpu/src/solver/slabs.rs",
+      "start": 8,
+      "end": 46,
+      "symbol": "SLAB_LIMIT"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/slabs.rs",
+      "start": 48,
+      "end": 67,
+      "symbol": "for_planes"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/slab_pass.rs",
+      "start": 32,
+      "end": 53,
+      "symbol": "plane_runs"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/slab_pass.rs",
+      "start": 68,
+      "end": 85,
+      "symbol": "for_each_slab"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 5,
+      "end": 24,
+      "symbol": "slab_depth"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 26,
+      "end": 45,
+      "symbol": "slab_address"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 64,
+      "end": 84,
+      "symbol": "coarse_range"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 86,
+      "end": 140,
+      "symbol": "smooth_all"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 142,
+      "end": 178,
+      "symbol": "smooth_color"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 180,
+      "end": 219,
+      "symbol": "restrict_residual"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 221,
+      "end": 256,
+      "symbol": "prolong_add"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/fields.rs",
+      "start": 16,
+      "end": 50,
+      "symbol": "HALO_CELLS"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/fields.rs",
+      "start": 60,
+      "end": 77,
+      "symbol": "every"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/fields.rs",
+      "start": 123,
+      "end": 141,
+      "symbol": "halo_low"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/fields.rs",
+      "start": 187,
+      "end": 227,
+      "symbol": "read_layer"
+    }
+  ],
+  "files": [
+    "crates/openember-gpu/src/solver/slabs.rs#L8-L46",
+    "crates/openember-gpu/src/solver/slabs.rs#L48-L67",
+    "crates/openember-gpu/src/solver/slab_pass.rs#L32-L53",
+    "crates/openember-gpu/src/solver/slab_pass.rs#L68-L85",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L5-L24",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L26-L45",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L64-L84",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L86-L140",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L142-L178",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L180-L219",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L221-L256",
+    "crates/openember-gpu/src/solver/fields.rs#L16-L50",
+    "crates/openember-gpu/src/solver/fields.rs#L60-L77",
+    "crates/openember-gpu/src/solver/fields.rs#L123-L141",
+    "crates/openember-gpu/src/solver/fields.rs#L187-L227"
+  ],
+  "blobs": {
+    "crates/openember-gpu/src/solver/slabs.rs": "9bb5217aec79e20fbea952aeb177220db9d422c0",
+    "crates/openember-gpu/src/solver/slab_pass.rs": "8674c3399c2e468e093a12199068657e3e944b61",
+    "crates/openember-gpu/src/solver/multigrid.wgsl": "6d15a15805c0d533afe2362dd95c66ec553cbc1d",
+    "crates/openember-gpu/src/solver/fields.rs": "9a4e3482fd18afae1121db2604b0fa8e34afc7bd"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:53:03.065Z"
+  },
+  "brief": "In-engine view of a bright campfire with one tall, curling smoke column against a dark studio backdrop. A thin cyan wireframe box encloses the simulation, cut into three thick vertical slabs. The middle slab is pulled slightly forward, showing its voxel grid, with two faint ghost planes on each cut face, copied from its neighbours. Smoke shapes align perfectly across the cuts. Bold silhouette, high contrast. No text, numbers, logos or interface."
+}

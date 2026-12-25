@@ -1,0 +1,180 @@
+{
+  "id": "sdf-splat-editing--sparkjsdev-spark",
+  "technique": "sdf-splat-editing",
+  "variant": "GPU SDF color and displacement",
+  "repo": "sparkjsdev/spark",
+  "sha": "71fa92749a8036ba8ff9d067a2e629b222645add",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Pack signed-distance shapes into an integer texture, blend their distances and RGBA/XYZ payloads per splat, and use the resulting 0–1 influence to recolor and move each splat center through an ordered list of edits.",
+  "needs": "You need:\n- A GPU stage (compute, vertex or fragment-to-texture) that can read and rewrite each splat's center and RGBA before sorting and rasterization.\n- An unfiltered RGBA 32-bit unsigned texture, or a storage buffer, with bit-casts from uint to float.\n- A small uniform or storage array of uvec4.\n- CPU-side rigid transforms with matrix inverse and decomposition to translation, unit quaternion and scale.\n- Familiarity with signed distances (negative means inside) and log-sum-exp.\n\nThe source file relies on helpers defined elsewhere: a quaternion rotation function, a PI constant, active-splat flag tests and a shader-graph layer. Supply your own. Rotation of v by q=(u,w) is v + 2w(u×v) + 2u×(u×v).",
+  "mechanism": "OBSERVED (src/SplatEdit.ts; GLSL embedded in TypeScript)\n\n**Structure.** An edit is one operation: blend mode, invert flag, softEdge, sdfSmooth, ordering and a group of shapes. A shape has a type, pose, sizes, radius, invert flag and a payload of RGBA plus an XYZ displacement. Edits run in ascending ordering. Each edit reads the position and color left by the previous one, so an early displacement changes which later shapes a splat falls inside.\n\n**Transform.** The CPU temporarily sets the shape's own scale to 1, inverts its world matrix and decomposes the result into translation t, quaternion q and scale s. It then restores the scale. The shader computes p = rotate(q, P*s) + t. The shape's own scale is passed separately as sizes.xyz, and radius as sizes.w. Dimensions therefore change the distance formula instead of warping space. Parent scale still enters through s, so distances are in shape-local units, which equal world units only when s is 1.\n\n**Distances.** Let S = sizes.xyz and r = sizes.w.\n- 0 ALL: negative infinity.\n- 1 PLANE: p.z, so the negative-z side is inside.\n- 2 SPHERE: |p| - r.\n- 3 BOX: Q = |p| - S + r; d = |max(Q,0)| + min(max component of Q, 0) - r. S holds half-extents that include the rounding.\n- 4 ELLIPSOID: k0 = |p/S|, k1 = |p|/(S·S), d = k0(k0-1)/k1.\n- 5 CYLINDER: D = (|p.xz| - r, |p.y| - S.y); d = min(max(D.x,D.y),0) + |max(D,0)|. S.y is the half-height.\n- 6 CAPSULE: subtract clamp(p.y, -S.y/2, S.y/2) from p.y, then take length minus r. S.y is the full segment length.\n- 7 INFINITE_CONE: angle a = πr/4, c = (sin a, cos a), Q = (|p.xy|, -p.z); d = |Q - c·max(Q·c,0)|, negated when Q.x·c.y - Q.y·c.x < 0. It opens toward negative z.\n\nShape inversion negates d.\n\n**Combining.** With smoothing k = 0, the strictly smallest distance wins and supplies the whole payload; ties keep the earlier shape. With k > 0, weights are w_i = exp(-d_i/k), the payload is Σw_i·v_i/Σw_i, and the distance is -k·ln(Σw_i). This works because the exponential favours the nearest or deepest shape while varying continuously. The shader keeps a running maximum exponent M and rescales earlier sums whenever M rises, so finite inputs do not overflow.\n\n**Influence.** After optional edit-level inversion, softEdge = 0 gives m = 1 if d < 0, otherwise 0. For softEdge > 0, m = clamp(0.5 - d/softEdge, 0, 1). The ramp's total width is softEdge, centered on the surface.\n\n**Application.** The target color is:\n- MULTIPLY: rgba * sdfRgba.\n- SET_RGB: the shape RGB, with alpha multiplied by shape alpha. An option comment says alpha is ignored, but the shader multiplies it.\n- ADD_RGBA: the sum, with no clamp here.\n\nThen rgba = mix(rgba, target, m) and position += displacement*m. Only center and RGBA change; this stage does not deform splat shape or orientation.\n\n**Derived from the formulas, not run.**\n- For equal semi-axes R, the ellipsoid expression is 3(|p|-R). Its zero surface is correct, but its soft edges and blends are scaled differently from a true distance. At p = 0 it evaluates 0/0.\n- ALL combined with k > 0 creates infinity minus infinity, hence NaN under IEEE rules.\n- An edit with no shapes but edit inversion enabled gives m = 1 with a zero payload, so MULTIPLY zeroes the color.",
+  "contract": "OBSERVED shape record: one texture row of 8 RGBA32UI texels, 32 words or 128 bytes. Floats are stored as raw bits.\n- Texel 0: t.xyz; flags word (type in bits 0–7, shape invert in bit 8).\n- Texel 1: q.xyzw.\n- Texel 2: s.xyz; 0.\n- Texel 3: S.xyz; r.\n- Texel 4: RGB; opacity.\n- Texel 5: displacement.xyz; 1 (unused by the shader).\n- Texels 6–7: spare payload slots.\n\nOBSERVED edit record: one uvec4.\n- x: blend mode in bits 0–7 (0 multiply, 1 set RGB, 2 add), edit invert in bit 8.\n- y: first shape index in the low 16 bits, shape count in the high 16 bits.\n- z: softEdge float bits.\n- w: sdfSmooth float bits.\n\n**Limits.** Index and count must each fit in 16 bits. The device's texture height also caps the number of shapes, and its uniform limits cap the number of edits.\n\n**Spaces.** Splat center P must be in the space the shape matrices invert from, normally world. Displacement is added directly in P's space and is not rotated by the shape. The supplied file does not show where the pipeline converts splats to world space, so the integrator must guarantee it. softEdge and sdfSmooth use shape-distance units.\n\n**Ownership.** A shape store owns the CPU words, the texture and a per-edit range record. An edit store owns the uvec4 array and active count. Both persist across frames and start with at least 16 slots. Growth allocates the larger of double the old capacity or the required count.\n\n**Input and output.** Input is an immutable source splat's center and RGBA. Output is a modified copy; inactive splats pass through. PROPOSED: always start from source data, never last frame's output, or displacement will accumulate. Require finite inputs, positive ellipsoid axes, and nonnegative radius, softEdge and k.",
+  "steps": [
+    "Define the shape and edit objects. Observed defaults: type sphere, radius 0, white, opacity 1, zero displacement, no inversion, MULTIPLY, softEdge 0, sdfSmooth 0, and an auto-incremented ordering starting at 1. Require an explicit radius for spheres, because the default radius of 0 has no interior.",
+    "Build the CPU packer. Sort edits by ordering and flatten their shapes contiguously. For each shape, build a world matrix without its own scale, invert it, decompose it to t, q and s, and write the 32-word row. Record each edit's first index and count. Compare every word with its previous value and upload only if something changed.",
+    "Pack the edit headers after the shape ranges are known. Write the four words per edit and set the active count. Report two signals: contents changed (regenerate splats) and array capacity changed (rebind, or rebuild the shader if array length is compiled in).",
+    "Write the shader decoder with exact integer fetches, no filtering and no mip levels. Add rotation and the eight distance functions. Verify each function on the CPU with a point inside, on and outside the shape before combining any.",
+    "Implement the combiner. Use a separate hard-minimum branch for k = 0, and running-maximum log-sum-exp for k > 0. Return both the combined distance and the two blended payload vectors.",
+    "Convert distance to influence, apply edit inversion before the ramp, compute the blend target, mix RGBA and add the scaled displacement. Loop over edits in order, carrying position and color forward.",
+    "Write the edited center and RGBA to the buffer used by depth sorting and rasterization. Then run the numeric fixture and the boundary checks."
+  ],
+  "integration": "**Update order**\n1. Update animation and all ancestor transforms.\n2. Collect each edit's shapes.\n3. Pack shapes, then edits.\n4. Upload changed data.\n5. Transform source splats to world space.\n6. Run edits on active splats.\n7. Compute depth and sort from edited centers.\n8. Rasterize with edited RGBA.\n\nSteps 3 and 6 are observed here. The remaining order is PROPOSED, because the calling pipeline is not in the supplied file.\n\n**Combiner state for k > 0**\nStart with A = 0, V = 0, M = -infinity. For each shape:\n- Let e = -d/k.\n- If e > M, multiply A and V by exp(M-e) and set M = e.\n- Let w = exp(e-M); add w to A and w*v to V.\n\nAt the end, d = -k(ln A + M) and v = V/A. If A = 0, return positive infinity, which means no influence unless the edit is inverted.\n\n**Change tracking (observed)**\nA generation counter increments on every shape update. Each edit's record stores the generation last seen and last changed. The edit packer treats equality as \"shape data changed\", and throws if an edit has no current record. It also flags changes to edit count, range, mode, softEdge or smoothing. Compare floats after rounding to 32 bits, otherwise 64-bit CPU values look changed every frame.\n\n**Proposed safeguards (these differ from the source)**\n- Use a first-shape boolean instead of M = -infinity where the shading language does not guarantee infinities.\n- Represent ALL as d = -1e6 scene units, negated if inverted, provided the scene, softEdge and k are far smaller. This avoids the NaN case with smoothing.\n- Skip edits whose count is 0, including inverted ones.\n- For ellipsoids, use k1 = |p/(S*S)| with componentwise division, and return -min(S) when |p| < 1e-6. This is a better first-order distance, but soft edges will not match the source.\n- Reject zero scales before matrix inversion.\n\n**Proposed starting values**\nFor an object about 1 unit across, start with softEdge 0.1 and sdfSmooth 0.05. Raise softEdge to widen the transition at the surface, and sdfSmooth to widen the blend between shapes. These are untested suggestions; the source defaults are 0.\n\n**Fallback and output**\nWith zero edits, copy the splat unchanged. If upload or allocation fails, keep the previous complete shape and edit pair; never mix new headers with old rows. Clamp RGBA only at the final display or storage step if the format requires it. If displaced splats can leave the original bounds, expand culling bounds by the sum over edits of each edit's largest displacement length.",
+  "cost": "**Derived memory**\n- A shape row is 8*4*4 = 128 bytes; the 16-row minimum is 2,048 bytes.\n- An edit is 16 bytes; the 16-slot minimum is 256 bytes.\n- CPU mirrors have the same size, since the integer and float views share storage.\n\n**Derived work**\nEach shape visit needs 6 texel fetches: 4 for geometry and 2 for payload. For N active splats and T total shapes across all edits, the cost is 6*N*T fetches and N*T distance evaluations. With N = 1,000,000 and T = 8, that is 48 million fetches, or 768 MB of logical reads before caching. Smoothing adds one exponential per shape visit, another whenever the running maximum rises, and one logarithm per edit. The observed loop has no spatial culling or early exit.\n\nCPU packing is linear in shape count, plus sorting the edits.\n\n**Profiling plan**\nRecord GPU timestamps around the edit pass only. Sweep N over 100k, 1M and 4M and T over 1, 8 and 32, with k = 0 and k > 0. Measure packing and upload separately for static and animated shapes. Check whether static frames skip regeneration. No timings were measured for this guide.\n\nIf the pass dominates, PROPOSED options are caching decoded rows in a storage buffer or rejecting whole splat chunks by bounds. Expand those bounds for softEdge, smoothing and earlier displacement, and do not reject chunks for inverted, ALL, plane or cone shapes without a dedicated test.",
+  "risks": "- **Shape appears in the wrong place or mirrored.** Likely cause: a forward matrix was uploaded, or scale was applied after rotation. Transform the shape's own center on the CPU; it must map to (0,0,0).\n- **Size is applied twice.** Likely cause: the shape's own scale stayed in the inverted matrix and was also sent as sizes. With no scaled parent, decoded s must be (1,1,1).\n- **Black, missing or flickering splats.** Likely cause: NaN from ALL with smoothing, an ellipsoid evaluated at its center, or a zero axis. Output magenta when any value is not equal to itself, then disable shape types one at a time.\n- **Default sphere does nothing.** Its radius is 0. Inspect sizes.w.\n- **Cylinder is twice the expected height next to a capsule.** Cylinder S.y is a half-height, while capsule S.y is the full segment length. Compare the points where d = 0.\n- **Overlapping shapes swell.** The log-sum-exp union lowers distance; two equal distances shift by -k ln 2. Set k to 0 to confirm.\n- **Soft edge has the wrong width.** Likely cause: a scaled parent, the ellipsoid approximation, or reading softEdge as a radius rather than a full width. Plot m along a surface normal.\n- **Splats drift every frame.** Edited output is being reused as input. Freeze the edits and confirm that centers stay constant.\n- **Later edits miss splats.** Earlier displacement moved them. Swap ordering or zero the earlier displacement to confirm.\n- **Rotating a shape does not rotate its push.** Displacement is in splat space. Rotate the vector on the CPU if local motion is wanted.\n- **Edits read garbage or nothing after growth.** Likely cause: a stale texture binding or a stale compiled array length. Check resource identity and capacity after exceeding 16 entries.\n- **Strong pushes leave gaps or needle artifacts.** Only centers move, not covariance. Reduce the displacement gradient or widen softEdge.",
+  "fixture": "**Input**\nOne active splat: P = (0.75, 0, 0), rgba = (0.8, 0.6, 0.4, 1). One MULTIPLY edit: k = 0.5, softEdge = 1, no inversion. There are no scaled parents or rotations.\n- Sphere A: center (0,0,0), r = 1, payload RGBA (1,0,0,1), displacement (0,1,0).\n- Sphere B: center (2,0,0), r = 1, payload RGBA (0,0,1,0.5), displacement (0,0,2).\n\n**Packing**\nBoth rows have q = (0,0,0,1), s = (1,1,1) and flags = 2. Row A has t = (0,0,0); row B has t = (-2,0,0). The edit words are 0, 131072 (first 0, count 2), 0x3F800000 and 0x3F000000.\n\n**Intermediate values**\n- dA = 0.75 - 1 = -0.25; dB = 1.25 - 1 = 0.25.\n- Exponents are 0.5 and -0.5, so M = 0.5.\n- Relative weights are 1 and exp(-1) = 0.367879; A = 1.367879.\n- Normalized weights are 0.731059 and 0.268941.\n- Blended RGBA = (0.731059, 0, 0.268941, 0.865529).\n- Blended displacement = (0, 0.731059, 0.537883).\n- Combined d = -0.5*(ln 1.367879 + 0.5) = -0.406631.\n- m = 0.5 + 0.406631 = 0.906631.\n- Multiply target = (0.584847, 0, 0.107577, 0.865529).\n\n**Expected output (rounded to 6 decimals)**\n- rgba = (0.604936, 0.056021, 0.134880, 0.878085).\n- position = (0.750000, 0.662800, 0.487661).\n\n**Hard variant**\nSet k = 0 and softEdge = 0. Sphere A wins with d = -0.25, so m = 1. The exact mathematical result is rgba = (0.8, 0, 0, 1) and position = (0.75, 1, 0).",
+  "test": "These checks are proposed and have not been run. Use a CPU reference evaluator plus GPU readback to a 32-bit float target. Unless stated, tolerance is 1e-4 absolute per component.\n\n**Normal**\n1. Run both fixture variants; all output components must match.\n2. Swap spheres A and B in the smooth fixture; the output must stay within tolerance.\n3. Compare CPU and GPU distances for shapes 1–7 at 1,000 seeded random points in [-3,3]^3, excluding points within 0.001 of the ellipsoid center. Accept error up to 1e-3*max(1,|d|).\n\n**Boundary**\n1. Use a unit sphere with softEdge = 0 at |P| = 1: m must be 0. Use an axis-aligned point so the distance is exact.\n2. With softEdge = 1, distances -0.5, 0 and 0.5 must give m = 1, 0.5 and 0.\n3. A cylinder with S.y = 1, r = 1 must have d = 0 at (0,1,0). A capsule with the same values must have d = 0 at (0,1.5,0).\n4. With k = 0, two shapes at equal distance must return the first shape's payload.\n5. With zero edits, or an inactive splat, output must equal input bit for bit.\n6. With the proposed safeguards, ALL with k = 0.5 must give finite output and m = 1; inverted ALL must give m = 0; the ellipsoid center must be finite; an empty inverted edit must change nothing.\n\n**Regression**\n1. Run a static scene for 100 frames. After the first update, the changed signal must stay false and centers must be bit-identical.\n2. Change one displacement component. Exactly one update must report a change.\n3. Grow from 16 to 17 shapes, then from 16 to 17 edits. Earlier results must be unchanged, and edit growth must raise the capacity signal.\n4. Make edit 1 push a splat by (2,0,0) from the origin into a hard unit sphere at (2,0,0) used by edit 2 to set red. The splat must turn red. Reverse the ordering and it must keep its original color.\n5. Rotate a shape 90 degrees about z with displacement (1,0,0). An affected splat must still move along world +x.",
+  "evidence": [
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 60,
+      "end": 81,
+      "symbol": "sdfTypeToNumber"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 83,
+      "end": 107,
+      "symbol": "rgbaBlendModeToNumber"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 138,
+      "end": 147,
+      "symbol": "SplatEditSdfOptions"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 190,
+      "end": 213,
+      "symbol": "nextOrdering"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 263,
+      "end": 313,
+      "symbol": "ensureCapacity"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 315,
+      "end": 368,
+      "symbol": "encodeSdf"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 372,
+      "end": 399,
+      "symbol": "editSdfRecord"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 401,
+      "end": 447,
+      "symbol": "worldToSdf"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 488,
+      "end": 539,
+      "symbol": "maxEdits"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 541,
+      "end": 570,
+      "symbol": "encodeEdit"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 573,
+      "end": 615,
+      "symbol": "dynoUpdated"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 654,
+      "end": 688,
+      "symbol": "unpackSdfArray"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 690,
+      "end": 709,
+      "symbol": "evaluateSdfArray"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 711,
+      "end": 758,
+      "symbol": "SDF_TYPE_ELLIPSOID"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 760,
+      "end": 798,
+      "symbol": "scaledDistance"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 800,
+      "end": 812,
+      "symbol": "modulateSdfArray"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 815,
+      "end": 834,
+      "symbol": "decodeEdit"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 836,
+      "end": 863,
+      "symbol": "applyRgbaDisplaceEdit"
+    },
+    {
+      "path": "src/SplatEdit.ts",
+      "start": 899,
+      "end": 913,
+      "symbol": "isGsplatActive"
+    }
+  ],
+  "files": [
+    "src/SplatEdit.ts#L60-L81",
+    "src/SplatEdit.ts#L83-L107",
+    "src/SplatEdit.ts#L138-L147",
+    "src/SplatEdit.ts#L190-L213",
+    "src/SplatEdit.ts#L263-L313",
+    "src/SplatEdit.ts#L315-L368",
+    "src/SplatEdit.ts#L372-L399",
+    "src/SplatEdit.ts#L401-L447",
+    "src/SplatEdit.ts#L488-L539",
+    "src/SplatEdit.ts#L541-L570",
+    "src/SplatEdit.ts#L573-L615",
+    "src/SplatEdit.ts#L654-L688",
+    "src/SplatEdit.ts#L690-L709",
+    "src/SplatEdit.ts#L711-L758",
+    "src/SplatEdit.ts#L760-L798",
+    "src/SplatEdit.ts#L800-L812",
+    "src/SplatEdit.ts#L815-L834",
+    "src/SplatEdit.ts#L836-L863",
+    "src/SplatEdit.ts#L899-L913"
+  ],
+  "blobs": {
+    "src/SplatEdit.ts": "46c38d9af134fbe5fee130923cb13a23ed409e26"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:56:49.674Z"
+  },
+  "brief": "A fuzzy Gaussian-splat potted plant fills the frame in a dark three.js view. A large spherical edit volume engulfs its right half: splats inside turn vivid muted rust red and shift upward, keeping their shapes, while outside splats remain natural green. A narrow color gradient straddles the boundary. Thin white overlay: one wireframe sphere, two faint concentric shells marking the soft edge, and a few short arrows showing displacement. No text, numbers, logos or interface. Keep every colour muted and natural; nothing saturated or neon."
+}
