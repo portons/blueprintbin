@@ -1,0 +1,220 @@
+{
+  "id": "compute-software-rasterization--nvpro-samples-vk-lod-clusters",
+  "technique": "compute-software-rasterization",
+  "variant": "Hybrid mesh-shader and compute cluster raster",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "GLSL / C++",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "GPU traversal sorts each visible cluster into a hardware or software list, compute rasterizes the software list with 64-bit depth-and-payload atomic max, and a fullscreen merge seeds the depth buffer before mesh shaders draw the hardware list.",
+  "needs": "- Compute shaders with groupshared memory, barriers, indirect dispatch and 64-bit integer atomic max on a storage image or buffer.\n- Mesh shaders with indirect draws, or another indirect cluster draw path.\n- Subgroup ballot, elect and broadcast. Without them, use one atomic add per accepted cluster.\n- Clusters with bounded vertex and triangle counts, local indices, an object-space box and a stored longest triangle edge.\n- Culling that supplies current-view clip bounds, minimum clip w and a flag saying whether those bounds are valid.\n- Reversed depth in [0,1], with near larger than far. This is inferred from the zero clear and max operation; the projection setup is not in the supplied files.\n- Fragment shader access to the atomic target and the ability to export depth.",
+  "mechanism": "**Why it works.** Non-negative IEEE floats sort in the same order as their bit patterns. With depth in the high 32 bits and payload in the low 32, one atomic max performs the depth test and payload write together. Zero means empty. Equal depths resolve to the larger payload. Tiny triangles skip fixed-function setup, while large ones avoid a long compute pixel loop.\n\n**Observed classification.** A cluster goes to software only if all of these hold:\n- it is visible;\n- its clip bounds are valid;\n- minimum clip z > 0 and maximum clip z < 1;\n- a size predicate does not report it as too large.\n\nThe predicate takes clip extent, a per-frame threshold, a relative size derived from longestEdge / length(boxDiagonal), and a near-edge pixel estimate using minimum clip w. The helper bodies and the default threshold are not supplied. Visibility may come from last frame's matrix, so the bounds can be recomputed with the current matrix first. The source gives camera cuts as the reason: vertices could otherwise lie behind the eye.\n\n**Observed binning.** There are up to four lists: {hardware, software} × {opaque, alpha-tested}. Each subgroup ballots per list. One elected lane atomically adds the count, and each lane adds its exclusive bit count to the broadcast base. An entry packs instance ID and cluster ID into 64 bits. Slots at or above capacity are not written, and there is no reroute to another list.\n\n**Observed setup.** A one-thread shader clamps each counter to capacity. With K clusters per workgroup, software groups = floor((n+K−1)/K). It writes indirect arguments and separate clamped counts. With two-pass culling it then resets the raw counters.\n\n**Observed compute raster.**\n- Threads per cluster T is 32 if K > 1, otherwise the maximum triangle count. Workgroup size is T·K.\n- slot = localIndex / T, lane = localIndex mod T, clusterIndex = group·K + slot.\n- When K > 1 or 16-bit dispatch is used, trailing slots load the last valid entry but do no work, so every thread still reaches the barrier.\n- Each lane transforms vertices lane + i·T into groupshared memory. After the barrier it processes triangles lane, lane+T, and so on.\n- E(p,q,r) = (r.x−p.x)(q.y−p.y) − (r.y−p.y)(q.x−p.x). For triangle a,b,c and signed doubled area A, βb = E(c,a,s)/A, βc = E(a,b,s)/A, βa = 1−βb−βc.\n- The first sample s is pixelMin + 0.5. Steps in (x,y) are βb: (a.y−c.y, c.x−a.x)/A and βc: (b.y−a.y, a.x−b.x)/A.\n- The box is clamped to the viewport and its maximum is exclusive. A sample is covered when all three weights are ≥ 0, so there is no top-left rule.\n- Depth is a.z + βb(b.z−a.z) + βc(c.z−a.z).\n\n**Winding.** Flipped instances swap two indices. Two-sided triangles are turned to face the camera. Forced two-sided mode negates a negative area and the edge sign.\n\n**Alpha.** Texture coordinates use the same screen-space weights without perspective correction. The default uses anisotropic gradients, and samples with alpha ≥ 0.333 survive.\n\n**Payload.** The standard path stores a packed cluster debug colour. The hybrid ray-tracing variant stores (list index << triangle bits) | triangle, which another shader turns into visibility IDs. Initialization rejects compute raster when shading is enabled or culling is disabled.\n\n**Limits of the evidence.** The bodies of the triangle test, vertex projection, size helpers, merge shader and mesh shader are not supplied.",
+  "differs": "Scthe/nanite-webgpu packs 16-bit depth and a normal code into 32 bits. This version keeps full float depth plus a 32-bit payload, but needs 64-bit atomics. threejs-nanites avoids that requirement with separate depth and ID passes; this one rasterizes once. It also incrementally steps edge weights, uses screen-linear rather than perspective-correct cut-out coordinates, and can pack several clusters into one workgroup. Its size test considers longest triangle edge and near-plane distance instead of projected sphere area per triangle. Software results are merged before mesh-shader draws, so hardware depth testing can reject hidden fragments. Pick it for native Vulkan-class engines with mesh shaders and 64-bit image atomics; choose the others for WebGPU-level feature sets.",
+  "contract": "**Observed data**\n- List entry: 8 bytes, instance ID then cluster ID. Lists are GPU-written each pass and sized 2^bits.\n- Atomic target: one unsigned 64-bit value per pixel, zero when empty, depth float bits high and payload low. It is cleared once after creation or resize; from then on the merge resets what it reads.\n- Payload capacity: list index bits plus triangle bits must fit in 32, checked at initialization.\n\n**Proposed minimal contract**\n- Vertex: float x, y in pixels with y down, float z in [0,1]. Pixel centres are integer + 0.5.\n- For clip position (cx,cy,cz,cw) in a y-down clip convention: x = (cx/cw·0.5+0.5)·W, y = (cy/cw·0.5+0.5)·H, z = cz/cw. Negate cy if clip space is y-up.\n- Front-facing means E(a,b,c) > 0, which is visually counter-clockwise in y-down pixels. Match the hardware front-face state to it.\n- ID: bits 0–7 triangle, bits 8–9 list (0 hardware opaque, 1 hardware alpha, 2 software opaque, 3 software alpha), bits 10–31 list index. Limits are 256 triangles per cluster and 2^22 entries per list.\n\n**Ownership.** Traversal owns lists and counters until setup runs. The rasterizers then read them. Compute owns the atomic target until the merge.\n\n**Output.** One depth buffer and one ID or colour target covering both paths. An ID is valid only while its list contents remain intact.",
+  "steps": [
+    "Create resources: list buffers of capacity C with 8-byte entries, raw counters, clamped counts, indirect arguments and a W×H unsigned 64-bit atomic target. Clear the target to zero on creation and resize. Reject configurations whose index and triangle bits exceed 32.",
+    "Build the hardware-only path first. Route every visible cluster to the mesh-shader list and write depth plus ID. Keep this as the reference image and as the fallback for devices without 64-bit atomics.",
+    "Add classification after culling. Refresh bounds with the current camera, apply the near/far and validity checks, then the size rule. Set a software flag, combine it with the alpha flag and append to exactly one list.",
+    "Add the setup dispatch. Clamp counters, compute rounded-up workgroup counts with Y and Z equal to 1, write the mesh-draw arguments and store clamped counts separately from the raw counters. Reset the raw counters before the next traversal.",
+    "Write the compute rasterizer. Transform vertices into groupshared memory, issue a barrier, orient each triangle, reject non-positive area, form a clamped exclusive pixel box, step the edge weights and atomically max the packed word for each covered sample.",
+    "Add the merge as the first draw of the render pass. For each nonzero word, export its depth and payload and reset the word to zero; discard empty pixels. Then draw the hardware lists with normal depth testing.",
+    "Add the alpha variants. Interpolate texture coordinates, sample with explicit gradients and skip the atomic when alpha is below the cutoff. Use the same cutoff in both paths.",
+    "Add debug views for path choice, list occupancy and overflow. Compare forced-hardware with mixed output before tuning the threshold."
+  ],
+  "integration": "**Observed order per pass**\n1. Traversal and classification.\n2. Compute barrier, setup dispatch, then a barrier covering indirect, compute and mesh reads.\n3. Software dispatch, opaque then alpha.\n4. Compute-write to fragment-read/write barrier.\n5. Begin rendering: clear depth in pass 0, load it in pass 1.\n6. Fullscreen merge, so later hardware early depth tests see its result.\n7. Opaque mesh draw, then alpha mesh draw.\n8. End rendering, fragment-to-compute barrier, then build hierarchical depth.\n\n**Proposed size rule** (replaces the unsupplied helpers)\n- edgePx = L·s·(H/2)·|P11| / wMin\n- L: longest object-space triangle edge. s: largest instance axis scale. H: viewport height in pixels. P11: vertical projection scale. wMin: smallest clip w of the cluster box.\n- Choose software when visible, bounds valid, zMin > 0, zMax < 1, wMin > 0 and edgePx ≤ T.\n- Start with T = 8 pixels and sweep 2, 4, 8, 16 and 32. These are proposed values, not source defaults.\n- Example: L=0.02, s=1, H=1080, P11=1.7320508. At wMin=10, edgePx≈1.87, so software. At wMin=1, edgePx≈18.7, so hardware.\n- This estimate ignores off-axis stretching, so lower T for wide fields of view.\n\n**Proposed triangle box**\n- x0 = max(0, ceil(minX−0.5)), x1 = min(W, floor(maxX−0.5)+1), and likewise for y.\n- Skip if x0 ≥ x1 or y0 ≥ y1. Start the edge equations at (x0+0.5, y0+0.5). The start must match the integer pixel being written.\n\n**Proposed merge rule**\n- word = 0: discard.\n- Otherwise depth = float from the high 32 bits, ID = low 32 bits. Reset the word, export both and use a greater-or-equal depth test.\n- A real zero word cannot occur if every software depth is above zero, which the far-side check is meant to guarantee.\n\n**Fallbacks (proposed)**\n- No 64-bit atomics, or uncertain bounds: use hardware.\n- Software list full: try the matching hardware list, count the overflow and grow capacity later. The observed code drops the entry instead.\n\n**Connecting outputs.** For shading, decode the ID to list, entry and triangle, then recompute perspective-correct attributes from clip positions. If a second culling pass reuses the list storage, resolve pass-0 IDs first or give the passes disjoint list ranges.",
+  "cost": "**Derived memory**\n- Atomic target: 8·W·H bytes. At 1920×1080 that is 16,588,800 bytes.\n- Lists: 8·C bytes each. At an assumed C = 2^20, one list is 8,388,608 bytes and four are 33,554,432 bytes.\n- With 12-byte vertices and 64 vertices per cluster, groupshared use is 768·K bytes, plus 512·K for two-float texture coordinates.\n\n**Derived work per software cluster**\n- V vertex transforms, one setup per triangle, one coverage test per box pixel and one 64-bit atomic per surviving sample.\n- For an assumed 128 triangles with 3×3 boxes: 128·9 = 1152 coverage tests. At an assumed 50% coverage, that is 576 atomics.\n- The merge visits every pixel once per pass, even if the software list is empty.\n\n**Profiling plan.** Timestamp traversal, setup, software raster, merge and hardware raster separately. The source similarly keeps separate software and hardware sections, though its merge falls within the hardware one. Record clusters and triangles per path, box pixels tested, atomics issued and overflow. Sweep T on dense distant, close-up and overlapping scenes, and compare total raster time with the hardware-only path. No performance was measured for this guide.",
+  "risks": "- **Far surfaces win:** the depth direction conflicts with max. Check that near depth exceeds far, or change the encoding, clear value and operation together.\n- **Huge or mirrored triangles after a camera cut:** old-view bounds were used for eligibility. Log current minimum w and refresh the bounds.\n- **Missing clusters under load:** a list overflowed. Compare raw counters with capacity.\n- **Workgroup hang or corrupt trailing cluster:** padded slots skipped the barrier or read past the list. Test counts not divisible by K.\n- **Stale pixels:** the merge did not reset, or the fragment-to-compute barrier is missing. Inspect the target after the merge; it should be zero.\n- **Seams between paths:** projection, jitter, position precision or coverage rules differ. Draw one cluster through both paths and diff it. Exact shared-edge agreement is not guaranteed because software uses inclusive edges.\n- **Pinholes on longer spans:** incremental weights accumulate rounding error. Compare with direct evaluation per pixel and lower T.\n- **Inside-out surfaces:** the area sign, y direction or mirrored-instance flip disagrees with hardware. Test one asymmetric triangle.\n- **Shimmering cut-outs or texture slip:** gradients or affine interpolation are wrong for the triangle size. Compare with hardware and reduce T for alpha clusters.\n- **Slow software pass:** large boxes reached compute. Histogram box area by cluster.\n- **Wrong materials after two-pass culling:** IDs point at overwritten list entries. Resolve IDs per pass or keep separate ranges.",
+  "fixture": "**Input (proposed contract).** Target 8×8, cleared to zero. Pixel-space vertices with depth: a=(1,1,0.5), b=(1,5,0.75), c=(5,1,0.25). List 2, entry 3, triangle 5.\n\n**Setup**\n- A = E(a,b,c) = (5−1)(5−1) − (1−1)(1−1) = 16, so front-facing.\n- The box is x in [1,5), y in [1,5).\n- First sample (1.5,1.5): βb = 0.125, βc = 0.125, βa = 0.75.\n- Steps in (x,y): βb = (0,0.25), βc = (0.25,0).\n\n**Coverage.** For pixel (x,y), βb = (y−0.5)/4 and βc = (x−0.5)/4, so coverage requires x+y ≤ 5 with x,y ≥ 1. Rows y=1,2,3,4 contain 4,3,2,1 pixels, for exactly 10 covered pixels. The four with x+y=5 lie on an edge and are included.\n\n**Depth.** depth = 0.5 + 0.0625(y−x).\n- (1,1): 0.5\n- (1,4): 0.6875\n- (4,1): 0.3125\n\n**Packing.** ID = 3·1024 + 2·256 + 5 = 3589 = 0x00000E05. Depth 0.5 is 0x3F000000, so pixel (1,1) holds 0x3F00000000000E05.\n\n**Contention.** Writing depth 0.25 (0x3E800000) with any ID at (1,1) changes nothing. Writing depth 0.6875 (0x3F300000) with ID 1 replaces it with 0x3F30000000000001.\n\n**Dispatch check.** Five clusters at K=2 give floor((5+1)/2)=3 groups. The sixth slot loads entry 4 and rasterizes nothing.",
+  "test": "These are proposed checks and have not been run.\n\n**Normal**\n- Run the fixture and read back the target. Accept exactly 10 nonzero pixels, the listed depths and the exact word at (1,1).\n- Submit the two contention writes in both orders. The final word must be identical.\n- Render a dense mesh hardware-only and mixed. Away from silhouettes, shared edges and depth ties, require matching instance, cluster and triangle after decoding IDs. Report and inspect every other mismatch.\n\n**Boundary**\n- Software counts 0, 1, K−1, K, K+1 and C+1: group counts must equal ceil(min(n,C)/K), with no out-of-range reads and correct overflow counters.\n- Degenerate, back-facing and fully off-screen triangles write nothing. A triangle crossing the viewport edge writes only in-range pixels.\n- Clusters touching the near or far plane, or with invalid bounds, must always use hardware.\n- edgePx exactly T chooses software; the next representable larger value chooses hardware.\n- Alpha values immediately below and equal to the cutoff are rejected and accepted respectively.\n\n**Regression**\n- After each merge, the atomic target must be entirely zero.\n- Render, remove all geometry and render again: no old pixels remain.\n- Teleport the camera behind the previous view: no oversized triangles appear in the first frame.\n- Resize the target and verify one clear before first use.\n- Force all eligible clusters to each path in turn and confirm each accepted cluster appears in exactly one list.",
+  "evidence": [
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 592,
+      "end": 611,
+      "symbol": "swRasterLarger"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 30,
+      "end": 64,
+      "symbol": "renderClusterAlphaSW"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 66,
+      "end": 120,
+      "symbol": "subgroupBallotExclusiveBitCount"
+    },
+    {
+      "path": "shaders/traversal.glsl",
+      "start": 133,
+      "end": 177,
+      "symbol": "packTraversalInfo"
+    },
+    {
+      "path": "shaders/build_setup.comp.glsl",
+      "start": 92,
+      "end": 95,
+      "symbol": "swRasterWorkGroups"
+    },
+    {
+      "path": "shaders/build_setup.comp.glsl",
+      "start": 363,
+      "end": 409,
+      "symbol": "numRenderedClustersSW"
+    },
+    {
+      "path": "shaders/build_setup.comp.glsl",
+      "start": 411,
+      "end": 454,
+      "symbol": "indirectDispatchClustersSW"
+    },
+    {
+      "path": "shaders/build_setup.comp.glsl",
+      "start": 131,
+      "end": 148,
+      "symbol": "renderClusterCounterSW"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 105,
+      "end": 115,
+      "symbol": "SW_CLUSTER_THREADS"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 131,
+      "end": 135,
+      "symbol": "edgeFunction"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 146,
+      "end": 170,
+      "symbol": "loadID"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 208,
+      "end": 251,
+      "symbol": "MESHLET_VERTEX_ITERATIONS"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 254,
+      "end": 307,
+      "symbol": "testTriangleSW"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 308,
+      "end": 324,
+      "symbol": "computeRasterTextureGradients"
+    },
+    {
+      "path": "shaders/render_raster_clusters_sw.comp.glsl",
+      "start": 325,
+      "end": 370,
+      "symbol": "imageAtomicMax"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 85,
+      "end": 88,
+      "symbol": "useComputeRaster"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 205,
+      "end": 213,
+      "symbol": "PACKED_TRIANGLE_BITS"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 263,
+      "end": 281,
+      "symbol": "renderClusterInfosAlphaSW"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 463,
+      "end": 467,
+      "symbol": "VK_FRONT_FACE_COUNTER_CLOCKWISE"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 572,
+      "end": 587,
+      "symbol": "m_rasterAtomicCleared"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 752,
+      "end": 804,
+      "symbol": "BUILD_SETUP_DRAW"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 806,
+      "end": 854,
+      "symbol": "graphicsAtomicMerge"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 880,
+      "end": 893,
+      "symbol": "cmdBuildPassHiz"
+    },
+    {
+      "path": "src/renderer_raster_clusters_lod.cpp",
+      "start": 925,
+      "end": 928,
+      "symbol": "updatedFrameBuffer"
+    }
+  ],
+  "files": [
+    "shaders/traversal.glsl#L592-L611",
+    "shaders/traversal.glsl#L30-L64",
+    "shaders/traversal.glsl#L66-L120",
+    "shaders/traversal.glsl#L133-L177",
+    "shaders/build_setup.comp.glsl#L92-L95",
+    "shaders/build_setup.comp.glsl#L363-L409",
+    "shaders/build_setup.comp.glsl#L411-L454",
+    "shaders/build_setup.comp.glsl#L131-L148",
+    "shaders/render_raster_clusters_sw.comp.glsl#L105-L115",
+    "shaders/render_raster_clusters_sw.comp.glsl#L131-L135",
+    "shaders/render_raster_clusters_sw.comp.glsl#L146-L170",
+    "shaders/render_raster_clusters_sw.comp.glsl#L208-L251",
+    "shaders/render_raster_clusters_sw.comp.glsl#L254-L307",
+    "shaders/render_raster_clusters_sw.comp.glsl#L308-L324",
+    "shaders/render_raster_clusters_sw.comp.glsl#L325-L370",
+    "src/renderer_raster_clusters_lod.cpp#L85-L88",
+    "src/renderer_raster_clusters_lod.cpp#L205-L213",
+    "src/renderer_raster_clusters_lod.cpp#L263-L281",
+    "src/renderer_raster_clusters_lod.cpp#L463-L467",
+    "src/renderer_raster_clusters_lod.cpp#L572-L587",
+    "src/renderer_raster_clusters_lod.cpp#L752-L804",
+    "src/renderer_raster_clusters_lod.cpp#L806-L854",
+    "src/renderer_raster_clusters_lod.cpp#L880-L893",
+    "src/renderer_raster_clusters_lod.cpp#L925-L928"
+  ],
+  "blobs": {
+    "shaders/render_raster_clusters_sw.comp.glsl": "22bda7d69a96a7ef20c3f5c1097c6a4b658af3b7",
+    "shaders/traversal.glsl": "d23fe2aec3769f85c793070738e62c30e87f8046",
+    "shaders/build_setup.comp.glsl": "f46bd29d894c5f7984d03a1966097039c67df0b5",
+    "src/renderer_raster_clusters_lod.cpp": "39c2ba2394ac540405e06837b2e756bd2009fab2"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:14:26.732Z"
+  },
+  "brief": "In-engine view of one highly detailed carved dragon statue, coiling from extreme foreground into distance, its surface tiled in flat-coloured triangle clusters. Thin overlay: amber outlines trace the large near triangles; cyan outlines mark the tiny-triangle clusters farther back. One oversized circular magnifier on a cyan patch reveals a coarse pixel grid, a few small triangles, and filled dots only at covered pixel centres. Plain dark background; bold silhouette; no text, numbers, logos or interface."
+}

@@ -1,0 +1,243 @@
+{
+  "id": "asset-streaming--sparkjsdev-spark",
+  "technique": "asset-streaming",
+  "variant": "paged splat chunks in GPU pool",
+  "repo": "sparkjsdev/spark",
+  "sha": "71fa92749a8036ba8ff9d067a2e629b222645add",
+  "tech": "TypeScript / Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Fetch 65,536-splat chunks in LOD-priority order, place each in any free or evictable layer of a shared texture-array pool, and draw through per-object index lists that name pool slots.",
+  "needs": "You need:\n- 2D-array textures with unsigned-integer texels, integer texel fetch in shaders, and single-layer uploads.\n- Asynchronous byte-range or per-chunk reads, plus a worker for decoding.\n- Splat data already organised as an LOD tree and cut into chunks of at most 65,536 splats.\n- A traversal that returns a selected splat list and an ordered chunk priority list.\n\nThe upstream traversal, renderer loop, worker decoder and packed-splat bit layout are not in the supplied files. A substitute traversal is proposed under integration. Use any fixed-size splat encoding of your own.",
+  "mechanism": "**Why it works (observed unless marked).** Every chunk fits one 256×256 layer, so any chunk can occupy any page and there is no external fragmentation. Several objects share the pool because ownership is a mapping from (object, chunk) to page.\n\n**Addressing.** A pool index is g = page·65536 + local. The texel is x = g & 255, y = (g >> 8) & 255, layer = g >> 16. Each object has an RGBA32UI index texture 4096 texels wide, so a row holds 16,384 indices. Draw entry i is read at x = (i >> 2) & 4095, y = i >> 14, component i & 3. Entries at or past the count produce no splat.\n\n**Pool state.** Default capacity is 16,777,216 splats, rounded up to whole pages (256). Initially all pages are on a FIFO free list. An insertion-ordered set tracks recency, oldest first.\n\n**Scheduling.** Walk the priority list with a counter n = 0 and pool size P:\n- A resident chunk is *needed* if n < P, otherwise *overflow*. Either way n increases.\n- A chunk already in flight or fetched increases n.\n- A missing chunk starts a fetch only if n < P and active fetches < 3 (the default). n then increases. A missing chunk that cannot start does not increase n.\n\nNext, overflow entries move to the recent end in reverse priority order. The evictable list is a snapshot of the whole set minus needed pages. Needed entries then move to the recent end, also reversed. Eviction therefore takes unlisted pages first, then the least important overflow pages.\n\n**Completion.** A result is discarded if its object was aborted or its fetch record was removed. Otherwise it is queued. Failure waits 250–750 ms (uniform random) while still holding its fetch slot. On settling, the slot is released, queued results are paged in, an update callback fires, and the scheduler reruns if auto-drive is on.\n\n**Page-in.** Take a free page, else the first evictable page. Eviction removes the mapping and queues a tree-removal record (page, chunk, 65,536 splats, no tree). Insertion then queues a record with the new tree and actual splat count, plus a texture upload.\n\n**Staging.** Consuming tree updates returns them and, in the same call, moves new uploads to a ready queue. A separate call writes ready uploads. A source comment says this happens at the next LOD traverse; that caller is not supplied.\n\n**Upload.** Data is copied into a CPU mirror at word offset page·65536·wordsPerSplat, and that layer is marked dirty. Spherical-harmonic (SH) pools are allocated only when the first chunk carrying them arrives.\n\n**Shading.** Packed splats double alpha when the LOD-opacity flag is set. SH colour is added to base colour using normalize(center − viewOrigin). Evaluated degree is min(object degree, object cap, pager cap). The caps do not stop SH arrays from being uploaded.\n\n**File.** The RAD header is a 4-byte magic, a u32 JSON length, then JSON padded to 8 bytes. Chunk offsets are relative to 8 + roundup8(length). Header reads try 64 KiB, 256 KiB, then 1 MiB, stopping early on a short read. Chunks can instead be separate files. A chunk decoded alone is rebased to local index 0. SH codebooks, when used, are written only in the first chunk.",
+  "differs": "Sokol supplies generic I/O lanes with FIFO admission and no residency policy. Miniaudio alternates two pages for sequential playback. This implementation manages random-access GPU residency, using an ordered priority list for both fetching and eviction.\n\nThe closest match is vk_lod_clusters, which uses GPU-generated requests, age-based unloading, per-group addresses and a permanent coarse group. Spark schedules on the CPU, gives every chunk one interchangeable 65,536-splat texture layer, evicts by priority-refreshed recency, and has no pinned coarse page in the supplied files. That is simpler and avoids external fragmentation, but wastes space in short chunks, moves 1–6 MiB per page and keeps a full CPU mirror.\n\nChoose it for splats on WebGL-class APIs without buffer addresses. Choose the Vulkan design for finer-grained mesh clusters.",
+  "contract": "**Observed representation**\n- Page: 65,536 splats, one layer. Main data is 4 × u32 per splat (16 bytes). Extended mode adds a second 4 × u32 pool.\n- SH, packed mode: 2, 4 and 4 words per splat for degrees 1, 2 and 3. Extended mode: four 4-word pools, with degree 3 split across two.\n- Splat and SH data keep the object's own coordinate space here. No object-to-world transform appears in the supplied files.\n- Offsets and lengths are bytes for files, words for the mirror, and milliseconds for delays.\n\n**Ownership**\n- The pager owns the pool textures, mappings, queues and fetch records.\n- Each object owns its index texture, decode ranges, SH codebooks and abort signal.\n- The object (PagedSplats), not the pager, takes full control of the arrays a fetch source returns, so a source must return copies if it still needs the buffer. The pager receives only decoded results.\n\n**Lifetime.** A mapping lasts until eviction or object removal. Removal frees the object's pages, purges its queues, fetch records and priorities, and sets its draw count to zero.\n\n**Boundaries.** Short final chunks are valid. Only the supplied words are overwritten, so an old occupant's tail can remain. Trees must never reference local indices ≥ the chunk's splat count.\n\n**Output.** A draw count and an index list per object, both referring to resident pool slots.",
+  "steps": [
+    "**Build the pool.** Set P = ceil(maxSplats / 65536) and clamp it to the device's array-layer limit. Allocate a 256×256×P RGBA32UI array and its CPU mirror. Fill the free list with 0..P−1. Create a map (object, chunk) → entry, an array page → (object, chunk), and an ordered recency set.",
+    "**Build the chunk source.** Parse a manifest giving each chunk's offset and byte length. Read ranges asynchronously and decode on a worker into splat words, optional SH words, a splat count and tree nodes. Reject any chunk above 65,536 splats or with a mismatched array length.",
+    "**Build the scheduler.** Implement the needed / overflow / in-flight / missing walk exactly as described. Reorder overflow, snapshot the evictable list, then reorder needed pages. Record each fetch as a unique object so late results can test whether their record is still live.",
+    "**Build page-in.** For each completed result, obtain a page before removing the result from its queue. If evicting, unmap the old chunk and queue its removal record first. Then map the new chunk, queue its insertion record and queue its upload.",
+    "**Build the staged commit.** Apply removal and insertion records to the CPU tree in queue order, then traverse. Commit layer uploads together with index lists from that traversal, before drawing.",
+    "**Build the shader path.** Read g from the index texture, split it into (x, y, layer), fetch and decode the splat, and skip zero-alpha or zero-scale splats. Add SH lazily once the base path works.",
+    "**Build removal and shutdown.** Purge all queues before returning pages to normal use, zero the object's draw count, and abort its reads. At shutdown, disable automatic scheduling before releasing textures."
+  ],
+  "integration": "**Proposed frame order (single-threaded traversal)**\n1. Receive settled fetches and page them in.\n2. Take tree updates and stage their uploads.\n3. Apply tree updates in order.\n4. Traverse, producing index lists and chunk priorities.\n5. Write staged layers and index lists.\n6. Draw.\n7. Run the scheduler with the new priorities.\n\nIf traversal is asynchronous, keep staged uploads back until its new index lists are ready. Otherwise an old list can address a reused page.\n\n**Proposed traversal.** Each tree node stores center, radius r, childCount and childStart (a file-wide splat index). Let f be focal length in pixels and d the camera distance, both in consistent object-scaled units. Projected size is s = 2·r·f / max(d, near).\n- Start with every object's root in a max-heap keyed by s.\n- Pop a node. If s ≤ T or it has no children, select it.\n- Otherwise its children lie in chunks childStart >> 16 through (childStart + childCount − 1) >> 16. Record each with priority max(previous, s), even if resident, so used pages stay protected.\n- If all those chunks are resident and the selected count + heap size + childCount fits the draw budget, push the children. Otherwise select the parent.\n- Child c maps to g = page(c >> 16)·65536 + (c & 65535).\n- Give root chunks infinite priority. Sort descending, breaking ties by object ID then chunk ID.\n\nIf a root is absent, draw nothing for that object. Reserve at least one page per visible object.\n\n**Values**\n\n| Parameter | Value | Status |\n|---|---|---|\n| Page size | 65,536 splats | observed |\n| Pool | 256 pages | observed default |\n| Parallel fetches | 3 | observed default |\n| Failure delay | 250 + 500·U(0,1) ms | observed |\n| Extra pause after fetch | 0 ms | observed default |\n| Size threshold T | start at 1–2 px | proposed |\n| Draw budget | start at 1,000,000 splats | proposed |\n\n**Observed index upload.** Rows = ceil(count / 16384). The texture is recreated only when more rows are needed; otherwise the used rows are updated.\n\n**Proposed changes**\n- Handle count = 0 explicitly instead of creating a zero-row texture.\n- Peek at completed results. Upstream removes a result before finding a page, so that result is lost if none is available.\n- Finish decoding chunk 0 before other chunks when codebooks are shared.\n- Allow a failed manifest read to be retried.",
+  "cost": "**Derived memory, not measured**\n\n| Mode | Per page | 256 pages |\n|---|---|---|\n| Packed, no SH | 1 MiB | 256 MiB |\n| Packed, SH 1–3 | 1 + 0.5 + 1 + 1 = 3.5 MiB | 896 MiB |\n| Extended, no SH | 2 MiB | 512 MiB |\n| Extended, SH 1–3 | 6 MiB | 1,536 MiB |\n\nThe code also keeps CPU mirrors of the same size, so application-visible storage is about twice the table, excluding driver copies. Index lists cost 4 bytes per entry, rounded up to 64 KiB rows.\n\n**Work.** With N priorities, R resident pages, Q queued results and F active fetches, scheduling costs O(N·(Q + F) + R). Hash the pending keys if Q grows. A paged-in chunk uploads 1–6 MiB. The ready queue is drained with no per-frame cap, so several completions can land together.\n\n**Profiling plan.** Record these separately: scheduler time, decode time, bytes uploaded per frame, upload time, fetch latency, evictions per second, refetches within 10 s of eviction, and the share of draws stopped at a parent for lack of data. Compare a static camera, slow motion and teleports at several pool sizes. If uploads cause spikes, add a byte cap, but hold back the matching tree insertions too.",
+  "risks": "- **Wrong splats flash after eviction.** An old index list is addressing a reused page. Log the generation of each page in both list and upload, and commit them together.\n- **Chunks are fetched repeatedly.** The working set exceeds P, used resident chunks are missing from the priority list, or a result was dropped because no page was available. Count evictions by reason and check that needed pages never appear as evictable.\n- **Completed data sits idle.** Upstream page-in runs when a fetch settles, so leftovers may wait if no other fetch follows. Poll page-in each frame.\n- **Streaming never starts after one header failure.** The rejected header promise is cached and its reset is disabled, so later chunk attempts reuse the failure. Clear it on transient errors.\n- **A range request returns the whole file.** The URL reader accepts any successful status. Require status 206 (or handle 200 by slicing) and check the byte count and chunk magic.\n- **Data spills into the next page.** The mirror copy uses the array length without a page check. Assert length ≤ 65536·wordsPerSplat.\n- **SH colours are wrong only in clustered files.** A chunk may have been decoded before the codebook chunk. Log codebook availability per decode.\n- **Memory stays high with a low SH cap.** The cap limits evaluation, not upload. Discard unwanted SH arrays before queueing.\n- **A removed object reappears.** A late fetch or queued record survived. Assert that no queue refers to it after removal.\n- **Pool creation fails.** Check the array-layer limit and total allocation, then reduce P.",
+  "fixture": "**Input.** P = 3 pages and one fetch slot. Resident chunks are A0 → page 0, A1 → page 1 and A2 → page 2. Recency, oldest first, is [A2, A1, A0]. The free list is empty. Priorities are [A0, B0, A1, A2].\n\n**Walk**\n\n| Chunk | n before | Result | n after |\n|---|---|---|---|\n| A0 | 0 | needed | 1 |\n| B0 | 1 | fetch starts | 2 |\n| A1 | 2 | needed | 3 |\n| A2 | 3 | overflow | 4 |\n\nMoving the overflow entry gives [A1, A0, A2]. Removing needed pages leaves evictable = [page 2]. Moving needed entries in reverse gives [A2, A1, A0].\n\n**B0 arrives with 40,000 splats.** Page 2 is evicted. The tree records are, in order: remove (A, chunk 2, page 2, 65,536), then insert (B, chunk 0, page 2, 40,000). The main mirror write starts at word 2·65536·4 = 524,288. An unpadded array has 160,000 words.\n\n**Address check.** B0's last splat, local 39,999, has g = 131,072 + 39,999 = 171,071. Its texel is x = 63, y = 156, layer = 2.\n\n**Index check.** A 20,000-entry list needs ceil(20000 / 16384) = 2 rows. Entry 17,000 is at x = 4250 & 4095 = 154, y = 1, component 0.\n\n**Second walk, same priorities.** A0, B0 and A1 are needed, so n = 3. A2 is missing but n is not below P, so no fetch starts. Exact outcome: recency [A1, B0, A0], evictable list empty, no thrashing.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n1. Run the fixture with a fake fetcher and require the exact lists, records and addresses above.\n2. Fill each page with a unique ID and read back the first and last texel of every layer. All must match.\n3. With a fixed camera, a working set no larger than P and successful reads, fetching must stop and evictions must stay at zero after convergence.\n\n**Boundary**\n1. Test local indices 0, 255, 256 and 65,535, and draw entries 16,383 and 16,384. The last must map to x = 0, y = 1, component 0.\n2. Test counts 0, 1, 16,384 and 16,385. Expected used rows are 0, 1, 1 and 2, with no draw at zero.\n3. Supply 65,537 splats. The chunk must be rejected without altering any neighbouring layer.\n4. Make every page needed and deliver an extra result. It must remain queued and no needed page may be evicted.\n\n**Regression**\n1. Remove an object during its fetch, then complete the fetch. No mapping, upload or tree record may appear.\n2. Remove an object with a completed result queued but no pages mapped. The result must be purged.\n3. Fail a read with a random value fixed at 0.5. The slot must remain occupied for 500 ms, then be released.\n4. Delay traversal across an eviction. Rendered page IDs must match the generation used to build the index list.\n5. Fuzz 10,000 operations with a fixed seed. After each, every page must be either free or mapped to exactly one chunk, and the forward and reverse maps must agree.",
+  "evidence": [
+    {
+      "path": "src/SplatPager.ts",
+      "start": 11,
+      "end": 13,
+      "symbol": "PAGE_SPLATS"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 145,
+      "end": 191,
+      "symbol": "pageFreelist"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 193,
+      "end": 221,
+      "symbol": "indexCoord"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 223,
+      "end": 261,
+      "symbol": "lodOpacity"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 263,
+      "end": 312,
+      "symbol": "evaluatePackedSH"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 314,
+      "end": 352,
+      "symbol": "splatCoord"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 409,
+      "end": 420,
+      "symbol": "ensureShTextures"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 434,
+      "end": 492,
+      "symbol": "insertSplatsChunkPage"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 494,
+      "end": 532,
+      "symbol": "removeSplats"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 534,
+      "end": 586,
+      "symbol": "uploadPage"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 588,
+      "end": 643,
+      "symbol": "driveFetchers"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 645,
+      "end": 697,
+      "symbol": "freeablePages"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 699,
+      "end": 720,
+      "symbol": "allocateFreeable"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 722,
+      "end": 770,
+      "symbol": "processFetched"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 788,
+      "end": 829,
+      "symbol": "consumeLodTreeUpdates"
+    },
+    {
+      "path": "src/SplatPager.ts",
+      "start": 863,
+      "end": 898,
+      "symbol": "uploadTextureLayer"
+    },
+    {
+      "path": "src/PagedSplats.ts",
+      "start": 163,
+      "end": 204,
+      "symbol": "getRadMeta"
+    },
+    {
+      "path": "src/PagedSplats.ts",
+      "start": 206,
+      "end": 253,
+      "symbol": "fetchDecodeChunk"
+    },
+    {
+      "path": "src/PagedSplats.ts",
+      "start": 282,
+      "end": 317,
+      "symbol": "sh1Codes"
+    },
+    {
+      "path": "src/PagedSplats.ts",
+      "start": 320,
+      "end": 369,
+      "symbol": "uploadU32DataTextureRows"
+    },
+    {
+      "path": "src/PagedSplats.ts",
+      "start": 377,
+      "end": 426,
+      "symbol": "hasRgbDir"
+    },
+    {
+      "path": "src/PagedSplatsFetcher.ts",
+      "start": 1,
+      "end": 21,
+      "symbol": "PagedSplatsFetcher"
+    },
+    {
+      "path": "src/PagedSplatsFetcher.ts",
+      "start": 111,
+      "end": 141,
+      "symbol": "fetchRangeImpl"
+    },
+    {
+      "path": "rust/spark-lib/src/rad.rs",
+      "start": 524,
+      "end": 567,
+      "symbol": "CHUNK_SIZE"
+    },
+    {
+      "path": "rust/spark-lib/src/rad.rs",
+      "start": 864,
+      "end": 895,
+      "symbol": "num_clusters"
+    },
+    {
+      "path": "rust/spark-lib/src/rad.rs",
+      "start": 1362,
+      "end": 1380,
+      "symbol": "decode_rad_header"
+    },
+    {
+      "path": "rust/spark-lib/src/rad.rs",
+      "start": 1545,
+      "end": 1570,
+      "symbol": "parse_chunk_meta"
+    }
+  ],
+  "files": [
+    "src/SplatPager.ts#L11-L13",
+    "src/SplatPager.ts#L145-L191",
+    "src/SplatPager.ts#L193-L221",
+    "src/SplatPager.ts#L223-L261",
+    "src/SplatPager.ts#L263-L312",
+    "src/SplatPager.ts#L314-L352",
+    "src/SplatPager.ts#L409-L420",
+    "src/SplatPager.ts#L434-L492",
+    "src/SplatPager.ts#L494-L532",
+    "src/SplatPager.ts#L534-L586",
+    "src/SplatPager.ts#L588-L643",
+    "src/SplatPager.ts#L645-L697",
+    "src/SplatPager.ts#L699-L720",
+    "src/SplatPager.ts#L722-L770",
+    "src/SplatPager.ts#L788-L829",
+    "src/SplatPager.ts#L863-L898",
+    "src/PagedSplats.ts#L163-L204",
+    "src/PagedSplats.ts#L206-L253",
+    "src/PagedSplats.ts#L282-L317",
+    "src/PagedSplats.ts#L320-L369",
+    "src/PagedSplats.ts#L377-L426",
+    "src/PagedSplatsFetcher.ts#L1-L21",
+    "src/PagedSplatsFetcher.ts#L111-L141",
+    "rust/spark-lib/src/rad.rs#L524-L567",
+    "rust/spark-lib/src/rad.rs#L864-L895",
+    "rust/spark-lib/src/rad.rs#L1362-L1380",
+    "rust/spark-lib/src/rad.rs#L1545-L1570"
+  ],
+  "excerpted": [
+    "rust/spark-lib/src/rad.rs"
+  ],
+  "blobs": {
+    "src/SplatPager.ts": "5bf0d1deef51654daa75d74c9f6ec701152725ee",
+    "src/PagedSplats.ts": "1913b891a9eb1b132673c21524ebc60d04403a16",
+    "src/PagedSplatsFetcher.ts": "964f3011927fa0ce21b69ce2c94512fe2135263a",
+    "rust/spark-lib/src/rad.rs": "c0864afd8cabd89a3219a1c26d0a5a58dbc85196"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:24:49.636Z"
+  },
+  "brief": "In-engine view of a Gaussian-splat lighthouse on a rocky headland, large against dark sky. The lantern room is crisp; other areas are soft, coarse blobs. Beside it, a thin cyan overlay shows a short stack of identical square layers, a fixed-size memory pool. One glowing tile slides into a slot, tethered to a sharpening patch of rock. A dim tile slides out, its distant patch softening. Occupied slots sit in scattered order. No text or interface."
+}

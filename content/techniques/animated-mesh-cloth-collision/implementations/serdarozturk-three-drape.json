@@ -1,0 +1,205 @@
+{
+  "id": "animated-mesh-cloth-collision--serdarozturk-three-drape",
+  "technique": "animated-mesh-cloth-collision",
+  "variant": "Refitted tree with carried contacts",
+  "repo": "serdarozturk/three-drape",
+  "sha": "682ba9aa1f15a6a4fd73a3331c966fac496c8fb4",
+  "tech": "TypeScript",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Sample a skinned or morphed collider once per step, refit a fixed triangle tree at two poses, find each cloth vertex's nearest surface at substep start, and carry that contact with its triangle to substep end.",
+  "needs": "You need:\n- 3D vector maths and flat numeric arrays.\n- Collider triangles wound counter-clockwise seen from outside, with fixed topology between rebuilds.\n- World-space collider vertices on demand, including bone and morph deformation.\n- A cloth solver exposing start-of-substep positions x0, predicted positions, velocities, a pinned flag and per-vertex forces or position corrections.\n- Lengths in metres and time in seconds.\n\nNo learned optimizer or GPU is required. The source uses a learned optimizer, but the contact mechanism only hands it planes and gradients.",
+  "mechanism": "OBSERVED\n\n**Why it works.** Topology rarely changes, so the tree is built once and only its boxes are updated. Vertices move linearly between two sampled poses, so a box blended between the poses encloses the equally blended triangles. This is tighter than one box around the whole sweep. The query runs where the collider is at substep START, while the cloth point is still beside the correct side. The hit is then translated with its triangle. Searching at the end pose can select the far side of a thin, fast part.\n\n**Sampling.** Once per step call, bones and world matrices are updated and every vertex is written in world space.\n- Skinned, no morphs: world = M · Binv · Σ wᵢ (Boneᵢ · InvBindᵢ) · (Bind · p), with four influences. M is the mesh world matrix. Binv is the inverse of M, or of Bind in detached mode. Bone products are built once per call. Bind positions, indices and weights are cached against attribute versions.\n- Morphed or unskinned: the engine's per-vertex deformed-position function is called, then M is applied.\n\nAll collider meshes are concatenated into one triangle soup. A mirrored mesh (negative determinant) has two corners of each triangle swapped.\n\n**Tree.** Split at the median centroid along the widest centroid axis. A leaf holds at most 4 triangles, or whatever remains at depth 46. Sibling nodes are adjacent and always created after their parent, so a descending index sweep visits children first. Triangles are reordered so each leaf is a contiguous range.\n\n**Substeps.** Substep s of S covers fractions s/S to (s+1)/S of the motion. Its travel is the largest vertex displacement of the step divided by S. The mesh is sampled and refitted per step call, not per substep.\n\n**Limits.**\n- Only the point is carried. The normal stays the start-of-substep normal, so rotation within a substep is not represented.\n- The query is a nearest-surface search, not continuous collision detection.\n- Side comes from local winding, so inward or inconsistent faces give wrong sides.",
+  "contract": "OBSERVED DATA\n\n**Collider, owned by the simulation:**\n- faces: 3 uint32 per triangle, in leaf order.\n- links: 2 uint32 per node. Inner node = (first child, 0). Leaf = (first triangle, count > 0).\n- boxes: 16 float32 per node: min and max (each padded to 4) at pose A, then the same at pose B.\n- margins: 1 float32 per vertex, metres, clamped to ≥ 0. nodeMargins holds the maximum per subtree and maxMargin the root value.\n- from and to: 3 float32 per vertex, world space, at the previous and current sample. The two buffers swap roles each step.\n- version: incremented on refit or margin change, for GPU upload.\n\nThese persist until the topology signature changes: mesh and geometry identity, vertex count, index count or mirroring.\n\n**Query input:** world point p, start and end fractions, reach, resting distance, and optionally the normal of this point's contact one substep ago.\n\n**Query output:** a hit flag and 9 numbers: contact point at substep END, already offset by margin; unit normal out of the collider; and contact motion during the substep in metres (not velocity). It is recomputed each substep, held fixed across solver iterations, and kept one more substep to supply the previous normal.\n\n**Boundaries:**\n- An empty tree returns no hit.\n- In the tree path a NaN point is pruned at the root and returns no hit.\n- A new or teleported collider has from = to and zero travel.\n- Degenerate triangles fall back to edge tests.\n- Open meshes only work from their front side.",
+  "steps": [
+    "Sample and concatenate. Update bone and world matrices, deform every collider vertex to world space, and write it to the older pose buffer. Compare a topology signature with the last one. If it changed, rebuild faces (applying triangle filters and mirrored winding) and set from = to.",
+    "Build once. Compute centroids and split an index array recursively at floor((begin+end)/2) after sorting on the widest centroid axis. Allocate both children together before recursing. Stop at 4 triangles or depth 46, then reorder the faces by the index array.",
+    "Refit. Sweep nodes from last to first. A leaf takes min/max over its triangle corners, then widens each bound outward by 2e-6*(1+|bound|). An inner node takes the union of its children. If this step's from equals the last refit's to, copy box B to A and compute only B; otherwise compute both.",
+    "Fit margins. Set vertex margin = max(meshMargin + extraMargin[i], 0). Propagate subtree maxima with the same descending sweep whenever a margin changes or the tree is rebuilt.",
+    "Implement closest point on triangle and validate it alone. Then implement the query as a brute-force loop over all triangles, with the candidate rules given in integration.",
+    "Add stack traversal. Interpolate each node box to the start fraction, compute squared point-box distance, prune, push the farther child first and pop the nearer. Compare every result with the brute-force query.",
+    "Carry the chosen contact: output point = closest + motion + margin*normal, with motion taken from the hit's barycentric weights. Store the normal for the next substep.",
+    "Connect to the solver. Lift predicted vertices out of the plane, evaluate penalty and friction during iterations, and remove excess separating velocity from lifted vertices afterwards."
+  ],
+  "integration": "**OBSERVED ORDER**\n\nPer step: sample, rebuild or refit, update margins. Per substep: predict, query from x0, lift, iterate, update velocity. The refit is skipped when travel is 0 and the previous step was also still. One extra refit after stopping makes both poses equal.\n\n**Reach.** With contact radius r, substep travel T and maximum margin M:\nreach = max(0.02, 4r) + T + M; near = reach − M; resting R = 1.5r.\n\n**Closest point.** For triangle a,b,c let N = (b−a)×(c−a).\n- v = (((p−a)×(c−a))·N)/|N|², w = (((b−a)×(p−a))·N)/|N|², u = 1−v−w.\n- If |N|² > 0 and all are ≥ 0, use the interior point.\n- Otherwise clamp the projection onto each non-degenerate edge to [0,1] and keep the nearest, starting from corner a.\n\n**Candidate.** Triangle corners are blended to the start fraction. Let q = closest point, e = p−q, d = |e|.\n- side = −1 if N·e < 0, else +1. Normal n = side·e/d and signed distance g = side·d.\n- If d ≤ 1e-7: g = 0 and n = N/|N|, or +Y if the triangle is degenerate.\n- facing = |N·e|/(|N|d); 1 if d ≤ 1e-7; 0 if degenerate.\n- m = barycentric blend of vertex margins.\n- motion = (end−start)·Σ baryᵢ(toᵢ−fromᵢ).\n\n**Selection, for each triangle in order:**\n1. If a previous normal exists, g < 0 and n·previous < 0, the candidate is barred. Remember the nearest barred one with d−m < near, then skip the remaining rules.\n2. It is close if d−m ≤ R. If it is close, N·e > 0, facing > 0.7 and it is nearer than the current resting hit, it becomes the resting hit. The initial resting limit is R+M.\n3. It becomes nearest if d−m < near and either d² < best−tol, or a hit exists, d² ≤ best+tol and facing is larger. Here tol = 1e-5·best+1e-12 and best starts at reach².\n4. Two candidates oppose if their normals' dot product is < −0.3 and g₁+g₂ > 0. Track the nearest close surface opposing the current nearest. When nearest is replaced, a close old nearest that opposes the new one may become the opposite. Drop a stored opposite that no longer opposes.\n\n**Final choice.** Use resting, else nearest, else barred, else no hit. The other surface is nearest if it opposes the resting hit; otherwise the tracked opposite if it opposes the choice. For a pinch with G = g₁+g₂:\n- L = max(G/2, min(m₁,m₂))\n- m₁' = min(m₁, max(L, G−m₂)); m₂' = min(m₂, max(L, G−m₁))\n- Switch to surface 2 if m₂'−g₂ > m₁'−g₁.\n\n**Pruning.** Visit a node when its squared gap h satisfies either condition, where μ is the node margin:\n- h ≤ best(1+1e-5)+1e-12 and h ≤ (near+μ)²(1+1e-5)+1e-12\n- R > 0 and h ≤ (R+μ)²(1+1e-5)+1e-12\n\n**Solver link.** For plane point c and stiffness k:\n- gap = (x−c)·n; penetration δ = max(r−gap, 0).\n- Normal force magnitude = kδ²/r along +n; energy = kδ³/(3r).\n- Friction uses the tangential part of x−x0−motion, plus any carried slide.\n- Before iterating, an unpinned vertex whose predicted gap is below 0.95r is lifted along n by 0.95r−gap.\n- After solving, for lifted vertices let a = (x−x0−motion)·n. If a > 0, subtract a·n from the displacement used for velocity, not from the position.\n- The source can also query triangle centres, sharing each centre force equally among the corners.\n\n**PROPOSED CHOICES**\n- r = 0.005 m, S = 2 and margin = 0.002 m as starting values. The supplied files do not show the source defaults for r or k.\n- In a position-based solver, replace the penalty with x += max(0.95r−gap, 0)·n inside the constraint loop.\n- Clear previous normals on cloth reset, collider rebuild and teleport.\n- If the sampled pose contains NaN, keep the last valid pose and set travel to 0.",
+  "cost": "**Derived memory.** Boxes 64 B + links 8 B + node margin 4 B = 76 B per node. Two poses plus margin = 28 B per collider vertex. Faces = 12 B per triangle.\n\nExample: 20,000 triangles and 10,000 vertices. At depth 12 the median split leaves 3,616 ranges of 5 triangles and 480 of 4. That gives 7,712 leaves and 15,423 nodes. Total = 1,172,148 + 280,000 + 240,000 = 1,692,148 B, about 1.69 MB, excluding source meshes, allocator overhead and GPU copies.\n\n**Derived work.** A chained refit reads 60,000 triangle corners and performs 7,711 box unions, plus copying the old boxes. An unchained refit does the corner and union work twice. Brute force for C cloth points costs 20,000·C triangle tests per substep. Tree cost depends on proximity and must be measured. Adding triangle centres to a typical closed cloth, with about twice as many faces as vertices, gives roughly three times the lookups.\n\n**Profiling plan.** Time sampling, refit, query and solve separately. Record nodes visited, triangles tested and maximum stack depth per point (median, 95th percentile, maximum). Compare a still collider, slow motion and fast motion, and vary maxMargin because it widens the search. No performance was measured for this guide.",
+  "risks": "- **Cloth pops out the far side of a hand.** The query may use the end pose, or the previous normal may be missing. Log the start fraction, g and n·previous.\n- **Cloth is pulled inward everywhere.** Winding is reversed, often from negative scale. Draw N and check the world determinant.\n- **Contacts lag one frame.** Bones were read before their world matrices were updated. Compare sampled vertices with the rendered pose.\n- **Tree and brute force disagree.** Boxes may be stale, node margins not refitted, or a chained refit used when from was not the last to. Force a full refit and check that every blended leaf box contains its triangles.\n- **Margin edits have no effect.** The source detects per-vertex changes by array identity, so in-place edits are missed. Assign a new array or add a dirty flag.\n- **Cloth is dragged across the scene after a teleport.** The two poses span the jump. Set from = to and refit both boxes.\n- **Wrong side just after a reset.** The CPU reset shown does not clear the stored contacts, so an old normal can bar the right surface. Clear it in your port.\n- **Cloth jitters or vanishes between two body parts.** The pinch rule may be missing, or signed distances may lack their sign. Log g₁, g₂ and both adjusted margins.\n- **Cloth shoots off after deep contact.** The lift was turned into velocity. Check the separating-velocity correction.\n- **Collider pokes through cloth between vertices.** Vertex-only contact cuts corners. For cloth edge d on curve radius Rc, raise margin toward d²/(8Rc), or query triangle centres.\n- **Fast rotation gives a skewed plane.** The normal is not rotated during the carry. Increase the substep count.",
+  "fixture": "**Input.** One triangle A=(0,0,0), B=(1,0,0), C=(0,1,0), whose normal is +Z. Over one step every vertex moves +0.04 m in Z. S = 2, r = 0.005, all margins 0.002. Cloth point p = (0.25, 0.25, 0.01), no previous normal.\n\n**Substep 0 (start 0, end 0.5):**\n- T = 0.04/2 = 0.02; reach = max(0.02, 0.02)+0.02+0.002 = 0.042; near = 0.040; R = 0.0075.\n- Closest point (0.25, 0.25, 0) with weights (0.5, 0.25, 0.25); d = g = 0.01.\n- d−m = 0.008: below near, so it is nearest; above R, so it is not resting.\n- motion = (0, 0, 0.02).\n- Expected contact point = (0.25, 0.25, 0+0.02+0.002) = (0.25, 0.25, 0.022), normal (0,0,1).\n\n**Lift.** With predicted position equal to p, gap = 0.01−0.022 = −0.012. Lift = 0.00475+0.012 = 0.01675, so the start guess is z = 0.02675. There δ = 0.00025 and force = k·0.00025²/0.005 = 1.25e-5·k. If the solver ended exactly there, a = 0.01675−0.02 = −0.00325, so no velocity is removed.\n\n**Substep 1 (start 0.5, end 1), from z = 0.02675:** the triangle is at z = 0.02, d = 0.00675 and d−m = 0.00475 ≤ R, so it is a resting contact. Expected contact z = 0.02+0.02+0.002 = 0.042.\n\n**Thin-slab case.** Keep the triangle still at z = 0 and add a back triangle at z = −0.004 with reversed winding (A,C,B). Margins are 0 and p = (0.25, 0.25, −0.003).\n- Without a previous normal, the back wins (d 0.001 against 0.003): point z = −0.004, normal (0,0,−1).\n- With previous normal (0,0,1), the back is barred: point z = 0, normal (0,0,1).\n\n**Pinch arithmetic.** g₁ = 0.003, m₁ = 0.006, g₂ = 0.005, m₂ = 0.004 gives G = 0.008, L = 0.004 and m₁' = m₂' = 0.004. Surface 1 stays chosen and the contact lies mid-gap.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal**\n1. Run both fixture substeps. Accept if every point, normal and motion component is within 1e-6 of the stated value.\n2. Build a closed sphere of about 1,000 triangles with random non-negative margins and two poses. Query 10,000 seeded random points at start fractions 0, 0.5 and 0.9, with the tree and by brute force. Hit flags must match and contact points agree within 1e-5 m. Inspect exact-tie mismatches separately, since visit order can break ties.\n3. At blend fractions 0, 0.25, 0.5, 0.75 and 1, every blended leaf box must contain its blended vertices.\n4. Compare sampled skinned vertices with the engine's own deformed positions. Accept a maximum error of 1e-5 m for a human-sized character.\n\n**Boundary**\n5. An empty collider and a NaN point both return no hit and terminate.\n6. A zero-area triangle returns finite output and a unit normal.\n7. A point exactly on the fixture triangle returns normal (0,0,1).\n8. Mirror a mesh with scale −1 on X. Points outside must still report positive signed distance.\n9. Teleport a collider by 10 m using the placement path. Travel and contact motion must be 0.\n\n**Regression**\n10. Both thin-slab results must match the fixture, with and without the previous normal.\n11. The pinch arithmetic must give an adjusted margin of 0.004 for both surfaces.\n12. Move, stop for two steps, then move again. Boxes must equal a full unchained refit exactly each time.\n13. Raise one vertex margin through the supported update path. The maximum margin of every ancestor node must be at least that value.\n14. Lift a vertex 0.03 m out of a stationary collider. The resulting velocity along the contact normal must be ≤ 1e-6 m/s before any velocity smoothing.",
+  "evidence": [
+    {
+      "path": "src/body.ts",
+      "start": 63,
+      "end": 111,
+      "symbol": "buildBody"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 114,
+      "end": 126,
+      "symbol": "fitMargins"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 134,
+      "end": 182,
+      "symbol": "refitBody"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 185,
+      "end": 221,
+      "symbol": "closestOnTriangle"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 244,
+      "end": 303,
+      "symbol": "queryBody"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 305,
+      "end": 359,
+      "symbol": "hasOpposite"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 365,
+      "end": 398,
+      "symbol": "gapTo"
+    },
+    {
+      "path": "src/body.ts",
+      "start": 400,
+      "end": 445,
+      "symbol": "bodyReach"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 123,
+      "end": 169,
+      "symbol": "sampleMesh"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 175,
+      "end": 194,
+      "symbol": "skinData"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 522,
+      "end": 536,
+      "symbol": "setMargins"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 539,
+      "end": 596,
+      "symbol": "sampleBody"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 597,
+      "end": 608,
+      "symbol": "bodyMoved"
+    },
+    {
+      "path": "src/index.ts",
+      "start": 616,
+      "end": 639,
+      "symbol": "substeps"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 51,
+      "end": 75,
+      "symbol": "bodyContacts"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 82,
+      "end": 113,
+      "symbol": "touchPlane"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 176,
+      "end": 192,
+      "symbol": "facePlanes"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 541,
+      "end": 596,
+      "symbol": "liftedOwn"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 693,
+      "end": 709,
+      "symbol": "leaveWith"
+    },
+    {
+      "path": "src/cpu.ts",
+      "start": 747,
+      "end": 756,
+      "symbol": "reset"
+    },
+    {
+      "path": "src/gpu/bodyShaders.ts",
+      "start": 94,
+      "end": 151,
+      "symbol": "remembered"
+    },
+    {
+      "path": "src/gpu/bodyShaders.ts",
+      "start": 226,
+      "end": 261,
+      "symbol": "bodyContact"
+    }
+  ],
+  "files": [
+    "src/body.ts#L63-L111",
+    "src/body.ts#L114-L126",
+    "src/body.ts#L134-L182",
+    "src/body.ts#L185-L221",
+    "src/body.ts#L244-L303",
+    "src/body.ts#L305-L359",
+    "src/body.ts#L365-L398",
+    "src/body.ts#L400-L445",
+    "src/index.ts#L123-L169",
+    "src/index.ts#L175-L194",
+    "src/index.ts#L522-L536",
+    "src/index.ts#L539-L596",
+    "src/index.ts#L597-L608",
+    "src/index.ts#L616-L639",
+    "src/cpu.ts#L51-L75",
+    "src/cpu.ts#L82-L113",
+    "src/cpu.ts#L176-L192",
+    "src/cpu.ts#L541-L596",
+    "src/cpu.ts#L693-L709",
+    "src/cpu.ts#L747-L756",
+    "src/gpu/bodyShaders.ts#L94-L151",
+    "src/gpu/bodyShaders.ts#L226-L261"
+  ],
+  "blobs": {
+    "src/body.ts": "0412e92906734c10352a706b59a3bfe06df82f92",
+    "src/gpu/bodyShaders.ts": "fe49f3dc23c8eceb9f3a7006742ab5fdf509f0e3",
+    "src/index.ts": "b660cbd174013df8149149623b80318c99829879",
+    "src/cpu.ts": "e25cbbde4a9ba0c2825d9e764f4b6d3888268150"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 13,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:19:53.333Z"
+  },
+  "brief": "In-engine view: a skinned dancer mid-kick, her shin driving into a flowing skirt that drapes cleanly over it. Thin overlay on the leg: nested wireframe boxes hugging the shin's triangles, with faint ghost boxes at the next pose. One cloth point drops a short line to its nearest triangle at the current pose, then a curved arrow carries that hit, triangle and all, forward to the moved leg. Plain dark backdrop."
+}

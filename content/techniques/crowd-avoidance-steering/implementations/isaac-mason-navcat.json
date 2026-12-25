@@ -1,0 +1,338 @@
+{
+  "id": "crowd-avoidance-steering--isaac-mason-navcat",
+  "technique": "crowd-avoidance-steering",
+  "variant": "Detour-style crowd with velocity sampling",
+  "repo": "isaac-mason/navcat",
+  "sha": "94ec6fb03bf1060b11141646e7592b48dbcd6438",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each update turns path corners into a desired velocity, scores a small shrinking set of candidate velocities against nearby agents and walls, then applies acceleration limits, overlap correction and navmesh constraint.",
+  "needs": "You need 3D vectors, a per-frame delta time in seconds, stable agent IDs, and a walkable surface (navmesh or equivalent).\n\nThe supplied crowd file calls these external services, whose internals were not supplied. Your engine must provide them:\n- **Nearest polygon:** position, box half-extents and filter give a polygon and a clamped point, or failure.\n- **Polygon checks:** ID validity, filter pass/fail, and closest point on a polygon.\n- **Resumable path search:** init, step by N iterations, status, and finalize to an ordered polygon list. It must report partial results.\n- **Corridor:** ordered polygon IDs plus a constrained current position and target. Operations are reset, set path, validate the next N polygons, find up to N corners, and move while constrained to the surface. Shortcut and topology optimization are optional.\n- **Local walls:** nearby polygons within a radius, and each polygon's impassable edges with consistent winding.\n\nProposed minimum for an engine without these: one convex walkable polygon, its edges as walls, the target as the only corner, and closest-point clamping as the constrained move. Add A* over polygon adjacency and a funnel corner finder later.",
+  "mechanism": "**Why it works.** Global routing and local motion are separate. The corridor says where to go. The sampler picks a velocity for this frame by trading desired direction, current motion, passing side and predicted time to impact. Anything the sampler misses is softened by positional overlap correction, then clamped to the navmesh.\n\n**Steering (observed).** Up to 3 corners are requested. Let d0 and d1 be the XZ offsets to the first and second corners, with d1 normalized to u1.\n- Straight mode uses normalize(d0).\n- Anticipating mode uses normalize(d0 − 0.5·|d0|·u1).\n- Multiply by maxSpeed, then by min(2·radius, distance to end)/(2·radius). The slowdown applies only when the last corner is flagged as the path end.\n\nOptional separation adds the average over neighbours of (offset/dist)·weight·(1 − (dist/range)²), then clamps the result to maxSpeed. Velocity-target mode copies the requested velocity and skips both slowdown and separation.\n\n**Obstacle preparation (observed).** Neighbours become circles with position, radius, velocity and desired velocity. For self position P and circle position C:\n- dp = normalize(C − P)\n- dv = the circle's desired velocity − own desired velocity\n- a = dv.x·dp.z − dp.x·dv.z\n- Side normal np = (−dp.z, dp.x) if a < 0.01, otherwise (dp.z, −dp.x)\n\nWalls are kept only when (P.x−A.x)(B.z−A.z) − (P.z−A.z)(B.x−A.x) ≥ 0 for edge A→B. A wall is \"touching\" when its distance is below 0.01.\n\n**Candidate score (observed).** For candidate v, desired velocity D, current velocity V and horizon H, the cost is the sum of:\n- Desired: weightDesVel·|v−D|/vmax\n- Current: weightCurVel·|v−V|/vmax\n- Side: weightSide·mean over circles of clamp01(min(0.5·dp·q+0.5, 2·np·q))\n- Impact: weightToi/(0.1 + t/H)\n\nHere q = 2v − V − Vother, the reciprocal relative velocity. With s = C−P and R = the radius sum, the circle entry time is (q·s − √((q·s)² − |q|²(|s|²−R²)))/|q|². There is no hit if |q|² < 0.0001 or the discriminant is negative. If entry < 0 < exit, the discs already overlap and the time becomes −entry/2. If both are negative, the circle is ignored.\n\nWalls use a ray from P along v, with t limited to 0..1, then doubled. So walls more than one second ahead at the candidate velocity are invisible, and the agent's radius is not included. A touching wall gives t = 0 unless v points to its walkable side. The value of t starts at H and keeps the minimum.\n\n**Pruning (observed).** Let m = best cost − desired cost − current cost and T = (weightToi/m − 0.1)·H. If T reaches H, or any impact time falls below T, the candidate returns the old best cost. This is safe because the omitted side cost is never negative.\n\n**Adaptive search (observed).** The pattern is one zero offset plus rings of unit directions aligned to D. Ring j has radius (rings−j)/rings, and odd rings rotate by half a division. The centre starts at velBias·D and the scale at vmax·(1−velBias). Each pass moves the centre to the cheapest candidate and halves the scale. Candidates faster than vmax+0.001 are skipped.\n\n**Path states (observed).** A new request runs 20 search iterations and installs whatever path results. If that reaches the target polygon, the state is VALID. Otherwise a full search starts at the partial corridor's end and shares an iteration budget, longest waiting first. A finished path is joined to the corridor, and A-B-A backtracks are removed.",
+  "differs": "The Godot framework entry reacts to a single predicted closest-approach neighbour and outputs maximum acceleration away from it. RVO2 builds a velocity half-plane per obstacle and solves for a permitted velocity. This implementation instead scores up to 75 default candidate velocities with weighted costs, combining all captured circles and walls, and embeds that choice in navmesh corridor following, replanning and overlap correction. Its weights make passing side and smoothness directly tunable, but avoidance is a soft preference with finite sampling, not a geometric constraint. It also costs more per agent than a single-winner steering rule and needs far more navigation infrastructure. Pick it for navmesh characters needing routing and local avoidance together; pick RVO2 for constraint-based avoidance, or the Godot behaviour for a small composable steering force.",
+  "contract": "**Space and units.** World units and seconds. Y is up, and steering, sampling and overlap tests use XZ. Neighbour distance and acceleration limiting are 3D.\n\n**Agent-owned state.**\n- Position, velocity, desired velocity, new velocity and displacement\n- Corridor, corner list and target state\n- Neighbour list, local boundary, and reusable avoidance query\n\n**Target states.** NONE, FAILED, VALID, REQUESTING, WAITING_FOR_QUEUE, WAITING_FOR_PATH, VELOCITY. Movement states are INVALID, WALKING and OFFMESH.\n\n**Lifetimes.**\n- Neighbours are rebuilt every update. The field named dist holds squared distance.\n- Obstacles are cleared and refilled for each agent before sampling.\n- Walls are recollected when the agent has moved more than 0.25·collisionQueryRange from the cached centre, or when the cached boundary fails its validity check (no cached polygons, or one that is invalid or fails the filter). The boundary is also reset whenever a move request installs a new path, both after the initial search and after a finished full search is joined, and when the agent's current polygon is found to be invalid.\n\n**Capacities (observed).** 32 circles and 32 segments per query, 8 nearest walls and 16 polygons per boundary. The neighbour list has no cap. The circle limit keeps the first 32 inserted, not the nearest 32.\n\n**Boundaries.** Neighbour inclusion is strict: squared distance < range². Self is excluded. Range belongs to the querying agent, so neighbour relations can be one-way. An agent placed off the navmesh becomes INVALID.\n\n**Output.** Updated position and velocity for each agent. Rendering should read them after the whole update.",
+  "steps": [
+    "Create the agent record and the target-state machine. Snap each new agent to the nearest walkable point within half-extents equal to the crowd's maximum radius, or mark it INVALID. Proposed: clear corners on every target reset or replacement.",
+    "Implement routing. Run the short initial search, install the partial corridor, continue unfinished searches under a shared budget, and join results only when the corridor's last polygon equals the new path's first. Retry on mismatch.",
+    "Build a uniform XZ grid whose cell size is the largest query range. Scan the 3 by 3 surrounding cells and keep others passing the strict 3D squared-distance test. Collect nearby walls, sorted by squared XZ distance, and keep the closest 8.",
+    "Compute desired velocity from the corners: straight or anticipating direction, end slowdown, then optional averaged separation with a speed clamp. Unit-test this with avoidance disabled.",
+    "Implement circle sweep, ray-segment intersection, side-normal selection and the four-part score. First test the score without pruning. Then add pruning and confirm that it never changes the selected candidate.",
+    "Generate the ring pattern and run the shrinking search. Start each pass with an unlimited best cost and a zero fallback velocity, and replace the best only on a strictly lower cost.",
+    "Limit the velocity change to maxAcceleration times delta time and integrate position. Then run four overlap passes, computing all displacements before applying any, and finally constrain positions to the walkable surface.",
+    "Add optional features: off-mesh links, visibility shortcuts, topology optimization and sample debugging. Then run the numeric fixture and the regression checks."
+  ],
+  "integration": "**Observed update order.** Path validity → topology optimization → move requests → neighbours → local walls → corners and visibility shortcut → off-mesh triggers → steering → velocity sampling → integration → overlap correction → corridor constraint → off-mesh animation.\n\nNeighbours are gathered before integration, so range must cover the combined radii plus a frame of movement. Planning reads old velocities for all agents, because integration happens in a later loop.\n\n**Observed defaults.**\n\n| Parameter | Value |\n|---|---|\n| velBias | 0.4 |\n| weightDesVel | 2.0 |\n| weightCurVel | 0.75 |\n| weightSide | 0.75 |\n| weightToi | 2.5 |\n| horizTime | 2.5 s |\n| adaptiveDivs / Rings / Depth | 7 / 2 / 5 |\n| gridSize (alternative full-grid sampler) | 33 |\n| Search iterations: initial / per agent / per update | 20 / 200 / 600 |\n\n**Integration.** dv = newVelocity − velocity. If |dv| > maxAcceleration·dt, scale dv to that length. Add it to velocity, then add velocity·dt to position. If the resulting speed is 0.0001 or less, set velocity to zero and do not move.\n\n**Overlap.** For XZ offset x, distance d and radius sum R with d ≤ R, add x·0.35·(R−d)/d. Average over contacts, apply, and repeat 4 times. If d < 0.0001, use opposite perpendiculars of the agents' desired velocities, chosen by list order and scaled by 0.01.\n\n**Replanning.** Replan if the current polygon was repaired, the target was repaired, or the next 10 corridor polygons are invalid. Also replan when a VALID corridor shorter than 10 polygons does not end at the target and its timer exceeds 1 second.\n\n**Off-mesh links.** Trigger within 2.25·radius of a final off-mesh corner. Automatic traversal lasts 0.5 s. It ends without writing the exact endpoint, whereas manual completion does write it. Topology optimization handles at most one agent per update, after at least 0.5 s of waiting.\n\n**Fallbacks.** With avoidance off, newVelocity = desiredVelocity. If no candidate wins, that pass yields zero velocity.\n\n**Proposed choices, not observed.**\n- Start with radius 0.5, maxSpeed 2, maxAcceleration 8 and collisionQueryRange 5, then tune for your scale.\n- Clamp dt to 0.05 s or use substeps.\n- Pick the nearest 32 neighbours before filling the query.\n- Write the exact endpoint when automatic link traversal completes.\n- Drive animation from actual velocity, not desired velocity.",
+  "cost": "**Derived counts, not measurements.** The default pattern has 1 + 7·2 = 15 candidates. Five passes give at most 75 scores per agent per update. With 32 circles and 8 walls, the upper bound is 75·32 = 2,400 circle sweeps and 75·8 = 600 wall tests. Speed rejection and pruning reduce this. The full-grid alternative visits 33² = 1,089 positions before speed rejection.\n\nAt 100 agents the adaptive ceiling is 240,000 sweeps and 60,000 wall tests per update.\n\n**Memory.** Each query's pattern buffer holds (32·4+1)·2 = 258 32-bit floats, or 1,032 bytes, plus 64 obstacle records. Neighbour grid slots equal (ceil(width/cell)+1)·(ceil(depth/cell)+1), so two distant agents can create a large, mostly empty array. Dense crowds approach quadratic neighbour work because lists are uncapped.\n\n**Profiling plan.** Time routing, neighbours, walls, sampling and overlap separately at 10, 100 and 500 agents, in both sparse and packed layouts. Record scored candidates, pruned candidates, average circles, dropped circles, search iterations and allocated grid slots. Reduce adaptiveDepth or adaptiveDivs only if sampling dominates.",
+  "risks": "- **Agent keeps walking after its target is reset.** Reset leaves the corner list intact, and steering recomputes from it. Log target state and corner count; clear corners.\n- **Agent waits, or follows an old route, during a long search.** Corners refresh only in the VALID state, even though a partial corridor is installed earlier. Log the state and the age of the corners. Proposed fix: also refresh while waiting.\n- **Idle agents do not step aside.** With zero desired velocity every pattern direction is zero, so every candidate is zero. Only overlap correction moves them. If needed, supply a fallback pattern direction.\n- **Agents clip wall corners.** Wall rays ignore radius and look only one second ahead. Draw the rays. Erode the navmesh by agent radius, which also keeps the final constraint useful.\n- **Walls repel from the wrong side, or are ignored.** Edge winding is reversed. Plot the sign of the front-side test at a known interior point.\n- **Agents ignore a close neighbour in dense crowds.** The 32-circle cap follows insertion order. Count dropped circles and sort by distance.\n- **Stacked agents never separate.** The coincident case uses desired velocity, which may be zero. Add a deterministic ID-based direction.\n- **Jitter when passing.** Side choice or candidates may be flipping between frames. Plot np and each cost term, then adjust weightCurVel and weightSide one at a time.\n- **An unreachable target repeatedly searches.** A short partial corridor qualifies for replanning after one second. Count requests and add a backoff.\n- **Different floors interact.** Neighbour lookup is 3D, but overlap correction ignores height. Add a vertical overlap test using agent heights.",
+  "fixture": "**Scoring input.** Use the default weights, H = 2.5 and vmax = 2. Self is at XZ (0,0) with radius 0.5 and V = D = (2,0). The other agent is at (4,0) with radius 0.5 and velocity = desired velocity = (−2,0). There are no walls.\n\nPreparation: dp = (1,0), dv = (−4,0), a = 0, so np = (0,1). R = 1 and |s|²−R² = 15.\n\nBecause V + Vother = 0, q = 2v. Scores without pruning:\n\n| v | desired + current | impact time | side cost | impact cost | total |\n|---|---|---|---|---|---|\n| (2,0) | 0 | 0.75 | 0 | 6.250000 | 6.250000 |\n| (0.8,0) | 1.650000 | 1.875 | 0 | 2.941176 | 4.591176 |\n| (0,0) | 2.750000 | none, 2.5 | 0 | 2.272727 | 5.022727 |\n| (0.8,−1.2) | 2.333452 | none, 2.5 | 0 | 2.272727 | 4.606179 |\n| (0.8,1.2) | 2.333452 | none, 2.5 | 0.75 | 2.272727 | 5.356179 |\n\nCheck for (0.8,0): q = (1.6,0), |q|² = 2.56, q·s = 6.4, discriminant = 40.96 − 38.4 = 2.56. Time = (6.4−1.6)/2.56 = 1.875.\n\nAmong these five, (0.8,0) wins. This is a scoring test, not the final output of the full adaptive search. The 0.75 gap between the last two rows isolates the passing-side bias.\n\n**Pruning.** With best = 4.591176, candidate (2,0) has T = (2.5/4.591176 − 0.1)·2.5 ≈ 1.1113. Its impact time 0.75 is lower, so it returns 4.591176.\n\n**Integration.** From velocity (2,0), newVelocity (0.8,0), maxAcceleration 8 and dt 0.1, the change is limited from −1.2 to −0.8. Final velocity is (1.2,0) and displacement is (0.12,0).\n\n**Overlap.** Two radius-0.5 agents 0.8 apart overlap by 0.2. Each moves 0.07 in the first pass, giving distance 0.94. Each pass leaves 30% of the overlap, so after four passes it is 0.2·0.3⁴ = 0.00162 and the distance is 0.99838.",
+  "test": "These checks are proposed and have not been executed.\n\n**Normal**\n- Reproduce every fixture value within 0.00001, using 64-bit arithmetic or a suitable float tolerance.\n- With avoidance and separation off, and one end corner at distance 0.5 for radius 0.5 and maxSpeed 2, desired speed must be 1.\n- The default pattern must contain exactly 15 entries: one zero, seven of length 1 and seven of length 0.5, for a nonzero desired velocity.\n\n**Boundary**\n- A neighbour at exactly the query range is excluded; one 0.001 closer is included.\n- A wall crossed at ray time 0.6 contributes 1.2. One needing time 1.01 contributes nothing.\n- For discs 0.8 apart with R = 1 and q = (1,0) toward the other, entry is −0.2 and exit 1.8, so the scored time is 0.1.\n- Zero desired velocity must yield zero sampled velocity.\n- Agents with coincident centres and equal nonzero desired velocities must move in opposite directions.\n- The ninth wall is stored only if it is nearer than the current eighth. Verify ascending order.\n\n**Regression**\n- For 1,000 seeded obstacle sets, compare pruned and unpruned sampling. Selected velocities must match within 0.000001, excluding cost ties within rounding error.\n- Reset a target while corners exist. With the proposed clearing fix, desired velocity must be zero on the next update.\n- Reverse a wall's winding and confirm that the front-side filter result changes.\n- Run a seeded head-on scene for 20 simulated seconds at fixed dt. Require finite values, speed no greater than maxSpeed + 0.001 and every final position on the walkable surface. Record the largest overlap as a baseline rather than assuming zero.",
+  "evidence": [
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 27,
+      "end": 53,
+      "symbol": "AgentTargetState"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 114,
+      "end": 125,
+      "symbol": "DEFAULT_OBSTACLE_AVOIDANCE_PARAMS"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 268,
+      "end": 278,
+      "symbol": "quickSearchIterations"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 302,
+      "end": 360,
+      "symbol": "createObstacleAvoidanceQuery"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 438,
+      "end": 450,
+      "symbol": "resetMoveTarget"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 452,
+      "end": 492,
+      "symbol": "checkPathValidity"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 499,
+      "end": 551,
+      "symbol": "TARGET_REPLAN_DELAY_SECONDS"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 577,
+      "end": 628,
+      "symbol": "initSlicedFindNodePath"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 630,
+      "end": 688,
+      "symbol": "resetLocalBoundary"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 690,
+      "end": 747,
+      "symbol": "mergedPath"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 749,
+      "end": 792,
+      "symbol": "resetLocalBoundary"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 794,
+      "end": 852,
+      "symbol": "updateNeighbours"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 856,
+      "end": 896,
+      "symbol": "queryRangeSqr"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 898,
+      "end": 920,
+      "symbol": "updateLocalBoundaries"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 922,
+      "end": 957,
+      "symbol": "updateCorners"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 965,
+      "end": 1014,
+      "symbol": "triggerRadius"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1023,
+      "end": 1045,
+      "symbol": "completeOffMeshConnection"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1053,
+      "end": 1107,
+      "symbol": "calcSmoothSteerDirection"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1112,
+      "end": 1154,
+      "symbol": "slowDownRadius"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1156,
+      "end": 1199,
+      "symbol": "separationWeight"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1201,
+      "end": 1256,
+      "symbol": "updateVelocityPlanning"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1260,
+      "end": 1283,
+      "symbol": "maxDelta"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1287,
+      "end": 1343,
+      "symbol": "COLLISION_RESOLVE_FACTOR"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1345,
+      "end": 1382,
+      "symbol": "updateCorridors"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1384,
+      "end": 1421,
+      "symbol": "offMeshConnectionUpdate"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1423,
+      "end": 1469,
+      "symbol": "OPT_MAX_AGENTS"
+    },
+    {
+      "path": "blocks/agents/crowd.ts",
+      "start": 1477,
+      "end": 1516,
+      "symbol": "updateTopologyOptimization"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 77,
+      "end": 125,
+      "symbol": "DT_MAX_PATTERN_DIVS"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 152,
+      "end": 190,
+      "symbol": "addCircleObstacle"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 251,
+      "end": 300,
+      "symbol": "sweepCircleCircle"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 308,
+      "end": 349,
+      "symbol": "intersectRaySegment"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 357,
+      "end": 393,
+      "symbol": "prepareObstacles"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 431,
+      "end": 486,
+      "symbol": "tThreshold"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 488,
+      "end": 545,
+      "symbol": "intersectRaySegment"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 575,
+      "end": 609,
+      "symbol": "gridSize"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 664,
+      "end": 719,
+      "symbol": "nrings"
+    },
+    {
+      "path": "blocks/agents/obstacle-avoidance.ts",
+      "start": 721,
+      "end": 767,
+      "symbol": "vmaxPlusEpsilon"
+    },
+    {
+      "path": "blocks/agents/local-boundary.ts",
+      "start": 5,
+      "end": 40,
+      "symbol": "MAX_LOCAL_POLYS"
+    },
+    {
+      "path": "blocks/agents/local-boundary.ts",
+      "start": 69,
+      "end": 96,
+      "symbol": "addSegmentToBoundary"
+    },
+    {
+      "path": "blocks/agents/local-boundary.ts",
+      "start": 107,
+      "end": 163,
+      "symbol": "updateLocalBoundary"
+    },
+    {
+      "path": "blocks/agents/local-boundary.ts",
+      "start": 172,
+      "end": 190,
+      "symbol": "isLocalBoundaryValid"
+    }
+  ],
+  "files": [
+    "blocks/agents/crowd.ts#L27-L53",
+    "blocks/agents/crowd.ts#L114-L125",
+    "blocks/agents/crowd.ts#L268-L278",
+    "blocks/agents/crowd.ts#L302-L360",
+    "blocks/agents/crowd.ts#L438-L450",
+    "blocks/agents/crowd.ts#L452-L492",
+    "blocks/agents/crowd.ts#L499-L551",
+    "blocks/agents/crowd.ts#L577-L628",
+    "blocks/agents/crowd.ts#L630-L688",
+    "blocks/agents/crowd.ts#L690-L747",
+    "blocks/agents/crowd.ts#L749-L792",
+    "blocks/agents/crowd.ts#L794-L852",
+    "blocks/agents/crowd.ts#L856-L896",
+    "blocks/agents/crowd.ts#L898-L920",
+    "blocks/agents/crowd.ts#L922-L957",
+    "blocks/agents/crowd.ts#L965-L1014",
+    "blocks/agents/crowd.ts#L1023-L1045",
+    "blocks/agents/crowd.ts#L1053-L1107",
+    "blocks/agents/crowd.ts#L1112-L1154",
+    "blocks/agents/crowd.ts#L1156-L1199",
+    "blocks/agents/crowd.ts#L1201-L1256",
+    "blocks/agents/crowd.ts#L1260-L1283",
+    "blocks/agents/crowd.ts#L1287-L1343",
+    "blocks/agents/crowd.ts#L1345-L1382",
+    "blocks/agents/crowd.ts#L1384-L1421",
+    "blocks/agents/crowd.ts#L1423-L1469",
+    "blocks/agents/crowd.ts#L1477-L1516",
+    "blocks/agents/obstacle-avoidance.ts#L77-L125",
+    "blocks/agents/obstacle-avoidance.ts#L152-L190",
+    "blocks/agents/obstacle-avoidance.ts#L251-L300",
+    "blocks/agents/obstacle-avoidance.ts#L308-L349",
+    "blocks/agents/obstacle-avoidance.ts#L357-L393",
+    "blocks/agents/obstacle-avoidance.ts#L431-L486",
+    "blocks/agents/obstacle-avoidance.ts#L488-L545",
+    "blocks/agents/obstacle-avoidance.ts#L575-L609",
+    "blocks/agents/obstacle-avoidance.ts#L664-L719",
+    "blocks/agents/obstacle-avoidance.ts#L721-L767",
+    "blocks/agents/local-boundary.ts#L5-L40",
+    "blocks/agents/local-boundary.ts#L69-L96",
+    "blocks/agents/local-boundary.ts#L107-L163",
+    "blocks/agents/local-boundary.ts#L172-L190"
+  ],
+  "blobs": {
+    "blocks/agents/crowd.ts": "d5b919bc8aaf3cd6e48354b87e46845790b66d9f",
+    "blocks/agents/obstacle-avoidance.ts": "749e79802d489814b85ac9a40bad5d92567ae7c1",
+    "blocks/agents/local-boundary.ts": "b0b8c40cf69a27814f335636479cf46c0d500481"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:01:38.168Z"
+  },
+  "brief": "Elevated close view of a 3D floor navmesh: one large orange capsule agent meets two grey capsules head-on in a wide walkway. Thin overlay: concentric rings of velocity-sample dots around the orange agent's feet, red where they lead to collision, shading to green where clear. One bold arrow runs to the greenest dot, veering past the oncoming pair. Faint triangle edges on the floor; uncluttered background; no text or interface."
+}

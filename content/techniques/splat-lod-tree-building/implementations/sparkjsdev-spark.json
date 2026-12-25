@@ -1,0 +1,182 @@
+{
+  "id": "splat-lod-tree-building--sparkjsdev-spark",
+  "technique": "splat-lod-tree-building",
+  "variant": "Bhattacharyya and grid splat merging",
+  "repo": "sparkjsdev/spark",
+  "sha": "71fa92749a8036ba8ff9d067a2e629b222645add",
+  "tech": "Rust",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a coarse-to-fine splat hierarchy by merging whole grid cells (quick) or the most similar neighbouring pairs (quality), then prune redundant levels and lay children out contiguously.",
+  "needs": "You need 3D Gaussian splats with finite centre, three positive standard deviations, a unit quaternion, positive opacity and linear or consistently encoded colour. You also need 3x3 symmetric eigendecomposition, a hash map keyed by three signed 64-bit integers, a priority queue, and sorting.\n\nSource limit: the supplied files call feature_size, grid, area, similarity and new_merged, but do not contain their bodies. Everything about scheduling, pruning and layout below is observed. The formulas for those five kernels are PROPOSED replacements, so numeric results will not necessarily match upstream. The Bhattacharyya form is inferred from the module name and scope. The browser entry point and the runtime LOD selector are not supplied either.",
+  "mechanism": "Why it works: a coarse splat can replace several fine ones once their separation is small relative to the viewing scale. Processing sizes in geometric levels merges small detail first, and restricting candidates to nearby grid cells avoids all-pairs comparison.\n\nOBSERVED, shared setup. Splats are sorted by ascending feature size. With base b, the first level is ceil(log_b(max(smallest size, 1e-6))) and the cell width is step = b^level, in scene length units. At each level, a cursor admits every remaining input whose size is <= step.\n\nOBSERVED, quality builder:\n- The grid base is always 2. The separate lod_base controls pruning only.\n- All active nodes are hashed by cell. The smallest is popped first; equal sizes pop the larger index first.\n- The popped node searches its own cell and the 26 surrounding cells for the live node with the strictly greatest similarity.\n- A match creates a new node with two children. Both sources become inactive and leave their cells.\n- If the merged size is <= step, the new node joins the current grid and queue and can merge again at this level. If larger, it waits for the next level and is not a candidate now.\n- A node with no match is deferred, but stays live in its cell, so a later pop can still consume it. Its deferred entry is then stale and is skipped when popped.\n- The loop ends when all inputs are admitted and at most one queue entry remains. The last node created is the root.\n\nOBSERVED, pruning: a post-order walk uses importance = area * opacity. Leaves and the root are always kept. An interior node is kept if importance >= lod_base * the largest importance returned by its children. A kept node returns itself and its own importance. A removed node returns its surviving descendants and their maximum importance, so they are spliced into the nearest kept ancestor.\n\nOBSERVED, quick builder: lod_base is the grid base. Active nodes are sorted by a Morton key, and each run with an identical cell becomes one n-child parent; singletons pass through unchanged. There is no similarity test and no importance pruning. Once all inputs are admitted and the largest per-axis cell-index range is <= 1, the next level is forced into a single root. This handles clusters straddling a cell boundary that never share a cell, such as cells -1 and 0.\n\nOBSERVED, layout: after either builder, nodes are reordered so every child list is consecutive. The final pass expands the largest nodes first within 65,536-node blocks.",
+  "contract": "PROPOSED node record: centre c (3 floats, object space, scene units); sigma s (3 floats, standard deviations in scene units); rotation q (unit quaternion, local to object); opacity a (non-negative, may exceed 1 on merged nodes); rgb; optional spherical-harmonic coefficients in one common frame; childStart and childCount. During building, use a variable-length child list instead of the range.\n\nOwnership: the builder exclusively owns the mutable node array, live flags, queue and cells. Cells are rebuilt for each quality level. Everything except the final node array is discarded after layout.\n\nOutput: one immutable array with the root at index 0. A leaf has childCount 0. Every other node references a contiguous range at higher indices, and every non-root node has exactly one parent. Quality output has between N and 2N-1 nodes for N inputs; quick output retains every created node, also at most 2N-1.\n\nBoundaries: empty input returns an empty array; one input is a leaf root. The observed command-line tool rejects non-finite input unless validation is skipped, then removes splats whose opacity or maximum scale is not positive or whose quaternion is unusable. Observed quality pruning asserts at most 65,535 children per node.\n\nMerged opacity above 1 is meaningful data. The observed tool encodes LOD opacity after layout, but that encoding's body is not supplied.",
+  "steps": [
+    "Implement and unit-test the five kernels in the integration section: size, grid cell, area, similarity and merge. Validate and filter inputs, then sort by size with original index as a deterministic tie-breaker.",
+    "Implement the quick builder first. For each level admit inputs, compute cells, sort by cell, merge each multi-node run, and replace the active list with parents and singletons. Record (parent, children) per level. Stop at one cell after all inputs are admitted; force the next level into one group when the cell range is at most 1 on every axis.",
+    "Implement the quality builder. Reserve 2N-1 nodes; rebuild cells per level; pop smallest first; skip dead entries; search 27 cells; merge the best pair; route the result to this level or the next according to its size. Keep unmatched nodes live in their cells while also deferring them.",
+    "Prune the quality tree in post-order, using an explicit stack to tolerate deep chains. For each node, retain it or splice its surviving descendants upward. Store final child lists only on retained nodes.",
+    "Lay out nodes. Start the order with the old root index. When expanding a parent, set its new child range to begin at the current order length, then append its old child indices. Afterwards build newNode[i] = oldNode[order[i]]; do not remap the child ranges a second time. Omit pruned nodes.",
+    "Add 65,536-node blocking if you stream data, validate the tree invariants, upload the array and connect the runtime cut selector."
+  ],
+  "integration": "Order: validate and filter -> optional crop -> build -> prune (quality only) -> chunk layout -> opacity conversion -> encode or upload. Build offline or on a worker, and swap the completed array in atomically.\n\nPROPOSED KERNELS\nLet R be the rotation matrix of q, and S = R diag(s^2) R^T.\n- Size: F = 2 * max(s).\n- Cell: floor(c / step) per axis, using true floor for negatives.\n- Area proxy: A = sx*sy + sy*sz + sz*sx. Constant factors cancel in pruning.\n- Similarity of i and j: M = (Si + Sj)/2, d = ci - cj, D = (1/8) d^T M^-1 d + (1/2) ln(det M / sqrt(det Si * det Sj)); similarity = -D. Clamp each sigma to a small positive scene-relative epsilon, for example 1e-6 of scene extent, before inversion.\n- Merge: wi = ai*Ai, W = sum(wi), c' = sum(wi*ci)/W, S' = sum(wi*(Si + (ci-c')(ci-c')^T))/W. Average rgb and harmonics with the same weights. Eigendecompose S'; s' is the square root of the eigenvalues, q' comes from the eigenvectors, flipping one if the determinant is negative. Set a' = W/A'. Do not clamp a' before pruning.\nThis opacity choice makes parent importance equal the sum of its children's importance.\n\nOBSERVED TUNING\n- Quick preset: base 1.5. Quality preset: pruning base 1.75, and this is the default. Explicit bases are clamped to 1.1-16.\n- Both builders pass a merge-filter width of 0 in the supplied command-line path. The quick builder can pass step instead, but the effect lies in an omitted file.\n\nOBSERVED CHUNKING\nFor a batch beginning at output length L, the end is ceil((L+8192)/65536)*65536. Expand by descending size until the next child list would cross that end. For the unexpanded remainder, compute a box from 1.5-sigma extents, with sigmas floored at 0.001. If its longest side is >= 3 times its shortest, split at the box centre on the longest axis and queue the larger half first. Otherwise split into octants (x bit 1, y bit 2, z bit 4) and queue them in order 0,1,3,2,6,7,5,4.\n\nRUNTIME CONNECTION, PROPOSED\nStart with the root. Let p = focalPixels * F / max(viewDepth, near). Draw a node if it is a leaf or p <= T; otherwise replace it with all its children. Begin with T = 2 pixels and tune visually. Never draw a node together with its descendants. If children are not resident, draw the parent. Under a splat budget, expand the largest p first and stop before exceeding the budget. Sort the selected cut with the normal splat sorter.\n\nOPACITY FALLBACK\nA renderer supporting only 0-1 can clamp after pruning, accepting lost coverage. The observed optional inflation instead handles encoded opacity e > 1 with t = 4e-3 and g = exp((t^2-1)/Euler), where Euler is about 2.71828; it multiplies scales by g^(1/3) and sets opacity to 1. Apply this only to that encoded representation, not directly to the proposed a'.\n\nNON-CONVERGENCE FALLBACK, PROPOSED\nIf a similarity is non-finite, use negative squared centre distance. If step exceeds 4 times the scene extent and maximum input size with several live nodes left, merge them deterministically in pairs and log an error.",
+  "cost": "Derived, not measured. With N leaves, quality building performs exactly N-1 pair merges and creates 2N-1 nodes before pruning. Each live pop makes up to 27 hash lookups; if k is the mean number of candidates across those cells, matching costs about pops*k similarity evaluations. Deferred nodes are popped again at later levels. Dense cells can approach O(N^2).\n\nQuick building costs O(sum over levels of Al log Al), where Al is the active count. Its level count is roughly log_b(scene extent / smallest size), so tiny outliers add levels.\n\nMemory example: a 64-byte record (centre 12, sigma 12, quaternion 16, opacity 4, rgb 12, child range 8) at N = 1,000,000 needs at most 1,999,999*64 = 127,999,936 bytes. This excludes harmonics, allocator overhead, temporary lists, queue, cells and the permutation copy; a non-in-place permutation doubles the peak node storage.\n\nProfile separately: sorting, grid construction, similarity, merging, pruning and layout. Per level, record active count, stale pops, candidates per pop (median, p99, maximum), merges and peak memory. Test uniform, clustered and coincident scenes at 10k, 100k and 1M splats.",
+  "risks": "- Build never ends: NaN similarity cannot win a greater-than comparison, or tiny groups straddle a boundary. Log live count, cell range and non-finite scores; check the covariance floor and forced-root rule.\n- Quality build suddenly slows: too many splats occupy one neighbourhood. Plot candidates per pop. A candidate cap is possible but changes quality and must be deterministic.\n- Dead or duplicated children: stale queue entries were processed or cell removal failed. Assert both sources are live before merging and that each non-root has one parent.\n- Missed merges: deferred nodes were removed from cells too soon. Trace whether they remain eligible until the level ends.\n- Holes or dark regions at distance: opacity above 1 was clamped, or area and opacity conventions disagree. Compare parent W with the child sum before conversion.\n- Bright or doubled areas: parent and descendants are both drawn. Check the active cut for ancestor pairs.\n- Scrambled hierarchy after layout: child references were remapped twice or order was inverted. Compare original IDs before and after permutation.\n- Blurry colour across an edge: spatially similar splats have different colours. Inspect merge colour variance; a proposed colour penalty can be subtracted from similarity.\n- Stack overflow: pairwise merging produced a long chain. Record depth and use iterative traversal.\n- Results differ between machines: rounding changes ties. Break ties by stable IDs and compare topology rather than raw order.",
+  "fixture": "Use the PROPOSED kernels and four spherical splats: s = 0.1 on every axis, a = 0.5, equal colour, y = z = 0.05. Centres in x: A(0)=0.05, B(1)=0.15, C(2)=2.05, D(3)=2.15.\n\nQUALITY\nF = 0.2, so the first level is ceil(log2 0.2) = -2 and step = 0.25. The x cells are 0,0,8,8.\n1. D pops first by the tie rule and matches C: D distance = (1/8)*0.1^2/0.01 = 0.125, similarity -0.125. Node 4 has centre x 2.10, x variance 0.01+0.05^2 = 0.0125, sx = 0.111803 and F = 0.223607. That is <= 0.25, so it remains at this level.\n2. B and A likewise form node 5 at x = 0.10.\n3. Nodes 4 and 5 are too far apart at steps 0.25, 0.5 and 1 (cells 8/0, 4/0, 2/0). At step 2 their cells are 1/0 and they merge into node 6; similarity is -(1/8)*4/0.0125 = -40.\n4. Root: x = 1.10, x variance = 0.0125+1 = 1.0125, sx = 1.006231, F = 2.012461. The size exceeds step 2, so it is deferred; it is the only entry and the build ends.\n\nImportance: leaf A = 0.03, W = 0.015. Pair A = 0.0323607, W = 0.03, a' = 0.92705. Root A = 0.2112461, W = 0.06, a' = 0.28403.\n\nPrune at 1.75: pairs pass (0.03 >= 0.02625) and the root passes (0.06 >= 0.0525). Expect exactly 7 nodes: root -> {4,5}, 4 -> {C,D}, 5 -> {A,B}. One valid layout is [6,4,5,C,D,A,B], with ranges root 1-2, node 4 3-4, node 5 5-6. Sibling and block order may vary under floating-point ties.\n\nPrune at 2.5: pairs fail (0.03 < 0.0375). Expect exactly 5 nodes, with the root directly owning A, B, C and D.\n\nQUICK, base 1.5\nStart at level -3, step 0.296296: x cells are 0,0,6,7, so only A and B merge. At level -2, step 0.444444, C and D share cell 4 and merge. At level 1, step 1.5, the pairs occupy cells 0 and 1, which triggers the root rule. Level 2 creates the root. Expect 7 nodes and the same parent-child groups, although internal node IDs differ.",
+  "test": "These are specified checks; none has been executed.\n\nNormal:\n- Run the fixture for both builders. Require exact node counts and child sets, and centre, sigma, opacity and importance within absolute error 1e-4.\n- For 1,000 seeded random splats, require every input to be reachable exactly once, no cycles, one root at index 0, contiguous in-range children and at most 1,999 nodes. With the proposed kernels, require root W to equal input W within relative error 1e-3.\n\nBoundary:\n- N=0 returns empty; N=1 returns one leaf without computing an average over zero interior nodes.\n- Two equal splats at x=-0.01 and x=0.01 in the quick builder must terminate through the forced-root rule with 3 nodes.\n- Coincident splats must merge with proposed similarity 0. Extremely flat splats must produce finite outputs.\n- Non-finite input, zero opacity and zero scale must be rejected or filtered before building.\n- A size exactly equal to step is admitted at that level; a merged result exactly equal to step stays there.\n\nRegression:\n- Construct a case where an unmatched node is deferred, then gains a newly merged neighbour in the same level. Require that it can be consumed and that its stale entry causes no second merge.\n- Prune the fixture at 1.75 and 2.5; require 7 and 5 nodes.\n- Permute a tree carrying original IDs; require identical parent-child relationships before and after layout.\n- For more than 65,536 nodes, require that no expansion performed in a batch crosses its calculated end and that each node appears once.\n- Run twice with the same seed and tie policy; require identical output on the same platform.\n- At several camera distances, require every leaf to have exactly one selected node on its root-to-leaf path. Compare LOD and full-detail images, recording error for each threshold before choosing a release limit.",
+  "evidence": [
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 10,
+      "end": 35,
+      "symbol": "MERGE_BASE"
+    },
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 37,
+      "end": 64,
+      "symbol": "frontier_start"
+    },
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 68,
+      "end": 126,
+      "symbol": "best_neighbor"
+    },
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 128,
+      "end": 149,
+      "symbol": "root_index"
+    },
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 151,
+      "end": 189,
+      "symbol": "recurse_to_output"
+    },
+    {
+      "path": "rust/spark-lib/src/bhatt_lod.rs",
+      "start": 197,
+      "end": 251,
+      "symbol": "recurse_indices"
+    },
+    {
+      "path": "rust/spark-lib/src/tiny_lod.rs",
+      "start": 20,
+      "end": 61,
+      "symbol": "morton_coord64_to_index"
+    },
+    {
+      "path": "rust/spark-lib/src/tiny_lod.rs",
+      "start": 79,
+      "end": 107,
+      "symbol": "merge_step"
+    },
+    {
+      "path": "rust/spark-lib/src/tiny_lod.rs",
+      "start": 114,
+      "end": 137,
+      "symbol": "make_root"
+    },
+    {
+      "path": "rust/spark-lib/src/tiny_lod.rs",
+      "start": 142,
+      "end": 174,
+      "symbol": "remap_children"
+    },
+    {
+      "path": "rust/spark-lib/src/chunk_tree.rs",
+      "start": 11,
+      "end": 14,
+      "symbol": "STD_DEVS"
+    },
+    {
+      "path": "rust/spark-lib/src/chunk_tree.rs",
+      "start": 115,
+      "end": 130,
+      "symbol": "clamped_scales"
+    },
+    {
+      "path": "rust/spark-lib/src/chunk_tree.rs",
+      "start": 408,
+      "end": 447,
+      "symbol": "MIN_BATCH_SIZE"
+    },
+    {
+      "path": "rust/spark-lib/src/chunk_tree.rs",
+      "start": 449,
+      "end": 490,
+      "symbol": "octants"
+    },
+    {
+      "path": "rust/spark-lib/src/chunk_tree.rs",
+      "start": 653,
+      "end": 659,
+      "symbol": "chunk_tree_size"
+    },
+    {
+      "path": "rust/build-lod/src/main.rs",
+      "start": 121,
+      "end": 152,
+      "symbol": "zero_opacity"
+    },
+    {
+      "path": "rust/build-lod/src/main.rs",
+      "start": 212,
+      "end": 240,
+      "symbol": "merge_filter"
+    },
+    {
+      "path": "rust/build-lod/src/main.rs",
+      "start": 300,
+      "end": 312,
+      "symbol": "encode_lod_opacity"
+    },
+    {
+      "path": "rust/build-lod/src/main.rs",
+      "start": 456,
+      "end": 493,
+      "symbol": "clamp"
+    }
+  ],
+  "files": [
+    "rust/spark-lib/src/bhatt_lod.rs#L10-L35",
+    "rust/spark-lib/src/bhatt_lod.rs#L37-L64",
+    "rust/spark-lib/src/bhatt_lod.rs#L68-L126",
+    "rust/spark-lib/src/bhatt_lod.rs#L128-L149",
+    "rust/spark-lib/src/bhatt_lod.rs#L151-L189",
+    "rust/spark-lib/src/bhatt_lod.rs#L197-L251",
+    "rust/spark-lib/src/tiny_lod.rs#L20-L61",
+    "rust/spark-lib/src/tiny_lod.rs#L79-L107",
+    "rust/spark-lib/src/tiny_lod.rs#L114-L137",
+    "rust/spark-lib/src/tiny_lod.rs#L142-L174",
+    "rust/spark-lib/src/chunk_tree.rs#L11-L14",
+    "rust/spark-lib/src/chunk_tree.rs#L115-L130",
+    "rust/spark-lib/src/chunk_tree.rs#L408-L447",
+    "rust/spark-lib/src/chunk_tree.rs#L449-L490",
+    "rust/spark-lib/src/chunk_tree.rs#L653-L659",
+    "rust/build-lod/src/main.rs#L121-L152",
+    "rust/build-lod/src/main.rs#L212-L240",
+    "rust/build-lod/src/main.rs#L300-L312",
+    "rust/build-lod/src/main.rs#L456-L493"
+  ],
+  "blobs": {
+    "rust/spark-lib/src/bhatt_lod.rs": "c448d9d828c769bd5d9444d6f1085ea9739bd455",
+    "rust/spark-lib/src/tiny_lod.rs": "178077c9f4c3803b33f1a7fce7e6a0d2aa21b7f2",
+    "rust/spark-lib/src/chunk_tree.rs": "18f9f92eddcf8473a0301296bba433b6c78438b4",
+    "rust/build-lod/src/main.rs": "7b93ec78241510c72f63c6c33620cbae6bec2fc5"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 15,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:22:31.512Z"
+  },
+  "brief": "In-engine Gaussian-splat view of one mossy tree stump against a plain dark background. From left to right, dense crisp splats become fewer, larger, soft ellipsoids while the silhouette stays recognisable. A thin overlay shows grid cubes doubling in size across three steps; within them, fine lines join pairs of neighbouring, similarly shaped ellipsoids into one larger parent, forming a small branching tree. No text, numbers, logos or interface."
+}

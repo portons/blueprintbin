@@ -1,0 +1,171 @@
+{
+  "id": "acceleration-structure-sharing--nvpro-samples-vk-lod-clusters",
+  "technique": "acceleration-structure-sharing",
+  "variant": "LOD-histogram BLAS sharing and caching",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "GLSL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Classify each instance by the finest and coarsest LOD it needs, elect one representative per geometry through small atomic histograms, and route the other instances to a shared, cached, merged or prebuilt BLAS instead of building one each.",
+  "needs": "You need:\n- A ray tracing engine with a two-level structure: a BLAS per geometry variant and a TLAS of instances.\n- Geometry with discrete, ordered detail levels made of clusters. Level 0 is finest and level L-1 is coarsest. L is at most 32, because the level is packed in 5 bits.\n- A per-instance cut selector that emits cluster references for one BLAS build.\n- One persistent coarsest BLAS per geometry, used as the universal fallback.\n- Compute shaders with 32-bit atomic add and max, or an equivalent CPU job system.\n- For caching: persistent whole-level BLASes and a per-geometry bitmask of the levels that exist.\n- For merging: streamed cluster groups with a residency table, where each cluster knows the finer group it was simplified from (its generating group).\n\nThe supplied files call but do not define the LOD classifier, the cached-level picker, the sharing eligibility test, the traversal loop, BLAS slot allocation and histogram clearing. Replacements below are marked PROPOSED.",
+  "mechanism": "WHY IT WORKS. An instance close to the camera may span several levels, written [min,max]. A representative whose coarsest level is M contains nothing coarser than M. Any instance whose finest need is at least M can therefore use that BLAS without losing detail. It may trace more triangles than it needs, but it saves a build.\n\nCLASSIFICATION (observed)\n- One thread handles one instance. It tests the bounds against the frustum and, optionally, against size and depth-pyramid occlusion, using a stored previous-frame culling matrix.\n- With culling enabled, a non-visible instance uses culledErrorScale instead of 1.0 in the LOD test.\n- If sharingPushCulled is nonzero, a non-visible instance also gets min = min(min+1, max), which makes sharing more likely.\n- When the low-detail path is allowed, an instance with min = L-1 uses the prebuilt BLAS and adds nothing to the histograms.\n- Every other eligible instance increments minHist[min] and maxHist[max]. It also applies atomic max to packed[max] with (min << 27) | (id & 0x7FFFFFF).\n- The packed maximum picks, among instances ending at the same max, the one with the highest min. That one probably has the least detail. Equal mins resolve to the highest id, so the result does not depend on thread order.\n\nELECTION (observed)\n- One thread per geometry scans levels from fine to coarse.\n- The first level M at or above sharingMinLevel with maxHist[M] > 0 supplies the representative.\n- In the coarse tail, a tolerance lowers the threshold to M-1 if the representative's min is below M. Some sharers may then receive geometry one level coarser than requested.\n- If a populated min level can already use a cached BLAS, no new sharing election happens from that point. A representative elected at a finer level stays valid for the consumers in between.\n\nROUTING (observed). The priority is prebuilt low detail, cached, elected representative, shared, then merged or own build. Only instances that need work seed the traversal queue. Non-owner instances routed to a merged BLAS still seed their root. The downstream effect of that is in an omitted file.\n\nMERGING (observed)\n- The merged candidate is the packed instance at the first terminating level while merging is allowed.\n- Its BLAS is assembled from resident groups, not from one instance's view cut. A cluster is included if it comes from the original mesh or if its generating group is not resident. This gives the finest resident surface.\n- Persistent low-detail groups are also scanned, so regions without finer resident data stay covered.\n\nASSIGNMENT (observed)\n- After the builds, a share reference is followed exactly one hop. A cache reference is then resolved, then optional deduplication, then the build address.\n- A cached address of zero falls back to low detail, because streaming can invalidate the entry after routing.",
+  "contract": "LEVELS. Integers 0..L-1; larger means coarser. INVALID is a sentinel. Its upstream value is not visible, so PROPOSED: 255, with 254 meaning \"cache already covers the rest, elect nobody\". Both exceed every real level, so the test min >= shareMax is false for them.\n\nPER INSTANCE\n- Inputs: geometryID, object-to-world transform, object-space bounds.\n- Frame state: min, max, visibility, route, clusterReferenceCount.\n- Persistent state: one sticky byte recording whether the cached BLAS was used last frame.\n- The packed id is 27 bits, so ids must be below 134,217,728.\n\nPER GEOMETRY\n- Frame state: minHist[32], maxHist[32], packed[32], shareMax, shareMin, shareID, mergedID, cachedNeeded.\n- Persistent state: L, cachedMask, cached BLAS addresses, low-detail BLAS address.\n\nPROPOSED ROUTE FORMAT. Store a tag {LOW, CACHE, SHARE, OWN} plus a 32-bit payload:\n- CACHE: the level (the geometry is known from the instance).\n- SHARE: the target instance id.\n- OWN: the build slot, or NONE until allocated.\nUpstream packs flags into one integer. A separate tag avoids collisions between flags and sentinels.\n\nOWNERSHIP. Classification writes instance ranges and histograms. Election writes geometry records. Routing writes routes. The build stage writes slots and addresses. Assignment writes TLAS references.\n\nLIFETIME. Per-frame BLAS storage must outlive every trace using that frame's TLAS. Cached storage may be released only after all in-flight references have finished.\n\nSPACES. A BLAS is in object space, so one works for every transform of the same geometry. LOD error must include the instance's world scale.\n\nOUTPUT. Every TLAS instance has a nonzero BLAS address. Missing work degrades to low detail.",
+  "steps": [
+    "Create persistent data. For each geometry, build the coarsest-level BLAS and store its address. Store the smallest and largest object-space simplification error of each level (Emin, Emax). Allocate histogram, geometry-record, route and sticky buffers, and initialise the sticky bytes to 0.",
+    "At frame start, clear all three histogram arrays to zero, shareMax and cachedNeeded to INVALID, instance ids to NONE and the build counter to zero. Initialise every TLAS reference to its geometry's low-detail address.",
+    "Classify every instance into [min,max]. Apply the optional push to non-visible instances. Skip the histograms if min = L-1. Otherwise do the two atomic increments and one packed atomic maximum. Add a compute write-to-read barrier.",
+    "Run the election once per geometry, scanning levels in ascending order with the rules in the integration section. Write the threshold, representative, merged owner and finest cached need, then add a barrier.",
+    "Route every instance by the priority list. Append build owners to the traversal queue with an atomic counter and check capacity before writing. Leave an owner's slot as NONE for now.",
+    "Traverse the queued instances and emit cluster references tagged with the owner id. If merging is enabled, fill the merged owner from resident groups instead: include a cluster if it has no generating group or that group is not resident. Count the references actually written.",
+    "Allocate a build slot for each owner with a nonzero, complete reference list. Build those BLASes, record their addresses and add an acceleration-structure build barrier.",
+    "Resolve routes to addresses: follow at most one share hop, then resolve cache, own slot or fallback. Write the TLAS references, then build or update the TLAS and trace."
+  ],
+  "integration": "UPDATE ORDER: clear, classify, elect, route, traverse or merge, allocate slots, build BLASes, assign, build TLAS, trace. Put a barrier between each producer and consumer.\n\nPROPOSED CLASSIFIER\n- k = viewportHeightPixels / (2 tan(verticalFov/2)).\n- s = the instance's largest world scale. d = positive distance in metres. tau = allowed error in pixels.\n- For errors in metres, level l is acceptable at d when error[l] * s * k / d <= tau * errorScale. A larger errorScale therefore gives coarser detail. Level 0 is always acceptable.\n- min = the coarsest acceptable level at the nearest bounds distance, using Emax.\n- max = the coarsest acceptable level at the farthest bounds distance, using Emin. Then raise max to at least min.\n- Emin and Emax must not decrease with level. Clamp the nearest distance to the near plane.\n- The cut selector must use the same metric. Otherwise [min,max] does not bound its result.\n\nTHRESHOLDS (observed), with E = enabled coarse levels and T = tolerant coarse levels:\n- sharingMinLevel = L - min(E, L)\n- toleranceLevel = max(1, L - min(T, L))\n\nELECTION, per level l ascending. Start with shareMax = INVALID, allowMerge = true and builds = 0.\n1. If minHist[l] > 0 and a cached level c is usable for l, and this is the first such case: set cachedNeeded = max(l, c). If shareMax is INVALID, set it to INVALID-1. Set allowMerge = (builds != 0).\n2. If merging is on, no merged owner exists, allowMerge is true and maxHist[l] > 0, take the owner id from the low 27 bits of packed[l].\n3. If l >= sharingMinLevel, shareMax is INVALID and maxHist[l] > 0: set shareMax = l, and set shareMin and shareID from packed[l]. If also l >= toleranceLevel and shareMin < l, set shareMax = l-1 and subtract minHist[l-1] from builds.\n4. If shareMax is still INVALID, add minHist[l] to builds.\n\nPROPOSED CACHED-LEVEL PICKER. Return the largest set level c in cachedMask with c <= min(L-1, min + push + stickyBonus), or INVALID if none exists. The election uses push only. Routing adds stickyBonus only if the instance used the cache last frame (this split is observed).\n\nROUTING, first match wins:\n1. min = L-1: LOW.\n2. This instance is mergedID: OWN. PROPOSED placement before the cache test, so merged consumers never reach a coarser cached BLAS or a second share hop. Upstream marks this owner first but tests cache before the final choice.\n3. A usable cached level exists: CACHE.\n4. This instance is shareID: OWN.\n5. min >= shareMax: SHARE to shareID.\n6. A merged owner exists: SHARE to mergedID.\n7. Otherwise: OWN.\nThen set the sticky byte to 1 for CACHE and 0 for every other route.\n\nPROPOSED STARTING VALUES. E = L-1, T = 0, push = 0, stickyBonus = 0, sharingPushCulled off, culledErrorScale = 1, merging off. Enable T = 2 next, then culled bias of 2.0, then push = 1, then stickyBonus = 1. Tune for image error first and build count second. The files do not show upstream defaults.\n\nFALLBACK. Use low detail if the queue, cluster list or build storage overflows. Never build from a truncated cluster list, because it leaves holes. Zero addresses also resolve to low detail.\n\nINCREMENTAL TLAS (observed option). Issue an instance update if its BLAS is rebuilt per frame, its cached BLAS was rebuilt this frame, or its address changed. Comparing addresses alone misses in-place rebuilds.",
+  "cost": "DERIVED BUDGET, assuming 32-bit counters and 32 fixed levels:\n- Histograms: 3 * 32 * 4 = 384 bytes per geometry. 1,000 geometries use 384,000 bytes.\n- Atomics: at most 3 histogram atomics per classified instance. 100,000 instances issue at most 300,000, excluding queue and statistics atomics.\n- Election: O(sum of L). 1,000 geometries with 8 levels make 8,000 loop iterations.\n- Routing and assignment: O(instances), with at most one extra indirect route read.\n- Merging: O(clusters in the scanned resident groups), regardless of how many instances consume the result.\n\nThese are operation counts, not timings.\n\nPROFILING PLAN. Put GPU timestamps around classify, elect, route, traverse, BLAS build, assign, TLAS build and trace. Record instances per route, owners, cluster references, BLAS bytes and overflows. Compare all-own, sharing, sharing plus cache, and merging on the same recorded camera path. Compare total frame time, because a finer shared BLAS can move cost from building to tracing. Test a scene with few geometries and many instances, and one with mostly unique geometries.",
+  "risks": "- Distant instances look too coarse. Cause: tolerance, cache push, sticky levels or culled bias. Set all four to neutral, then re-enable them one at a time.\n- Detail is wrong even with neutral settings. Cause: the cut selector and classifier use different metrics. Assert that every emitted cluster level lies in the owner's [min,max].\n- Representatives flicker with a static camera. Cause: uncleared histograms, unstable instance ids or a missing barrier. Dump the packed values for two identical frames.\n- An instance references an unbuilt BLAS. Cause: its target became SHARE, or its owner produced no clusters. Assert that each share target is OWN, CACHE or LOW, and count failed owners.\n- Instances alternate between cached and built BLASes. Cause: min oscillates around a cache boundary. Log min and the sticky byte, then add one sticky level. Because sticky is per instance, a cached representative may serve a non-sticky sharer coarser data.\n- A crash or garbage follows streaming eviction. Cause: a stale cached address or early release. Zero the entry on eviction, re-check it at assignment and delay frees until the GPU has finished.\n- A merged BLAS has holes or overlaps. Cause: inconsistent residency, such as a finer group without its coarser replacement chain, or missing persistent coarse groups. Validate that each surface region is covered exactly once.\n- Cached levels never leave memory. Cause: a finer fallback level is recorded as needed. Use max(requested level, cached level) for cachedNeeded.\n- Reflections lose detail. Cause: off-screen instances were biased coarser. Use neutral culled scale and disable the push.\n- Atomics are slow with one dominant geometry. Cause: contention on a few histogram bins. Confirm with a single-geometry stress scene, then aggregate per workgroup.",
+  "fixture": "SETUP. One geometry with L = 6, E = 5, T = 2. Merging and caching are off and no instance is pushed. Thus sharingMinLevel = 1 and toleranceLevel = 4.\n\nInstances, as id: [min,max]\n- 0: [0,2]\n- 1: [1,2]\n- 2: [2,3]\n- 3: [3,4]\n- 4: [4,4]\n- 5: [5,5]\n- 6: [1,3]\n\nHISTOGRAMS. Instance 5 has min = 5 = L-1, so it is excluded.\n- minHist = [1,2,1,1,1,0]\n- maxHist = [0,0,2,2,2,0]\n- packed[2] = (1 << 27) | 1 = 134217729\n- packed[3] = (2 << 27) | 2 = 268435458\n- packed[4] = (4 << 27) | 4 = 536870916\n\nELECTION\n- Level 0: nothing terminates; builds = 1.\n- Level 1: nothing terminates; builds = 3.\n- Level 2: instances terminate, so shareMax = 2, shareMin = 1 and shareID = 1. Level 2 is below toleranceLevel, so there is no adjustment.\n- Later levels change nothing. Final builds = 3.\n\nEXPECTED ROUTES\n- OWN: 0, 1, 6\n- SHARE to 1: 2, 3, 4\n- LOW: 5\nResult: 3 per-frame builds instead of 6.\n\nCACHE VARIANT. Set cachedMask = 0b001000 (level 3), push = 0 and sticky = 0. Instances 3 and 4 become CACHE level 3, instance 2 still shares from 1, and cachedNeeded = 3. There are still 3 builds.\n\nMERGE VARIANT, without cache. mergedID = 1, which is also shareID. Instances 0, 2, 3, 4 and 6 reference instance 1, and instance 5 stays LOW. One merged BLAS is built.\n\nTOLERANCE CASE. Use a new geometry with the same settings and ids 0:[2,4], 1:[3,5], 2:[4,5]. At level 4, packed[4] = 268435456, so shareID = 0 and shareMin = 2. Tolerance changes shareMax from 4 to 3, and builds goes from 2 to 1. Instances 1 and 2 share from 0. Instance 1 may see level-4 clusters although its min is 3; this is the intended one-level error.",
+  "test": "These checks are specified, not executed.\n\nNORMAL\n1. Run the main fixture. Histograms, packed values, routes and the build count must match exactly.\n2. Run the cache, merge and tolerance variants. All listed values must match exactly.\n3. Classifier: use Emin = Emax = [0, 0.001, 0.002, 0.004, 0.008, 0.016] m, s = 1, k = 1000, tau = 1 and errorScale = 1. A distance of 4.5 m allows 0.0045 m and must select level 3.\n\nBOUNDARY\n4. L = 1: every instance must be LOW, with no histogram writes.\n5. E = 0 with cache and merging off: sharingMinLevel = L, so no representative exists. Every non-LOW instance must be OWN.\n6. A geometry with no instances: ids remain NONE and there are no builds.\n7. Two instances with equal [min,max] and ids 8 and 9: the representative must be 9 in every run.\n8. Invalidate a cached address between routing and assignment: the final address must be the low-detail one and never zero.\n9. Limit the queue or build storage to one owner: there must be no out-of-bounds write, and unresolved instances must be LOW.\n\nREGRESSION\n10. Generate 10,000 random geometries from a fixed seed, with L from 1 to 32 and 0 to 64 instances each. Compare the GPU result with a serial reference. Require zero mismatches in histograms, elections and routes.\n11. With T = 0, push = 0, sticky = 0 and merging off, assert for every SHARE that target.max <= sharer.min. Assert that no share target is itself SHARE. Require zero violations.\n12. Shuffle GPU processing order without changing ids. The election output must be identical bit for bit.\n13. Render a fixed camera path with all-own builds and with neutral sharing. Shared instances must never use a cluster coarser than their all-own cut allows. Review image differences separately, because finer shared geometry may legitimately change pixels.",
+  "evidence": [
+    {
+      "path": "shaders/instance_classify_lod.comp.glsl",
+      "start": 139,
+      "end": 176,
+      "symbol": "culledErrorScale"
+    },
+    {
+      "path": "shaders/instance_classify_lod.comp.glsl",
+      "start": 194,
+      "end": 205,
+      "symbol": "classifyInstanceLod"
+    },
+    {
+      "path": "shaders/instance_classify_lod.comp.glsl",
+      "start": 230,
+      "end": 254,
+      "symbol": "sharingPushCulled"
+    },
+    {
+      "path": "shaders/instance_classify_lod.comp.glsl",
+      "start": 272,
+      "end": 292,
+      "symbol": "lodLevelMaxPackedInstance"
+    },
+    {
+      "path": "shaders/instance_classify_lod.comp.glsl",
+      "start": 296,
+      "end": 313,
+      "symbol": "lowDetailBlasAddress"
+    },
+    {
+      "path": "shaders/geometry_blas_sharing.comp.glsl",
+      "start": 117,
+      "end": 157,
+      "symbol": "sharingMinLevel"
+    },
+    {
+      "path": "shaders/geometry_blas_sharing.comp.glsl",
+      "start": 159,
+      "end": 201,
+      "symbol": "sharingToleranceLevel"
+    },
+    {
+      "path": "shaders/geometry_blas_sharing.comp.glsl",
+      "start": 203,
+      "end": 215,
+      "symbol": "cachedLevelNeeded"
+    },
+    {
+      "path": "shaders/traversal_init_blas_reuse.comp.glsl",
+      "start": 142,
+      "end": 160,
+      "symbol": "cachingStickyLevels"
+    },
+    {
+      "path": "shaders/traversal_init_blas_reuse.comp.glsl",
+      "start": 176,
+      "end": 234,
+      "symbol": "BLAS_BUILD_INDEX_SHARE_BIT"
+    },
+    {
+      "path": "shaders/traversal_init_blas_reuse.comp.glsl",
+      "start": 236,
+      "end": 253,
+      "symbol": "mergedInstanceID"
+    },
+    {
+      "path": "shaders/traversal_init_blas_reuse.comp.glsl",
+      "start": 337,
+      "end": 382,
+      "symbol": "instanceCachedSticky"
+    },
+    {
+      "path": "shaders/traversal_blas_merging.comp.glsl",
+      "start": 91,
+      "end": 147,
+      "symbol": "SHADERIO_ORIGINAL_MESH_GROUP"
+    },
+    {
+      "path": "shaders/traversal_blas_merging.comp.glsl",
+      "start": 149,
+      "end": 187,
+      "symbol": "clusterReferencesCount"
+    },
+    {
+      "path": "shaders/instance_assign_blas.comp.glsl",
+      "start": 121,
+      "end": 174,
+      "symbol": "cachedBlasAddresses"
+    },
+    {
+      "path": "shaders/instance_assign_blas.comp.glsl",
+      "start": 176,
+      "end": 211,
+      "symbol": "blasBuildAddresses"
+    },
+    {
+      "path": "shaders/instance_assign_blas.comp.glsl",
+      "start": 222,
+      "end": 245,
+      "symbol": "ptlasInstanceBlas"
+    }
+  ],
+  "files": [
+    "shaders/instance_classify_lod.comp.glsl#L139-L176",
+    "shaders/instance_classify_lod.comp.glsl#L194-L205",
+    "shaders/instance_classify_lod.comp.glsl#L230-L254",
+    "shaders/instance_classify_lod.comp.glsl#L272-L292",
+    "shaders/instance_classify_lod.comp.glsl#L296-L313",
+    "shaders/geometry_blas_sharing.comp.glsl#L117-L157",
+    "shaders/geometry_blas_sharing.comp.glsl#L159-L201",
+    "shaders/geometry_blas_sharing.comp.glsl#L203-L215",
+    "shaders/traversal_init_blas_reuse.comp.glsl#L142-L160",
+    "shaders/traversal_init_blas_reuse.comp.glsl#L176-L234",
+    "shaders/traversal_init_blas_reuse.comp.glsl#L236-L253",
+    "shaders/traversal_init_blas_reuse.comp.glsl#L337-L382",
+    "shaders/traversal_blas_merging.comp.glsl#L91-L147",
+    "shaders/traversal_blas_merging.comp.glsl#L149-L187",
+    "shaders/instance_assign_blas.comp.glsl#L121-L174",
+    "shaders/instance_assign_blas.comp.glsl#L176-L211",
+    "shaders/instance_assign_blas.comp.glsl#L222-L245"
+  ],
+  "blobs": {
+    "shaders/geometry_blas_sharing.comp.glsl": "a13352c876d696358f1994fb5a43ed03c78cfef7",
+    "shaders/instance_classify_lod.comp.glsl": "9996f938d497c79e1131e0aaf54095bd94f600ca",
+    "shaders/instance_assign_blas.comp.glsl": "c7cf60eb697388813dd14e57b75ce06940c7f725",
+    "shaders/traversal_init_blas_reuse.comp.glsl": "746da54981a4d4a57db78bffb9e4664bf704a650",
+    "shaders/traversal_blas_merging.comp.glsl": "f021dc57267620cfb4976fe376482aeb1f984017"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:06:19.999Z"
+  },
+  "brief": "In-engine view of identical ray-traced stone statues receding diagonally across a plain floor, one mid-distance statue dominant and brightly lit. Its cluster patches glow amber inside a thin wireframe bounding box. Fine amber lines fan from that box to several farther statues, which wear the exact same amber cluster pattern, showing one acceleration structure reused. The nearest statue stays separate, cool blue, with much finer clusters. Dark uncluttered background; no text, numbers, logos or interface."
+}

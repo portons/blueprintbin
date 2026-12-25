@@ -1,0 +1,232 @@
+{
+  "id": "unicode-text-segmentation--jimmylefevre-kb",
+  "technique": "unicode-text-segmentation",
+  "variant": "Streaming one-pass break state machine",
+  "repo": "JimmyLefevre/kb",
+  "sha": "bb4b226e3343f13e3043f3291193f180d54c5c76",
+  "tech": "C",
+  "license": "Zlib",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Feed one codepoint at a time, classify it, update independent grapheme, word, line, script and direction machines, and emit positioned break events once later input can no longer cancel them.",
+  "needs": "Integer arithmetic, a small event queue, and a decoder yielding (codepoint, consumed units). You also need per-codepoint classes: grapheme, word, line, bidirectional and a sorted script set.\n\nThe proposed subset table below is enough for the fixture and tests offline. Production coverage needs generated Unicode property tables and the full rule sets, which this guide does not reproduce.\n\nProposed subset (G = grapheme, W = word, L = line, B = bidi, S = scripts):\n- A–Z, a–z: G Other, W AL, L AL, B L, S {Latin}\n- U+0627–063A and U+0641–064A: G Other, W AL, L AL, B AL, S {Arabic}\n- 0–9: G Other, W NM, L NU, B EN, S {}\n- space: G Other, W WSS, L SP, B NI, S {}\n- full stop: G Other, W MNL, L IS, B CS, S {}\n- comma: G Other, W MN, L IS, B CS, S {}\n- apostrophe: G Other, W SQ, L QU, B NI, S {}\n- CR and LF: their own classes in G, W and L; B NI, S {}\n- U+0300–036F: G Extend, W EX, L CM, B NSM, S {}\n- U+200D: ZWJ in G, W and L; B BN, S {}\n\nThe subset build should reject any other codepoint, not guess its class.",
+  "mechanism": "WHY IT WORKS\nSome boundaries depend on what follows. In \"a.b\" the boundary before \".\" is a word break only if no letter follows. A streaming machine therefore records a candidate, keeps it briefly, lets later classes veto it, and then commits it. Memory stays fixed because each rule family needs only a short class history. Transparent characters and mergeable runs are folded into existing slots, not stored.\n\nOBSERVED: slots and positions\n- Each call looks up all property classes for the codepoint. A 32-bit word holds four 8-bit flag slots and shifts left by 8 per call. Slot 0 is after the current codepoint, slot 1 is before it, and slots 2 and 3 are older boundaries.\n- Slot 3 is flushed on each call. At end of text the remaining slots are flushed too.\n- Offsets are relative to the start of the current codepoint. With increment n, the next offset2 = -n and the next offset3 = old offset2 - n. Non-uniform increments, such as UTF-8 byte counts, therefore work.\n- Offsets start at -100. An event is accepted only when its unsigned position is <= the current position, so slots that have not filled yet are normally discarded by wraparound.\n\nOBSERVED: grapheme\n- A 19-class by 13-state table gives the next state. Values above the state count also encode a break before, after, or on both sides of the codepoint. Start and end of text add breaks.\n\nOBSERVED: word\n- Class history is packed in bytes, with separate break and unbreak masks. Pair rules veto the newest boundary. Triple rules such as letter–middle punctuation–letter, or number–middle number–number, veto the newest two. The effective value is breaks AND NOT unbreaks.\n\nOBSERVED: line\n- There are four 16-bit slots, each with six \"allowed\" and six \"required\" priority bits. Combining marks and ZWJ are absorbed into the previous class, except after start, newline, space or zero-width space, where they act as alphabetic. Repeated spaces are also absorbed.\n- Absorption skips the history shift but adjusts the lagging offsets. A separate always-shifting unbreak mask lets an absorbed ZWJ still veto the next boundary.\n- A required priority-5 value also contains allowed bits, so it reports both soft and hard flags.\n\nOBSERVED: script\n- The active set is intersected with each multi-script set. An empty intersection flushes the old script at the saved run start and installs the new set. If no script was active, nothing is emitted, so leading common characters join the first real script.\n\nOBSERVED: direction\n- Two resolved classes are retained, with flags for recent R and AL. AL becomes R. EN after AL becomes AN. A separator between compatible numbers becomes a number. Other separators become neutral. Neutral runs merge, then resolve from both sides or from paragraph direction. Digits report LTR but do not establish paragraph direction.\n- Opening brackets are saved on a 64-entry stack so later script and direction results can be attached to them.\n\nEVIDENCE LIMITS\nThe excerpt omits most line rules, default word-break setup, part of the bracket and script code, and event insertion. Exact upstream behaviour there is not claimed.",
+  "contract": "OBSERVED OUTPUT\nPosition is an integer in the caller's increment units. Flag bits are direction 1, script 2, grapheme 4, word 8, soft line 16, hard line 32, manual 64 and paragraph direction 128. The direction, script and paragraph-direction payloads are valid only when their flags are set. Events are ordered within one type but not across types. Upstream pops its eight-entry buffer from the end, and callers must drain it after every add. Explicit bidi embedding, override and isolate controls are unsupported upstream.\n\nPROPOSED API\n- begin(userDirection, hardAtEnd) clears all state.\n- add(codepoint, increment) requires increment > 0.\n- end() is called once. Adding after end is an error until begin is called again.\n- drain() returns events oldest first.\n\nPROPOSED DATA\nEvent = {position:u32, flags:u32, direction:u8, paragraphDirection:u8, script:u8}. Direction codes: 0 unknown, 1 LTR, 2 RTL. Positions are absolute offsets in logical text order, starting at 0; they are not glyph or visual coordinates. A break at p lies before the unit at p, and p may equal text length.\n\nOWNERSHIP AND LIFETIME\nOne segmenter belongs to one text stream and is mutated by one thread. Class tables are immutable and shareable. Events are copied to the caller. Empty text emits nothing.\n\nLIMITS\nThe minimal version omits brackets, manual runs, emoji and Indic grapheme rules, regional indicators, and line rules outside the subset. It is not a conformant general Unicode implementation.",
+  "steps": [
+    "Create the class lookup and event type. Implement the subset table exactly as listed and assert on unsupported codepoints. Add a FIFO of 8 events and return an error if it overflows.",
+    "Create state. Shared: pos=0, started=false, ended=false. Grapheme: previous class. Word: w2, w1, rawPrevious and an optional pending position. Line: l1 and zwjVeto. Script: active set and runStart=0. Direction: b2, optional b1, p1, sawR, sawAL, lastDir=INVALID, userDirection, paragraphDirection and paragraphStart.",
+    "Implement the grapheme and line rules from the integration section. In the subset both need only previous state, so emit them immediately at pos. Have the line machine return whether a hard boundary exists before the current codepoint.",
+    "Implement the word machine. Absorb transparent classes first, compute the new candidate, apply triple vetoes to both the candidate and the pending boundary, commit any surviving pending boundary, then store the candidate and shift the history.",
+    "Implement script-set intersection and the two-slot direction resolver. Add finishParagraph, which resolves b1 against a virtual end class, flushes direction and script, and resets both machines at the new paragraph start.",
+    "Implement end(): flush pending word, final grapheme and word, any final hard line, script and direction. Then add a consumer that ORs flags by position and copies payloads only when their matching flag is present.",
+    "Run the fixture and compare every event, then the boundary tests. Only after that extend the tables and rule families. Add a pending line boundary before introducing any line rule that needs future input."
+  ],
+  "integration": "All rules in this section are PROPOSED for the subset. They follow the observed mechanism but simplify it.\n\nUPDATE ORDER FOR add\n1. Classify the codepoint. Boundary position is pos.\n2. On the first codepoint, emit word at 0. If userDirection is known, emit paragraph direction at 0.\n3. Run the line machine. If it reports a hard boundary, call finishParagraph(pos) and start the new paragraph.\n4. Run grapheme, word, script, then direction.\n5. Set pos += increment and started=true. The caller drains now.\n\nGRAPHEME, first match wins\n- Start: break.\n- CR then LF: none.\n- Previous or current is CR/LF: break.\n- Current is Extend or ZWJ: none.\n- Otherwise break.\n\nLINE\nInitial l1=NONE, zwjVeto=false.\n- Current is CM or ZWJ: if l1 is NONE, SP, CR or LF, treat it as AL and continue with the rules below. Otherwise absorb it, keeping l1 and emitting nothing. In both cases set zwjVeto after processing to whether the raw class is ZWJ.\n- Otherwise, in order: start gives none; CR,LF gives none; previous CR/LF gives soft|hard (48); current SP/CR/LF gives none; zwjVeto gives none; current IS gives none; previous SP gives soft (16); all remaining subset pairs give none.\n- Set l1 to the effective class. Clear zwjVeto unless the raw class is ZWJ.\n\nWORD\nInitial w1, w2, rawPrevious and pending are NONE.\n- If started, current is EX or ZWJ, and rawPrevious is not CR/LF: set rawPrevious=current and stop. Pending is untouched.\n- At start, candidate=false. Otherwise candidate=true, except for CR,LF; WSS,WSS when rawPrevious is also WSS; and any pair drawn from {AL,NM}. The left class is w1.\n- If w2=AL, w1 is MNL or SQ, and current=AL, set candidate=false and clear pending. Do the same for w2=NM, w1 in {MN,MNL,SQ}, current=NM.\n- Emit pending if present. Set pending=pos if candidate, otherwise NONE. Then w2=w1, w1=current, rawPrevious=current.\n\nSCRIPT\n- Empty codepoint set C: no change.\n- Empty active set A: A=C, leaving runStart unchanged.\n- Otherwise I=A∩C. If I is nonempty, A=I. If empty, emit the first script of A at runStart, then A=C and runStart=pos.\n\nDIRECTION\nParagraph initialization: paragraphDirection=userDirection; b2 is L for LTR, R for RTL, otherwise NI; b1=NONE; sawR=(userDirection is RTL); sawAL=false; lastDir=INVALID.\n\nFor current class c:\n1. Ignore BN completely. Change NSM to b1, or to NI if b1 is NONE.\n2. L clears both flags. R sets sawR and clears sawAL. AL sets both and becomes R.\n3. If EN and sawAL, c=AN. If c is still EN and b2=EN and b1=CS, set b1=EN. Then if paragraphDirection is known and sawR is false, c=L.\n4. If c=AN, b2=AN and b1=CS, set b1=AN.\n5. If b1=NONE, store b1=c and p1=pos, then stop.\n6. If b1=CS, set b1=NI. If b1=NI and c is NI or CS, merge by stopping without changing p1.\n7. If b1=NI, resolve it. It becomes R when b2 and c are both in {R,AN,EN} and at least one is R. It becomes L when both are L. Otherwise it takes the paragraph direction, or stays NI when that is unknown.\n8. Flush b1 at p1. L, EN and AN mean LTR; R means RTL; NI means unknown. Emit direction only if it differs from lastDir, then update lastDir. If b1 is L or R and paragraphDirection is unknown, set it and emit paragraph direction at paragraphStart.\n9. Set b2=b1, b1=c, p1=pos.\n\nfinishParagraph\nIf b1 exists, choose virtual c = L, R or NI from paragraphDirection and run steps 6–8, but never merge. Emit the active script at runStart if there is one. When starting another paragraph, clear A, set runStart=paragraphStart=pos, reinitialize direction, and emit paragraph direction at pos if userDirection is known.\n\nend\nIf not started, emit nothing. Otherwise emit pending word, grapheme and word at pos; emit 48 at pos if l1 is CR/LF or hardAtEnd is true; call finishParagraph without starting another; mark ended.\n\nCONNECTING OUTPUT\nGroup events by position. Start a shaping run at direction, script or hard-line events. Treat unknown direction as the resolved paragraph direction, or as the application default if that is also unknown. Use grapheme positions for caret stops and soft positions for wrapping. Late events can refer to earlier positions, so finalize shaping runs only after end or after a paragraph has finished.\n\nTUNED VALUES\nObserved upstream: 8 queued events, 64 brackets, four slots, initial offset -100. Proposed: queue 8, no brackets, and explicit NONE instead of a numeric sentinel.",
+  "cost": "Derived, not measured. For N codepoints, the minimal machine is O(N) time and O(1) state beyond collected output. Each add performs five class or set lookups, a fixed number of comparisons, and a script intersection costing O(|A|+|C|).\n\nQueue bound per add: at most one each of grapheme, committed word, line, direction, inferred paragraph direction and script, plus one paragraph-start event, for 7. First add and end also stay within 8. Do not combine add and end without draining between them.\n\nWith 4-byte alignment, a proposed event occupies 16 bytes, so 8 use 128 bytes. Budget about 64 bytes for scalar state, plus script-set capacity.\n\nFor comparison, assuming ordinary 4-byte alignment, the observed declarations imply 8 × 20 = 160 bytes of break records and 64 × 12 = 768 bytes of brackets. The observed grapheme table is 19 × 13 = 247 one-byte entries, excluding Unicode property tables.\n\nProfiling plan: use separate Latin, mark-heavy, Arabic-with-digits and alternating-script corpora. Record nanoseconds per codepoint, events per codepoint, maximum queue depth and table cache misses. Time classification alone, then each machine, then event collection.",
+  "risks": "- Word breaks inside \"a.b\": pending was committed before the triple veto. Log w2, w1, current and pending in update order.\n- Breaks land inside multibyte characters: positions advanced by codepoint count, or an old boundary used the current increment. Log pos and increment, and store absolute candidate positions.\n- Marks split words or lines: an absorbed class entered the significant history. Check that only raw-previous or veto state changes.\n- A ZWJ has no effect on the next line boundary: its veto was discarded with the absorbed character. Trace zwjVeto separately.\n- Trailing direction is missing: end merged the neutral instead of forcing a flush. Inspect b2, b1 and the virtual end class.\n- Digits flip the paragraph to LTR: EN was treated as strong. Confirm that only L and R set paragraphDirection.\n- Payloads look random: they were read without checking flags.\n- Events disappear: the queue was not drained. Treat overflow as an error and record its high-water mark.\n- Output seems out of order: event types have different latency. Sort or group by position; do not assume global order.\n- Real text gives wrong breaks: the subset was used outside its repertoire. Count rejected codepoints and add the matching properties and rules together.\n- Nested or unmatched brackets resolve differently from upstream: bracket pairing is deliberately omitted here.",
+  "fixture": "Input: \"a.b ب1\", where the Arabic letter is U+0628. userDirection=unknown, hardAtEnd=false. UTF-8 increments are [1,1,1,1,2,1]. Codepoint starts are [0,1,2,3,4,6] and end is 7.\n\nWORD\n- Emit 0 at start. \".\" creates pending 1. \"b\" completes AL,MNL,AL, so pending 1 and candidate 2 are both cancelled.\n- Space creates pending 3. U+0628 commits 3 and creates pending 4. \"1\" commits 4 and AL,NM creates nothing. End emits 7.\n- Result: 0, 3, 4, 7.\n\nLINE\n- The only opportunity is after the space: soft at 4.\n\nDIRECTION\n- \".\" flushes \"a\": LTR at 0 and paragraph LTR at 0.\n- \"b\" resolves the separator to L. U+0628 becomes R, and the preceding space takes paragraph direction L.\n- \"1\" becomes AN because sawAL is set; processing it flushes RTL at 4. End flushes AN as LTR at 6.\n\nSCRIPT\n- Latin survives the common characters. Arabic has an empty intersection with it, so Latin is emitted at 0 and the new run starts at 4. End emits Arabic at 4.\n\nGRAPHEME\n- Breaks at 0, 1, 2, 3, 4, 6, 7.\n\nExact ORed flags:\n- 0: 143 (4+8+1+128+2), LTR, paragraph LTR, Latin\n- 1: 4\n- 2: 4\n- 3: 12\n- 4: 31 (4+8+16+1+2), RTL, Arabic\n- 6: 5, LTR\n- 7: 12\n\nNo event exists at 5, which is inside the two-byte letter.",
+  "test": "These are specifications; they have not been executed. Group events by position and require exact masks and payloads.\n\nNORMAL\n1. Run the fixture. Every listed mask and payload must match.\n2. \"1,2\", unknown direction: 0→13, 1→4, 2→4, 3→12. Direction at 0 is LTR; there must be no paragraph-direction or script event.\n3. \"a\\nb\", userDirection LTR: 0→143, 1→12, 2→191, 3→12. Direction LTR, paragraph LTR and Latin occur at both 0 and 2.\n\nBOUNDARY\n4. Empty input then end: no events, even with hardAtEnd=true.\n5. \"a\", hardAtEnd=false: no line flags. With true: position 1 includes 48.\n6. \"\\n\" with either setting: position 1 includes 48.\n7. \"a\\r\\nb\" with unit increments: graphemes and words at 0, 1, 3, 4; hard only at 3.\n8. \"a\" + U+0301 + \".b\" with increments [1,2,1,1]: graphemes at 0, 3, 4, 5; words only at 0 and 5.\n9. \"a.\": words at 0, 1, 2, proving that end commits the pending boundary.\n\nREGRESSION\n10. Split decoded input at every possible feed-call boundary, keeping state between calls. Results must equal the unsplit run.\n11. Run any case, call begin, then run the fixture. Results must equal a fresh instance.\n12. Repeat the fixture with increment 1. Remap byte positions 0,1,2,3,4,6,7 to 0,1,2,3,4,5,6; masks must be unchanged.\n13. For deterministic random strings from the supported repertoire, assert that every position is a codepoint boundary, each event type is nondecreasing in position, and queue depth never exceeds 8. Save the seed and shortest failing input.\n\nWhen expanding beyond the subset, add locally available Unicode break-test vectors for the exact property version used, and list any intentional differences.",
+  "evidence": [
+    {
+      "path": "kb_text_shape.h",
+      "start": 1246,
+      "end": 1267,
+      "symbol": "kbts_BreakAddCodepoint"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 1271,
+      "end": 1329,
+      "symbol": "kbts_break"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 1563,
+      "end": 1575,
+      "symbol": "Explicit direction control characters are not supported"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 3072,
+      "end": 3104,
+      "symbol": "KBTS_BREAK_FLAG_PARAGRAPH_DIRECTION"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 4429,
+      "end": 4446,
+      "symbol": "kbts_bracket"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 4452,
+      "end": 4501,
+      "symbol": "kbts_break_state"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 13506,
+      "end": 13561,
+      "symbol": "kbts_GraphemeBreakTransition"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32069,
+      "end": 32113,
+      "symbol": "kbts__DoBreak"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32210,
+      "end": 32234,
+      "symbol": "kbts__DoLineBreak"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32236,
+      "end": 32257,
+      "symbol": "kbts__BreakStateStartParagraph"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32269,
+      "end": 32317,
+      "symbol": "kbts__FlushDirection"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32319,
+      "end": 32365,
+      "symbol": "kbts__BreakAddCodepoint"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32367,
+      "end": 32390,
+      "symbol": "BracketCount"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32441,
+      "end": 32498,
+      "symbol": "KBTS_LINE_UNBREAK_ASYNC"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32501,
+      "end": 32510,
+      "symbol": "LineBreakAbsorbCharacter"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 32928,
+      "end": 32982,
+      "symbol": "EffectiveLineBreaks"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33033,
+      "end": 33065,
+      "symbol": "NewScriptCount"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33073,
+      "end": 33131,
+      "symbol": "KBTS_BREAK_STATE_FLAG_SAW_AL_AFTER_LR"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33134,
+      "end": 33191,
+      "symbol": "Bidirectional1"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33206,
+      "end": 33230,
+      "symbol": "GraphemeBreakState"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33282,
+      "end": 33338,
+      "symbol": "EffectiveWordBreaks"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33344,
+      "end": 33390,
+      "symbol": "ScriptCountAtBeginningOfUpdate"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33392,
+      "end": 33430,
+      "symbol": "PositionOffset3"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33442,
+      "end": 33455,
+      "symbol": "kbts_Break"
+    },
+    {
+      "path": "kb_text_shape.h",
+      "start": 33539,
+      "end": 33568,
+      "symbol": "kbts_BreakBegin"
+    }
+  ],
+  "files": [
+    "kb_text_shape.h#L1246-L1267",
+    "kb_text_shape.h#L1271-L1329",
+    "kb_text_shape.h#L1563-L1575",
+    "kb_text_shape.h#L3072-L3104",
+    "kb_text_shape.h#L4429-L4446",
+    "kb_text_shape.h#L4452-L4501",
+    "kb_text_shape.h#L13506-L13561",
+    "kb_text_shape.h#L32069-L32113",
+    "kb_text_shape.h#L32210-L32234",
+    "kb_text_shape.h#L32236-L32257",
+    "kb_text_shape.h#L32269-L32317",
+    "kb_text_shape.h#L32319-L32365",
+    "kb_text_shape.h#L32367-L32390",
+    "kb_text_shape.h#L32441-L32498",
+    "kb_text_shape.h#L32501-L32510",
+    "kb_text_shape.h#L32928-L32982",
+    "kb_text_shape.h#L33033-L33065",
+    "kb_text_shape.h#L33073-L33131",
+    "kb_text_shape.h#L33134-L33191",
+    "kb_text_shape.h#L33206-L33230",
+    "kb_text_shape.h#L33282-L33338",
+    "kb_text_shape.h#L33344-L33390",
+    "kb_text_shape.h#L33392-L33430",
+    "kb_text_shape.h#L33442-L33455",
+    "kb_text_shape.h#L33539-L33568"
+  ],
+  "excerpted": [
+    "kb_text_shape.h"
+  ],
+  "blobs": {
+    "kb_text_shape.h": "76164374d195cb64535050d95a7c7268c2efdf93"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "In the fixture, the only line opportunity is a soft break at 4, after the space.",
+        "verdict": "unsupported",
+        "note": "Most of the line pair rules that would decide these boundaries are not in the supplied lines."
+      }
+    ],
+    "overlap": 13,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T11:14:28.016Z"
+  },
+  "brief": "In-engine close-up of a wooden game-world signboard, its carved lettering replaced by chunky abstract glyph blocks, unreadable, streaming left to right: block, small dot, block. A thin glowing overlay frames a four-slot sliding window over them. Before the dot, a dashed cut line breaks apart as the following block arrives, showing the veto. Behind the window, confirmed cuts stand solid, separating word clusters. Large shapes, high contrast, shallow depth; no letters, numbers, logos or interface."
+}
