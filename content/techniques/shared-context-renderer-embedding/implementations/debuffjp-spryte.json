@@ -1,0 +1,132 @@
+{
+  "id": "shared-context-renderer-embedding--debuffjp-spryte",
+  "technique": "shared-context-renderer-embedding",
+  "variant": "Host GL state and texture sharing",
+  "repo": "debuffjp/spryte",
+  "sha": "13ebc069a79931484aa6600b117bf932772f1aa2",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A guest 2D renderer runs in a slot in the host's draw order, targets the host's current framebuffer, keeps its scissor and stencil, samples its textures, and then leaves GL state safe for the host.",
+  "needs": "You need:\n- A host WebGL2 context.\n- A callback the host invokes between its own batches, after flushing them.\n- A way to learn or query the host's framebuffer, viewport and object transform.\n- A way to invalidate or restore the host's cached GL state.\n- For texture sharing, access from a source image to the host's WebGLTexture, its size, row orientation and alpha premultiplication.\n- A small textured-quad renderer of your own.\n\nFor Phaser specifically, the observed adapter needs the game created on a WebGL2 context. The source also rewrites Phaser's GLSL ES 1.00 shaders to 3.00, which an unrelated WebGL2 engine does not need.",
+  "mechanism": "**Order.** The guest has no canvas of its own. Because it draws when the host calls it, painter's order follows the host's object order. No depth-buffer interaction appears in the supplied files.\n\n**Frame start (observed).**\n1. If the context is lost, mark the guest lost and return.\n2. If a loss or restore was noted, rebuild guest GPU objects inside this slot.\n3. Forget last frame's borrowed-texture answers.\n4. Record the host's scissor box if its scissor test is on, otherwise \"none\". Record whether the stencil test is on.\n5. Rebind everything the guest would normally assume is still bound.\n\n**Output.** The guest binds the supplied framebuffer (null means canvas) and sets a viewport from (0,0) with the supplied width and height. It passes a null clear colour, so it draws over the host's image.\n\n**Clipping.** Guest clips use top-left pixels, while GL scissor uses bottom-left. The bottom edge is H − y − h. The result is intersected with the recorded host box, with width and height clamped at zero. With no guest clip, the host box is restored, or the test is disabled if the host had none.\n\n**Offscreen targets.** A host scissor is expressed in host-framebuffer pixels, so it is wrong for a guest render target. The guest first flushes queued host-target geometry, then disables scissor. Inside the target its ordinary clipping applies. Binding the host output again restores the host box.\n\n**Frame end.** Flush. If not lost, restore the host scissor and unbind sampler objects on units 0–7. A bound sampler overrides texture parameters, which would corrupt filtering in a host that never binds samplers.\n\n**Context events.** The guest only listens. The host owns preventing the default loss behaviour and rebuilding its own resources. Flags matter because a loss and restore can both happen between two frames.\n\n**Borrowing (observed adapters).** A weak map links each source image to the host's texture record. The current GL handle is read on each request, so a replaced texture is picked up.\n- Phaser: the record is found by scanning all texture keys and sources. A texture is accepted only if the handle exists and is premultiplied, and its row-flip flag is passed on.\n- Pixi: the record is found in the managed-texture list. Only premultiplied alpha modes and 2D targets are accepted, with no flip. Asking Pixi for the handle also marks it used for its garbage collection.\n\n**Limits of the files.** The base backend and drawing API are not supplied. Their shaders, blend state, batching, rebinding, per-frame borrow cache and restore logic cannot be reconstructed from these files.",
+  "contract": "**Surface.** A framebuffer handle or null, plus integer width W and height H in device pixels. Guest coordinates are pixels with a top-left origin and y pointing down. The host owns the framebuffer. The values are valid for the current slot only.\n\n**Transform.** A 2×3 affine mapping local to surface pixels: X = a·x + c·y + tx and Y = b·x + d·y + ty. Phaser names the translation e and f.\n\n**Clip.** Null, or x, y, w, h in surface pixels (top-left). It is not in local units.\n\n**Host scissor.** Null, or a GL-native box (left, bottom, width, height). It is captured at frame start and dropped at the next capture.\n\n**Borrowed texture.** A handle, width, height and flipY. Contents must be premultiplied. The host owns it. The guest must never delete it, resize it, upload to it or change its parameters, and must not keep the handle across frames. Returning null means the guest uploads and owns its own copy.\n\n**Guest resources.** Program, VAO, buffers, samplers and copied textures belong to the guest. Create them lazily in the first slot, and delete them and remove event listeners on dispose.\n\n**Output.** Premultiplied pixels composited into the host surface, limited by the host's scissor and stencil.",
+  "steps": [
+    "Quad renderer (proposed). Build one instanced program that takes a pixel rectangle, UV rectangle, premultiplied tint and the affine transform. Convert surface pixels to clip space with nx = 2X/W − 1 and ny = 1 − 2Y/H. Batch consecutive quads that share a texture, and preserve submission order.",
+    "Slot lifecycle. Add target(fb, W, H), begin, draw and end. Begin handles context loss, clears the borrow cache, snapshots scissor and stencil, and binds every piece of state you use. End flushes and cleans up.",
+    "Clipping. Write one scissor function that does the y flip and the host-box intersection. Use it for clip changes, for returning to the host target and for end. Bypass the host box while drawing offscreen.",
+    "Texture lending. Accept an optional lookup from image to borrowed texture or null. Cache the answer for one frame, including null. Fall back to a guest-owned premultiplied upload.",
+    "Host adapter. In the engine callback, read the destination and transform, run begin, the user's drawing and end inside try/finally, then invalidate the host's state caches and restore its viewport.",
+    "Verification. Run the fixture and the tests before you add features such as render targets or filters."
+  ],
+  "integration": "**Per-slot order.** The host flushes. The adapter obtains the destination and transform. Then call target, begin with no clear, set the transform, run the user callback, end, and restore the host.\n\n**Observed Phaser path.**\n- Force-apply the host's full cached state for the current drawing context before the guest touches GL, because Phaser has only partly reset it for an external object.\n- Take the framebuffer and size from that context, and use scale 1.\n- Load the six components of the supplied camera/container matrix.\n- The adapter shows no try/finally and no explicit restore afterwards.\n\n**Observed Pixi path.**\n1. Query the bound framebuffer and the viewport (vx, vy, vw, vh).\n2. Set the guest surface to width vx+vw and height vy+vh.\n3. Build a clip-to-surface matrix V. Its horizontal scale is half of vw and its vertical scale is minus half of vh, with no shear. It sends the clip-space origin to horizontal position vx + half of vw and vertical position half of vh. vy is absent from the vertical term because the surface height already includes it.\n4. Copy the host world matrix and subtract the filter offset from its translation.\n5. Compose M = V · projection · shiftedWorld · containerGroup, applying the rightmost first. For each product A·B, the linear part is LA·LB and the translation is LA·tB + tA.\n6. Draw with try/finally. Then reset the host's cached shader, geometry, texture and state systems, and restore the queried viewport.\n\n**Proposed rules for your engine.**\n- At begin, set the framebuffer, viewport, program, VAO, buffers, active unit and textures.\n- Enable blending with source factor ONE and destination factor ONE_MINUS_SRC_ALPHA, using the add equation.\n- Disable depth test, depth writes and face culling. A projection may mirror the winding.\n- Set the colour mask to all true, unless your host uses it for masking; in that case keep the host's.\n- Set every unpack flag before an upload.\n- Leave stencil function, ops and enable state as the host set them.\n- Use your own sampler objects for filtering, so borrowed textures are never modified. Default to linear and offer nearest. Unbind the samplers at end.\n- If flipY is true, sample at 1 − v. Verify this convention with a two-colour image.\n- If the host has no cache-reset API, save and restore each item you change.\n- For fractional clips, floor the left and bottom edges, ceil the right and top edges, then intersect.\n\n**Fallbacks.** A null lookup, unpremultiplied data or a non-2D target means a guest copy. A lost context means draw calls do nothing. Without WebGL2, fail with a clear error.",
+  "cost": "These are derived estimates for the proposed design, not measurements.\n\n**Instance memory.** Assume 12 floats of rectangle, UV and tint per quad, with the transform in a uniform. That is 48 bytes per quad: 10,000 quads are 480,000 bytes per frame, or 28.8 MB/s at 60 Hz. A mid-frame transform change then needs a flush.\n\n**Draw calls.** They equal the number of consecutive runs split by texture, clip or target changes. Each separate host slot adds a flush and a state reset.\n\n**State queries.** A Pixi-style slot makes about five synchronous queries: framebuffer, viewport, scissor enable, scissor box and stencil enable. Prefer the host's cached values if it exposes them.\n\n**Borrow lookup.** A first hit costs O(S) over the host's S texture sources, then O(1). The observed adapters do not cache misses, so an unfound image rescans on each request. With a per-frame cache that is O(S) per missed image per frame.\n\n**Profiling plan.** Measure CPU time around the whole slot. Count draws, uploads, lookup scans and queries. Vary quads (100, 1,000, 10,000) and slots (1, 10, 100). Use EXT_disjoint_timer_query_webgl2 for GPU time where it is available.",
+  "risks": "| Symptom | Likely cause | Diagnostic |\n|---|---|---|\n| Host sprites vanish or use the wrong shader after the slot | Stale host state cache | Log bindings before and after the slot; invalidate every cache you touched |\n| Pixel art in the host turns blurry | A guest sampler is still bound | Query the sampler binding on each used unit |\n| Clip is mirrored vertically or offset | Top-left and bottom-left origins mixed, or the wrong H | Log the converted box; test with a nonzero viewport y |\n| Offscreen effect is cropped | Host scissor left on in the guest target | Check the scissor test after switching targets |\n| Dark or bright fringes | Unpremultiplied texture borrowed | Draw a half-transparent edge; check the alpha mode |\n| Invalid texture errors | Handle kept after the host freed or recreated it | Clear the cache every frame; force host texture collection |\n| Black output after context restore | Old GPU objects reused | Trigger loss and restore with WEBGL_lose_context |\n| Borrowed image is upside down | flipY ignored | Use an asymmetric test image |\n| Host breaks after an exception | No cleanup path | Throw inside the callback and check the next frame |\n\nA stencil mask also depends on the framebuffer having a stencil buffer and on the host's stencil settings staying untouched.",
+  "fixture": "**Inputs.**\n- Viewport (10, 20, 800, 600).\n- Projection: x scale 1/400, y scale −1/300, translation (−1, 1).\n- World matrix: identity. Filter offset: (100, 50).\n- Container: pure translation (150, 80).\n- One opaque red quad at local (0, 0), size 100 × 40.\n- Host scissor, GL-native: (80, 560, 50, 100).\n\n**Calculation.**\n- Surface is 810 × 620.\n- Local origin after the container is (150, 80), and after the offset is (50, 30).\n- In clip space x = 50/400 − 1 = −0.875 and y = 1 − 30/300 = 0.9.\n- On the surface X = 10 + 400 + 400·(−0.875) = 60 and Y = 300 − 300·0.9 = 30.\n- So M has an identity linear part and translation (60, 30).\n- The guest's top-left corner in clip space is about (−0.85185, 0.90323).\n- The quad in GL coordinates has left 60, right 160, bottom 620 − 30 − 40 = 550 and top 590.\n- Intersect with x from 80 to 130 and y from 560 to 660.\n\n**Expected outcome.** Red covers exactly GL x 80–129 and y 560–589, which is 50 × 30 = 1,500 pixels. A guest clip equal to the quad's surface rectangle (60, 30, 100, 40) yields the scissor box (80, 560, 50, 30).",
+  "test": "These tests are to be run; none were executed for this guide. Use a canvas of at least 810 × 700 with antialiasing off, and readPixels.\n\n**Normal.**\n- Run the fixture. Exactly the 1,500 stated pixels change.\n- Draw host A, guest B, host C overlapping. C is over B, and B is over A.\n- A borrowed texture causes zero guest uploads and matches a guest-owned copy within 1 per channel.\n\n**Boundary.**\n- A disjoint clip and host box give zero width or height, change no pixels and raise no GL error.\n- With no host scissor, the whole quad appears and the test is off after end.\n- A guest render target is not cropped by the host box. Returning to the host target restores cropping.\n- Unpremultiplied and flipped textures take the fallback or the flip path correctly.\n\n**Regression.**\n- After end, sampler bindings on units 0–7 are null.\n- A host nearest-filtered sprite is unchanged.\n- Replacing a host texture between frames shows the new content.\n- Losing and restoring the context between two frames still renders on the next frame.\n- A throwing callback leaves the next host frame correct.\n- A stencil-masked guest quad stays inside the mask.\n- getError stays NO_ERROR in every case except while the context is lost.",
+  "evidence": [
+    {
+      "path": "src/shared.ts",
+      "start": 8,
+      "end": 17,
+      "symbol": "borrow"
+    },
+    {
+      "path": "src/shared.ts",
+      "start": 62,
+      "end": 102,
+      "symbol": "noteRestored"
+    },
+    {
+      "path": "src/shared.ts",
+      "start": 104,
+      "end": 123,
+      "symbol": "forgetBorrowed"
+    },
+    {
+      "path": "src/shared.ts",
+      "start": 125,
+      "end": 148,
+      "symbol": "bindOutput"
+    },
+    {
+      "path": "src/shared.ts",
+      "start": 150,
+      "end": 165,
+      "symbol": "bindSampler"
+    },
+    {
+      "path": "src/shared.ts",
+      "start": 167,
+      "end": 193,
+      "symbol": "hostScissor"
+    },
+    {
+      "path": "src/phaser.ts",
+      "start": 72,
+      "end": 88,
+      "symbol": "phaserTextures"
+    },
+    {
+      "path": "src/phaser.ts",
+      "start": 104,
+      "end": 120,
+      "symbol": "glWrapper"
+    },
+    {
+      "path": "src/pixi.ts",
+      "start": 62,
+      "end": 72,
+      "symbol": "mul"
+    },
+    {
+      "path": "src/pixi.ts",
+      "start": 79,
+      "end": 92,
+      "symbol": "getGlSource"
+    },
+    {
+      "path": "src/pixi.ts",
+      "start": 109,
+      "end": 136,
+      "symbol": "toPixels"
+    }
+  ],
+  "files": [
+    "src/shared.ts#L8-L17",
+    "src/shared.ts#L62-L102",
+    "src/shared.ts#L104-L123",
+    "src/shared.ts#L125-L148",
+    "src/shared.ts#L150-L165",
+    "src/shared.ts#L167-L193",
+    "src/phaser.ts#L72-L88",
+    "src/phaser.ts#L104-L120",
+    "src/pixi.ts#L62-L72",
+    "src/pixi.ts#L79-L92",
+    "src/pixi.ts#L109-L136"
+  ],
+  "blobs": {
+    "src/shared.ts": "d0d2e6ec9965ee532ed55388e38dd344f36d0feb",
+    "src/phaser.ts": "c48f5ecd6405d75f64867c2cb9bdc70bd3f9a864",
+    "src/pixi.ts": "ea765c2902f7d6dfa0cc371a6fba4fece1f1bdb7"
+  },
+  "verify": {
+    "score": 0.964,
+    "supported": 27,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The guest must never delete, resize, upload to or change parameters of a borrowed texture.",
+        "verdict": "unsupported",
+        "note": "The backend code that handles borrowed textures is not among the supplied lines."
+      }
+    ],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:16:32.104Z"
+  },
+  "brief": "Side-view 2D game scene: a large teal crystal golem stands behind a foreground stone pillar and before a warm forest backdrop. The golem is the guest renderer's work, inside the host's single frame. Thin white overlay: the scene fans slightly into three stacked planes, forest, golem, pillar, all held by one shared outline, with the golem's plane tinted cyan and sliding into the middle slot. One fine line carries a leaf texture from forest to golem."
+}

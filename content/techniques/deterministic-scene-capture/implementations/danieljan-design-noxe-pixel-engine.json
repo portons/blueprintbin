@@ -1,0 +1,141 @@
+{
+  "id": "deterministic-scene-capture--danieljan-design-noxe-pixel-engine",
+  "technique": "deterministic-scene-capture",
+  "variant": "WebCodecs render with custom MP4 muxer",
+  "repo": "danieljan-design/noxe-pixel-engine",
+  "sha": "d619d856398b44ad084003fac0a9fbfc9c8393e7",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Advance the scene by exactly 1/fps per frame regardless of render speed, encode H.264 and AAC with WebCodecs, and write a custom MP4 with the index ahead of a single media data box.",
+  "needs": "A browser with WebCodecs VideoEncoder, plus AudioEncoder for sound. A scene whose update takes an explicit dt and whose render can be called on demand. For sound, an audio system that can schedule against a supplied clock and return a rendered PCM buffer offline (the observed code calls such methods, but their implementation was not supplied). Familiarity with ISO MP4 boxes (big-endian size, four-letter type, body) and the AAC AudioSpecificConfig.",
+  "mechanism": "**Why it works.** Simulation time comes from the frame index, t = i/fps, not from a wall clock. Slow rendering lengthens the export but does not change the clip's timing. This does not by itself make output bit-identical: randomness, hidden wall-clock reads and encoder behaviour are outside the loop's control.\n\n**Observed frame loop.** Frame count is round(seconds × fps); defaults are 15 s, 60 fps and 18e6 bit/s. For each frame:\n- Check for an encoder error.\n- Set the audio clock to t.\n- Run every not-yet-run scripted event with at ≤ t + 1e-9, from a list sorted by time.\n- Step the world by dt, then render.\n- Draw the canvas onto a same-size opaque 2D canvas and make a VideoFrame from that copy. The file states that a frame taken straight from a WebGL canvas can show a stale image.\n- Stamp it in microseconds: timestamp round(t × 1e6), duration round(dt × 1e6).\n- Encode, requesting a key frame when i mod (2·fps) = 0, then close the frame.\n- While the encoder queue exceeds 6, yield. Every 15 frames, report progress and yield.\n\nYielding uses a MessageChannel round trip, because background tabs throttle timers. The loop ends with a flush; the encoder is closed even on failure.\n\n**Codec choice.** Macroblocks M = ceil(w/16)·ceil(h/16). A High-profile level qualifies if M fits its frame limit and M·fps fits its rate limit. Qualifying levels are tried lowest first with no hardware preference, then again preferring software. The configuration uses variable bitrate, quality latency mode and length-prefixed AVC output. If nothing is supported, export fails.\n\n**Timing in the file.** The video timescale is 90000 and each frame lasts round(90000/fps) ticks. Output order is treated as decode order, so dts = index × frame ticks. pts comes from the chunk timestamp, and the composition offset is pts − dts.\n\n**Audio.** The audio system is started offline for seconds + 0.25, driven by the same loop, and rendered afterwards. The buffer is trimmed to the clip length, loudness-normalised and encoded as AAC-LC, stereo, 192 kbit/s, in blocks of 1024 frames. Each output packet is counted as 1024 ticks at the sample rate. A mono source is duplicated to both channels. If AAC encoding is unsupported, the clip is silent.\n\n**Index first.** Chunk offsets are fixed-width 64-bit fields, so the moov length does not depend on their values. Build moov once with a dummy offset to measure it, then rebuild with the real offset.\n\n**Caller behaviour.** The application reloads the scene, sets hour and weather, doubles output size and art-pixel size, and uses bitrate min(50e6, 18e6 × pixels / (1920×1080)). The live loop skips work while exporting. Afterwards the size is restored and the live clock delta is discarded.",
+  "differs": "The listed castle-valley approach is a manual debugging clock that produces stills or single ticks and reads the canvas. This one is a complete clip export: a fixed-count loop with scripted events, encoder backpressure, offline audio and its own MP4 writer. Pick it when you need a shareable video file from a browser. Pick a manual clock when you only need to inspect particular states, without codec or container work.",
+  "contract": "**Video sample:** compressed bytes, duration in ticks, key flag, composition offset in ticks. **Audio sample:** raw AAC bytes and duration 1024. **Decoder setup:** the AVC configuration record and AudioSpecificConfig, each taken from the first encoder metadata that provides it.\n\n**Units:** script times are seconds, frame timestamps microseconds, movie header timescale 1000, video 90000, audio equal to the sample rate. Offsets are absolute byte positions from the file start.\n\n**Lifetime and owners:** the exporter owns the encoders, the copy canvas and the sample arrays for one export. The caller owns the scene and canvas, must not resize during the loop, and restores state afterwards. All compressed samples stay in memory until muxing.\n\n**Space:** pixels are the canvas backing size, not CSS size. There is no other coordinate transform; track matrices are identity.\n\n**Output:** a video/mp4 Blob in the order ftyp, moov, mdat. mdat holds all video samples, then all audio samples (one chunk per track, not interleaved).\n\n**Boundaries (proposed requirements):** require even, positive dimensions, at least one frame, an fps that divides 90000, and a non-null AVC configuration. The observed code does not check these.",
+  "steps": [
+    "Byte writers: write big-endian 16, 32 and 64-bit writers, concatenation, a box builder (size = 8 + body) and a full-box builder (one version byte, three flag bytes). Add run-length compression into (count, value) pairs.",
+    "Track builder: build tkhd (flags enabled and in-movie; audio volume 1.0; video width and height in 16.16), then mdia containing mdhd (language undetermined), hdlr (vide or soun) and minf. minf holds vmhd or smhd, a self-contained data reference and the sample table: stsd, stts, ctts (version 1, signed, only if any offset is nonzero), stss (video only, only if some frame is not a key, 1-based), stsc (one chunk holding all samples), stsz and co64.",
+    "Sample entries: for avc1, write the standard visual entry with data reference index 1, width, height, 72 dpi both ways, frame count 1, a 32-byte empty name, depth 24, a final −1 field, then avcC. For mp4a, write channel count, 16-bit sample size, rate in 16.16 and an esds. Inside esds, the ES descriptor (ID 1) contains a decoder-config descriptor (object type 0x40, stream type byte 0x15, buffer 6144, max and average bitrate 192000, the AudioSpecificConfig) followed by an SL descriptor with value 2.",
+    "Muxer: ftyp uses major brand isom, minor version 512, compatible isom, iso2, avc1, mp41. mvhd gets the longest track duration and next track ID (3 with audio, otherwise 2). Use the two-pass offset method and a 64-bit mdat header (size field 1, type, then 16 + payload).",
+    "Video capture: implement codec probing and the frame loop with backpressure, key-frame cadence, error propagation and flush. Convert outputs to samples with composition offsets.",
+    "Audio: after video, render the offline buffer, normalise, and feed planar float blocks (all left samples, then all right) with microsecond timestamps. The last block may be short. Flush and close.",
+    "Caller wrapper: guard against re-entry, pause the live loop, reset the scene, apply the script, and restore resolution and clock in a finally block."
+  ],
+  "integration": "**Update order (observed):** due events, environment update, world update, audio update, render, copy, encode.\n\n**Level limits (frame macroblocks; macroblocks per second):**\n- 4.0 (hex 28): 8192; 245760\n- 4.2 (hex 2a): 8704; 522240\n- 5.0 (hex 32): 22080; 589824\n- 5.1 (hex 33): 36864; 983040\n- 5.2 (hex 34): 36864; 2073600\n\nThe codec string is avc1.6400 followed by the level in hex.\n\n**Normalisation:** compute RMS and peak over all channels for the trimmed length. If RMS < 1e-5, leave it unchanged. Otherwise gain = min(4, 0.075/RMS, 0.95/max(peak, 1e-5)).\n\n**Fallback AudioSpecificConfig:** if the encoder supplies none, form a 16-bit value: object type 2 shifted left 11, OR the frequency index shifted left 7, OR channel count shifted left 3. Take the index from the MPEG-4 sampling-frequency table in the AAC specification (48 kHz is 3, 44.1 kHz is 4). The observed code uses index 0 for an unlisted rate.\n\n**Durations:** track duration = round(sum of sample durations × 1000 / track timescale).\n\n**Proposed choices, not observed:**\n- Reject unlisted audio rates, and rates above 65535 Hz, which overflow the 16.16 field.\n- Fail if fewer video chunks than frames come back.\n- Seed all randomness at export start.\n- Close the audio encoder in a finally block, and end offline audio mode if video fails.\n- Consider an edit list if measured AAC priming delay matters.\n\nConnect your engine through three callbacks: step(dt, t), render() and progress(fraction). Observed progress is scaled to 0.85 during video when there is audio, then 0.88 before audio rendering and 1 before muxing.",
+  "cost": "These are estimates, not measurements.\n\n**Compressed storage** ≈ bitrate × seconds / 8. At 18 Mbit/s for 15 s that is about 33.75 MB of video plus 0.36 MB of audio. At the 50 Mbit/s cap it is 93.75 MB of video. Variable bitrate can differ, and Blob construction may temporarily duplicate data.\n\n**Raw frames:** one 3840×2160 RGBA surface is about 33.2 MB. If each of 7 queued frames were held as RGBA, that would be about 232 MB. The real internal format is browser-dependent.\n\n**Index:** about 4 bytes per sample for sizes plus 4 per key frame. 900 video samples and about 704 audio packets need roughly 6.4 KB of size entries.\n\n**Time:** frames × (simulate + render + copy + encode wait).\n\n**Profiling plan:** time each of those four parts separately with performance.now, record peak queue size and process memory, then time audio rendering, AAC encoding and muxing at 1080p and 4K.",
+  "risks": "- **Stale or repeated frames:** capturing an unpresented WebGL canvas. Draw it to the 2D copy right after render, and encode a frame-number overlay to confirm.\n- **Motion differs between runs:** unseeded random values, wall-clock reads in the scene, or state not reset. Hash raw pixels at chosen frames, before encoding.\n- **Stalls in a hidden tab:** timer-based yields, or other browser suspension. Log frame index against time.\n- **Memory growth or crash:** no backpressure, unclosed VideoFrames, or long 4K clips. Watch queue size.\n- **File will not play:** wrong box sizes, offsets or missing avcC. Dump the box tree and check that the first video offset points at the first sample.\n- **Jumpy playback with reordering:** wrong pts and dts assumptions. Inspect ctts; negative offsets need version 1. Some players may want an edit list.\n- **Audio offset by some milliseconds:** encoder priming is counted as ordinary samples. Encode a click at a known time and measure it.\n- **Audio longer than video:** whole 1024-frame packets overshoot the clip length, and movie duration takes the maximum.\n- **Buffering on slow links:** audio is stored after all video, not interleaved.\n- **Broken esds with a long config:** single-byte descriptor lengths only work below 128.\n- **Silent output:** AAC unsupported. Tell the user.",
+  "fixture": "Call the muxer with stub bytes. These test structure and will not decode.\n\n**Inputs:**\n- Video: 3 frames at 60 fps, timescale 90000, sizes 1000, 200 and 300 bytes, only the first a key, all composition offsets 0.\n- Audio: 48000 Hz, 3 packets of sizes 10, 20 and 30 bytes.\n\n**Calculations:**\n- Frame ticks = 1500. The second frame's timestamp is 16667 µs, so pts = round(1500.03) = 1500 and the offset is 0.\n- Video media duration = 4500, giving 50 ms. Audio = 3072, giving 64 ms. Movie duration = 64.\n- Payload = 1500 + 60 = 1560, so the mdat size field is 1576.\n- ftyp is 32 bytes. With moov length M, the video offset is 48 + M and the audio offset is 1548 + M.\n- File length = 1608 + M.\n\n**Expected:**\n- Video stts is one entry (3, 1500). No ctts. stss lists sample 1 only. stsc says 3 samples per chunk.\n- Audio has stts (3, 1024) and no stss.\n- Next track ID is 3.\n- The fallback AudioSpecificConfig for 48 kHz stereo is 4096 + 384 + 16 = 4496, bytes 0x11 0x90.",
+  "test": "These are proposed checks and have not been run.\n\n- **Structure:** parse the fixture. Every parent size equals its header plus its contents, both offsets point to the first byte of their track, and all expected values match.\n- **Normal:** export 4 s at 1920×1080. Accept 240 decoded frames, key frames at least at indices 0 and 120, video duration 4.000 s, and moov before mdat.\n- **Timing:** inject a 100 ms delay into render. Accept unchanged duration and unchanged simulation state at each frame index.\n- **Events:** an event at 0 fires before the first step; one at 0.5 s fires before frame 30's step.\n- **Codec selection:** at 3840×2160 and 60 fps, M = 32400 and only level 5.2 qualifies. At 1920×1080, M = 8160 and the first candidate is 4.2.\n- **Boundaries:** silent input is not amplified; a mono buffer gives two equal channels; missing AudioEncoder gives a video-only file with next track ID 2.\n- **Failure:** force an encoder error. Accept a rejected export, restored resolution and a running live loop.\n- **Regression:** run the same seeded export twice and compare pre-encode pixel hashes, not file bytes.",
+  "evidence": [
+    {
+      "path": "engine/exporter.js",
+      "start": 128,
+      "end": 158,
+      "symbol": "renderClip"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 159,
+      "end": 181,
+      "symbol": "encodeQueueSize"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 182,
+      "end": 197,
+      "symbol": "frameTicks"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 97,
+      "end": 113,
+      "symbol": "pickCodec"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 115,
+      "end": 120,
+      "symbol": "yieldTask"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 199,
+      "end": 209,
+      "symbol": "normalize"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 211,
+      "end": 248,
+      "symbol": "encodeAac"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 5,
+      "end": 37,
+      "symbol": "runLength"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 39,
+      "end": 66,
+      "symbol": "trak"
+    },
+    {
+      "path": "engine/exporter.js",
+      "start": 68,
+      "end": 95,
+      "symbol": "muxMp4"
+    },
+    {
+      "path": "app.js",
+      "start": 266,
+      "end": 284,
+      "symbol": "scaleOutput"
+    },
+    {
+      "path": "app.js",
+      "start": 286,
+      "end": 324,
+      "symbol": "exportClip"
+    },
+    {
+      "path": "app.js",
+      "start": 785,
+      "end": 792,
+      "symbol": "exporting"
+    }
+  ],
+  "files": [
+    "engine/exporter.js#L128-L158",
+    "engine/exporter.js#L159-L181",
+    "engine/exporter.js#L182-L197",
+    "engine/exporter.js#L97-L113",
+    "engine/exporter.js#L115-L120",
+    "engine/exporter.js#L199-L209",
+    "engine/exporter.js#L211-L248",
+    "engine/exporter.js#L5-L37",
+    "engine/exporter.js#L39-L66",
+    "engine/exporter.js#L68-L95",
+    "app.js#L266-L284",
+    "app.js#L286-L324",
+    "app.js#L785-L792"
+  ],
+  "blobs": {
+    "engine/exporter.js": "c0441921a716d947679bdd5582abe61f4b7a8a7a",
+    "app.js": "c11bed194d580c29f1ea635b4c8b2cc080c3e04b",
+    "engine/recorder.js": "5086132433d61d6b76cc870b2f9d0f2127832425"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:14:45.564Z"
+  },
+  "brief": "In-engine pixel-art view: one large fox leaping left to right between rooftops on a rainy dusk. Thin cyan overlay: perfectly evenly spaced ticks divide its arc, each holding a faint ghost pose; the current pose is solid inside a camera gate. Below, a fine line feeds that pose into a filmstrip of equal, equally spaced frames. A small stopwatch sits aside, its wire clearly severed, showing real time has no control. No text, numbers, logos or interface."
+}

@@ -1,0 +1,175 @@
+{
+  "id": "water-surface-effects--samg-coder-iso-native",
+  "technique": "water-surface-effects",
+  "variant": "ray-traced reflections with slope-variance glints",
+  "repo": "SamG-Coder/iso-native",
+  "sha": "5df43f7b8c40604b5d391e4002b2db947dba76bf",
+  "tech": "SLANG / C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Accumulate reflections off flat water in a compute pass, then use wind-driven ripple and wake slopes to look up that image and the bed, and add variance-widened glints, sparks, caustics, foam and swash.",
+  "needs": "You need:\n- A fixed-direction (orthographic) camera, with `toEye` the unit vector toward it, y up.\n- Compute shaders, a mipmapped repeating 3-layer texture array and persistent history buffers.\n- World-position and projection functions, water level and ground height.\n- A scene ray tracer with hit shading, plus a lit frame before water.\n- Buffers for under-water (bed) light, incoming irradiance and sun visibility.\n- Optional wake height and foam, and actor tiles.",
+  "mechanism": "OBSERVED. With one view direction, every mirror ray off flat water is parallel. A spot's calm reflection therefore survives camera panning and can be averaged over frames. Waves trace no rays; they change where the finished image is read.\n\n**Tiles.** Each texel stores slope (2), height for unit steepness, and |slope|². With tile coordinate u in [0,1), integer wavevector f, tile size L and k = 2πf/L: phase = 2π(f·u + frac(0.7548776662 i)) − ω t. Slope adds k̂·a·cos(phase); height adds a/|k|·sin(phase). |k| is floored at 0.001. Mips are 2×2 averages, so mean(|s|²) − |mean s|² recovers the variance lost to filtering.\n\n**Spectrum.** Two tiles cover wavelengths 0.55–6.5 m and 0.1–0.6 m. Tile sizes are 21 and 5.3 m, and there are 256 texels per side. Wavelengths are stratified logarithmically. Direction is 0.64 + 1.25(r1+r2+r3−1.5) rad. Raw a is 0.4 + r, or 0 if k = 0. Also ω = sqrt(9.81k + 7.3e-5 k³). Each tile is rescaled so Σa²/2 equals its share, 0.45 or 0.55. The random generator starts at 20261217, updates as state×1664525 + 1013904223 (32-bit), and divides by 2³².\n\n**Layering.** Three samples are used: tile 0, tile 1 at coordinates Aw·p, and tile 1 again at Af·p, shrunk by 3.3. Aw has rows (0.82, −0.57), (0.57, 0.82). Af has rows (0.28, 0.96), (−0.96, 0.28). Returned slopes are multiplied by the transposes, Awᵀ and Afᵀ. This is the correct chain rule, so the slopes match the rotated heights.\n\n**Reflection.** A tilted direction d travelling D ends where the calm direction s would, if s started from a shifted spot: spot + (d − s·d_y/s_y)·D. The image is read there.\n\n**Glints.** A Gaussian slope distribution, widened by the unresolved variance and the light's size, replaces a sharp per-pixel highlight.\n\nLimits: the wake simulation, ray tracer, projection helpers, shared constants and the callers that order these functions are not supplied.",
+  "differs": "The listed entries cover foam history, warped-grid caustic maps, flow advection, particle-fluid surfaces and above-water refraction. This one centres on reflections: it ray traces only flat-water mirror rays, accumulates them per pixel, and fakes wave distortion by shifting lookups with a stored hit distance. Caustics come from a per-pixel Jacobian of ripple slopes, with no caustic texture. Pick it for fixed-angle orthographic views wanting low-noise moving water; avoid it where perspective cameras or exact reflections from tilted waves matter.",
+  "contract": "**Units.** Lengths are metres, time seconds, slopes dimensionless (∂h/∂x, ∂h/∂z). `ppm` is screen pixels per metre.\n\n**Histories** are per screen pixel, reprojected each frame:\n- `bed`: RGB under-water light premultiplied by the share of samples under water, which is alpha.\n- `mirror`: RGB premultiplied by the fraction of rays that hit, which is alpha.\n- `water`: mean hit distance, mean depth, mirror ray count.\n\nA miss has distance −1 and is filled with sky at composition time.\n\n**Ripple result:** total slope and hidden slope variance.\n\n**Boundaries.**\n- A lookup is valid only if it is on screen and bed alpha exceeds 0.3.\n- The wake is zero when disabled or outside its square. It fades in over 1.5 m from the edge.\n- Wake texture coordinates are p / wake size, with wrapping.\n\n**Output:** linear HDR colour per water pixel. Swash is a separate function applied to land pixels.",
+  "steps": [
+    "Generate the wave list once. For each tile and index i, set wavelength = min·(max/min)^((i+r)/N). Draw the direction, fit integer cycles (direction × tileSize / wavelength), compute k, a and ω, then normalize the tile's amplitudes. The source rounding helper is not supplied; PROPOSED: round to nearest, N = 64 per tile.",
+    "Each frame, fill layers 0 and 1 with slope, height and |slope|², then rebuild their mips. Once at startup, build layer 2 as tiling noise: R = smoothstep(.54,.68,v), G = smoothstep(.35,.7,v). The source v is five octaves of warped value noise; any tiling noise in [0,1] is an acceptable PROPOSED substitute.",
+    "Water compute pass. Skip finished pixels by copying their history. If depth > 0, lift the bed point along toEye to the water level and get one calm reflection. First try a 1.2 m screen-space march. Otherwise trace a ray (origin jitter 0.08 m in x and z for voxel tracing, 0 for hardware rays). Reuse the on-screen lit colour if its view depth is within 0.2 m of the hit, else shade the hit. Accumulate as given under integration.",
+    "Implement the slope sampler and the safe lookup. The lookup projects the target point once to get a pixel shift. It then tests up to four candidates, halving the shift each time, and falls back to the original pixel. It does not reproject between tries.",
+    "Composite refracted bed, then submerged actors, then Fresnel-weighted reflection, then capped sparkle, then foam. Apply swash to shore land pixels."
+  ],
+  "integration": "OBSERVED rules follow. ss(a,b,x) is clamped Hermite smoothstep; with a > b it falls.\n\n**Accumulation.**\n- Recover this frame's sample from the running light mean: max(before + (now−before)·n, 0), with n = now.a. Blend it, with alpha 1, into bed at 1/n.\n- N = min(oldCount, cap) + 1, where cap is 255, or the history limit while zooming.\n- hits = round((N−1)·α).\n- On a hit: colour = lerp(mirror.rgb/max(α,1e-4), min(sample,12), 1/(min(hits,limit)+1)); α = lerp(α,1,1/N); store colour·α. Distance blends at 1/(hits+1).\n- On a miss: scale mirror by 1−1/N.\n- Depth blends at 1/N.\n- A pixel with no water sample scales bed by 1−1/max(n,1).\n\n**Wind.** Let q = p − (0.8,0.6)·1.1t. windAt = 0.25 + 0.55·G(q/97, mip 2) + 0.35·R(swap(q)/41 + 0.3, mip 1). The global ripple setting multiplies it.\n\n**Slopes.** Tile mip = max(0, log2(256·scale/(tileSize·ppm))), where scale is 3.3 for the fine copy and 1 otherwise. With depth z and crest c = clamp(.75 + .9·height0, .35, 1.5), the three weights are wind × [ss(0,.9,z), ss(0,.2,z), .85c·ss(0,.1,z)]. Add the wake slope (central difference at one wake cell). hidden = Σ weightᵢ²·max(0, mean|s|²ᵢ − |mean sᵢ|²) + .12|wakeSlope|². Variance V = hidden + 2e-4. Normal n = normalize(−sx, 1, −sz).\n\n**Fresnel.** F(c) = .02 + .98(1−c)⁵. R = min(F(n·toEye)·reflectivity, 1).\n\n**Mirror lookup.**\n- Start D = 6. Three times: look up the shifted pixel; if its α > 0.1, take its mean distance.\n- spread = sqrt(V + (.5/(ppm·D))²).\n- Take 12 taps: slope offset radius 1.4·spread·sqrt((i+.5)/12), angle 2.3999632·i.\n- Average rgb + (1−α)·sky.\n- Sky: rise = max(d_y,.12); cloud position = spot.xz + d.xz/rise·130 − wind vector·2.3t; period 210 m. Mip = clamp(log2(1 + spread·260/rise·256/210), 2.5, 5). Blend clear sky toward lit cloud by 0.45·R. Lit colour is (sun colour mixed 70% to its luminance)·(.12 + .1·max(d·sun,0)³) + .6·zenith.\n\n**Glints.**\n- e = normalize(focus + 70·toEye − spot), h = normalize(L + e).\n- m = −h.xz/h.y − slope.\n- W = V + .0012 + .5·size².\n- g = exp(−|m|²/W)/(π W h_y⁴)·F(e·h)/(4 e_y).\n- Sun size is twice its radius; multiply by sun visibility. Lantern size is radius/distance; multiply by 1/distance² and by 1 − α if the mean hit is nearer than the lantern.\n- Multiply each light by colour and .3(.05 + .95·spark). Cap the sum at 16.\n\n**Spark.**\n- Cell = .018·2^ceil(log2(max(1, 1.1/(.018 ppm)))).\n- Hash the cell into two 16-bit uniforms a and b.\n- Centre offset = .45((a, frac(7.3b)) − .5).\n- phase = frac(t(.7+.9a) + b).\n- Value = 60·[frac(13.7a) ≥ .6]·ss(0,.07,phase)·ss(.24,.1,phase)·ss(.48,.08,dist), with dist measured in cell units from the offset centre.\n\n**Bed.**\n- r = refract(−toEye, n, 1/IOR). PROPOSED IOR = 1.333; the constant is not supplied.\n- Twice: look up spot + r·(z/−r_y) and read its depth.\n- colour = finalColour · min(bedRGB/max(totalLight,1e-5), 1)/max(bedα,.01).\n- T = exp(−absorption·z·(1−1/r_y)).\n- Out = colour·caustic·T + tint·irradiance·(1−T).\n\n**Caustic.**\n- Fades by ss(1.5,.9,z).\n- a = sun.xz/IOR. Sample slopes at bedXZ + a/sqrt(1−|a|²)·z.\n- e = max(.035, .8/ppm). dx and dz are forward differences of slope. r = .25z.\n- J = (1−dx.x r)(1−dz.y r) − dx.y dz.x r².\n- C = min(1/max(|J|,.14), 5). Apply the fade, then blend from 1 by the direct-sun share of irradiance, where direct = visibility·sunLuminance·max(sun_y,0)/π.\n\n**Surface point.** Twice: if the level at spot.xz exceeds bed_y − 1, set spot = bed + toEye·(level − bed_y)/toEye_y.\n\n**Foam.** Skip below .01. b and f are G samples at p/1.7 + .05t and swap(p)/.61 − .05t. cover = ss(0,.3, 1.1·foam − 1 + .55b + .5f). Blend toward .6·irradiance by .75·cover.\n\n**Swash.**\n- Acts where 0 ≤ above ≤ 0.0525 m.\n- From layer 2 at p/19, mip 1, take (u,v). beat = t(.75+.3u) + 14v.\n- reach = .035·(.5 + .35 sin beat + .15 sin(2.3 beat+1))·(.6 + .8 windAt).\n- The .035 m is only a base: with wind scaling, reach can exceed .05 m.\n- film = ss(0,.006,reach−above). damp = ss(0,.012,.03325−above). edge = ss(.0045,0,|above−reach|)·ss(.25,.8,.5cos beat+.7).\n- wet = land(1−.3damp)(1−.2film) + .12·film·calmSky. Blend toward .5·irradiance by .5·edge.\n\n**Actors.** Start at the refracted ray's closest horizontal approach to the body. Three times, project into the actor tile and reset the ray distance from the sampled body height. Attenuate as for the bed and respect occlusion.\n\n**Floating objects.** Surface height = level + height0·ripple·windAt·ss(0,.9,level−ground) + wakeHeight.",
+  "cost": "DERIVED, not measured.\n\n**Memory.** RGBA16F at 256², 3 layers, full mips is about 2 MiB, plus three screen histories and their previous copies.\n\n**Tile update.** 131,072 texels × N wave evaluations; at the proposed N = 64 this is about 8.4 million per update.\n\n**Reflection lookup per water pixel.**\n- 3 probes and 12 taps make 15 projections, one each.\n- Each has at most 4 bed-buffer tests, so at most 60.\n- There are also 15 mirror reads, at most 3 distance reads and 1 cloud sample.\n\n**Bed lookup:** 2 projections and at most 8 candidate tests.\n\n**Slope sampling.** 3 tile samples, plus 4 wake samples when enabled. Shallow caustics repeat this three times.\n\n**Compute pass:** at most one calm reflection query per unfinished water pixel.\n\n**Profile** tile update, trace pass and composite separately. Vary water coverage, depth below and above 1.5 m, wake on/off and tap count (PROPOSED 4, 8, 12).",
+  "risks": "- **Lighting rotates against ripple shapes.** A matrix convention was swapped. Sample with A·p and return slopes with Aᵀ; check by finite differences.\n- **Bank colour smears into water.** The lookup accepts non-water pixels. Show the chosen pixel and its bed alpha.\n- **Sky leaks or dark holes.** The mirror colour was not treated as premultiplied. Display α and rgb/α separately.\n- **Stale reflections after scene changes.** History is kept too long. Check reprojection, invalidation and counts.\n- **Whole lake flashes together.** The glint used a parallel eye vector instead of the eye at 70 m.\n- **Sparkle aliasing at far zoom.** Check cell doubling, tile mips and the variance alpha.\n- **Offsets miss tall or near reflections.** A single mean distance is an approximation. Disocclusion and off-screen data cannot be recovered; the fallback is the original pixel.\n- **Swash clips at its top.** The 0.0525 m cutoff can trim the strongest film or edge. Raise it only as a deliberate change.",
+  "fixture": "**Mirror shift.** toEye = (0,0.6,0.8), slope = (0.1,0), D = 6.\n- Calm s = (0,0.6,−0.8).\n- n = (−0.1,1,0)/sqrt(1.01). The view vector v = (0,−0.6,−0.8).\n- d = v − 2(v·n)n = (−0.118812, 0.588119, −0.8).\n- d_y/s_y = 0.980198.\n- d − s·0.980198 = (−0.118812, 0, −0.015842).\n- Expected world shift: (−0.71287, 0, −0.09505) m.\n\n**Rotation.** Let tile height be 0.1·q_x with q = Aw·p. The tile slope is (0.1,0). Awᵀ gives (0.082, −0.057), equal to the direct gradient of 0.1(0.82x − 0.57z).\n\n**Swash.** Inject rhythm factor 1 and windAt 1.15. reach = 0.035 × 1.52 = 0.05320 m. At above = 0.050, film = ss(0,.006,.00320) ≈ 0.550. At above = 0.0526 the land is returned unchanged.",
+  "test": "PROPOSED checks, not executed.\n\n**Normal.**\n- The three fixtures match within 1e-4 (film within 0.001).\n- Finite differences of the generated height match the stored slope within discretization and storage error.\n- Zero ripple and wake gives zero slope, so every mirror offset is zero.\n\n**Boundary.**\n- Depth 0 gives zero tile weights.\n- Depth ≥ 1.5 m gives caustic 1.\n- Hit fraction 0 gives pure sky.\n- A lookup whose four candidates are all land returns the original pixel after exactly one projection.\n- Disabled wake gives zero slope.\n\n**Regression.**\n- Pan the camera over static calm water. Reprojected history should stay stable apart from newly exposed pixels.\n- Feed identical hit samples of value 20. Stored colour converges to 12.\n- Alternate hit and miss. α approaches the hit ratio and rgb/α does not darken.\n- Sparkle output never exceeds 16 per channel.\n- Compare near and far zoom stills for flashing and banding.",
+  "evidence": [
+    {
+      "path": "src/render/waves.cpp",
+      "start": 12,
+      "end": 50,
+      "symbol": "spectrum"
+    },
+    {
+      "path": "src/render/waves.cpp",
+      "start": 77,
+      "end": 93,
+      "symbol": "shrink"
+    },
+    {
+      "path": "shaders/waves.slang",
+      "start": 19,
+      "end": 46,
+      "symbol": "addWaves"
+    },
+    {
+      "path": "shaders/waves.slang",
+      "start": 68,
+      "end": 84,
+      "symbol": "drawClouds"
+    },
+    {
+      "path": "shaders/water.slang",
+      "start": 32,
+      "end": 50,
+      "symbol": "mirrored"
+    },
+    {
+      "path": "shaders/water.slang",
+      "start": 55,
+      "end": 108,
+      "symbol": "waterMain"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 18,
+      "end": 38,
+      "symbol": "windAt"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 40,
+      "end": 52,
+      "symbol": "wakeSlope"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 54,
+      "end": 81,
+      "symbol": "ripplesAt"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 83,
+      "end": 98,
+      "symbol": "caustic"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 100,
+      "end": 111,
+      "symbol": "cloudySky"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 113,
+      "end": 145,
+      "symbol": "glint"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 147,
+      "end": 187,
+      "symbol": "waterPixel"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 189,
+      "end": 223,
+      "symbol": "bedLight"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 227,
+      "end": 274,
+      "symbol": "withSunkActors"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 276,
+      "end": 293,
+      "symbol": "withSwash"
+    },
+    {
+      "path": "shaders/ripples.slang",
+      "start": 295,
+      "end": 314,
+      "symbol": "drawWater"
+    }
+  ],
+  "files": [
+    "src/render/waves.cpp#L12-L50",
+    "src/render/waves.cpp#L77-L93",
+    "shaders/waves.slang#L19-L46",
+    "shaders/waves.slang#L68-L84",
+    "shaders/water.slang#L32-L50",
+    "shaders/water.slang#L55-L108",
+    "shaders/ripples.slang#L18-L38",
+    "shaders/ripples.slang#L40-L52",
+    "shaders/ripples.slang#L54-L81",
+    "shaders/ripples.slang#L83-L98",
+    "shaders/ripples.slang#L100-L111",
+    "shaders/ripples.slang#L113-L145",
+    "shaders/ripples.slang#L147-L187",
+    "shaders/ripples.slang#L189-L223",
+    "shaders/ripples.slang#L227-L274",
+    "shaders/ripples.slang#L276-L293",
+    "shaders/ripples.slang#L295-L314"
+  ],
+  "blobs": {
+    "shaders/ripples.slang": "4c6bb0000d14ca7e12ae34f09dbdc4f30c024904",
+    "shaders/water.slang": "105acd124e1cbb889e61009283b189579a634048",
+    "src/render/waves.cpp": "6893b090ce1a4f5832beb57bd2d35ccc3ec0fce2",
+    "shaders/waves.slang": "1c26d72648472f11653a6e3c8d63b87227c1dbbe"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The water output is linear HDR colour per water pixel.",
+        "verdict": "unsupported",
+        "note": "The function returns a three-component colour, but no supplied line states its colour space or range."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:08:23.321Z"
+  },
+  "brief": "In-engine dusk view: one red lighthouse on a rock, its reflection broken into bold wavy slices across rippled water. Over one slice, a thin cyan overlay: a solid ray leaves a tilted wave facet and hits the lantern; a dashed ray rises from a neighbouring flat-water spot, at the calm mirror angle, to meet that same point; a short curved arrow carries the neighbour's reflected colour back to the wave. High contrast. No text, numbers, logos or interface."
+}
