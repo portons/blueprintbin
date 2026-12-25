@@ -3,32 +3,33 @@
   "technique": "compiled-relationship-queries",
   "variant": "Backtracking instruction VM with variables",
   "repo": "SanderMertens/flecs",
-  "sha": "db050a6781467c12b76e92418da889a97aaadfd9",
+  "sha": "0651681766b5bc5b5d93b262d95ae2b69ee9459c",
   "tech": "C",
   "license": null,
   "origin": "pipeline",
-  "verified_at": "2026-12-23",
-  "summary": "Compile relationship terms into a linear program whose instructions either succeed and move forward or fail and resume an earlier choice, using a 64-bit written-variable mask to decide between searching for a binding and testing one.",
-  "needs": "You need: entities; a set of IDs per entity, where an ID is a tag or a (relation, target) pair; tables that group entities with identical ID sets; and an index from each ID, including (R,*), (*,T) and (*,*), to matching tables and their matching positions. Up traversal also needs forward and reverse relationship edges. No source dependency is required.",
-  "mechanism": "**Observed VM.** Each instruction has a `prev` and a `next` label. Dispatch returns a boolean: true follows `next`, false follows `prev`. Arriving at a lower index means \"redo\", so the instruction resumes its saved per-instruction context instead of restarting. A run fails when the cursor reaches or passes the block's lower bound, and succeeds when it reaches the last label. Nested blocks reuse the same loop with tighter bounds. This gives depth-first join enumeration without materializing intermediate results.\n\n**Observed binding state.** There are table variables (a table or row range) and entity variables. Variable 0 is reserved for `this`. A written bitmask is kept per instruction index and carried forward with the instruction's own written bits. An AND with an unwritten source selects tables from the ID's index. With a written source it only tests that table. A table can match several positions, so redo advances through them before moving to the next table. When an entity is needed from a written table, an Each instruction iterates its rows.\n\n**Observed planning.** Fixed-source terms are generally compiled early. Exceptions include scopes, dotted lookups, and negations with variable first or second elements. Cached and trivial batches may follow. Among the remaining terms, if something is already written and the current plain AND term has only unknown variables, a later known, non-scoped AND term is compiled first. Leading optionals and certain simple negations are deferred. The program ends with Yield, or becomes Nothing if no terms remain.\n\n**Observed control flow.** Not runs a sub-block once and inverts success. Optional returns at least once. OR with a written source stops at the first matching alternative. With an unwritten source it takes the union, re-testing earlier alternatives to suppress duplicates. Variables that may be unset after OR or Optional get reset or guard instructions.\n\n**Observed up traversal.** With an unwritten source, the engine finds tables that own the component, then walks down from their traversable entities through a down cache; self-up also yields the owning table. With a written source, it resolves upward. The non-ChildOf upward cache memoizes per target entity and marks an entry ready before recursing, so a cycle reads as not found.\n\n**Limits.** The down cache, ID construction, variable setters, the iterator that resumes after Yield, and the transitive Trav instruction are only called in the supplied files. The design below for those parts is original.",
-  "contract": "**Proposed representation.** IDs and entities are opaque integers with no units. A pattern is (first, second, source), each a constant or a variable slot; first/second form the ID, and second may be absent. A query holds at most 64 variable slots, one mask bit each. Each slot is TABLE(table, offset, count) or ENTITY(id). Rows are zero-based within one table.\n\n**Ownership and lifetime.** A compiled program is immutable and owned by the query. Bindings, cursors and traversal caches are owned by one iterator and freed with it. Forbid structural changes while an iterator lives.\n\n**Output.** Each yield gives the `this` row range, all named entity bindings and the matched ID per term. A table result stands for every row in it.\n\n**Boundaries.** A missing index entry or empty table yields no match. An empty query yields nothing. Reject: more than 64 variables; a negated term that would introduce a named variable; a required use of a variable bound only inside Optional. The last two are simplifications chosen here. Disabled or hidden-table filtering is an optional per-select predicate.",
+  "verified_at": "2026-12-25",
+  "summary": "Compile relationship terms into a linear program whose instructions move forward on success and resume earlier choices on failure, using a written-variable mask to choose between generating a binding and testing one.",
+  "needs": "You need a fact or component store that you can enumerate and index, stable integer IDs, a reserved UNSET ID, arrays, 64-bit integers and recursion (or an explicit frame stack). No ECS or third-party library is required. The build below is a proposed design over (source, relation, target) facts, not a reproduction of the observed table-based engine.",
+  "mechanism": "Observed behaviour follows.\n\n**Control.** Each instruction has a previous and a next label. Dispatch returns a boolean: true selects next, false selects previous. A move to a lower index enters that instruction in redo mode, so it continues from its saved cursor. On a forward move, the destination's written mask is OR-ed with the current mask and the instruction's written bits. A run covers a range of instructions. It succeeds on reaching the upper bound and fails on falling back to the lower bound.\n\n**Search or test.** The And instruction checks the source variable's bit. If the bit is clear, it selects: it walks the tables registered for the ID, then the matching columns within each table, and binds the source to the table. If the bit is set, it tests only the current source's table, again stepping through multiple matching columns on redo. An Each instruction turns a table binding into one entity per row.\n\n**Blocks.** Not, Optional, Or and conditional guards run a sub-range and remember where to resume. An End instruction succeeds forward and fails on redo. Not inverts the block result and yields at most once. Optional succeeds on first entry even if its block fails. An Or with a known source stops at its first matching alternative. With an unknown source, it enumerates each alternative and replays earlier alternatives in test mode, using separate operator state, to suppress duplicates.\n\n**Stored values and cleanup still matter.** The mask alone does not make old values harmless.\n- The compiler inserts Reset instructions after an Or chain for certain conditionally written variables. On redo, Reset clears the variable.\n- A failed Not, Optional or guard block can reset variables that were not written before it.\n- The conditional guard tests the stored value against the wildcard sentinel to decide whether a variable is set.\n- The instruction that narrows the `this` range saves the old range and restores it on redo.\n\n**Compile time.** Negated or optional terms with an unwritten source get a generator that enumerates all candidates first (wildcard sources are excluded). When an And term's variables are all unknown, the compiler may move a later known And term ahead of it. Terms using conditionally written variables are wrapped in a guard. Writes made by a Not term do not remain in the compile mask. A repeated first/second variable can get a separate equality check.\n\n**Limits of the supplied files.** The bodies of the variable reset, match-binding and write-context helpers, and the top-level code that resumes after a result, are not included. Upward traversal uses additional cached instructions, which this guide leaves out.",
+  "contract": "Everything in this section is proposed.\n\n**Data.**\n- A fact is three 32-bit IDs: source, relation, target. ID 0 is UNSET.\n- The store is a duplicate-free, insertion-ordered fact list, with optional indices by (source, relation), by relation and by source. Every index keeps insertion order.\n- The store owns the facts and must not change while an iterator is live.\n\n**Query.**\n- A term has three slots, each a constant or a variable index 0–63, plus a kind: And, Not or Optional.\n- The compiler owns an immutable program. Each iterator owns `values[64]`, per-instruction state (candidate list, cursor, alive or skipped flag) and a started flag.\n\n**Invariants.**\n- `bound` is the set of variables set on the current path, or possibly set for optional ones.\n- `maybe` is the subset that Optional or a guard may leave UNSET.\n- A variable outside `maybe` that is in `bound` holds a real ID.\n- An instruction clears only the variables it introduced, never an earlier instruction's.\n\n**Semantics.**\n- Variables first appearing inside Not are existential and are not output.\n- Optional yields all matches of its term, or exactly one empty continuation.\n- Each result is a snapshot of the named variables, with UNSET meaning absent. It stays valid after the next call only if the caller copies it.\n- There are no coordinate spaces or physical units; values are identifiers.",
   "steps": [
-    "Index. Build tables, and for every concrete and wildcard ID an ordered list of (table, positions[]). Update it when tables are created or destroyed. An entity lookup returns (table, row).",
-    "VM. Store ops with kind, prev=i-1, next=i+1, pattern, boundMask (variables written before entry) and writeMask. Keep one context per op. Implement AND, EACH, CONTAIN, PAIR_EQ, END, YIELD and NOTHING, then the run loop.",
-    "Compiler. Assign slot 0 to `this`, then named and anonymous slots. Order terms, simulate the written set, set boundMask and writeMask, insert EACH where an entity is needed from a table binding, then append YIELD. Named variables still held only as tables get a final EACH.",
-    "Control blocks. Add NOT and OPTIONAL as BEGIN, body, END, executed by a recursive call of the same run loop. Add OR only after these pass.",
-    "Traversal. Add UP and SELF_UP with a per-iterator upward cache for bound sources and a breadth-first downward expansion for unbound sources."
+    "Build the store and its matcher. Choose the narrowest index from the slots that are constants or already bound: (source, relation), else source, else relation, else the whole list. A candidate matches if every known slot is equal. A variable repeated among unbound slots must see the same ID in each. Only then assign the new variables.",
+    "Build MATCH(term, binds). On forward entry, pick the candidate list and set cursor to 0. On every entry, scan from the cursor for the next match, advance past it, write binds and return true. On exhaustion, set every variable in binds to UNSET and return false. On redo, the variables in binds count as unbound for matching.",
+    "Build the runner with previous and next labels, then END (true forward, false on redo, previous = its block start), then YIELD as the upper bound of the top-level run.",
+    "Build the NOT, OPTIONAL and SKIP_IF_UNSET block instructions, each running the range between itself and its END.",
+    "Build the compiler: order the terms, compute each instruction's binds from the static mask, insert a candidate generator where needed, wrap terms that read maybe variables, and append YIELD.",
+    "Add tracing of instruction index, forward or redo, mask and values, and compare results against a brute-force evaluator."
   ],
-  "integration": "All rules in this section are **proposed** unless marked observed.\n\n**Run loop (observed shape).** `ok = eval(i, redo)`; `j = ok ? next[i] : prev[i]`; `redo = j < i`; `i = j`. Stop with failure when `i <= low`, and with success when `i == last`. Start with i=0, low=-1, redo=false, last=index of YIELD. After emitting, resume at i=last-1 with redo=true. If there are no instructions before YIELD, emit nothing.\n\n**AND.** On first entry, build the ID by substituting constants and variables in boundMask; every other variable becomes a wildcard. Never infer boundness from slot contents, which may be stale after backtracking. If the source is bound, look up its table; otherwise iterate the index list. For each candidate position, write unbound first/second variables from the matched pair, write the source if unbound, and return true. On redo, take the next position, then the next table (only when the source was unbound). If the same unbound variable occurs in first and second, follow with PAIR_EQ. If the source variable is also an element, resolve it as an entity and test containment (CONTAIN).\n\n**EACH.** Iterate rows `offset` to `offset+count-1`, writing the entity; fail when exhausted. Define count as the real row count, with no zero-means-all shortcut.\n\n**Ordering.** Emit constant-source positive terms first. Then, in declaration order, if the written set is nonempty and the current AND term has variables but none written, move forward the first later AND term that has a written variable or no variables. Never move a negation before the bindings it reads, and never reorder across optional or scope boundaries.\n\n**NOT.** For BEGIN at b and END at e: BEGIN.next=e, END.prev=b. On first entry, run the body with low=b, start b+1, last=e; return its negation. On redo, fail. END succeeds going forward and fails on redo. Restore the compile-time written set after the block.\n\n**OPTIONAL.** Use the same labels. On first entry, run the body and remember whether it matched; return true either way. If unmatched, set its new variables and field IDs to UNSET. On redo, fail if unmatched; otherwise resume the body at e-1 with redo=true and return that result. This is simpler than the observed version, which also tracks source-range changes.\n\n**Traversal.** For a bound source, `find(x)` tests each target y of x over the relation: if y owns the ID, return y; otherwise recurse. SELF_UP tests x first. Cache key is (relation, ID, x), with states VISITING, FOUND(owner) and ABSENT. Unlike the observed ready flag, do not commit ABSENT for nodes whose search hit a VISITING node. Alternatively, use a fresh BFS per query until tests pass. For an unbound source, BFS reverse edges from every owner, with one visited set per matched ID per iterator; SELF_UP includes owners. Bind single-row ranges. For a minimal version, process multiple relationship targets in ID order and report the first owner.\n\n**Fallback.** If there is no edge for the relation, UP fails and SELF_UP behaves as AND. Batch trivial terms, result caches and specialized hierarchy opcodes are later tuning.",
-  "cost": "**Derived, not measured.** For an AND instruction, dispatch calls = times entered + successful matches returned, when each entry is run to exhaustion. Total join work is therefore driven by the number of partial bindings, so put selective, connected terms first.\n\n**Memory per iterator.** With O ops and V variables, assume 32 bytes of context per op, an 8-byte static mask per op (stored in the program) and 16 bytes per binding: about 32·O + 16·V bytes. For O=4 and V=3 that is 176 bytes, excluding caches.\n\n**Traversal.** A BFS costs O(N+E) time and O(N) memory per matched ID, where N and E are reachable nodes and edges.\n\n**Profiling plan.** Count entries, successes and redos per instruction (the observed debug build counts by instruction and redo flag). Also count tables scanned and cache hits. Time select-heavy, test-heavy and deep-hierarchy workloads separately, comparing declared order with reordered plans.",
-  "risks": "- **Only the first result, or an endless repeat:** redo restarts a cursor, or `prev` labels are wrong. Trace (i, redo, result).\n- **Missing results after backtracking:** a stale binding is treated as bound. Check that ID construction uses boundMask.\n- **One result per table where several are expected:** matched positions within a table are not advanced, or EACH is missing.\n- **Negation changes results with term order:** it ran before its variables were bound. Validate at compile time.\n- **Order-dependent traversal results in cycles:** a provisional \"absent\" was memoized. Compare against uncached search from each node.\n- **Duplicate traversal results:** several owners reach the same node. Check the visited set scope.\n- **Stale or invalid rows:** the world changed during iteration. Add a version check.",
-  "fixture": "Tables in index order:\n- T1 [alice]: (LivesIn,Earth), (Likes,bob)\n- T2 [bob]: (LivesIn,Earth)\n- T3 [carol]: (LivesIn,Earth), (Likes,dave)\n- T4 [dave]: (LivesIn,Mars)\n\nQuery: LivesIn($this,$p), Likes($this,$f), LivesIn($f,$p).\n\nProgram: 0 selects (LivesIn,$p) into `this`; 1 tests (Likes,$f) on `this`; 2 tests (LivesIn,$p) on f's table; 3 is YIELD.\n\nTrace:\n- T1: p=Earth, f=bob, bob has (LivesIn,Earth), so yield. Instructions 2 and 1 then exhaust.\n- T2: p=Earth, no Likes.\n- T3: p=Earth, f=dave, but dave lives on Mars, so fail.\n- T4: p=Mars, no Likes.\n- Instruction 0 exhausts and the cursor becomes -1.\n\nCalls, as entries + successes: instruction 0 is 1+4=5; instruction 1 is 4+2=6; instruction 2 is 2+1=3.\n\n**Expected:** exactly one result: this={alice}, p=Earth, f=bob. Dispatch counts are 5, 6, 3 (YIELD excluded).",
-  "test": "These are acceptance checks to implement; none were run.\n\n**Normal.** The fixture gives exactly the stated tuple and counts. A second iterator gives the same.\n\n**Multiplicity.** Add (Likes,dave) to alice, updating her table: results stay one. Then move dave to Earth: expect (alice,bob), (alice,dave) and (carol,dave).\n\n**Boundaries.** Unknown relation and empty query give zero results and terminate. A 65th variable is rejected. Likes($x,$x) returns only self-likers.\n\n**Control.** Adding not Likes($this,$_) to LivesIn($this,Earth) returns bob only. Making Likes($this,$f) optional returns alice and carol with f, and bob once with f UNSET.\n\n**Traversal.** For c ChildOf b ChildOf a, with Light on a: SELF_UP returns a, b, c once each, and UP returns b, c. Testing each bound source must agree with unbound enumeration. In a two-node cycle with no Light, both queries terminate empty; with Light on one node, visit order must not change the result.\n\n**Regression.** Compare results as multisets against a brute-force evaluator on random small worlds, with every legal term order.",
+  "integration": "Everything here is proposed.\n\n**Runner.** `run(lo, hi, start, redo)` sets pc to start and loops:\n- If pc equals hi, return true.\n- Otherwise execute pc with the redo flag.\n- On true, set pc to next[pc] and clear redo.\n- On false, set pc to prev[pc] and set redo. If pc < lo, return false.\n\nFor ordinary instructions, next is pc+1 and prev is pc−1. A block start has next = its END. An END has prev = its block start. The instruction after END has prev = END.\n\n**Iterator.** The first call runs `run(0, Y, 0, false)`, where Y is the YIELD index. Later calls run `run(0, Y, Y−1, true)`. After a false result, stay exhausted. An empty conjunction (Y = 0) yields once.\n\n**Blocks**, with block start b and END e:\n- NOT forward: `found = run(b+1, e, b+1, false)`. Clear all block binds and return not found. Redo returns false.\n- OPTIONAL forward: run the same way and store alive = found. If not found, clear the block binds. Return true.\n- OPTIONAL redo: if not alive, return false. Otherwise `found = run(b+1, e, e−1, true)`. If not found, set alive false and clear. Return found.\n- SKIP_IF_UNSET forward: if any guarded variable is UNSET, set skipped, clear the wrapped binds and return true. Otherwise clear skipped and return the block's forward result.\n- SKIP_IF_UNSET redo: return false if skipped, else resume the block at e−1.\n\n**Compiler rules.**\n1. Start with bound = 0 and maybe = 0.\n2. Emit And terms with constant sources first. Then take terms in written order, except: if bound is nonzero and the current And term has variables but none are bound, emit a later And term that has no variables or at least one bound variable.\n3. Do not move terms across Not or Optional.\n4. For Not or Optional with an unbound source variable, first emit a generator over all distinct source IDs, and add that variable to bound.\n5. binds = term variables minus bound.\n6. If a term reads a maybe variable, put the guard outside any Not or Optional block. The new variables of a guarded term join maybe.\n7. After MATCH or OPTIONAL, add binds to bound. For OPTIONAL, also add them to maybe. After NOT, restore bound.\n8. Reject queries with more than 64 variables.\n\nOr is an extension. A known-source Or can stop at the first success. An unknown-source Or needs duplicate suppression and cleanup of variables bound by only some branches.\n\nThere are no tuned numeric parameters. The fallback for a missing index is a full scan with identical filtering.",
+  "cost": "Derived for the proposed design, not measured.\n\n**Time.** Work is roughly the sum over instructions of (forward entries × candidate-list length), plus clearing block binds. For k joins with up to L candidates each, the worst case is O(L^k). Testing a fully bound term with a (source, relation) index costs O(targets for that pair), or O(1) if you add a full-triple hash.\n\n**Memory.** With 32-bit IDs, the values array is 256 B. Assuming 16 B of state per instruction, 128 instructions need 2 KiB. Each index adds O(F) references for F facts. Iteration needs no allocation if state is preallocated. Recursion depth equals block nesting.\n\n**Profiling plan.** Count entries, redos, candidates examined and results per instruction. Vary fan-out and term order on fixed data. A high count of candidates per result at one instruction points to a missing index or poor ordering. Time the runs only after results match brute force.",
+  "risks": "- **A second result uses a stale optional value.** A block failed or a skipped term left its binds set. Trace values at block exit.\n- **A variable is unexpectedly UNSET after backtracking.** An instruction cleared a variable it did not introduce. Check that binds was computed against bound.\n- **Results repeat forever or restart.** Redo reinitializes a cursor. Log the redo flag and cursor.\n- **Negation rejects everything or binds its locals.** Its source had no generator, or bound was not restored after NOT.\n- **Duplicate rows.** Possible from unprojected existential variables inside positive terms or from a naive Or. Decide whether your output is a bag or a set.\n- **Wrong matches for (X, rel, X).** Repeated unbound slots were assigned independently.\n- **Poor scaling.** Term order generates a Cartesian product. Compare candidate counts across orders.\n- **Crashes or skipped facts.** The store changed during iteration. Add a version check.",
+  "fixture": "Facts, in insertion order:\n1. (alice, is, Person)\n2. (bob, is, Person)\n3. (carol, is, Person)\n4. (alice, likes, apples)\n5. (alice, likes, pears)\n6. (bob, likes, pears)\n7. (carol, likes, apples)\n8. (carol, banned, yes)\n9. (alice, eats, pears)\n10. (pears, is, Fruit)\n\nQuery: (x, is, Person), (x, likes, y), NOT (x, banned, yes), OPTIONAL (x, eats, z), (z, is, Fruit). Bits are x=1, y=2, z=4.\n\nProgram:\n- 0: MATCH Person, binds 1.\n- 1: MATCH likes, binds 2.\n- 2–4: NOT, MATCH banned, END.\n- 5–7: OPTIONAL, MATCH eats (binds 4), END.\n- 8–10: SKIP_IF_UNSET z, MATCH Fruit (binds 0), END.\n- 11: YIELD.\n\nThe mask goes 0 → 1 → 3 → 7, and maybe = 4.\n\nTrace: instruction 0 sets x=alice, and instruction 1 sets y=apples. The banned match fails, so NOT succeeds. OPTIONAL sets z=pears. The Fruit test passes.\n\nExpected results, exactly in this order:\n1. (alice, apples, pears)\n2. (alice, pears, pears)\n3. (bob, pears, UNSET)\n\nCarol produces nothing. The fourth call reports exhaustion.\n\nVariant: remove fact 10. Alice's z is set but fails the Fruit test. OPTIONAL then has no other eats match and backtracks without inventing an empty alternative. The only result is (bob, pears, UNSET).",
+  "test": "These are tests to run; none have been executed.\n\n**Normal.** Run the fixture and require the exact three rows in order, then exhaustion on two further calls.\n\n**Boundaries.**\n- Empty store with a positive term gives no rows.\n- An empty conjunction gives one row.\n- (X, rel, X) returns only self-facts.\n- Variable index 63 binds and clears correctly using 64-bit shifts.\n- A 65th variable is rejected.\n- Optional with zero, one and two matches gives one, one and two continuations.\n- Not with an otherwise unbound source enumerates only sources lacking the fact.\n\n**Regressions.**\n- The variant without fact 10 returns only the bob row.\n- Put an entity with a successful Optional before one without, and require the latter's z to be UNSET.\n- Nest Not inside a guard and confirm that redo terminates.\n\n**Differential.** Generate small random stores (at most 6 IDs, 20 facts, 4 terms). Evaluate by nested loops over all facts in the compiler's emitted term order, with the same Optional and skip rules. Require equal result multisets and log the seed on failure. Also require identical multisets with indices enabled and disabled.",
   "evidence": [
     {
       "path": "src/query/engine/eval.c",
-      "start": 1760,
-      "end": 1818,
+      "start": 1756,
+      "end": 1814,
       "symbol": "flecs_query_run_until"
     },
     {
@@ -39,143 +40,144 @@
     },
     {
       "path": "src/query/engine/eval.c",
-      "start": 380,
-      "end": 413,
+      "start": 381,
+      "end": 414,
       "symbol": "flecs_query_and"
     },
     {
       "path": "src/query/engine/eval.c",
       "start": 82,
       "end": 137,
+      "symbol": "remaining"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 224,
+      "end": 261,
       "symbol": "flecs_query_set_match"
     },
     {
       "path": "src/query/engine/eval.c",
-      "start": 1038,
-      "end": 1075,
+      "start": 1039,
+      "end": 1076,
       "symbol": "flecs_query_each"
     },
     {
-      "path": "src/query/compiler/compiler_term.c",
-      "start": 500,
-      "end": 550,
-      "symbol": "flecs_query_insert_each"
-    },
-    {
-      "path": "src/query/compiler/compiler.c",
-      "start": 467,
-      "end": 510,
-      "symbol": "flecs_query_term_is_unknown"
-    },
-    {
-      "path": "src/query/compiler/compiler.c",
-      "start": 1225,
-      "end": 1282,
-      "symbol": "flecs_query_term_next_known"
-    },
-    {
-      "path": "src/query/compiler/compiler.c",
-      "start": 945,
-      "end": 991,
-      "symbol": "flecs_term_match_multiple"
-    },
-    {
-      "path": "src/query/compiler/compiler.c",
-      "start": 1398,
-      "end": 1416,
-      "symbol": "EcsQueryYield"
-    },
-    {
       "path": "src/query/engine/eval.c",
-      "start": 1329,
-      "end": 1351,
+      "start": 1330,
+      "end": 1352,
       "symbol": "flecs_query_run_block"
     },
     {
       "path": "src/query/engine/eval.c",
-      "start": 1423,
-      "end": 1480,
-      "symbol": "flecs_query_run_until_for_select_or"
+      "start": 1559,
+      "end": 1596,
+      "symbol": "flecs_query_optional"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1414,
+      "end": 1473,
+      "symbol": "test_ctx"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1516,
+      "end": 1545,
+      "symbol": "flecs_query_with_or"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1078,
+      "end": 1089,
+      "symbol": "flecs_query_reset"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1283,
+      "end": 1328,
+      "symbol": "flecs_query_var_reset"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1598,
+      "end": 1631,
+      "symbol": "EcsWildcard"
+    },
+    {
+      "path": "src/query/engine/eval.c",
+      "start": 1151,
+      "end": 1175,
+      "symbol": "flecs_query_setthis"
     },
     {
       "path": "src/query/compiler/compiler_term.c",
-      "start": 338,
+      "start": 340,
       "end": 366,
       "symbol": "EcsQueryReset"
     },
     {
-      "path": "src/query/engine/eval_up.c",
-      "start": 193,
-      "end": 252,
-      "symbol": "next_down_entry"
+      "path": "src/query/compiler/compiler_term.c",
+      "start": 183,
+      "end": 217,
+      "symbol": "EcsQueryIfVar"
     },
     {
-      "path": "src/query/engine/eval_up.c",
-      "start": 594,
-      "end": 620,
-      "symbol": "flecs_query_self_up"
+      "path": "src/query/compiler/compiler_term.c",
+      "start": 788,
+      "end": 827,
+      "symbol": "flecs_query_select_all"
     },
     {
-      "path": "src/query/engine/trav_up_cache.c",
-      "start": 206,
-      "end": 228,
-      "symbol": "flecs_trav_table_up"
+      "path": "src/query/compiler/compiler_term.c",
+      "start": 1500,
+      "end": 1516,
+      "symbol": "flecs_query_insert_pair_eq"
     },
     {
-      "path": "src/query/engine/trav_up_cache.c",
-      "start": 124,
-      "end": 175,
-      "symbol": "flecs_trav_type_offset_search"
+      "path": "src/query/compiler/compiler.c",
+      "start": 1255,
+      "end": 1282,
+      "symbol": "flecs_query_term_is_unknown"
     }
   ],
   "files": [
-    "src/query/engine/eval.c#L1760-L1818",
+    "src/query/engine/eval.c#L1756-L1814",
     "src/query/compiler/compiler_term.c#L99-L117",
-    "src/query/engine/eval.c#L380-L413",
+    "src/query/engine/eval.c#L381-L414",
     "src/query/engine/eval.c#L82-L137",
-    "src/query/engine/eval.c#L1038-L1075",
-    "src/query/compiler/compiler_term.c#L500-L550",
-    "src/query/compiler/compiler.c#L467-L510",
-    "src/query/compiler/compiler.c#L1225-L1282",
-    "src/query/compiler/compiler.c#L945-L991",
-    "src/query/compiler/compiler.c#L1398-L1416",
-    "src/query/engine/eval.c#L1329-L1351",
-    "src/query/engine/eval.c#L1423-L1480",
-    "src/query/compiler/compiler_term.c#L338-L366",
-    "src/query/engine/eval_up.c#L193-L252",
-    "src/query/engine/eval_up.c#L594-L620",
-    "src/query/engine/trav_up_cache.c#L206-L228",
-    "src/query/engine/trav_up_cache.c#L124-L175"
+    "src/query/engine/eval.c#L224-L261",
+    "src/query/engine/eval.c#L1039-L1076",
+    "src/query/engine/eval.c#L1330-L1352",
+    "src/query/engine/eval.c#L1559-L1596",
+    "src/query/engine/eval.c#L1414-L1473",
+    "src/query/engine/eval.c#L1516-L1545",
+    "src/query/engine/eval.c#L1078-L1089",
+    "src/query/engine/eval.c#L1283-L1328",
+    "src/query/engine/eval.c#L1598-L1631",
+    "src/query/engine/eval.c#L1151-L1175",
+    "src/query/compiler/compiler_term.c#L340-L366",
+    "src/query/compiler/compiler_term.c#L183-L217",
+    "src/query/compiler/compiler_term.c#L788-L827",
+    "src/query/compiler/compiler_term.c#L1500-L1516",
+    "src/query/compiler/compiler.c#L1255-L1282"
   ],
   "blobs": {
-    "src/query/compiler/compiler.c": "364b951c82f47a3cdd21eb21a1be1324f364d286",
+    "src/query/engine/eval.c": "e8d5337eb0068cefb808c6682c2e4da193b03503",
     "src/query/compiler/compiler_term.c": "1cc49ecb3a16b0dd383c9a02239710a69d0946ac",
-    "src/query/engine/eval.c": "d1c503d32ddbcfff9f0d7a7632ec1568c529815c",
-    "src/query/engine/eval_up.c": "4d38b9c87d1ca48bd55d546a8d6f2ec4e6b939f2",
+    "src/query/compiler/compiler.c": "4fd5ebf4e20effc15a0e382672878765ff39d586",
+    "src/query/engine/eval_up.c": "3f7e26776f71b7bc4954b1647ac2438e5020ae54",
     "src/query/engine/trav_up_cache.c": "1b122302d56fa1ea1052c9e751cb0790a48a5691"
   },
   "verify": {
-    "score": 0.917,
-    "supported": 22,
-    "unsupported": 2,
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
     "contradicted": 0,
-    "flagged": [
-      {
-        "section": "contract",
-        "claim": "Rejecting more than 64 variables is not one of the simplifications chosen by the guide, implying an upstream limit of 64.",
-        "verdict": "unsupported",
-        "note": "The lines enforce FLECS_QUERY_VARIABLE_COUNT_MAX but never show its value."
-      },
-      {
-        "section": "integration",
-        "claim": "Under the observed run-loop shape, execution starts at i=0 with low=-1 and, after emitting, resumes at last-1 with redo true.",
-        "verdict": "unsupported",
-        "note": "The top-level iterator that starts and resumes the program is not among the supplied lines."
-      }
-    ],
+    "flagged": [],
     "overlap": 0,
     "auditor": "claude:claude-sonnet-5-6",
-    "at": "2026-12-23T14:04:55.606Z"
+    "at": "2026-12-25T06:42:41.239Z"
   },
   "brief": "In-engine isometric view of a fortress courtyard, with one archer on a tower flying a plain red banner as the clear subject. A thin cyan overlay searches link by link from archer to tower to banner. Failed trails from other archers stop at towers with blue banners and hook back to the last fork; only the complete path glows, outlining its archer in gold. Muted surroundings, bold shapes. No text, numbers, logos or interface."
 }
