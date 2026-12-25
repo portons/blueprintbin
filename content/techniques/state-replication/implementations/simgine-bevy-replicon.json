@@ -7,232 +7,212 @@
   "tech": "Rust",
   "license": "Apache-2.0",
   "origin": "pipeline",
-  "verified_at": "2026-12-24",
-  "needs": "An authoritative entity store with per-component write versions, stable entity IDs, a shared component codec registry, a monotonic clock, and separate ordered-reliable and unordered-unreliable message queues; in-memory queues suffice for the first build.",
-  "mechanism": "Observed: the server captures one ECS system tick per replication pass. For each client, it compares known components against that client's entity ECS baseline, skipping hidden or Once components. For eligible changes it sends when priority × (current replication tick − entity baseline replication tick) ≥ 1, unless an insertion or removal bypasses the gate. An insertion is detected before scanning component values so iteration order cannot suppress a mutation. New entities, insertions, and removals take the reliable path, absorbing that entity's collected mutations. During collection, update_ticks stores both entity baselines and any carried diff cursors, before updates.send is called—not when the channel accepts the batch. Ordinary mutations can use a shared cached full snapshot when no cursor is present, or a client-specific serialization call with a cursor. Pending mutations keep their archetype eligible for scanning without fresh writes, so a later pass can serialize current values again rather than retransmit old bytes. The client ACKs a mutation index after parsing its prefix and retaining the remaining bytes, not after decoding all components or applying them. Mutation application waits for the required update tick; an observer can defer it further. The server registers packet metadata containing both the replication tick and captured ECS tick, then hands each received index to the per-client tick table. The table removes that record, so a duplicate or unknown index does nothing. For each listed entity it still tracks, it advances the baseline to the packet's epoch pair only when the stored replication tick is older, and in that case also merges the packet's component set and stores its diff cursors. When a message cannot be read or applied, the client logs the failure, drops that message, and emits a replication error event that says whether it was an update or a mutation. Failures while applying carry the message tick; failures while reading the message prefix carry none.",
-  "contract": "Replication ticks count send epochs; ECS versions count change-detection epochs; neither is wall time. Send timestamps and ACK expiry use real elapsed time, and packet budgets are in bytes. The server owns per-client entity membership, baselines and cursors, a latest structural tick, and indexed outstanding mutation records. Per-pass message builders reference serialized byte ranges until packing; the client owns retained message bytes, the server-to-local entity map, and entity confirmation history. Reliable output contains flags, tick, and flagged sections for userdata, mappings, despawns, removals and changes. Mutation output contains flags, index, required update tick, current replication tick, optional userdata and split count, then entity records with byte lengths. The supplied paths dispatch to registered serializers and writers; payload coordinates, units and transforms are not established here. Entity ID translation is separate from payload interpretation. An entity record or related-entity mutation group is indivisible for splitting; the configured size is not a hard cap on a single message.",
+  "verified_at": "2026-12-25",
+  "summary": "Spawns, despawns, insertions and removals go on a reliable ordered stream, while value changes go on a lossy stream that is rebuilt from current state until ACKed and applied only after the structural tick it depends on.",
+  "needs": "You need:\n- An ECS or object store with stable entity IDs.\n- Per-component change stamps comparable against a stored stamp.\n- A fixed server tick.\n- Per-client connections offering a reliable ordered channel and an unreliable message channel, plus a client-to-server ACK path. The transport must fragment or reject oversized messages.\n- Serializers keyed by a component type ID.\n- A server-to-client entity ID map.\n- Wrap-safe tick comparison.",
+  "mechanism": "**Why it works.** Structure must arrive completely and in order. Ordinary values only need to converge. A lost value packet is never retransmitted as stored bytes. The server still sees the change as newer than the client's baseline and serializes the current value again.\n\n**Observed server state.** Each client tracks, per entity, a change-detection stamp (`system_tick`), a network `server_tick`, a component mask, a removal flag and diff cursors. It also tracks the last structural tick sent (`update_tick`) and, for each mutation message index, the ticks, timestamp and contained entities. The implementation of the ACK transition and of component removal inside this state is not in the supplied files.\n\n**Observed order.** ACKs are read before simulation output is collected. When the server tick changes, the server clears buffers, then collects ID mappings, despawns, removals and changes, then sends.\n\n**Observed classification.**\n- A visible component the client lacks is an insertion and goes to the structural message.\n- A known component is skipped if it is mode `Once`, hidden in a way that keeps the client's copy, or unchanged since the entity stamp.\n- Otherwise it is pending. Priority is the per-client value, else the entity value, else 1.0. It is sent if `priority × (server_tick − entity.server_tick) ≥ 1.0`, or if the entity has a pending insertion or removal.\n- With a new entity, insertion or removal, that entity's mutations are merged into the structural message. Its stamps advance immediately, its mask is extended, the removal flag is cleared and diff cursors advance.\n- Despawns and removals are written only for things the client was previously sent.\n\nPriority is measured from the acknowledged or structural baseline, not from the last send. Once an entity crosses the threshold, it stays eligible every tick until the baseline moves.\n\n**Observed dependency.** If a structural message is non-empty, `update_tick` becomes the current tick before mutations are packed. Each mutation message carries this `update_tick` and its own tick.\n\n**Observed packing.** A relation group is one indivisible chunk, and each unrelated entity is its own chunk. With `d = current_size mod max_size`, an addition fits if `d > 0` and `d + add ≤ max_size`. The packer flushes only if the current body is non-empty and neither order (new chunk after current, or current after header plus new chunk) fits. Every message gets its own index. A single oversized chunk stays whole.\n\n**Observed client.**\n- Structural messages apply in order, and applying one sets the client's update tick. A game hook may defer one, which blocks all later ones.\n- A mutation is retained and its index ACKed after its header parses, possibly before it is applied.\n- A mutation waits while its dependency is newer than the client's update tick. Buffered mutations are retried after each structural apply.\n- Buffer order is receive batch ascending, then message tick descending. Older batches go first because their data was ACKed and newer messages may omit it.\n- Per entity, only a tick newer than its last confirmed tick is written, unless history or diff handling asks for older data. History covers fewer than 64 ticks back.\n- Structural changes also set the entity's confirmed tick.\n\n**Observed expiry.** Records older than the timeout are cleaned by a timer with the same period (default 10 s), so they live between one and two timeouts.",
+  "differs": "The Mirror entry describes per-field dirty bits, generated codecs and setter hooks, with no per-client acknowledgement state. This design works at component granularity and keeps a baseline per client and entity, so a lost value is rebuilt from current state until ACKed. It also separates structural changes and orders them against values with a dependency tick. Pick it for lossy transports and per-client visibility, accepting more server memory and repeated bytes.",
+  "contract": "**Ticks.** `T` is the unsigned network tick. `S` is the local change stamp. Never mix them.\n\n**Server owns, per client:**\n- `baseline[entity] = {S, T, componentMask, removalPending}`\n- `lastStructuralT`\n- `nextIndex`\n- `inflight[index] = {S, T, sentTime, entityIds}`\n\n**Client owns:**\n- The server-to-client ID map.\n- `appliedStructuralT`.\n- `confirmedT[entity]`.\n- FIFO structural buffer and mutation buffer.\n\n**Structural message:** tick, then despawns, removals, and insertions or merged changes. The source also carries ID mappings and optional user bytes. Arrays need counts or lengths. The source omits the count only on the last section.\n\n**Mutation message:** flags, index, dependency `T`, message `T`, then repeated `{server entity, byte length, (type ID, payload)*}`. The byte length lets the client skip an unknown entity.\n\n**Lifetimes.** Baselines last until despawn, lost visibility or disconnect. In-flight records last until ACK or expiry. Reset everything on reconnect.\n\n**Units.** `max_size` is bytes, timeouts are seconds and priority is 1/ticks. The protocol is space-agnostic: values are opaque, but entity references inside them must be remapped.\n\n**Output.** The client world converges to the server's visible latest values. Intermediate values are not guaranteed.",
   "steps": [
-    "1. Build a full-scan reference with one always-visible integer component, generation-qualified entity IDs, and independent increasing replication and ECS counters. Start both counters at zero with empty client state. Use full snapshots first; omit diff codecs and visibility filtering in this reference.",
-    "2. After gameplay writes, capture the ECS version and collect mappings, despawns, removals, then changed values. For the reference's nonwrapping counters, select a write version w when baseline < w ≤ captured version. Route new entities and structural changes to reliable records, folding in eligible value changes for the same entity. Record structural baselines during collection, even for a new entity with no components.",
-    "3. Enqueue the reliable batch first. Then pack independent mutation records with the latest nonempty update tick as their dependency and a unique index per message. Register each index with its send epochs, elapsed timestamp and entity list before enqueueing. Retain metadata, not old payloads, for retry decisions.",
-    "4. On receipt, process reliable records in order and retry waiting mutations after each update. Retain accepted mutations and return their indices even if the structural gate is closed. For the snapshot reference, apply only newer entity ticks, skip missing entities, and feed resulting component writes and lifecycle events into the local world.",
-    "5. Implement the ACK rule explicitly: consume a matching outstanding index once; per live entity generation, advance the baseline to that record's epoch pair only if its replication tick is newer than the current baseline. Ignore unknown, duplicate and superseded records. Expire metadata without advancing baselines; reset all connection state on reconnect."
+    "Build stamps and IDs. Record a change stamp on every component write. Buffer despawns and removals as events, because current-state scans cannot see them. Keep the per-client baseline table.",
+    "Build the structural writer. Emit despawns and removals only for entries in the baseline, and remove them from it. Emit full values for components absent from the mask. When an entity has any insertion or removal, also include all its changed known components, then set its baseline S and T to now and clear removalPending.",
+    "Build the mutation writer. For other known entities, gather every component with a change stamp newer than baseline S. Apply the priority test once per entity and write the entity record whole. Skip empty records and empty relation groups.",
+    "Build packing and tracking. Set lastStructuralT first if the structural message is non-empty. Pack whole chunks with the modulo rule. Give each message a fresh index and store its entity list, S, T and send time.",
+    "Build the client. Apply structural messages in order. Parse and store each mutation, queue its ACK, then drain eligible mutations after every structural apply and once more at the end of the receive.",
+    "Build ACK and expiry handling. Advance baselines only forward, ignore unknown indices, and evict old records without touching baselines."
   ],
-  "integration": "Observed defaults: increment in FixedPostUpdate, mutation tracking off, ACK cleanup every 10 seconds using max(0, elapsed − 10 seconds) as the cutoff passed to the cleanup method. Priority uses client override, then entity priority, then 1.0. The client attempts older receive batches first and newer message ticks first within each batch; a deferred reliable head blocks later updates. Older entity data may still reach history-aware or diff-aware writers; marker history uses an age below 64 ticks. For observed packing, visit related groups before standalone entities. With positive byte limit M, let fit(s,a) mean s mod M > 0 and (s mod M) + a ≤ M. For current body B, new chunk C and header H, split a nonempty body only if neither fit(H+B,C) nor fit(H+C,B) holds. Recalculate index width per split; tracking reserves maximum count width while sizing and writes the actual count, including a header-only message when empty. Proposed reference choices: use M=1200 bytes for tests, expire records strictly older than the cutoff, and resnapshot the connection on reliable enqueue failure, invalid structural data or buffer exhaustion; do not silently discard already ACKed buffered mutations. The observed client sets its update tick at the start of application, before section decoding; the reference may instead validate the whole reliable batch before committing.",
-  "cost": "A full pass over E entities, C clients and K component types costs O(ECK) candidate checks plus serialization and output copies. At 1,000 entities, 16 clients and 4 components, the main loop has up to 64,000 component-client visits per pass before early skips. At 60 sends/s, two mutation messages per client per send, and 10 seconds without ACKs or cleanup, expect 19,200 packet records, excluding their entity lists. A sorted vector can shift O(Q) entries per insertion with Q buffered messages. Profile scan, serialization, packing and apply separately; log queued bytes and oldest outstanding age under controlled loss and deferral.",
-  "risks": "A mutation ACK with no visible change can be normal: compare its dependency against the client's update tick and inspect the deferred queue head. If a low-priority entity stalls forever, verify priority and that pending work is revisited without fresh writes. Oversized messages can result from indivisible chunks; measure encoded chunk sizes and configure transport fragmentation or constrain the schema. A mutation that fails while being applied has already been acknowledged, so once the server has processed that ACK it will not send the value again until the component is next written; subscribe to the error event and disconnect or resnapshot. Divergence after a reliable send error calls for checking whether collection already advanced the baseline and then resnapshotting.",
-  "fixture": "Client has applied update 9. Entity 7 has reference baseline (replication 10, ECS 100), local value 4, and priority 0.5. Its value becomes 8 at ECS write version 101. At replication tick 11, an unrelated reliable update is queued and delayed; entity 7 scores 0.5 × (11−10)=0.5, so no mutation is sent for it. At tick 12, capture ECS version 105: 100 < 101 ≤ 105 and the score is 1.0. Assign index 30 and dependency 11 to the snapshot. Deliver it first: expect ACK 30, one retained mutation, and value 4. After update 11 applies: expect an empty mutation buffer and value 8. The ACK moves the baseline to (12,105), the packet's epoch pair, not to (12,101); a second ACK 30 changes nothing.",
-  "test": "Run the fixture with deterministic queue delivery. Drop its first mutation and write value 9 before the next eligible pass; require the retry candidate to contain 9. Insert a second component while priority is zero; require both insertion and eligible mutation in one reliable batch and instrument the baseline write before the send call. For M=1200, require fit(10,1190) true, fit(10,1191) false and fit(1200,0) false. With tracking on and no records require one header-only message; with tracking off require none. Defer an ordered update ahead of another and require neither the later update nor its dependent mutation to apply early. Corrupt the body of one retained mutation: require one error event carrying its tick, removal from the buffer, and a server baseline that stays at the acknowledged epoch pair. These are acceptance checks, not executed results.",
+  "integration": "**Server tick order:**\n1. Process ACKs.\n2. Simulate.\n3. Increment T.\n4. Capture one S for the whole pass.\n5. Despawns, then removals, then changes.\n6. Send structural, then mutations.\n\nA removal must set `removalPending` and clear the mask bit. The source's removal helper is not shown, so this is the required behavior for your version.\n\n**ACK rule (proposed; the source body is not supplied).** Take `r = inflight.remove(index)`. For each listed entity that still has a baseline, if `r.T` is newer than `baseline.T`, set `baseline.T = r.T` and `baseline.S = r.S`. Do not copy mask bits, so a stale ACK cannot restore a removed component. If IDs can be reused, include a generation.\n\n**Client mutation rule:**\n- If `dependencyT` is newer than `appliedStructuralT`, keep the message.\n- Otherwise, for each entity record, skip it if the entity is unknown or `messageT` is not newer than `confirmedT`. Else write all its values and set `confirmedT = messageT`.\n- Drop the message after processing.\n\nThis minimal form omits history, diffs and deferral hooks. If you add diffs, you must also process older messages and keep acknowledged diff cursors.\n\n**Values.** Observed: default priority 1.0 and expiry timeout 10 s. Proposed: `max_size` 1200 bytes (the source's tests use it; production reads it per connection), 16-bit indices and a 64-bit mask, which limits you to 64 replicated types.\n\n**Fallbacks (proposed).**\n- ACKs may be unreliable, since a lost ACK only causes a resend.\n- On a malformed structural message, resynchronize or disconnect. Continuing can leave the worlds diverged. The source only logs and emits an error message here.\n- Bound both client buffers and disconnect on overflow. Never silently drop a mutation that was already ACKed.",
+  "cost": "**CPU.** A full scan is at most `K × E × C` component checks for K clients, E entities and C replicated components per entity. With K=32, E=2000 and C=4, that is 256,000 checks per tick. The source can skip whole archetypes with no changes, dirtiness or pending data. That optimization is optional here.\n\n**Bandwidth.** A single change is typically resent once per tick until its ACK is processed. At 60 Hz and 100 ms round trip, expect roughly 6–7 copies, more with loss or ACK delay.\n\n**Memory (assumed worst case).** No ACKs, one message per tick, 60 Hz, records lasting up to 20 s, 100 entities per record and 16 bytes per entry: `1200 × 100 × 16 ≈ 1.9 MB` per client, plus container overhead. Splitting into M messages increases the record count, not the total entity entries.\n\n**Profiling plan.** Count checks, resent bytes, in-flight entries, client buffer depth and ACK age. Run at 0%, 5% and 30% loss, with reordering and varied round-trip times. Nothing here has been measured.",
+  "risks": "| Symptom | Likely cause | Diagnose or fix |\n|---|---|---|\n| A value stays stale forever | Baseline advanced at send time, or ACKed data was discarded | Log baseline changes; advance only on structural send or ACK |\n| Value writes hit a missing component | Dependency tick ignored, or set after mutation packing | Log dependency against applied structural tick |\n| Values roll back | No per-entity newer-tick check | Reorder packets in a test |\n| Partial entity state | An entity split across messages, or only the newest changes sent | Send all changes since baseline as one record |\n| Removed component reappears | Stale ACK restores mask bits, or reordered mutation beats the removal | Check the confirmed tick set by the removal |\n| Endless bandwidth | ACKs lost or expired before arrival | Compare round-trip time with timeout; check index decoding |\n| Priority does not cap rate | Eligibility is relative to baseline | Track last-send tick separately if you need a cap |\n| Messages with no entities | Empty relation groups counted as chunks, which the source's chunk iterator does not filter | Filter them out |\n| Wrong record ACKed | Index wrapped while still in flight | Widen the index or bound in-flight records |",
+  "fixture": "Entity E has P and H, priority 1.\n\n| Tick | Server event | Message | Result |\n|---|---|---|---|\n| 10 | Spawn, P=1, H=100 | Structural T=10 | Server baseline 10, lastStructuralT 10; client confirmed 10 |\n| 11 | P=2 | Mutation #0: dep 10, T=11, {P=2} | Delayed in the network |\n| 12 | H=90 | Mutation #1: dep 10, T=12, {P=2, H=90} | Arrives; client ACKs 1; 10 is not newer than 10, so it applies; confirmed 12 |\n| 13 | ACK 1 processed | None | Baseline 12 |\n| later | #0 arrives | None | Client ACKs 0; 11 is not newer than 12, so no write; server ignores since 11 < 12 |\n| 14 | Insert Q=5, P=3 | Structural T=14: {P=3, Q=5} | Baseline 14, lastStructuralT 14; no mutation |\n| 15 | P=4 | Mutation #2: dep 14, T=15, {P=4} | Deliver before T=14: ACKed and buffered |\n| — | T=14 arrives | — | Apply structural, then #2 |\n\n**Exact final client state:** P=4, H=90, Q=5, confirmed 15, appliedStructuralT 14. Processing ACK 2 then moves the baseline to 15.\n\n**Packing, with max_size=1200 and header=5:**\n- Chunks 700 and 700: `705 + 700 > 1200` in both orders, giving 2 messages.\n- Chunks 1300 then 700: `1305 mod 1200 = 105`, and `105 + 700 = 805`, giving 1 message of 2005 bytes, which the transport fragments.",
+  "test": "These are tests to write; none have been run.\n\n**Normal.** Run the fixture with a scripted transport and assert every state in the table.\n\n**Boundaries:**\n- `fits(10, 1190, 1200)` is true and `fits(10, 1191, 1200)` is false.\n- `fits(1200, 0, 1200)` is false.\n- A lone 1300-byte chunk yields one message.\n- With priority 0.5 and baseline 10, nothing is sent at tick 11. It is sent at 12, and again at 13 if unACKed.\n- An insertion at tick 11 bypasses priority.\n- Test ordering across tick wrap.\n\n**Regressions:**\n- Drop every ACK for 25 s with a 10 s timeout. In-flight storage stays bounded and values still converge after ACKs resume.\n- Reorder a removal against an older mutation. The component stays absent.\n- Despawn, then deliver an old mutation. It is skipped by its length and later records in that message still apply.\n- Change a value after send but before ACK. It is sent again.\n\n**Soak.** Randomize loss, reorder and delay, then stop mutating and restore delivery. Every visible component must equal the server's within a bounded number of round trips, with empty buffers.",
   "evidence": [
     {
       "path": "src/server.rs",
-      "start": 115,
-      "end": 129,
-      "symbol": "mutations_timeout"
-    },
-    {
-      "path": "src/server.rs",
-      "start": 177,
-      "end": 211,
+      "start": 188,
+      "end": 201,
       "symbol": "collect_changes"
     },
     {
       "path": "src/server.rs",
       "start": 401,
-      "end": 447,
+      "end": 432,
       "symbol": "ack_mutate_message"
     },
     {
       "path": "src/server.rs",
-      "start": 809,
-      "end": 841,
+      "start": 96,
+      "end": 99,
+      "symbol": "mutations_timeout"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 551,
+      "end": 566,
+      "symbol": "add_despawn"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 659,
+      "end": 683,
+      "symbol": "remove_component"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 882,
+      "end": 899,
+      "symbol": "add_changed_entity"
+    },
+    {
+      "path": "src/server.rs",
+      "start": 945,
+      "end": 999,
       "symbol": "has_pending_replication"
     },
     {
       "path": "src/server.rs",
-      "start": 879,
-      "end": 924,
-      "symbol": "SerializeCtx"
-    },
-    {
-      "path": "src/server.rs",
-      "start": 935,
-      "end": 994,
-      "symbol": "base_priority"
-    },
-    {
-      "path": "src/server.rs",
-      "start": 995,
+      "start": 1000,
       "end": 1024,
-      "symbol": "add_diff_cursor"
+      "symbol": "add_inserted_component"
     },
     {
       "path": "src/server.rs",
       "start": 1038,
-      "end": 1084,
-      "symbol": "update_ticks"
+      "end": 1076,
+      "symbol": "starts_replication"
     },
     {
       "path": "src/server.rs",
       "start": 1166,
       "end": 1193,
-      "symbol": "set_diff_cursor"
+      "symbol": "update_ticks"
     },
     {
       "path": "src/server.rs",
-      "start": 1213,
-      "end": 1252,
-      "symbol": "send"
+      "start": 1214,
+      "end": 1247,
+      "symbol": "update_tick"
+    },
+    {
+      "path": "src/server/replication_messages/updates.rs",
+      "start": 194,
+      "end": 208,
+      "symbol": "take_added_entity"
     },
     {
       "path": "src/server/replication_messages/updates.rs",
       "start": 296,
-      "end": 352,
-      "symbol": "UpdateFlags"
+      "end": 349,
+      "symbol": "ServerChannel"
     },
     {
       "path": "src/server/replication_messages/mutations.rs",
-      "start": 158,
-      "end": 209,
-      "symbol": "can_pack"
-    },
-    {
-      "path": "src/server/replication_messages/mutations.rs",
-      "start": 213,
+      "start": 183,
       "end": 232,
       "symbol": "register_mutate_message"
     },
     {
       "path": "src/server/replication_messages/mutations.rs",
       "start": 249,
-      "end": 289,
-      "symbol": "MutateFlags"
+      "end": 285,
+      "symbol": "split_buffer"
     },
     {
       "path": "src/server/replication_messages/mutations.rs",
-      "start": 340,
+      "start": 358,
       "end": 363,
-      "symbol": "EntityChunks"
+      "symbol": "chunks_mut"
     },
     {
       "path": "src/server/replication_messages/mutations.rs",
       "start": 406,
-      "end": 432,
+      "end": 409,
       "symbol": "can_pack"
     },
     {
-      "path": "src/client.rs",
-      "start": 274,
-      "end": 331,
-      "symbol": "apply_buffered_mutations"
+      "path": "src/server/replication_messages/mutations.rs",
+      "start": 434,
+      "end": 460,
+      "symbol": "splitting"
     },
     {
       "path": "src/client.rs",
-      "start": 335,
-      "end": 371,
-      "symbol": "ServerUpdateTick"
+      "start": 282,
+      "end": 330,
+      "symbol": "buffered_updates"
     },
     {
       "path": "src/client.rs",
-      "start": 415,
-      "end": 433,
-      "symbol": "apply_update_message"
+      "start": 340,
+      "end": 354,
+      "symbol": "is_newer"
     },
     {
       "path": "src/client.rs",
-      "start": 495,
-      "end": 531,
-      "symbol": "buffer_mutate_message"
+      "start": 506,
+      "end": 528,
+      "symbol": "mutate_index"
     },
     {
       "path": "src/client.rs",
-      "start": 926,
-      "end": 964,
-      "symbol": "advance_checked"
+      "start": 898,
+      "end": 912,
+      "symbol": "confirm_tick"
     },
     {
       "path": "src/client.rs",
       "start": 990,
-      "end": 1040,
-      "symbol": "consume_or_write"
+      "end": 1001,
+      "symbol": "write_history"
     },
     {
       "path": "src/client.rs",
-      "start": 1186,
-      "end": 1208,
-      "symbol": "BufferedMutations"
-    },
-    {
-      "path": "src/client.rs",
-      "start": 398,
-      "end": 412,
-      "symbol": "try_apply_update"
-    },
-    {
-      "path": "src/client.rs",
-      "start": 1254,
-      "end": 1265,
-      "symbol": "ReplicationError"
-    },
-    {
-      "path": "src/shared/replication/client_ticks.rs",
-      "start": 58,
-      "end": 97,
-      "symbol": "ack_mutate_message"
-    },
-    {
-      "path": "src/shared/replication/client_ticks.rs",
-      "start": 102,
-      "end": 105,
-      "symbol": "cleanup_older_mutations"
+      "start": 1202,
+      "end": 1207,
+      "symbol": "partition_point"
     }
   ],
   "files": [
-    "src/server.rs#L115-L129",
-    "src/server.rs#L177-L211",
-    "src/server.rs#L401-L447",
-    "src/server.rs#L809-L841",
-    "src/server.rs#L879-L924",
-    "src/server.rs#L935-L994",
-    "src/server.rs#L995-L1024",
-    "src/server.rs#L1038-L1084",
+    "src/server.rs#L188-L201",
+    "src/server.rs#L401-L432",
+    "src/server.rs#L96-L99",
+    "src/server.rs#L551-L566",
+    "src/server.rs#L659-L683",
+    "src/server.rs#L882-L899",
+    "src/server.rs#L945-L999",
+    "src/server.rs#L1000-L1024",
+    "src/server.rs#L1038-L1076",
     "src/server.rs#L1166-L1193",
-    "src/server.rs#L1213-L1252",
-    "src/server/replication_messages/updates.rs#L296-L352",
-    "src/server/replication_messages/mutations.rs#L158-L209",
-    "src/server/replication_messages/mutations.rs#L213-L232",
-    "src/server/replication_messages/mutations.rs#L249-L289",
-    "src/server/replication_messages/mutations.rs#L340-L363",
-    "src/server/replication_messages/mutations.rs#L406-L432",
-    "src/client.rs#L274-L331",
-    "src/client.rs#L335-L371",
-    "src/client.rs#L415-L433",
-    "src/client.rs#L495-L531",
-    "src/client.rs#L926-L964",
-    "src/client.rs#L990-L1040",
-    "src/client.rs#L1186-L1208",
-    "src/client.rs#L398-L412",
-    "src/client.rs#L1254-L1265",
-    "src/shared/replication/client_ticks.rs#L58-L97",
-    "src/shared/replication/client_ticks.rs#L102-L105"
+    "src/server.rs#L1214-L1247",
+    "src/server/replication_messages/updates.rs#L194-L208",
+    "src/server/replication_messages/updates.rs#L296-L349",
+    "src/server/replication_messages/mutations.rs#L183-L232",
+    "src/server/replication_messages/mutations.rs#L249-L285",
+    "src/server/replication_messages/mutations.rs#L358-L363",
+    "src/server/replication_messages/mutations.rs#L406-L409",
+    "src/server/replication_messages/mutations.rs#L434-L460",
+    "src/client.rs#L282-L330",
+    "src/client.rs#L340-L354",
+    "src/client.rs#L506-L528",
+    "src/client.rs#L898-L912",
+    "src/client.rs#L990-L1001",
+    "src/client.rs#L1202-L1207"
   ],
   "blobs": {
     "src/server.rs": "dc3633b1e312bff5ca75a46f8a246f0b70aebc44",
     "src/server/replication_messages/updates.rs": "4a9b81df743b94acba4747b4f1986a3d271e3004",
     "src/server/replication_messages/mutations.rs": "5536aae54db892a2839ecc87bbb86fa4024705fb",
-    "src/client.rs": "eda464ec54522238bca7f0635490482d05f418b8",
-    "src/shared/replication/client_ticks.rs": "55fe759591abad247e40ea2332f91e494af21543"
+    "src/client.rs": "eda464ec54522238bca7f0635490482d05f418b8"
   },
   "verify": {
     "score": 1,
-    "supported": 30,
+    "supported": 27,
     "unsupported": 0,
     "contradicted": 0,
     "flagged": [],
     "overlap": 0,
-    "auditor": "claude",
-    "at": "2026-12-24T06:38:26.263Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:31:04.210Z"
   },
-  "brief": "Show one bright delivery rover turning on a dark warehouse floor. In a thin cyan overlay, connect its solid server pose to two faint client outlines lagging by different amounts. Place a small wireframe baseline behind each outline, with a short arc marking the accumulated change. Send a narrow pulse along each arc; on one branch, show a newly attached cargo crate and the pose change traveling together inside a thicker outline. No text, numbers, logos, or interface.",
-  "summary": "Send structural changes reliably and in order, and send ordinary component mutations separately with packet ACKs and a structural dependency tick."
+  "brief": "Show one bright delivery rover turning on a dark warehouse floor. In a thin cyan overlay, connect its solid server pose to two faint client outlines lagging by different amounts. Place a small wireframe baseline behind each outline, with a short arc marking the accumulated change. Send a narrow pulse along each arc; on one branch, show a newly attached cargo crate and the pose change traveling together inside a thicker outline. No text, numbers, logos, or interface."
 }

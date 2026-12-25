@@ -1,0 +1,171 @@
+{
+  "id": "path-tracing--samg-coder-iso-native",
+  "technique": "path-tracing",
+  "variant": "opacity micromaps with voxel fallback",
+  "repo": "SamG-Coder/iso-native",
+  "sha": "5df43f7b8c40604b5d391e4002b2db947dba76bf",
+  "tech": "C++ / SLANG",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Trace real plant triangles in hardware, cutting leaf shapes with 2-state opacity micromaps, and on cards without ray tracing march block-sparse voxel bricks with octant jump codes and stochastic opacity.",
+  "needs": "- A GPU API with bottom- and top-level acceleration structures, inline ray queries, opacity micromaps and GPU buffer addresses (the source uses Vulkan).\n- Compute shaders with integer textures and storage buffers.\n- Indexed plant meshes with positions, UVs, vertex colours, an RGBA albedo image and a per-part leaf flag.\n- Metre units, Y up. Plants are placed with yaw, uniform scale and translation.\n- A terrain height function for the fallback.",
+  "mechanism": "**Outlines (observed).** A texel is cut when its alpha is below 0.43·255, so 109 is cut and 110 is kept. UVs wrap by their fractional part and use the nearest texel by truncation.\n- If a part's image has no cut texel, all its triangles are solid.\n- Otherwise, with T the longest UV edge in texels, the level is L = clamp(ceil(log2(max(1, T/2.5))), 0, 6). This gives 4^L micro-triangles.\n- One sample at each micro-triangle's centroid sets bit i (byte i/8, bit i mod 8) to 1 if kept.\n- All ones means solid and all zeros means open. Neither stores bits. A mixed result appends {byte offset, level} and the bit bytes.\n- Triangles of one part whose six UV numbers, each rounded to 1/8192, match share the result.\n\n**Curve order.** The source computes it with bit operations. An equivalent recursion for corners (A,B,C), with edge midpoints AB, BC, AC, lists four children in this order:\n0 = (A, AB, AC); 1 = (AC, BC, AB); 2 = (AB, B, BC); 3 = (BC, AC, C).\nRecurse with each child's own corner order. The most significant base-4 digit of i picks the first split. I checked this by hand against the source formula at levels 1 and 2 only.\n\n**Hardware path (observed).** A species with any non-solid triangle gets a per-triangle micromap index buffer (stored bit pattern, or a solid/open sentinel) attached to its geometry. An all-solid species is flagged opaque instead. So the hardware resolves every leaf test, and the shader calls the ray query's proceed once. That this is sufficient because no candidate ever needs shader confirmation is an inference.\n\n**Hit data.** Each triangle has a colour word and a normal word. Each instance has a custom index. For a plant it is the position of a record appended for that placement. The record holds the species' triangle-data address and that placement's sine and cosine. Every ground instance instead carries the constant GROUND_HIT.\n\n**Voxel path (observed consumer only).** A brick is a box of 8×8×8-voxel blocks with a directory word per block. A word below FILLED is an empty block holding jump codes. Otherwise it locates a stored block in an atlas 32 blocks wide and high (x 5 bits, y 5 bits, z the rest). A voxel word holds red, green, blue and opacity from the low byte up. Opacity 0 means its other 24 bits are jump codes.\n\nJump words hold eight 3-bit codes. The octant is xpos + 2·ypos + 4·zpos, and the code starts at bit 3·octant. Codes 0–7 mean 1,2,3,4,6,8,12,16 voxels for an empty voxel, and 8,10,12,14,16,24,32,38 for an empty block. The distance applies on all three axes, from the voxel's or block's corner on the side the ray comes from. An occupied voxel advances 1.\n\nOne random u is drawn per brick traversal. Transmittance starts at 1, is multiplied by (1 − a/255), and the hit occurs when it drops below u. This reproduces the probability of independent per-voxel tests.\n\n**Limits.** The voxelizer, jump-code builder, path selection, structure headers and most ray call sites are not in the supplied files.",
+  "differs": "Unlike the godot and tinybvh entries, which cover software grid traversal and CPU or SIMD BVH building, this one leaves acceleration-structure construction to the driver and spends its effort on baking leaf outlines into 2-state micromaps. Its fallback is close to hearth-and-levy's octant-coded bricks and stochastic opacity. Pick this when you want exact triangle silhouettes on ray tracing hardware and can maintain two representations. Pick a voxel-only design for one code path.",
+  "contract": "**Per species.** Object-space float3 positions, uint32 indices, one int32 micromap index and one {colour u32, normal u32} per triangle, micromap entries and bit bytes. Micro-triangle barycentrics follow the triangle's index-buffer corner order, which must match the UV order used to sample.\n\n**Colour word.** Each channel is round(255·sqrt(clamp(v,0,1))), with v the linear mean texture colour times the mean vertex colour. Red is the low byte. The top byte is 0 for leaf and 255 otherwise. Decode by squaring the channel/255.\n\n**Normal word.** The object-space face normal (up if degenerate), octahedrally encoded in two signed 16-bit numbers scaled by 32767, x low. A zero normal returned by shading marks a leaf.\n\n**Rotation.** For object normal n: world = (c·nx + s·nz, ny, c·nz − s·nx). On the CPU, with M the 3×4 transform, c = M[0][0]/k, s = M[0][2]/k, k = max(1e-9, hypot(M[0][0], M[0][2])).\n\n**Hit output.** Distance in metres along a unit direction, negative on miss. The hardware path adds a primitive index and source id. The voxel path returns the voxel word plus source = brickIndex·64 + face code, with all ones meaning ground.\n\n**Ownership (proposed).** The species owns its geometry data, micromap and structure for as long as any instance references them. Keep the triangle-data buffer alive too, because records hold its raw address. The scene owns instances, records and ground structures. Destroy resources only after in-flight GPU work finishes.",
+  "steps": [
+    "Bake outlines on the CPU. Per part, test for any cut texel. Per triangle, look up the UV cache, choose L, sample centroids in curve order, then classify as solid, open or stored. For colour, take N = clamp(floor(T²/8), 4, 64) samples: s = frac((i+0.5)·0.7548776662), t = frac((i+0.5)·0.569840291), replaced by (1−s, 1−t) if s+t > 1. These are the weights of corners 1 and 2. Skip cut texels, convert sRGB to linear and average. Use 0.1 grey if none survive.",
+    "Build each species. Upload the data. If stored patterns exist, build a 2-state micromap (prefer fast trace) from the bit bytes and entry list, with per-level usage counts of entries. Attach it with the int32 index buffer, read as 32-bit indices, and usage counts over triangles that reference stored patterns. Vulkan's special values are -1 fully transparent and -2 fully opaque; the source's sentinel values are not shown, so confirm these in your headers. If every triangle is solid, set the opaque geometry flag instead.",
+    "Compact species structures. Build with fast-trace and allow-compaction into a full-size allocation, barrier, query the compacted size, wait, allocate that size and copy in compact mode. Align scratch to the device requirement.",
+    "Build the ground and top level. Each chunk is an opaque N×N quad grid sharing one index buffer. With side = vertices per row (presumably N+1) and a = z·side + x, the triangles are (a, a+side, a+1) and (a+1, a+side, a+side+1). Chunks use identity transforms and fast-trace builds without compaction. Add all instances with mask 0xff and facing cull disabled, then rebuild the top level.",
+    "Write the hardware query and decoder. tMin = 0.03 m, skip procedural primitives, and use accept-first-hit for shadow rays. Proceed once, require a committed triangle, and read its distance, primitive index and custom index.",
+    "Build voxel data (proposed, since no builder is supplied). Voxelize surfaces, skipping alpha below the same cutoff, and average colour and opacity per voxel. Encode opacity so that leaves stay at or below 217 and solid bark above it. For each empty voxel and each octant, store the largest code whose cube is entirely empty; a summed-volume occupancy table makes each test eight lookups. Treat space outside the brick as empty. For empty blocks, test cubes from the block corner.",
+    "Write the brick marcher and world walk using the rules under integration, then compare both paths on the same scenes."
+  ],
+  "integration": "**Order (observed, barriers partly implicit).** Species data upload → micromap build → bottom-level build → compaction. Ground build when a chunk changes. On placement: write records and instances, barrier, full top-level build, barrier, then trace. Proposed: add explicit build-write to build-read barriers between micromap, bottom-level and top-level stages, and allocate at least one record when nothing is placed.\n\n**Decode (observed).** Ground source → terrain material at p.xz. Otherwise read the record, then the triangle entry. Colour = (byte/255)². Leaf → zero normal; else rotate the stored normal. To decode the normal, divide the int16s by 32767, set z = 1−|x|−|y| and f = max(−z,0), move x and y toward zero by f according to their sign (zero counts positive), and normalize.\n\n**Brick traversal (observed).** h = voxel size in metres. The part's c and s appear to equal cosθ/h and sinθ/h (inferred).\n- o = origin − corner; local = (c·ox − s·oz, oy/h, s·ox + c·oz). Transform the direction the same way, so t stays in metres.\n- Replace local direction components with magnitude below 1e-4 by +1e-4.\n- Slab-test the block bounds. Start t = max(near, 2h, entry), end = min(far, exit).\n- Visit at most 200 steps; exhaustion is a miss.\n- Directory index = base + bx + sx·(by + sy·bz), where sx and sy are block counts.\n- The target face is corner ± distance. Set t = max(t, smallest exit).\n- The crossed axes are those whose exit ≤ t. Next voxel = floor(start + ray·t + crossedSign·0.001), clamped to the bounds.\n- Face code = (ax+1) + 4(ay+1) + 16(az+1), with a the crossed-sign vector.\n\n**Voxel material (observed).** Colour is squared as above. Opacity ≤217 gives a zero normal. Otherwise local n = 1 − each 2-bit field, rotated with (c·h, s·h) by the formula in the contract.\n\n**World walk (observed).** Replace |direction| components below 1e-5 by +1e-5. Walk a 2D x/z grid inside the loaded window.\n- Stop distance is the limit, also capped at the world top for rising rays.\n- A cell is examined only if the ray's lowest height in it is below the cell roof.\n- Ground is tested if that height is below the cell ground bound and dy < steepest·|d.xz|. Take 4 equal samples, then 6 bisections of the first crossing.\n- Then march the cell's brick parts with far = nearest hit so far.\n- Shadow rays return the first blocker. Otherwise return the nearest hit in the first cell that has one.\n- An optional flag, off by default, stops the part loop once the ray is above a part. This relies on parts being sorted tallest first.\n\n**Fallback (proposed).** At startup, choose the hardware path only if every required feature is present, and keep the same material interface for both.",
+  "cost": "**Derived, not measured.**\n- Stored outline: ceil(4^L/8) bytes, so 512 at L=6, plus one 8-byte entry. 1,000 distinct L=4 patterns take 32,000 bit bytes plus 8,000 entry bytes, before the driver's micromap overhead.\n- Per triangle: 12 bytes of indices, 4 of micromap index, 8 of shading data, plus 12 per vertex. Structure size is driver-defined; query it.\n- Per placement: a 64-byte Vulkan instance plus a record of about 16 bytes. The top level is fully rebuilt on each placement change.\n- Voxels: 2,048 bytes per stored block and 4 per directory word.\n- Marcher worst case is 200 steps per brick per ray. Each step reads a directory word and, in filled blocks, a texel.\n\n**Profiling plan.** Time micromap build, bottom-level build, compaction, top-level build, shadow rays and bounce rays separately. Compare micromaps with a shader alpha-test baseline. In the fallback, histogram steps, bricks per ray and cap exhaustions. Sweep the maximum level (4–6) and texels per bit while measuring both memory and image error.",
+  "risks": "- **Leaf holes rotated or mirrored:** curve order, bit order or corner order is wrong. Render each micro-index as a colour.\n- **Thin stems vanish or edges are blocky:** one centroid sample per micro-triangle. Raise the level or supersample (proposed).\n- **Leaves render as full triangles:** the micromap is not attached or enabled, or ray or instance flags override opacity. Inspect the flags.\n- **Invalid build when every non-solid triangle is open:** the source still attaches a micromap with no stored patterns, so the handle is null. Run validation, and use only special indices with whatever your API permits.\n- **Self-shadow speckle or missing contacts:** the 0.03 m or 2-voxel skip is wrong for your scale.\n- **Wrong lighting after rotation:** transform handedness, or scale left in c and s.\n- **Voxel rays pass through solids:** a jump code overstates empty space. Compare with a 1-voxel march.\n- **Far objects disappear:** the 200-step cap. Count exhaustions.\n- **Noisy fallback foliage:** stochastic opacity needs temporal accumulation.\n- **Paths disagree:** voxel footprints and averaged opacity only approximate cut triangles, so do not expect pixel identity.\n- **Build-input errors:** Vulkan adds micromap address alignment and maximum-level limits. Check them in your headers and device properties.",
+  "fixture": "**Outline.** Image 4 wide by 2 high, white RGB. Column 2 (zero-based) has alpha 0 and the rest 255. Triangle UVs are (0,0), (1,0), (0,1); positions (0,0,0), (1,0,0), (0,1,0); vertex colour 0.25; leaf.\n- Edges in texels are 4, 4.472 and 2, so T = 4.472.\n- L = ceil(log2 1.789) = 1.\n- Centroids in index order: (1/6,1/6), (1/3,1/3), (2/3,1/6), (1/6,2/3).\n- Texels: (0,0), (1,0), (2,0), (0,1). Only index 2 is cut.\n- **Expected:** one bit byte 0x0B, entry {offset 0, level 1}, micromap index 0.\n- Linear colour is 1·0.25. The byte is round(255·0.5) = 128.\n- **Expected:** colour word 0x00808080, normal word 0x00000000.\n- A ray along −Z toward (x,y) = (0.667, 0.167) from z = 1 misses. One toward (0.167, 0.167) hits at distance 1.\n\n**Voxel opacity.** Two successive voxels have a = 128 and u = 0.3. Transmittance is 127/255 = 0.498 after the first, so no hit. It is 0.248 after the second, so the **second voxel is returned**.",
+  "test": "These are tests to run; none have been executed here.\n- **Normal:** the fixture matches byte for byte. Fire one hardware ray at each of the four centroids: three hit and index 2 misses.\n- **Curve:** at levels 1–6, the recursion yields 4^L distinct centroids, and consecutive micro-triangles share an edge. A debug render on the target GPU matches the baked mask.\n- **Boundaries:** alpha 109 is cut and 110 kept; T ≤ 2.5 gives level 0; very large T gives level 6; all-kept and all-cut triangles store no bits; negative UVs wrap; degenerate normals become up.\n- **Instances:** two placements of one species at yaw 0 and 90° get different custom indices and records with the same triangle address. The object normal (0,0,1) decodes to about (0,0,1) and (s,0,c). Ground hits return GROUND_HIT.\n- **Voxels:** for random rays and grids, jump traversal and 1-voxel stepping give the same hit when u is fixed, within 0.001 voxel of boundary ambiguity. Include axis-aligned and all eight octant directions.\n- **Statistics:** over 100,000 draws, the two-voxel fixture's total hit rate is within 0.01 of 1 − (127/255)² ≈ 0.752.\n- **Regression:** save the baked bytes, hit ids and a fixed-seed image for each path. Accept unchanged bytes and ids, and images within a tolerance you choose in advance. No validation errors, including with zero placements and an all-open species.",
+  "evidence": [
+    {
+      "path": "src/world/outline.cpp",
+      "start": 13,
+      "end": 15,
+      "symbol": "alpha_cutoff"
+    },
+    {
+      "path": "src/world/outline.cpp",
+      "start": 40,
+      "end": 52,
+      "symbol": "middleOf"
+    },
+    {
+      "path": "src/world/outline.cpp",
+      "start": 60,
+      "end": 64,
+      "symbol": "isCut"
+    },
+    {
+      "path": "src/world/outline.cpp",
+      "start": 100,
+      "end": 131,
+      "symbol": "meanColour"
+    },
+    {
+      "path": "src/world/outline.cpp",
+      "start": 139,
+      "end": 163,
+      "symbol": "describe"
+    },
+    {
+      "path": "src/world/outline.cpp",
+      "start": 176,
+      "end": 218,
+      "symbol": "outlineOf"
+    },
+    {
+      "path": "src/render/structures.cpp",
+      "start": 129,
+      "end": 173,
+      "symbol": "vkCmdBuildMicromapsEXT"
+    },
+    {
+      "path": "src/render/structures.cpp",
+      "start": 175,
+      "end": 224,
+      "symbol": "leaves"
+    },
+    {
+      "path": "src/render/structures.cpp",
+      "start": 229,
+      "end": 255,
+      "symbol": "setGround"
+    },
+    {
+      "path": "src/render/structures.cpp",
+      "start": 257,
+      "end": 277,
+      "symbol": "instanceCustomIndex"
+    },
+    {
+      "path": "src/render/structures.cpp",
+      "start": 279,
+      "end": 298,
+      "symbol": "things_"
+    },
+    {
+      "path": "shaders/triangles.slang",
+      "start": 18,
+      "end": 35,
+      "symbol": "matterAt"
+    },
+    {
+      "path": "shaders/triangles.slang",
+      "start": 37,
+      "end": 44,
+      "symbol": "traceRay"
+    },
+    {
+      "path": "shaders/voxels.slang",
+      "start": 25,
+      "end": 37,
+      "symbol": "reachOf"
+    },
+    {
+      "path": "shaders/voxels.slang",
+      "start": 40,
+      "end": 98,
+      "symbol": "traceBrick"
+    },
+    {
+      "path": "shaders/voxels.slang",
+      "start": 111,
+      "end": 120,
+      "symbol": "matterAt"
+    },
+    {
+      "path": "shaders/voxels.slang",
+      "start": 124,
+      "end": 179,
+      "symbol": "traceRay"
+    }
+  ],
+  "files": [
+    "src/world/outline.cpp#L13-L15",
+    "src/world/outline.cpp#L40-L52",
+    "src/world/outline.cpp#L60-L64",
+    "src/world/outline.cpp#L100-L131",
+    "src/world/outline.cpp#L139-L163",
+    "src/world/outline.cpp#L176-L218",
+    "src/render/structures.cpp#L129-L173",
+    "src/render/structures.cpp#L175-L224",
+    "src/render/structures.cpp#L229-L255",
+    "src/render/structures.cpp#L257-L277",
+    "src/render/structures.cpp#L279-L298",
+    "shaders/triangles.slang#L18-L35",
+    "shaders/triangles.slang#L37-L44",
+    "shaders/voxels.slang#L25-L37",
+    "shaders/voxels.slang#L40-L98",
+    "shaders/voxels.slang#L111-L120",
+    "shaders/voxels.slang#L124-L179"
+  ],
+  "blobs": {
+    "src/render/structures.cpp": "cdcb6d1ba5e8713140c9397fe245705745c37dfd",
+    "shaders/triangles.slang": "a9b7b32f967b22aed6a8d2138b6938eb04b9c29d",
+    "shaders/voxels.slang": "4c9de67dc2895ddfb82fd978fa3637bb3312c699",
+    "src/world/outline.cpp": "aa950bc846b6066414477a07751d3a5fa9236cf8",
+    "shaders/light.slang": "1843f8e5e4957336b9ea8824f7cf5264f29a3aad"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 13,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:09:46.321Z"
+  },
+  "brief": "One oversized serrated leaf, rendered in-engine, backlit against a dark, blurred forest floor. A thin overlay shows its large triangular card subdivided into equal micro-triangles: solid ones tinted warm amber over the leaf, open ones faint cyan outlines beyond it, their boundary tracing the jagged silhouette in stair steps. Two fine white rays approach: one passes cleanly through an open cyan cell to light the ground behind; the other stops sharply on an amber cell."
+}

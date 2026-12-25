@@ -1,0 +1,177 @@
+{
+  "id": "third-person-camera--pmndrs-klipp",
+  "technique": "third-person-camera",
+  "variant": "Sphere sweeps over custom BVH",
+  "repo": "pmndrs/klipp",
+  "sha": "c8d663bcab3543d92bfc3db42905f35ee98d226b",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Sweep a sphere against mesh-box and triangle hierarchies, then use the hit fraction to pull a third-person camera in front of walls, lift it over ground and keep its target framed.",
+  "needs": "You need vector, 4x4 affine matrix and quaternion math; indexed triangle meshes with local-to-world matrices; a camera with position, orientation, up vector and target; and a per-frame dt in seconds. No physics engine is required.\n\nLimits of the source: the line-of-sight helper, obstacle-distance filter, `blocks` wrapper, damper, look-at and screen-direction rotation were not supplied. Their internals, the precision constants and the code that builds the top-level index are unknown. Items marked PROPOSED are replacements of my own.",
+  "mechanism": "**Why it works.** A sweep returns the fraction f in [0,1] of a segment that a sphere can travel before touching geometry. Sweeping the whole segment avoids skipping thin walls between samples. Box hierarchies discard most geometry. An affine transform preserves the fraction along a segment, so traversal can run in local space.\n\n**Triangle sweep (observed).** Triangles are two-sided. With unit normal n, start s, displacement v, radius r: h = n·(s−a), w = n·v, t = 0. If |h| > r, miss when h·w ≥ 0; otherwise t = (|h|−r)/|w|. Project the centre at t onto the plane. If a barycentric test places it inside, return t. Otherwise, when r > 0, take the earliest hit over three edges and three vertices. A zero-area triangle skips the face test.\n\n- Edge pq: e = q−p, m = s−p, A = m×e, B = v×e, a = B·B, b = A·B, c = A·A − r²(e·e). If c > 0, miss when a = 0, b ≥ 0 or b²−ac < 0; else t = (−b−√(b²−ac))/a. Otherwise t = 0. Accept only if (m·e + t·v·e)/(e·e) lies in [0,1].\n- Vertex: m = s−p, c = m·m−r². If c ≤ 0, t = 0. Miss when m·v ≥ 0 or the discriminant is negative; else take the smaller root.\n\n**Triangle tree.** Items are ordered by a 30-bit Morton code of their box centres (10 bits per axis, one scale from the largest extent, x bit highest), radix sorted in three 10-bit passes. A range of at most 4 is a leaf. Otherwise split at the highest bit differing between the first and last codes, or at the middle if they are equal. The left child is the next node; the right child index is stored.\n\n**Traversal.** Grow node boxes by the reach and run a slab test over [0, best]. On an axis with no motion, require the start to be inside the slab. Visit the nearer child first and skip entries ≥ best. An any-touch query stops after the first leaf that improves the result.\n\n**Scale.** The local reach is r·k, where row_i are the rows of the inverse 3x3 and k = √(max_i Σ_j |row_i·row_j|). This bounds the ellipsoid the sphere becomes. If the matrix columns have equal squared length and are mutually orthogonal (tolerance 1e-6 × first squared length), sweep in local space with radius r·k. Otherwise transform leaf vertices to world space and sweep the round world sphere. Inverse, k and this flag are cached until the matrix changes.\n\n**Two levels.** Each mesh has a world box: transformed centre ± |M3x3|·half. It is scanned linearly (swept-bounds rejection, then slab test) or through a box tree. Instanced meshes keep instance boxes in mesh space. The segment is moved into that space, the reach is scaled by k, and each candidate is cast with mesh × instance. Every hit shortens all later tests.\n\n**Camera policies.** The Deoccluder sweeps from near the target out to the camera and pulls the camera to the hit. It can delay reaction to brief occlusion. The Decollider first lifts the camera over terrain. It reacts when the camera has touched or crossed an obstacle, then stays colliding until the line from the target is clear.",
+  "differs": "The catalogued Godot arm issues one engine physics query from a pivot along a fixed arm (shape sweep or ray) and applies the result with no time smoothing. This version brings its own two-level BVH and exact two-sided sphere sweeps against render meshes and instances, including unevenly scaled ones. It adds terrain lift, occlusion delay, damped recovery, collision memory and reframing. Pick it when physics colliders are missing or these behaviours matter; pick the arm when an engine query already suffices.",
+  "contract": "**Data.** Positions are float32 xyz in mesh-local space. Indices are uint32 triples reordered by leaf. Boxes are min xyz then max xyz. Each node holds two int32 values: (first, count) for a leaf, or (right child, 0) otherwise. Matrices are 16 numbers, column-major, translation at 12–14.\n\n**Units and spaces.** Radius and distances are world units; times are seconds; fractions are unitless. Sweep inputs and camera positions are in world space.\n\n**Lifetime and owners.** The mesh owns its triangle tree, shared by instances. The scene table references meshes and matrices, and stores world boxes computed at insertion. A moved mesh therefore needs its box refreshed (clear and re-add), and moved instances need re-placing. Each camera owns its state. Keep query scratch unshared between threads or re-entrant queries.\n\n**Boundaries.** A zero-length segment returns 1. Negative radius becomes 0. Overlap at the start returns 0. A missing tree or non-invertible mesh matrix is ignored. Empty or inverted boxes are not inserted.\n\n**Output.** `cast(from,to,r)` returns a fraction, 1 when clear. The camera pass writes position, possibly orientation and (Deoccluder) shot quality, and reports whether it is still moving.",
+  "steps": [
+    "Write the face, edge and vertex sweeps with a shared current-best fraction. Guard zero-length edges explicitly (PROPOSED). Check them against analytic cases.",
+    "Build the triangle tree: triangle box centres, Morton codes, sort, split with leaf size 4, then compute leaf boxes and enclose parents in reverse node order. A node array of 2n−1 and a traversal stack of 128 suffice.",
+    "Implement ordered traversal, the local-space transform, the stretch bound k, the even-scale branch and a per-tree matrix cache.",
+    "Add the scene table with world boxes and a linear scan. Add instances. Add a top-level box tree when profiling justifies it, rounding double bounds outward to float32 by |x|·2^-20.",
+    "Add the Deoccluder policy, then the distance filter and reframing.",
+    "Add the Decollider policy: terrain lift, collision memory, held distance and the return-path check."
+  ],
+  "integration": "Run after follow and aim have produced the unobstructed camera, and after mesh transforms are refreshed. Reset state on activation. PROPOSED constants: P = 0.001 (precision), Z = 0.0001 (coincident with target).\n\n**Deoccluder (observed rules).** Defaults: radius 0.4, minimum distance 0.3, distance limit 0 (whole line), minimum occlusion time 0, smoothing 0, inward damping 0.2, outward damping 0.4.\n\n1. With no obstacles, no target or d = |camera−point| < Z, reset and leave the camera alone.\n2. N = max(minimum,0)+r+P. If d > N, L = d−N, capped by a positive limit. Sweep from point+u·N to point+u·(N+L), where u points to the camera.\n3. If f < 1: occluded, goal = max(N, N+fL−P), and multiply shot quality by 0.8. Otherwise goal = d.\n4. If occluded, a previous frame exists and timer < minimum time, goal = d (waiting).\n5. Then update the timer: occluded adds dt; clear gives max(min(timer, minimum)−dt, 0).\n6. Filter toward goal and place the camera at point+u·held.\n\n**Decollider (observed rules).** Defaults: radius 0.4, extra target distance 0, outward damping 0.5, smoothing 0, ground probe height H = 10, ground damping 0.5.\n\n- The anchor is the follow target, unless it coincides with the camera; then use the look-at target.\n- Ground: skip if H ≤ 0. R = H+max(0,(anchor−camera)·up), with the second term 0 without an anchor. Sweep from camera+up·R down to the camera. If f < 1, lift = (1−f)R+P, else 0.\n- Lift rises immediately. When falling, start from max(needed, oldLift−max(rise,0)), damp toward needed and never go below it. rise is the change in unlifted camera height.\n- Ran-into test (skipped if already colliding): if the previous position exists and differs, and a radius-r sweep from it is clear, the answer is no. Otherwise it is yes if a tiny sweep of length P toward the anchor returns 0, or a radius-0 sweep from previous to current is blocked. Store the current pre-push position.\n- If ran into: sweep anchor to camera. If f < 1, set colliding and S = fd−P. If S ≥ N, goal = S. Else sweep a ray (radius 0); R0 = its fraction·d−P on a hit, else d; goal = max(S, min(N,R0), 0).\n- If not colliding but still displaced: from = min(held,d). Sweep from anchor+u·from to the camera. On a hit, goal = from+max(0, fraction·(d−from)−P).\n- Filter with no inward damping argument (0) and the outward damping. After moving, apply the ground lift again.\n\n**PROPOSED filter.** Keep displacement x (distance pulled in). Wanted w = d−goal. With smoothing time T_s, when w reaches or exceeds the held minimum, store it with expiry now+T_s; until expiry use w = max(w, stored). Move x += (w−x)(1−exp(−4.6·dt/T)), with T the inward or outward time; T = 0 or the first frame snaps. held = d−x. Report moving while |w−x| > P or a timer is pending. For the sweeps the source delegates to its line-of-sight helper, use one obstacle sweep.\n\n**Reframing.** If the camera moved and the framed point had negative camera-space z (in front, for a −z forward camera), rotate so it keeps the same camera-space direction from the new position. The Decollider handles a move up to or past the point: with q = point−start and D = |q|, ahead = (new−start)·q/D+N, and it frames start+q·max(1, ahead/D).",
+  "cost": "**Memory (derived).** For n triangles and V vertices: positions 12V bytes, indices 12n, at most 2n−1 nodes at 32 bytes each (24 box, 8 links). The upper bound is about 76n+12V bytes, plus the placement cache. For n = 100,000 and V = 50,000 that is about 8.2 MB. Build temporaries are extra. This assumes node storage is trimmed to the nodes used.\n\n**Query work.** A linear top level tests M mesh boxes, plus instances of meshes reached. Each visited leaf tests at most 4 triangles, each up to 1 face, 3 edges and 3 vertices. Typical tree cost is near logarithmic, but overlapping or long triangles can make it O(n).\n\n**Per camera per frame.** The Deoccluder uses 1 sweep. The Decollider uses up to about 7 (2 ground, 3 ran-into, 2 line or return), assuming each helper is one sweep.\n\n**Profiling plan.** Count boxes, triangles and instance casts per query. Time the worst camera paths with even and uneven scale, and with and without the top-level tree. No performance has been measured.",
+  "risks": "- **Camera passes through a moved mesh:** its world box is stale. Draw boxes and re-add after transform updates.\n- **One object never collides:** non-invertible matrix, missing tree or empty box. Log these at insertion.\n- **Scaled objects hit at the wrong distance:** the local radius was used under uneven scale. Compare with brute force in world space.\n- **Camera jumps between successive obstacles:** smoothing is 0. Raise it and plot goal against held distance.\n- **Flicker behind poles:** raise minimum occlusion time. The camera then clips or is hidden for that long.\n- **Camera stuck near the target:** overlap at the sweep start returns 0. Visualize the sphere at point+u·N, or raise the minimum distance.\n- **NaN:** zero-length edge or zero up vector. Guard both.\n- **Wrong results with several threads or callbacks:** shared scratch or traversal stacks.",
+  "fixture": "**Wall.** Target (0,1,0), camera (0,1,5). One triangle (−10,−10,3), (10,−10,3), (0,10,3), identity matrix. r = 0.4, minimum distance 0.3, P = 0.001, first frame, Deoccluder.\n\n- d = 5, N = 0.701, L = 4.299; sweep from z = 0.701 to z = 5.\n- n = (0,0,1), h = −2.299, w = 4.299.\n- f = (2.299−0.4)/4.299 = 1.899/4.299 ≈ 0.44173; the contact lies inside the triangle.\n- goal = 0.701+1.899−0.001 = 2.599.\n\nExpected: camera (0,1,2.599), occluded, shot quality 1 → 0.8, orientation still facing the target.\n\n**Ground.** Plane y = 0, camera y = −1, anchor y = 1.5, H = 10, r = 0.4. R = 12.5; the probe starts at y = 11.5; f = 11.1/12.5 = 0.888; lift = 1.401; final y = 0.401.",
+  "test": "These are tests to run; none have been executed here. Use a 1e-5 tolerance unless stated.\n\n**Normal.** Both fixtures above. A sphere of r = 1 moving (0,0,0) → (10,0,0) against point (5,0,0), or against the segment (5,−1,0)–(5,1,0), returns 0.4.\n\n**Boundary.**\n- Start overlapping returns 0.\n- Motion parallel to a face at distance > r returns 1.\n- Zero-length motion returns 1.\n- Both triangle windings give identical results.\n- r = 0 works as a ray against face interiors.\n- A zero-area triangle produces no NaN.\n\n**Regression.**\n- Compare tree casts with brute force over all triangles for thousands of seeded random segments, using rotation, uniform scale, mirroring, uneven scale and shear.\n- Compare the linear and indexed top levels, and instances with equivalent separate meshes.\n- Check that any-touch agrees with the nearest-hit query on whether f < 1.\n- Move a matrix between two casts to verify cache invalidation.\n- With minimum occlusion time 0.2 s and dt 0.1 s, after one clear frame the next occluded frames must give goal = d twice, then react (allow for float rounding).\n- Removing the wall must return the camera smoothly to d without passing another obstacle.",
+  "evidence": [
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 262,
+      "end": 289,
+      "symbol": "sweep"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 305,
+      "end": 338,
+      "symbol": "sweepEdge"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 32,
+      "end": 82,
+      "symbol": "create"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 85,
+      "end": 99,
+      "symbol": "placementOf"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 118,
+      "end": 169,
+      "symbol": "anyTouch"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 179,
+      "end": 196,
+      "symbol": "enter"
+    },
+    {
+      "path": "src/core/obstacles/triangleTree.ts",
+      "start": 204,
+      "end": 247,
+      "symbol": "scalesEvenly"
+    },
+    {
+      "path": "src/core/obstacles/boxTree.ts",
+      "start": 65,
+      "end": 121,
+      "symbol": "FLOAT32_MARGIN"
+    },
+    {
+      "path": "src/core/obstacles/boxTree.ts",
+      "start": 124,
+      "end": 182,
+      "symbol": "sortByCode"
+    },
+    {
+      "path": "src/core/obstacles/meshTable.ts",
+      "start": 220,
+      "end": 278,
+      "symbol": "castInstances"
+    },
+    {
+      "path": "src/core/obstacles/meshTable.ts",
+      "start": 287,
+      "end": 335,
+      "symbol": "castIndexed"
+    },
+    {
+      "path": "src/core/obstacles/meshTable.ts",
+      "start": 369,
+      "end": 398,
+      "symbol": "nextInReach"
+    },
+    {
+      "path": "src/core/extension/deoccluder.ts",
+      "start": 33,
+      "end": 66,
+      "symbol": "OCCLUDED_SHOT_QUALITY"
+    },
+    {
+      "path": "src/core/extension/deoccluder.ts",
+      "start": 90,
+      "end": 134,
+      "symbol": "occludedTime"
+    },
+    {
+      "path": "src/core/extension/decollider.ts",
+      "start": 51,
+      "end": 62,
+      "symbol": "createParams"
+    },
+    {
+      "path": "src/core/extension/decollider.ts",
+      "start": 107,
+      "end": 148,
+      "symbol": "groundLift"
+    },
+    {
+      "path": "src/core/extension/decollider.ts",
+      "start": 151,
+      "end": 171,
+      "symbol": "heldAt"
+    }
+  ],
+  "files": [
+    "src/core/obstacles/triangleTree.ts#L262-L289",
+    "src/core/obstacles/triangleTree.ts#L305-L338",
+    "src/core/obstacles/triangleTree.ts#L32-L82",
+    "src/core/obstacles/triangleTree.ts#L85-L99",
+    "src/core/obstacles/triangleTree.ts#L118-L169",
+    "src/core/obstacles/triangleTree.ts#L179-L196",
+    "src/core/obstacles/triangleTree.ts#L204-L247",
+    "src/core/obstacles/boxTree.ts#L65-L121",
+    "src/core/obstacles/boxTree.ts#L124-L182",
+    "src/core/obstacles/meshTable.ts#L220-L278",
+    "src/core/obstacles/meshTable.ts#L287-L335",
+    "src/core/obstacles/meshTable.ts#L369-L398",
+    "src/core/extension/deoccluder.ts#L33-L66",
+    "src/core/extension/deoccluder.ts#L90-L134",
+    "src/core/extension/decollider.ts#L51-L62",
+    "src/core/extension/decollider.ts#L107-L148",
+    "src/core/extension/decollider.ts#L151-L171"
+  ],
+  "blobs": {
+    "src/core/extension/decollider.ts": "9ee8f4ad320dd6d8bc2dd462547f99f97b9c8a52",
+    "src/core/extension/deoccluder.ts": "63399c813b41470c6c02b7419a709262836a418a",
+    "src/core/obstacles/meshTable.ts": "3272fe8d6542c020ee25d476f2f692c8e02087fc",
+    "src/core/obstacles/triangleTree.ts": "1f66f6142221131037d807c5a130385b19903159",
+    "src/core/obstacles/boxTree.ts": "534bcfd853026c6de33b1b21dec1fa5df816f3f9"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "On the first frame the wall case leaves the camera at (0,1,2.599), so the distance filter snaps straight to the goal.",
+        "verdict": "unsupported",
+        "note": "The obstacleDistance filter that turns the goal into the held distance was not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:21:17.610Z"
+  },
+  "brief": "Side-on in-engine view: an adventurer stands with their back near a thick stone wall in warm light. A thin cyan overlay shows a sphere sweeping as a capsule-shaped trail from the character's shoulders toward the desired camera position. It stops where the sphere touches the wall; a bright wireframe camera sits there, while a faded ghost camera floats beyond the wall. Mark one contact point. Large shapes, uncluttered background. No text, numbers, logos or interface."
+}

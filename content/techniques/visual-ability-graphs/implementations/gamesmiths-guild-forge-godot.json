@@ -1,0 +1,130 @@
+{
+  "id": "visual-ability-graphs--gamesmiths-guild-forge-godot",
+  "technique": "visual-ability-graphs",
+  "variant": "Typed resolver-bound state graphs",
+  "repo": "gamesmiths-guild/forge-godot",
+  "sha": "56c55837919b852d502254569978fa0f01664ab6",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a runtime graph from serialized nodes, connections, typed variables and resolver bindings, inserting numeric conversions at build time where a node input expects a different type.",
+  "needs": "You need a language with tagged values or generics, maps and queues, a node-type registry, a serialized asset format of your choice, and a fixed or variable tick that supplies dt in seconds. No editor, engine or third-party library is required.",
+  "mechanism": "Authoring data stays separate from executable objects. The observed builder works in a fixed order.\n\n1. **Nodes.** It creates an empty graph and maps each serialized node ID to a runtime node. An Entry record maps to the graph's single built-in entry node. An Exit record creates an exit node. Every other record is instantiated from a stored type name plus custom data. An empty or unresolvable type name throws.\n2. **Connections.** Each record holds a source ID, output port index, target ID and input port index. An unknown ID or an out-of-range index logs a warning and skips that connection only.\n3. **Graph variables.** Empty names are skipped. A registered object-type ID defines a reference variable or array. Everything else, including an unregistered object ID, takes the value path: the declared type and the converted initial value or values are stored.\n4. **Property bindings.** A null resolver is skipped. An input or output index is range-checked against the matching node collection, warned about and skipped if invalid, and otherwise handed to the resolver to bind. Variables are registered first, so resolvers can look up their types.\n5. **Provider check.** If bindings name more than one activation-data provider, an error is logged. The build still returns.\n\nA resolver is a polymorphic factory. Depending on its kind, it can bind a node input, bind a node output, or produce a nested value, object or array resolver. Base defaults are: binding does nothing, the value resolver yields integer zero, and object and array construction report failure.\n\nTo bind an input, the resolver is wrapped if needed, registered on the graph as a named property, and the node input is bound to that name. Adaptation rules, with E the expected type and A the resolver's type:\n- If E is the generic variant type or E = A, use the resolver unchanged.\n- Else if the compatibility predicate allows A to E, wrap it in a numeric coercion resolver.\n- Otherwise pass it through unchanged.\n\nA separate helper promotes numeric non-floating operands to a preferred float type. The preferred type is double if any operand is double or decimal, else float if any is float, else double.\n\n**Limits of the supplied source.** It does not include the compatibility table, the coercion wrapper, any concrete resolver, output binding, or runtime execution and state-node lifecycle. The runtime model below is a proposal.",
+  "contract": "All of this is a proposed design unless it restates the mechanism above.\n\n**Definition** (immutable after build, owned by the asset cache, shared by instances):\n- nodes: id string, kind, settings.\n- connections: fromId, outPort, toId, inPort, all zero-based.\n- variables: unique name, type in {bool, i32, i64, f32, f64}, scalar initial value or array.\n- bindings: nodeId, direction, index, resolver tree.\n\n**Instance** (owned by one ability activation, destroyed when it ends or is cancelled): variable values copied from the definition, per-state active flag and elapsed seconds, the signal queue, and a running flag. Resolvers hold no mutable instance data. They receive the instance as an argument.\n\n**Resolver:** a declared valueType and evaluate(instance) returning a tagged value of exactly that type.\n\n**Node schema:** each node kind declares its input port count, output port count, expected input types, and output-variable types.\n\nThere are no coordinate spaces; time is in seconds. Outputs are variable writes plus the running flag.\n\n**Boundaries:** IDs and variable names must be unique (proposed: reject duplicates). Array initial values are copied per instance. Object references, if added, need an explicit validity check and are outside this minimal version.",
+  "steps": [
+    "Values and schema: define the tagged value, the resolver interface, and Constant, Variable and Add resolvers. Add a node-kind registry: Entry (0 inputs, 1 output), Exit (1 input), SetVariable (1 input port, 1 output port, value input f64, one f64 output variable), and Timer state (1 input port; output 0 = OnActivate, output 1 = OnDeactivate; duration input f64).",
+    "Coercion: implement canCoerce and a Convert wrapper that evaluates its child and converts the result. Implement preferred-float selection for arithmetic and apply it to each operand before the operation.",
+    "Builder: create nodes and an ID map, then validated connections, then variables, then bindings. Check signed indices before any narrowing cast. Key each input property as nodeId:in:index so nodes cannot collide. Return the definition together with a list of diagnostics.",
+    "Runtime: create per-instance state, implement a FIFO signal queue with drain, Timer activate, tick and deactivate, SetVariable and Exit.",
+    "Harness: build the fixture in code, drive it with explicit dt values, and assert variables, active states and diagnostics."
+  ],
+  "integration": "**Proposed coercion table** (the source's table is unseen): allow identity, i32 to i64, i32 to f32, i32 to f64, i64 to f64 and f32 to f64. i32 to f32 is exact only up to magnitude 2^24, and i64 to f64 only up to 2^53. Reject everything else.\n\n**Proposed strictness:** where the observed code passes an incompatible resolver through, emit a build error instead. Also make missing required inputs, unknown node kinds and unresolved variables build errors. Keep the observed warn-and-skip behaviour for bad connections.\n\n**Arithmetic:** if both operands are integers, a generic Add may stay integral. If either is floating, promote both to the preferred type P: any f64 gives f64, else any f32 gives f32, else f64. Then add in P. Apply the node's input conversion to the result.\n\n**Start:** reset variables, clear states, set running, enqueue the targets of Entry output 0, then drain.\n\n**Drain:** pop targets first-in first-out, in connection declaration order.\n- SetVariable evaluates its input, writes its bound output variable (skip if unbound), then enqueues output 0.\n- Timer, if already active, ignores the signal. Otherwise it sets active and elapsed = 0 and enqueues output 0. If duration <= 0, it also deactivates at once and enqueues output 1 after output 0.\n- Exit clears the queue, deactivates all states without firing their outputs, and sets running to false.\n\n**Tick(dt):** return if not running, and reject negative or non-finite dt. Snapshot the active timers in activation order. For each still active: add dt to elapsed and re-evaluate duration. If elapsed >= duration, deactivate, enqueue output 1 and drain. Timers activated during a tick first advance on the next tick.\n\n**Completion:** after start or tick, if the queue and active set are empty, set running to false.\n\n**Cancel:** clear the queue and states without firing outputs.\n\n**Initial tuning (proposed):** limit each drain to 1000 signals. On overflow, cancel the instance and report the node ID. Call start on ability activation and tick once per gameplay update, before systems that read the ability's variables.",
+  "cost": "These are derived bounds, not measurements.\n\n**Build:** with hash maps, O(N + C + V + A + R) for N nodes, C connections, V variables, A total array elements and R resolver-tree nodes. A resolver type registry or reflection lookup may add a one-time cost.\n\n**Tick:** O(S × D + K), where S is the number of active timers, D the duration resolver size, and K the work of signals fired (connections followed plus resolvers evaluated).\n\n**Memory example:** assume a 16-byte value, 16 scalar variables, 8 timer states of 16 bytes each, and 100 instances. Variables take 100 × 16 × 16 = 25,600 bytes and states take 100 × 8 × 16 = 12,800 bytes, for 38,400 bytes before container and queue overhead.\n\n**Profiling plan:** count signals, resolver evaluations and allocations per tick. Run 1, 100 and 1000 instances. Preallocate the queue and snapshot buffers if allocations appear.",
+  "risks": "- **A binding lands on the wrong slot.** The observed code narrows the property index to 8 bits before range-checking. In an unchecked build, 256 would become 0. Check the original integer and log it.\n- **Wrong numbers or a type error at run time.** Incompatible types pass through the observed adapter unchanged. Log expected and actual types at bind time.\n- **A branch never runs.** A connection was skipped with only a warning. Show build diagnostics and compare connection counts.\n- **Default zero appears unexpectedly.** A resolver kind did not override nested construction and inherited the integer-zero default. Make unimplemented kinds fail in your version.\n- **Activation data is inconsistent.** Multiple providers only produce a logged error upstream. Fail the build if you support one payload.\n- **Frame hitch or hang.** A zero-duration or action cycle is re-signalling. Use the drain limit and record the last few node IDs.\n- **Instances affect one another.** Mutable arrays or elapsed time are stored in the shared definition. Move them to the instance.\n- **Timer ends one tick late.** Accumulated decimal dt values can round below the duration. Test with binary-exact values, and consider integer ticks if exactness matters.",
+  "fixture": "**Variables:** seconds i32 = 2, base i32 = 7, bonus f32 = 0.5, result f64 = 0.\n\n**Nodes:** E (Entry), T (Timer), S (SetVariable), X (Exit).\n\n**Connections** (from, out, to, in): (E,0,T,0), (T,1,S,0), (S,0,X,0), and a deliberately bad (T,5,X,0).\n\n**Bindings:** T duration = Variable(seconds). S value = Add(Variable(base), Variable(bonus)). S output = result.\n\n**Build:** duration is i32 and the input expects f64, so wrap it: 2 becomes 2.0. Add sees i32 and f32, so P = f32. Convert base 7 to 7.0f, then 7.0f + 0.5f = 7.5f. The input expects f64, so wrap the sum, giving 7.5. The bad connection yields exactly one warning and 3 connections remain.\n\n**Run:** start activates T with elapsed 0 and result 0. Then tick with dt = 0.75 three times:\n- Tick 1: elapsed 0.75; still active.\n- Tick 2: elapsed 1.5; still active.\n- Tick 3: elapsed 2.25 >= 2.0; T deactivates, S writes result = 7.5, X ends the graph.\n\n**Expected:** result = 7.5 (f64), no active states, running = false.",
+  "test": "These tests are to be written and run; none has been executed.\n\n**Normal:** run the fixture and assert every intermediate value and the one warning. Run two instances from one definition, tick only the first, and confirm the second is unchanged.\n\n**Boundary:**\n- seconds = 0: start alone yields result 7.5 and running false.\n- Elapsed exactly equal to duration (dt = 1 twice) completes on the second tick.\n- Preferred types: (i32, i32) selects f64 when promotion is requested; (i32, f32) selects f32; (f32, f64) selects f64.\n- Indices -1, 256 and the port count are each rejected with no other slot changed.\n- A bool resolver on duration fails the build.\n- An empty type name fails the build.\n\n**Regression:**\n- An Entry-to-Timer graph whose OnDeactivate loops back to the same zero-duration Timer must hit the drain limit and cancel, not hang.\n- Cancel during an active Timer must leave result at 0.\n- Reordering node records must not change results, since connections are resolved by ID after all nodes exist.\n\n**Accept** when all assertions match exactly and repeated runs give identical traces.",
+  "evidence": [
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 35,
+      "end": 55,
+      "symbol": "nodeMap"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 57,
+      "end": 97,
+      "symbol": "OutputPorts"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 99,
+      "end": 101,
+      "symbol": "RegisterGraphVariables"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 106,
+      "end": 164,
+      "symbol": "GodotVariantToForge"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 179,
+      "end": 212,
+      "symbol": "BindInput"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 216,
+      "end": 242,
+      "symbol": "ValidateActivationDataProviders"
+    },
+    {
+      "path": "addons/forge/core/StatescriptGraphBuilder.cs",
+      "start": 244,
+      "end": 262,
+      "symbol": "InstantiateNode"
+    },
+    {
+      "path": "addons/forge/resources/statescript/StatescriptResolverResource.cs",
+      "start": 104,
+      "end": 132,
+      "symbol": "DefineAndBindInputProperty"
+    },
+    {
+      "path": "addons/forge/resources/statescript/StatescriptResolverResource.cs",
+      "start": 134,
+      "end": 149,
+      "symbol": "AdaptResolverForExpectedType"
+    },
+    {
+      "path": "addons/forge/resources/statescript/StatescriptResolverResource.cs",
+      "start": 151,
+      "end": 183,
+      "symbol": "GetPreferredFloatingPointType"
+    },
+    {
+      "path": "addons/forge/resources/statescript/StatescriptResolverResource.cs",
+      "start": 193,
+      "end": 205,
+      "symbol": "AdaptResolverForExpectedInput"
+    }
+  ],
+  "files": [
+    "addons/forge/core/StatescriptGraphBuilder.cs#L35-L55",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L57-L97",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L99-L101",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L106-L164",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L179-L212",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L216-L242",
+    "addons/forge/core/StatescriptGraphBuilder.cs#L244-L262",
+    "addons/forge/resources/statescript/StatescriptResolverResource.cs#L104-L132",
+    "addons/forge/resources/statescript/StatescriptResolverResource.cs#L134-L149",
+    "addons/forge/resources/statescript/StatescriptResolverResource.cs#L151-L183",
+    "addons/forge/resources/statescript/StatescriptResolverResource.cs#L193-L205"
+  ],
+  "blobs": {
+    "addons/forge/core/StatescriptGraphBuilder.cs": "7c559df950571679489ce52fcdb0cdf0e65ee245",
+    "addons/forge/resources/statescript/StatescriptResolverResource.cs": "9edf72033c23ba3aa6fc36bce2588fb774281131"
+  },
+  "verify": {
+    "score": 0.955,
+    "supported": 21,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "An i32 duration resolver bound to an f64 input, and an f32 sum bound to an f64 input, are wrapped in a numeric conversion.",
+        "verdict": "unsupported",
+        "note": "Wrapping depends on CanCoerce returning true for these pairs, and the compatibility table is not in the supplied lines."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:24:34.013Z"
+  },
+  "brief": "Third-person in-engine view of one armoured mage mid-cast, a bright fire orb above her palm against a dim, uncluttered arena. A thin luminous overlay shows three large blank nodes linked left to right, the active one glowing and tethered to the orb. Small coloured value sources feed matching input sockets along curved wires. One blue wire passes through a diamond-shaped adapter, emerges green and plugs into a green socket. Bold silhouettes, generous spacing."
+}

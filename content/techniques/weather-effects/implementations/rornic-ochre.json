@@ -1,0 +1,218 @@
+{
+  "id": "weather-effects--rornic-ochre",
+  "technique": "weather-effects",
+  "variant": "Seeded drifting storm cells",
+  "repo": "rornic/ochre",
+  "sha": "10a4461fe9460741358d2d1ed2bc1e1fe2df200f",
+  "tech": "Rust / WESL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "The sky at any place and time is computed from seed, climate, wind and clock by regenerating nearby lattice storms in a wind-drifting frame and modulating them with air-mass noise, and lightning is drawn per storm core in 4 s slots.",
+  "needs": "\n- A 2D horizontal world in blocks (the source treats one block as 1 m) and a shared clock in game seconds `t`.\n- A 32-bit seed, a prevailing wind vector, and a deterministic `climate(x,z) → (moisture m, warmth w)`, each about 0..1.\n- Your own integer hash, 2D gradient noise and double-precision vector math. The source's hash, Perlin noise, smoothstep, snow temperature and tick rate are not in the supplied files.\n- Optional: a renderer and audio for bolts, flashes and thunder.\n\nNotation used below: `ss(a,b,x)` means u = clamp((x−a)/(b−a),0,1), then u²(3−2u). This standard form is my assumption for the source helper. `lerp(a,b,u) = a+(b−a)u`.\n",
+  "mechanism": "\n**Why it works.** No storm is stored or stepped. Storms are born on a lattice fixed in a frame that moves with a single wind `W`. A world point `p` maps to the lattice point `p − W·t`, and a storm's centre is `origin + W·t`. Any client can therefore rebuild the same storms at any time.\n\n**Wind.** The direction is the normalized input wind, or +X if it is zero. The speed is lerp(2.5, 5.0, hash) blocks per game second.\n\n**Storm birth.** The cell size is 12,000 blocks and the slot length 10,800 s. Each (cell, slot) holds at most one storm. Uniform draws d0..d9 in [0,1) are keyed by seed, cell, slot and index.\n- Reject if d0 ≥ 0.9.\n- born = (slot+d1)·10800.\n- origin = (cell + (d2,d3))·12000.\n- Reject if d0 ≥ 0.9·wet, where `wet` is evaluated at the birth position and time.\n- life = lerp(14400, 36000, d4).\n- strength = lerp(0.55, 1, d5). The storm is thundery if strength > 0.78.\n- radius R0 = lerp(2000, 6000, d6²).\n- d7 gives the edge-noise id.\n- aspect A = lerp(1, 2, d8²).\n- θ = (d9−0.5)·1.4. The long axis is normalize(perp(Ŵ) complex-multiplied by (1−θ²/2, θ)).\n\n**Life cycle.** With s = (t−born)/life, the storm exists only for s in [0,1].\n- Envelope g = ss(0,0.25,s)·(1−ss(0.7,1,s)).\n- Current radius R = R0·(0.55+0.45·ss(0,0.35,s)).\n\n**Footprint.** Let Δ = p − centre. Ragged factor q = 1 + 0.25·noise(id, Δ/3500), so the lumpy edge travels with the storm. For a stretch k:\n1. If Δ·Ŵ > 0, shrink the along-wind component of Δ by 1/k.\n2. Take the component along the long axis divided by √A, and the perpendicular component multiplied by √A.\n3. Divide the length of that pair by q.\n\nLet c be this distance with k = 1.15 and h with k = 1.6. With strength S:\n- rain = S·g·(1−ss(0.55R, R, c))\n- shield = g·(1−ss(R, 1.9R, h))\n- dark = S·g·(1−ss(0.3R, 1.3R, h))\n- thunder = S·g·(1−ss(0.3R, 0.8R, c)) if thundery, else 0\n\nOverlapping storms combine by per-channel maximum, so order does not matter.\n\n**Air mass.** This is 3D value noise n at ((p−W·t)/100000, t/T), with trilinear blending and quintic fade. T is 1.5 game days, and a source comment gives a game day as six hours, so T = 32,400 s.\n- trop = ss(0.55,0.95,m)·ss(0.45,0.7,w)\n- dry = 1−ss(0.16,0.35,m)\n- bar = 0.76 − 0.31·trop\n- Wb = bar + 0.4·dry, and wet = ss(Wb−0.04, Wb+0.04, n)\n- Cb = bar + 0.25·dry, and cloudy = ss(Cb−0.25, Cb−0.05, n)\n- fury = ss(0.66, 0.74, n)\n\nCloud therefore arrives before rain and leaves after it. Very dry ground puts Wb beyond the noise range, so it never rains there.\n\n**Steppe fury.** steppe = (1−ss(0.25,0.35,m))·ss(0.2,0.3,w)·(1−ss(0.55,0.62,w)), and F = fury·steppe. A second value noise `swell` has cells of 30,000 blocks and 5,400 s in the same moving frame.\n\n**Final sky**, using climate at `p`:\n1. rain and thunder are multiplied by wet. shield and dark are multiplied by cloudy.\n2. If F > 0: shield = max(shield, F). With z = F·ss(0.3,0.55,swell), dark = max(dark, z) and thunder = max(thunder, z).\n3. fair = (0.12+0.48·ss(0.05,0.85,m))·cloudy.\n4. snow = 1−ss(Ts, Ts+0.01, w), where Ts is the snowy-ground temperature.\n5. Output precipitation = rain, snow share = snow, cloud = fair + max(0.97−fair,0)·shield, storm = dark, thunder = thunder·(1−snow).\n\n**Lightning cores**, evaluated at time t within a reach:\n- Each storm whose centre is inside the reach, and whose own final thunder at its centre exceeds 0.5.\n- Each swell cell centre ((i+0.5, j+0.5)·30000, carried by W·t) inside the reach whose F·ss(0.3,0.55,swell) exceeds 0.5. Climate is read at its current world position.\n\n**Strikes.** The slot is k = floor(t/4), and cores are found at t = 4k. For each core:\n1. Seed a SplitMix64-style stream from the seed, round((core−W·4k)/8) on both axes, and k.\n2. Draw the strike time (k+u)·4.\n3. Draw a spot uniform in a square of ±1500 blocks around the core.\n4. Query thunder τ at that spot and time. Skip if τ < 0.4.\n5. pace = 1+3·clamp((τ−0.4)/0.6, 0, 1). Accept if the next draw is below 4·pace/14.5.\n\nThe stream state after the draws becomes the bolt's seed. No draw depends on the viewer. Viewer reach only selects which cores are considered.\n",
+  "differs": "This is a world-scale weather state and event scheduler. It decides where and when rain, cloud and lightning occur, reproducibly from seed and clock. The listed implementations cover surface-aware rain and splashes, a tornado column, or detailed bolt construction. Its bolt is much simpler than AllWeatherJS's recursive, envelope-animated channel: a horizontally jittered polyline with a few branches. Pick this for shared multiplayer weather over large maps without syncing storm state. Add one of the others for close-up visual detail.",
+  "contract": "\n**Inputs.** Positions are world horizontal (x,z) in blocks. `t` is in game seconds (tick / tick rate). Seed, wind, climate function and clock must be identical on every client.\n\n**Output.** Five values, each 0..1: precipitation, snow share, cloud, storm and thunder. Rain is precipitation·(1−snow) and snow is precipitation·snow.\n\n**Storm record** (temporary, rebuilt on demand): origin in the wind frame, wind, born, life, radius, strength, thundery flag, aspect, long-axis unit vector and id.\n\n**Strike record:** time in game seconds, horizontal foot position and 64-bit seed. The pending list is owned by each viewer. Cloud base and ground height are supplied by the renderer.\n\n**Climate cache.** Climate is sampled on a 1000-block lattice, filled lazily, and blended bilinearly. It belongs to the forecast object. It is valid only while climate is immutable.\n\n**Map query.** It returns size×size skies, row-major (z, then x), sampled at corner+(i+0.5, j+0.5)·cell. It must equal point queries at those centres.\n\n**Boundaries.** A storm is alive for born ≤ t ≤ born+life. Cell and slot indices use floor, so negative coordinates work. Split a 64-bit slot into two 32-bit words for hashing.\n\n**Reach bound.** shieldReach(R, A) = R·1.9·1.6·√A·1.25·1.02. A storm contributes nothing beyond shieldReach(R0, A). This relies on edge noise staying within [−1,1].\n",
+  "steps": [
+    "**Primitives** (proposed). Make hash(seed,a,b) → u32 by chaining a 64-bit finalizer over the inputs and keeping the high word. Divide by 2^32 for [0,1). Write 2D gradient noise clamped to [−1,1], quintic-faded 3D value noise, ss and lerp. Use different salts for wind, storm, air-mass and swell draws.",
+    "**Climate and wind.** Build the 1000-block cache with plain bilinear blending. Derive W once from the seed and prevailing wind.",
+    "**Storm generation.** Implement the (cell, slot) rules with indexed draws, so that rejecting early never shifts later values.",
+    "**Nearby query.** Set reach' = queryReach + shieldReach(6000, 2), about queryReach + 32,889. Set span = ceil(reach'/12000). Scan cells around floor((centre−W·t)/12000) for slots floor((t−36000)/10800) through floor(t/10800). Keep storms that are alive and whose centre is within reach'.",
+    "**Sky evaluation.** Compute footprints, take the per-channel maximum, then apply air mass, fury, fair cloud and snow.",
+    "**Map path.** Query once with reach = half-width·√2. For each storm, visit only the cells inside its reach bounding box, then finish every cell. Cache cell climates keyed by (corner, size, cell).",
+    "**Lightning.** Add core finding and the per-slot draw, then the per-viewer scheduler, then visuals and sound."
+  ],
+  "integration": "\n**Observed update order.** Create the forecast once the world exists. Each frame, sample the sky at the camera, then drive lighting, precipitation, lightning and rainbow. A calm flag skips the weather update and suppresses strikes.\n\n**Observed scheduler**, run per frame:\n1. pace = |t−previous t|/frame dt. If pace > 8, or in calm mode, forget the last slot, clear pending strikes and stop.\n2. Let now = floor(t/4). If 0 ≤ now−last ≤ 3, decide slots last+1..now. Otherwise clear pending strikes and decide only `now`.\n3. Use reach = min(28000, 0.9·camera far plane), or 28000 without a perspective camera.\n4. Release strikes with time ≤ t. Drop those 3 s late or more, and those horizontally farther than reach.\n\n**Observed presentation** for a strike at distance D:\n- **Flash** (only if D < 2500): strength f = min((520/max(D,1))², 1)·(1−ss(1250,2500,D))·exp(−rain·D/1500), with rain at the camera.\n  - decay(a) is 0 for a < 0, else (1−clamp((a−0.08)/0.5,0,1))^2.5.\n  - Exposure brightening in stops is f·max(3.2·decay(age), 2.2·decay(age−φ)), where φ = 0.12+0.10·u.\n  - Take the maximum over active flashes.\n- **Thunder** (only if D < 12000): delay D/343 s, volume min(520/D,1)^0.75 times an ambience trim. At most 3 claps play. A louder one replaces the quietest.\n- **Bolt:** visible for under 0.3 s, hidden on frames where floor(30·age) mod 3 = 1.\n  - z = max(clamp(D/160,0.4,1), D/450).\n  - The trunk has 18 segments from cloud base to ground, horizontal jitter up to ±14z per axis, and half-width 1.4z.\n  - There are 1–3 branches of 7 segments, jitter 8z, half-width 0.7z, starting at trunk points 3..14. Their end offset is (±60, −40..−110, ±60)·√max(z,1).\n  - Segments are camera-facing quads.\n  - Because z depends on D, viewers at different distances see differently scaled shapes.\n\n**Observed consumers** (optional):\n- gloom = max(precipitation, 0.8·storm). The source also multiplies it by an atmosphere factor and caps it at 1.\n- Sun and moon light scale by 1−0.7·gloom. Cloud shade is 1−0.58·gloom.\n- Rainbow = ss(0.35,0.6,was)·(1−ss(0.05,0.2,now)). `was` is the maximum rain at 8 samples over the past 1200 s, refreshed once per game second. It is also faded by sun height.\n\nThe supplied cloud shader reads a weather grid. The code that fills it and the rain, snow and thunder-synthesis implementations are not supplied.\n\n**Proposed choices** (not from the source): 21,600 s per day, 20 ticks per second, Ts = 0.15, and clear sky as the fallback when no forecast exists. Keep the observed constants above as initial values. The source shows no separate tuning history.\n",
+  "cost": "\nThese are estimates derived from the loop bounds, not measurements.\n\n**Point query** (reach 0): span = 3, so 49 cells × 4–5 slots, about 200–245 candidates. About 90% pass d0. Each of those needs roughly 6 more hashes, a cached climate lookup and 8 noise corners (16 hashes). The total is about 5,000 hashes per uncached query, plus footprint math for the few survivors.\n\n**Per second.** At 60 fps the camera does about 60 queries, plus 8 rainbow look-backs. Lightning adds one core search every 4 s, plus one spot query per core.\n\n**Map** of N×N: storm generation happens once. Footprint work scales with covered cells summed over storms, and finishing scales with N², each cell needing one or two 3D noises.\n\n**Memory.** The climate cache stores two 32-bit floats per visited lattice point plus map overhead. It is unbounded in the source, so long travel grows it.\n\n**Proposed optimisations:** memoise storms by (cell, slot), and bound the climate cache with eviction.\n\n**Profiling plan.** Count candidates, hashes and cache misses per query. Time point, 32² and 128² map, and strike-slot calls separately, with cold and warm caches, at t near zero and after thousands of days.\n",
+  "risks": "\n- **Clients see different bolts.** Causes: different climate function, seed, wind, tick conversion or float behaviour. Log core position, stream key and τ for one slot on both.\n- **Storms pop at query or map edges.** Cause: search reach smaller than the footprint, or noise outside [−1,1]. Compare against a search with a much larger span.\n- **Storms slide against their rain.** Cause: mixing world and wind-frame coordinates. Air mass and swell take p−W·t, and climate takes world p.\n- **Weather changes when the wind setting changes.** All history is derived from W·t. Freeze wind per world.\n- **No lightning.** Causes: thundery requires strength > 0.78, cores require thunder > 0.5, snow zeroes thunder, or fast-forward suppression is active. Print each gate.\n- **Bolts vanish after a stall or time jump.** This is by design: the 3-slot catch-up and 3 s lateness limits.\n- **Thunder sounds but no bolt is in view.** A camera sky thunder value does not itself create strikes. Check the core list.\n- **Map disagrees with points.** Check the half-cell offset and row order.\n",
+  "fixture": "\nBypass the hashes. Inject one storm: origin (0,0), W = (3,0), born 0, life 20000, R0 = 4000, strength 1, thundery, aspect 1, long axis (0,1), edge noise 0. Set t = 10000. Force wet = cloudy = 1 and F = 0, with m = w = 0.45 and snow = 0.\n\ns = 0.5, so g = 1, R = 4000 and centre = (30000,0).\n\n**Ahead point (33000,0).** c = 3000/1.15 = 2608.696 and h = 3000/1.6 = 1875.\n- rain: u = 408.696/1800 = 0.22705, ss = 0.13125, rain = 0.86875.\n- shield: h < R, so 1.\n- dark: u = 675/4000 = 0.16875, ss = 0.07582, dark = 0.92418.\n- thunder: u = 1408.696/2000 = 0.70435, ss = 0.78946, thunder = 0.21054.\n- fair = 0.12+0.48·0.5 = 0.36, and cloud = 0.36+0.61 = 0.97.\n\n**Expected sky:** precipitation 0.86875, snow 0, cloud 0.97, storm 0.92418, thunder 0.21054.\n\n**Behind point (27000,0).** c = h = 3000. Expected precipitation 0.58299, cloud 0.97, storm 0.57475, thunder 0.02800.\n\n**Strike arithmetic.** τ = 0.7 gives pace 2.5 and acceptance probability 10/14.5 = 0.68966. At D = 1040 with no rain, f = 0.25, the initial flash is 0.8 stops and thunder arrives after 3.032 s.\n",
+  "test": "\nThese checks are proposed. None were run for this guide.\n\n**Normal**\n- The fixture matches within 1e-4.\n- Equal inputs give bit-equal skies, and another seed differs somewhere over 200 samples.\n- A 32×32 map at 2200-block cells equals point queries.\n- A storm's centre moves W·600 in 600 s.\n\n**Boundary**\n- A storm contributes zero just before born and just after born+life, and beyond its reach.\n- Zero input wind drifts along +X.\n- Negative coordinates and tick 0 work. So does day 2000.\n- m = 0.08, w = 0.8 never rains. Cold ground gives snow = 1 and thunder = 0.\n- The scheduler gives: none→10 decides 10 (fresh); 10→10 nothing; 10→12 decides 11..12; 10→14 decides only 14 (fresh); 10→5 decides 5 (fresh).\n\n**Regression**\n- Sampling one game second apart changes precipitation, cloud and storm by less than 0.02. One block apart changes precipitation and cloud by less than 0.01.\n- Strikes over 400 slots are identical for eyes 1 block apart, at a location away from reach edges, and differ for another seed.\n- The source's tests expect jungle climates to be rainier than grassland and grassland rainier than steppe. Treat its exact percentage bands as dependent on the hash, and retune or re-baseline them for yours.\n",
+  "evidence": [
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 57,
+      "end": 83,
+      "symbol": "shield_reach"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 133,
+      "end": 142,
+      "symbol": "draw"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 159,
+      "end": 179,
+      "symbol": "fury_swell"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 182,
+      "end": 220,
+      "symbol": "air_mass"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 223,
+      "end": 259,
+      "symbol": "SPELL_BAR"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 267,
+      "end": 275,
+      "symbol": "grown"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 287,
+      "end": 330,
+      "symbol": "ragged"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 335,
+      "end": 351,
+      "symbol": "DRIFT"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 373,
+      "end": 393,
+      "symbol": "climate_at"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 396,
+      "end": 430,
+      "symbol": "lattice_storm"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 433,
+      "end": 457,
+      "symbol": "storms_near"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 460,
+      "end": 497,
+      "symbol": "fury_cores"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 507,
+      "end": 545,
+      "symbol": "sky_among"
+    },
+    {
+      "path": "crates/ochre-world/src/storms.rs",
+      "start": 548,
+      "end": 602,
+      "symbol": "map_climate"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 141,
+      "end": 163,
+      "symbol": "rainbow_after"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 184,
+      "end": 216,
+      "symbol": "run_weather"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 237,
+      "end": 249,
+      "symbol": "stops"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 265,
+      "end": 300,
+      "symbol": "STORM_CLOUD"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 720,
+      "end": 764,
+      "symbol": "flash_strength"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 795,
+      "end": 849,
+      "symbol": "strikes_in_slot"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 878,
+      "end": 916,
+      "symbol": "sounding"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 918,
+      "end": 966,
+      "symbol": "MAX_STRIKE_PACE"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 967,
+      "end": 993,
+      "symbol": "flicker"
+    },
+    {
+      "path": "crates/ochre-world/src/weather.rs",
+      "start": 997,
+      "end": 1033,
+      "symbol": "bolt_mesh"
+    }
+  ],
+  "files": [
+    "crates/ochre-world/src/storms.rs#L57-L83",
+    "crates/ochre-world/src/storms.rs#L133-L142",
+    "crates/ochre-world/src/storms.rs#L159-L179",
+    "crates/ochre-world/src/storms.rs#L182-L220",
+    "crates/ochre-world/src/storms.rs#L223-L259",
+    "crates/ochre-world/src/storms.rs#L267-L275",
+    "crates/ochre-world/src/storms.rs#L287-L330",
+    "crates/ochre-world/src/storms.rs#L335-L351",
+    "crates/ochre-world/src/storms.rs#L373-L393",
+    "crates/ochre-world/src/storms.rs#L396-L430",
+    "crates/ochre-world/src/storms.rs#L433-L457",
+    "crates/ochre-world/src/storms.rs#L460-L497",
+    "crates/ochre-world/src/storms.rs#L507-L545",
+    "crates/ochre-world/src/storms.rs#L548-L602",
+    "crates/ochre-world/src/weather.rs#L141-L163",
+    "crates/ochre-world/src/weather.rs#L184-L216",
+    "crates/ochre-world/src/weather.rs#L237-L249",
+    "crates/ochre-world/src/weather.rs#L265-L300",
+    "crates/ochre-world/src/weather.rs#L720-L764",
+    "crates/ochre-world/src/weather.rs#L795-L849",
+    "crates/ochre-world/src/weather.rs#L878-L916",
+    "crates/ochre-world/src/weather.rs#L918-L966",
+    "crates/ochre-world/src/weather.rs#L967-L993",
+    "crates/ochre-world/src/weather.rs#L997-L1033"
+  ],
+  "blobs": {
+    "crates/ochre-world/src/storms.rs": "9c70f7c32af654b6901a9dabe6c5b4c88f1ca9c3",
+    "crates/ochre-world/src/weather.rs": "cf4f3a5b1a6c7dfe1c20d76761402e9f8f23d4f8",
+    "assets/shaders/cloud_bindings.wesl": "2f0ae3eed5eae459b3bbf484c23d294d9f763d02"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:25:02.656Z"
+  },
+  "brief": "High oblique in-engine view of blocky terrain: one dark, ragged, elongated storm cloud trails a rain curtain across sunlit land. Thin overlay: its lumpy footprint traced on the ground, repeated as two identical dashed ghosts behind and ahead, evenly spaced along one straight wind arrow. A faint square lattice carries a seed dot in each footprint, showing position follows from seed and time. No text, numbers, logos or interface."
+}

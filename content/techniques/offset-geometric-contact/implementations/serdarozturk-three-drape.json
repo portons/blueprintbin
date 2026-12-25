@@ -1,0 +1,168 @@
+{
+  "id": "offset-geometric-contact--serdarozturk-three-drape",
+  "technique": "offset-geometric-contact",
+  "variant": "Division-plane truncation in compute",
+  "repo": "serdarozturk/three-drape",
+  "sha": "682ba9aa1f15a6a4fd73a3331c966fac496c8fb4",
+  "tech": "TypeScript",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each nearby vertex-triangle or edge-edge pair gets a separating plane placed by approach speed, and each vertex takes the smallest safe fraction of its proposed move, further limited by a ball around its detection position.",
+  "needs": "A triangle mesh with unique edges, vertex adjacency and incident-triangle and incident-edge lists. Current and proposed positions in metres. A compute API with storage buffers, atomic integers and indirect dispatch (a CPU loop works for a first build). A solver that produces proposals, a time step dt in seconds, and an intersection-free start.",
+  "mechanism": "**Separator.** Side P is the vertex (VT) or first edge (EE). Side Q is the triangle or second edge. For a candidate axis longer than 1e-9, normalise it to n and take the first Q corner O as origin. gap = min over P of n·(p−O) − max(0, n·(q−O) over the other Q corners). The support point is the Q corner reaching that maximum (O by default). gap > 0 certifies separation. If the forward sign fails, the negated axis is tried.\n\n**Axes.** The first axis is the closest-point difference, P minus Q. It is accepted at once if valid with gap ≥ 2·eps. Otherwise more axes are tried and the valid one with the largest gap wins.\n- VT adds 4: the face normal N, and N crossed with edges b−a, c−a and c−b.\n- EE adds 7: the normalised cross of the two edge directions; four endpoint-to-other-segment differences (all oriented first edge minus second); and the first axis with its component along each edge removed, one per edge.\n\nThat is at most 5 axes for VT and 8 for EE, both signs. Each certification computes 3 dot projections, because the first Q corner is the origin and is skipped. The maxima are therefore 30 and 48 projections. The normalised cross is zero if either squared length is ≤ 1e-18, or |u×v|² ≤ 1e-8·|u|²|v|².\n\n**Plane.** eps = max(1e-6, 4·1.1920929e-7·M), with M the largest of 1 and every absolute corner coordinate. Approach speeds are per-step displacements: aP = max(0, −n·d over P), aQ = max(0, n·d over Q). If gap ≥ 2·eps, ratio = aQ/(aP+aQ), or 0.5 if both are zero, clamped to [L, 1−L] with L = max(0.05, eps/gap). Otherwise ratio = 0.5. The plane passes through support + n·ratio·gap, so the faster side gets more room.\n\n**Truncation.** Use m = n for P corners and −n for Q corners. s0 = m·(x−plane) − eps and s1 = s0 + m·d.\n- If s0 < 0, the fraction is 1 when s1 ≥ s0 and 0 otherwise.\n- Else if s1 ≥ 0, the fraction is 1.\n- Else it is clamp(0.85·s0/(s0−s1), 0, 1).\n\nAll four fractions are 1 when all displacements are zero or no positive gap exists.\n\n**Why it works.** When gap ≥ 2·eps, every corner starts at least eps on its own side. A vertex takes the minimum of its pair fractions along one straight segment. Half-spaces are convex, so every corner, and every point of each primitive, stays on its side throughout the move. This does not repair pairs that already intersect.\n\n**Unlisted pairs.** Each vertex stays within B = 0.425·r of its detection position, where r is its query radius. Detection lists pairs closer than the mean R of the two sides' radii, each side using its largest vertex radius. Two unlisted primitives can close by at most 0.85·R, so they keep a positive distance. Pairs removed by the topology filter are outside this argument.",
+  "differs": "The listed fashioncraft method gives each vertex an isotropic ball sized from its nearest detected distance (γ = 0.45). This one adds a directional plane per pair, placed by relative approach, so tangential and receding motion is not cut by that plane. The ball here depends on query radius (0.425·r), not measured distance, and reaching it triggers redetection. It costs more per pair. Pick it for dense resting contact with sliding; pick isotropic balls for a simpler build.",
+  "contract": "**Data.** Positions are xyz in one shared world frame, in metres. A pair holds four vertex indices: (v,a,b,c) or (e0,e1,f0,f1). The snapshot stores, per vertex, the detection position and radius r. The candidate stores the position plus a flag in w meaning \"reached budget\". Pair output is four fractions in [0,1].\n\n**Lifetime.** The snapshot and pair list live until the next detection. Planes and fractions are recomputed for every proposal, from the current accepted positions and displacement d = proposed − current. The ball is always centred on the snapshot, not on current.\n\n**GPU ownership (observed).** There is one row per vertex, triangle and edge. Each pair is written into the rows of both its sides, so it occupies two slots and is evaluated twice. Per-pair passes write only their own slot. Per-vertex passes gather from the vertex row (corner 0), incident triangle rows (corner 1+k) and incident edge rows (corner 0 or 1). No float atomics are needed. An edge row stores its own edge first. A swapped flag makes the maths use the lower edge index first, and the fractions are swapped back.\n\n**Boundaries.** Rows have fixed capacity and the pair buffer is finite, so excess pairs are dropped. The longest row and wanted total are reported. The host-side regrow logic is not in the supplied files. Dropped pairs have no plane.",
+  "steps": [
+    "Geometry: write point-triangle closest point (barycentric interior test, else the best of three clamped edges) and segment-segment closest parameters (solve, clamp s, derive t, re-clamp). Handle degenerate lengths. Separators use a squared-length threshold of 1e-18.",
+    "Separator and fractions: implement certification, sign retry, the VT and EE axis sets, plane placement and per-corner truncation as given above. Test on the CPU first.",
+    "Radii and detection: snapshot positions and radii. Use uniform hash grids over triangle bounding-box centres and edge midpoints, and compare integer cell coordinates to reject hash collisions. Reject by bounding boxes, then exact distance < R. Always skip pairs sharing a vertex. With two rings, also skip pairs with any graph-neighbour vertices across the two sides.",
+    "Pair list: clear heads and counts, insert primitives with atomic exchange, append each hit to both rows with an atomic add bounded by capacity, prefix-sum the row counts, and compact. Cover at least radius plus both primitives' extents in the cell search. Visit each edge pair once.",
+    "Pair pass: for every slot, gather current positions and displacements and write four fractions.",
+    "Vertex pass: take the minimum fraction over incident slots, apply the ball limit, write the candidate and its flag.",
+    "Refresh: reduce the flags to a count. If nonzero, set indirect dispatch sizes so that snapshot, grid and pair passes run again."
+  ],
+  "integration": "**Ball limit (observed).** Let q = fraction·d, o = current − snapshot, B = 0.425·r. If |o+q| ≤ B or |q|² = 0, the step t = 1. Otherwise take the positive root of a·t² + b·t + c = 0, with a = |q|², b = 2o·q, c = |o|² − B², clamped to [0,1]. For stability use −2c/max(b+√D, 1e-30) when b ≥ 0, else (−b+√D)/max(2a, 1e-30), where D = max(b²−4ac, 0). The output is current + t·q. Flag it if t < 1 or |output − snapshot| ≥ (1−1e-6)·B.\n\n**Settings (observed).** Let h be the mean rest edge, rc the contact radius and Q the requested query radius.\n- If Q > 0, the floor and largest radius both equal Q.\n- Otherwise floor = 3·rc and largest = max(min(0.02 m, 0.6·h), floor).\n- The filter uses one ring if h > 6·rc, else two.\n- Per-vertex r = min(largest, max(floor, (1.5·travel + 0.3·dt)/0.425)).\n\nOn the GPU, travel = |proposed − candidate| before the iterations. Inside them it is the length of that difference plus the last applied update.\n\n**Order (described by source comments; the driving loop is not supplied).**\n1. Detect at the start of each substep.\n2. Truncate the move towards the inertial target, redetecting and continuing up to 8 times.\n3. Each solver iteration: propose, run the pair pass, run the vertex pass, then redetect at most once if flagged.\n\nThe accepted candidate becomes the next current position. The iteration variant also records the applied move for the optimizer, zeroed for static vertices.\n\n**Fallbacks.** With contact or truncation disabled, the GPU accepts the whole proposal. Separately from truncation, the source adds a penalty force inside rc; truncation itself does not push surfaces apart.\n\n**Proposed, not observed.** Abort or regrow and redetect before truncating if any row overflows. Reject non-finite proposals. Truncate only after all dispatch barriers, reading the same current buffer in both passes.",
+  "cost": "**Derived pair work.** For Pv VT and Pe EE geometric pairs there are 2(Pv+Pe) pair-pass invocations and at most 60·Pv + 96·Pe dot projections in certification. Closest points, cross products and normalisation are extra. Vertex gathering reads 4(Pv+Pe) fractions.\n\n**Memory.** Each slot holds 16 bytes of ids and 32 bytes of pair output (the second vec4 is used by the force pass), so 96 bytes per geometric pair. Temporary rows need rows × capacity × 4 bytes. As an assumed example, 10,000 vertices, 20,000 triangles, 30,000 edges and capacity 64 give 60,000 rows and 15.36 MB. Grids, position buffers and old-list copies are extra.\n\n**Profiling plan.** Timestamp grid build, query, compaction, pair pass and vertex pass separately. Log pair count, longest row, detections per substep, flagged vertices and the share of fractions below 1. Sweep mesh resolution and fold depth. No performance has been measured here.",
+  "risks": "- **Surfaces pass through in dense folds:** a row or the pair buffer overflowed. Compare the longest row and wanted total with capacity.\n- **Existing intersections persist:** no positive gap means all fractions are 1, leaving only the ball limit. Run an edge-triangle intersection check on the initial state.\n- **Vertices stick at zero:** a gap below 2·eps blocks any motion towards the plane. Log gap, eps and s0, and keep coordinates near the origin.\n- **Missed contact between near neighbours:** the one- or two-ring filter removed the pair. Test with the filter narrowed.\n- **Sluggish or jittery motion:** budgets are being exhausted. Count detections and flagged vertices and inspect the radii.\n- **Kinematic or pinned vertices lag their targets:** the vertex pass scales their moves too. Decide explicitly how they should be driven.\n- **Different CPU and GPU pair lists:** CPU detection treats squared edge lengths ≤ 1e-5 as degenerate, while GPU detection uses 1e-18. The precisions also differ.",
+  "fixture": "**Input.** Triangle a=(0,0,0), b=(1,0,0), c=(0,0,1). Vertex v=(0.25,0.01,0.25). dv=(0,−0.02,0). Each triangle corner has d=(0,0.004,0). Snapshot equals current and every r = 0.02 m.\n\n**Separator.** The closest point is (0.25,0,0.25), so n=(0,1,0), gap=0.01, support=a, eps=1e-6.\n\n**Plane.** aP=0.02, aQ=0.004, ratio=1/6, plane y=0.001666667.\n\n**Vertex.** s0=0.008332333, s1=−0.011667667, fraction=0.85·s0/0.02=0.354124.\n\n**Each triangle corner.** s0=0.001665667, s1=−0.002334333, fraction=0.85·s0/0.004=0.353954.\n\n**Ball.** B=0.0085, and both moves are smaller, so t=1.\n\n**Expected.** Vertex y=0.002917517, triangle y=0.001415817, separation 0.001501700 m, no refresh flag. Allow 1e-7 m in f32 and 1e-5 on fractions.",
+  "test": "These are proposed checks; none has been run.\n- **Normal:** run the fixture and meet its tolerances. Permute the triangle corners and expect the same separation.\n- **Ball only:** no pairs, snapshot=current, r=0.02, d=(0.02,0,0). Expect a 0.0085 m move, t=0.425 and the flag set.\n- **Receding:** reverse every displacement in the fixture. All fractions are 1.\n- **Near touching:** set v.y=1e-6 (gap below 2·eps). An approaching vertex gets 0 and a receding one gets 1.\n- **Degenerate:** a vertex on the face, or crossing segments, gives all ones without NaN.\n- **EE:** check two skew perpendicular segments, then parallel segments, with each side as the moving side.\n- **Invariant regression:** generate random non-intersecting pairs and displacements. Sample the accepted straight-line motion and require the minimum distance to stay above 0.\n- **Parity:** swap the EE storage order and expect correspondingly swapped fractions.\n- **Overflow:** force capacity 1 and require that the dropped pairs are detected and handled.\n- **Scene:** drop a folding sheet and require zero edge-triangle intersections after each substep, starting from zero.",
+  "evidence": [
+    {
+      "path": "src/contact.ts",
+      "start": 106,
+      "end": 137,
+      "symbol": "certifyUnoriented"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 149,
+      "end": 187,
+      "symbol": "eeSeparator"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 189,
+      "end": 227,
+      "symbol": "divisionPlane"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 229,
+      "end": 239,
+      "symbol": "radiusBudget"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 260,
+      "end": 317,
+      "symbol": "contactSettings"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 518,
+      "end": 577,
+      "symbol": "pointTriangleDistanceSq"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 581,
+      "end": 640,
+      "symbol": "segmentDistanceSq"
+    },
+    {
+      "path": "src/contact.ts",
+      "start": 749,
+      "end": 773,
+      "symbol": "truncate"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 179,
+      "end": 233,
+      "symbol": "planeTruncation"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 238,
+      "end": 273,
+      "symbol": "pairFractions"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 431,
+      "end": 480,
+      "symbol": "edgeCellPairs"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 636,
+      "end": 661,
+      "symbol": "forEachPair"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 815,
+      "end": 833,
+      "symbol": "pairPlaneShader"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 860,
+      "end": 887,
+      "symbol": "refreshShader"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 906,
+      "end": 919,
+      "symbol": "snapshotShader"
+    },
+    {
+      "path": "src/gpu/contactShaders.ts",
+      "start": 940,
+      "end": 981,
+      "symbol": "truncateShader"
+    }
+  ],
+  "files": [
+    "src/contact.ts#L106-L137",
+    "src/contact.ts#L149-L187",
+    "src/contact.ts#L189-L227",
+    "src/contact.ts#L229-L239",
+    "src/contact.ts#L260-L317",
+    "src/contact.ts#L518-L577",
+    "src/contact.ts#L581-L640",
+    "src/contact.ts#L749-L773",
+    "src/gpu/contactShaders.ts#L179-L233",
+    "src/gpu/contactShaders.ts#L238-L273",
+    "src/gpu/contactShaders.ts#L431-L480",
+    "src/gpu/contactShaders.ts#L636-L661",
+    "src/gpu/contactShaders.ts#L815-L833",
+    "src/gpu/contactShaders.ts#L860-L887",
+    "src/gpu/contactShaders.ts#L906-L919",
+    "src/gpu/contactShaders.ts#L940-L981"
+  ],
+  "blobs": {
+    "src/contact.ts": "cc4aea0790dc391dba8f115377d52fe4546a1655",
+    "src/gpu/contactShaders.ts": "e824378c6db6317caa86df4b061a4f5787554786"
+  },
+  "verify": {
+    "score": 0.962,
+    "supported": 25,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Positions are expressed in one shared world frame.",
+        "verdict": "unsupported",
+        "note": "The supplied lines never state which coordinate frame the positions use."
+      }
+    ],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:39:18.331Z"
+  },
+  "brief": "In-engine close-up: a sharp fold of red cloth plunging toward a taut blue sheet against a dark background. Thin white overlay: one translucent dividing plane across the narrow gap, farther from the fast red fold than from the nearly still blue sheet. The fold's motion arrow stops just short of the plane, while a faint ghost fold continues through the blue sheet, revealing the prevented penetration. Large shapes, strong contrast, readable at thumbnail size."
+}

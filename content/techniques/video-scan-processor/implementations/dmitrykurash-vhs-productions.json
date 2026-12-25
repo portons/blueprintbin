@@ -1,0 +1,160 @@
+{
+  "id": "video-scan-processor--dmitrykurash-vhs-productions",
+  "technique": "video-scan-processor",
+  "variant": "deflected raster beam traces",
+  "repo": "dmitrykurash/vhs-productions",
+  "sha": "b35dd81d10c49f886e7aa51ecd632f9e963ea2cb",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Displace raster lines by filtered picture brightness, draw each sweep step as an analytically integrated Gaussian segment into an additive float buffer, then develop the charge through a saturating phosphor, light spread and a camera curve.",
+  "needs": "You need a GPU API with float render targets, additive blending, instanced quads (or vertex ID and instance ID) and integer texel fetch. In WebGL2, EXT_color_buffer_float is required. EXT_float_blend allows a 32-bit accumulation buffer; otherwise use 16-bit. You also need a video frame as a texture and a frame counter. A CPU prototype is enough to check the maths.",
+  "mechanism": "OBSERVED. The look has three causes. Brightness moves each line out of place, so shape appears as relief. The same brightness, through a separate path, sets beam current. Every sweep step deposits charge in proportion to current, not to drawn length, so fast-moving stretches are thin and faint and turns are bright.\n\nCoordinates are picture units u (1600 × 1200). \"Upright\" (default) means lines run down y and are pushed toward smaller x. \"Level\" means they run along x and are pushed up. The source map has cells 2 u across the lines and 1 u along them.\n\nVideo channel: luma = 0.299R + 0.587G + 0.114B, then a source-lens Gaussian (default σ 4 u). With sp(x) = max(x,0) + ln(1+e^−|x|), the soft clamp is z = (v−black)/(white−black); z = k·sp(z/k); z = 1−k·sp((1−z)/k); max(0,z); then an optional power. Defaults: black 0.08, white 0.32, k 0.02, exponent 0.8. Source glow, noise, oscillator and switch transient are also injected here; they are optional for a minimal build.\n\nRaster: spacing p = across-size/lines (default 240 lines). With period M = 6, off = positive_mod(1.6·frame, M·p) and line centre c_i = (i+0.5)p + off − M·p. The crawl wraps by a whole marking period, so marked lines (places 0 and 2 of each 6) stay marked.\n\nSweep: sample every 0.5 u, reading the map with a 4 × 4 cubic B-spline so position, slope and bend are continuous.\n\nDeflection is causal along each line. A pole is y ← q·y + (1−q)·x, with q = exp(−step/tau). Two poles (tau = 2.4/√2 u) feed an overshoot: a slow copy z (tau 5 u) of the second pole y2, then d = y2 + 0.2(y2−z). The push P = amp·d (default amp 70 u) is slew-limited to change at most 3.5·step u per sample. All poles start at the first input and the limiter starts at the first push.\n\nA second, large-signal band follows by default. It widens with steep slopes and trace turns, using the kernel t·e^(−t/tau).\n\nGun: the video passes one pole (tau 0.5 u). drive = z0 + 0.46·marked + 3.5·max(0, video−zOff), with z0 = zOff = 0, plus optional noises. Current I = K·sp((drive−0.3)/K), K = 0.025, times max(0, 1+flicker).\n\nBeam: for a segment of length L, with along and across coordinates a and d from its start, pixel charge = (e/L)·N(d;s)·[Φ(a/s) − Φ((a−L)/s)]. N is the normal density and Φ its CDF. Adjacent collinear segments telescope, so there are no seams.\n\nNot covered: the look presets and the reference model or tests are not supplied. The source also has a two-path deflection (blurred, curved large signal plus an AC-coupled tanh small signal), off when its blur sigmas are zero. This guide builds the one-path form.",
+  "contract": "Inputs: a source frame, a frame index and parameters. Lengths are in u. S is output pixels per u (S = 1 gives 1600 × 1200).\n\nMap: float texture of 800 × 1200 cells when upright, x across lines and y along. For level mode it is 600 × 1600. Channels are deflection video and gun video, both nominally 0..1. Sample edges are clamped.\n\nTrace: one record per (line, sample) holding output-pixel x, y and current I, packed 2048 to a texture row (index n = line·NS + sample).\n\nCharge: single-channel float image, top picture row first. Flip at presentation if your engine needs it. It is cleared every frame.\n\nLifetime: all buffers are transient and pooled by size and format. No filter state crosses lines or frames. The renderer owns every buffer; the caller owns the source and target.\n\nDraw lines whose resting centre lies within [0, across-size] and within the window expanded by 20 u (plus amp on the far side). Along a line, sample from window start − 20 to window end + 20, giving NS = floor(span/step + 1e−6) + 1.\n\nOutput: opaque, gamma-encoded RGB.",
+  "steps": [
+    "Map: resample the frame to the map grid as luma, mapping pixels outside the source to 0. Apply a separable Gaussian (radius ceil(3.2σ), normalised, edges held; skip if σ in cells < 0.2). Here σ = 4 u is 2 cells across and 4 along. Write the deflection video as clamp with exponent 0.8. PROPOSED: compute the gun video with the same clamp and exponent, which matches one-path defaults when no oscillator or switch is used.",
+    "Trace, first as a CPU loop: for each line and sample, convert u to map coordinates (u/cell − 0.5), take the B-spline with weights (1−3f+3f²−f³)/6, (4−6f²+3f³)/6, (1+3f+3f²−3f³)/6 and f³/6, run the causal filters and slew limit, then compute I. Position is (c_i − P, along) when upright and (along, c_i − P) when level. Subtract the window corner and multiply by S.",
+    "Beam: draw one instanced quad per adjacent sample pair within a line, never across lines. Use Ib as the mean current, s = spot·S·(1+0.4·Ib) with spot = 0.75/1.414 u, and e = Ib·spot·S·√(2π)·step·S. The quad spans along −4s..L+4s and across ±4s, padded 0.05 px. Discard fragments outside the unpadded reach. Skip segments with both currents ≤ 2e−4. Clear, then blend additively (one, one) into float.",
+    "Develop: apply the phosphor, then the glass spread, then the camera curve (equations below).",
+    "Parallelise: once CPU results match, move filtering to the GPU. PROPOSED: use a compute prefix loop per line if available. The observed fragment method first stores the state before every 64th sample, recomputed from the line start, then replays at most 64 samples per output texel.",
+    "Add the large-signal band and check it on a flat input (no change) and on a step edge (causal lag only). Then add optional noise and persistence."
+  ],
+  "integration": "UPDATE ORDER (observed): map → sample → amplifier, overshoot and slew → large-signal band → gun and position → beam → phosphor → spread → camera. If persistence > 0 and a previous frame exists, first draw it with frame−1 parameters into the same cleared charge buffer, with charge scaled by persistence (default 0), then draw the current frame.\n\nLARGE-SIGNAL BAND (observed, on by default when slew > 0):\n1. Slope = |P[j+1] − P[j−1]|/(2·step), zero at line ends.\n2. Turn = max(0, |atan(mean slope after) − atan(mean slope before)| − 0.35 rad), each over 8 u, shortened at line ends.\n3. Take the maximum slope within ±4 u and maximum turn within ±12 u.\n4. Smooth these with Gaussians of σ = 4 u and 6 u, converted to samples.\n5. tau (in samples) = min(18, 1.6 + 1.2·slope + 8·turn)/step/√2.\n6. If tau < 0.3, pass P through. Otherwise, for q = 0..min(511, ceil(7·tau)), t = q+0.5 and weight = t·e^(−t/tau)·min(1, 7·tau−q+1). Average P[max(0,j−q)] with these weights.\n\nDEVELOP (observed):\n- Phosphor: H = 2·(1−exp(−charge/2)).\n- Spread: light = (1−Σw)·H + Σ w·G(H,σ). The σ values are [1.6, 3.2, 6, 30, 80]/1.414 u (multiply by S) with shares [0.1, 0.045, 0.03, 0.045, 0.04]. A haze control (default 1) scales the last two.\n- Camera: x = 36·[0.17, 0.5, 1]·light. v = (1−e^−x)^1.45. RGB = (max(v−toe,0)/(1−toe))^(1/2.2), toe 0.\n- Camera bloom (optional): per channel, take max(36·tint·light − 2, 0), blur with σ = 4/1.414 and 12/1.414 u, and add to x with weights 0.1·0.6 and 0.1·0.4.\n\nWIDE SPOT: a spot over 1 u is drawn at 1 u, and √(spot² − 1 + focus²) is blurred over charge before the phosphor. Charge still uses the full spot.\n\nWIDE BLURS: observed implementation halves with 1-3-3-1 filters (at most 4 levels, while the coarse σ stays ≥ 4 cells), subtracts the variance added by resampling, and reads back with a B-spline. PROPOSED: your engine's quality blur pyramid is acceptable, with less exact parity.\n\nFALLBACKS: PROPOSED: if float render targets are missing, report unsupported rather than accumulate in 8-bit. PROPOSED: for L/s < 0.01, use e·N(d;s)·N(a−L/2;s). This avoids float cancellation in the CDF difference.\n\nTUNING (PROPOSED): adjust amp first for relief, then black and white for which tones move, then lines for density, then expo for brightness.",
+  "cost": "Derived estimate, not measured: upright, full window, 240 lines, step 0.5 u.\n- Along span is 1240 u, so NS = 2481, giving 595,440 samples and 595,200 segments.\n- A 2048-wide trace is 291 rows. Each RGBA32F copy is about 9.5 MB.\n- The 1600 × 1200 R32F charge buffer is 7.7 MB. An RGBA32F 800 × 1200 map is 15.4 MB.\n- Chunked filtering has 39 chunks per line. The state pass runs 64·(0+…+38) = 47,424 iterations per line, about 11.4 million in total. The replay averages about 32.5 per sample, about 19 million. A sequential compute pass needs only 0.6 million.\n- At S = 1 a short dim segment's quad is about 4.8 × 4.3 ≈ 21 px². If all segments are lit this is about 12.5 million blended fragments, more when current or displacement is high.\n- The large-signal band adds windows and a kernel of up to 7·18/(0.5·√2) ≈ 179 taps per sample.\n\nProfiling plan: time map, filters, beam and develop separately with GPU timer queries at S = 0.5 and 1. Vary step (0.5, 1) and line count. If beam time follows resolution it is fill-bound; if it follows step it is vertex-bound. A larger step keeps flat-line brightness but coarsens curves, and the per-sample slew limit scales with it.",
+  "risks": "- Brightness changes with step or resolution: charge is missing a factor of step or S, or is divided by L twice. Check the fixture at two steps.\n- Beads at segment joins: overlapping round sprites or a non-normalised integral are being used. Draw one straight line and inspect the profile along it.\n- Point-like bright turns vanish: the CDF difference cancels for tiny L. Use the small-L branch.\n- Lines show corners or shimmer: bilinear map reads or pair-average downsampling. Use B-spline reads and 1-3-3-1 filtering.\n- Relief leads the image instead of lagging it: the filter runs backwards. Feed a step and plot P.\n- Spikes at line starts: states initialised to zero. Initialise from the first sample and keep the 20 u overrun.\n- Stray streaks between lines: an instance crosses a line boundary. Map each instance with NS−1 segments per line but NS samples per line.\n- Banding or clipping: 8-bit or saturated accumulation. Verify the buffer format and that blending is one plus one.\n- Marks flicker: the crawl wraps by one spacing instead of M spacings.\n- Upside-down output: the charge buffer is top row first.",
+  "fixture": "A synthetic bypass of the map stage: upright, S = 1, frame 0, constant deflection video 0.5 and gun video 0.5, all noise off, defaults elsewhere, large-signal band on.\n\n1. p = 1600/240 = 6.66667. off = 0, so base = −40. Line i = 126 has c = 126.5·p − 40 = 803.33333.\n2. Constant input means every pole stays 0.5, overshoot is 0, P = 35 and the slew limit is inactive.\n3. Slope and turn are 0, so tau = 1.6/0.5/√2 = 2.2627 samples. A normalised kernel on a constant still gives 35.\n4. x = 768.33333 px.\n5. 126 mod 6 = 0, so the line is marked. drive = 0.46 + 1.75 = 2.21 and I ≈ 1.91.\n6. s = 0.530410·1.764 = 0.935644 px.\n7. e = 1.91·0.530410·2.506628·0.5 = 1.26971.\n8. For a long straight line the segment integrals sum to 1. The centre density is (e/0.5)/(s·√(2π)) = 1.08277.\n9. At pixel centre x = 768.5, d has magnitude 0.16667, and charge = 1.08277·exp(−d²/(2s²)) = 1.0657.\n10. Away from line ends, phosphor H = 2(1−e^(−1.0657/2)) = 0.8262.\n\nExpected: charge 1.0657 ± 0.002 and H 0.8262 ± 0.001. The tolerance is proposed for 32-bit accumulation.",
+  "test": "These are proposed checks; none were run.\n- Normal: render the fixture. Accept charge and H within the stated tolerances, with variation along y under 0.5% away from ends.\n- Scaling: repeat with step 1. The same pixel should match within 0.5%.\n- Conservation: render one isolated segment with s = 2 px, away from the edges, and sum all pixels. Accept e within 1%. Repeat with L = 0, using the small-L branch.\n- Joins: compare two collinear segments of length L and charge e each against one segment of length 2L and charge 2e at the same sigma. Maximum difference ≤ 1e−4 of peak.\n- Dark boundary: with video 0 an unmarked line has drive 0, I = 0.025·ln(1+e^−12) ≈ 1.5e−7, and draws nothing. A marked line has I ≈ 0.16 and stays visible.\n- Causality: apply a deflection step at sample j0. P before j0 must be bit-identical to the flat case, both before and after the band.\n- Slew: with the band off, no adjacent P values may differ by more than 1.75 + 1e−4.\n- Chunking: compare the GPU result with a sequential CPU loop at samples 63, 64, 65, 127 and 128. Accept differences below 0.01 u.\n- Regression: after noise is added, the same seed and frame must reproduce the same image on one device. Persistence 0 must equal rendering with no previous frame.",
+  "evidence": [
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 459,
+      "end": 479,
+      "symbol": "SCAN_SAMPLE"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 481,
+      "end": 514,
+      "symbol": "deflect"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 592,
+      "end": 647,
+      "symbol": "SCAN_BAND"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 655,
+      "end": 686,
+      "symbol": "SCAN_TRACE"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 688,
+      "end": 726,
+      "symbol": "SCAN_BEAM_VERT"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 728,
+      "end": 752,
+      "symbol": "between"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 296,
+      "end": 304,
+      "symbol": "clampV"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 754,
+      "end": 762,
+      "symbol": "SCAN_PHOSPHOR"
+    },
+    {
+      "path": "engine/machina/gl/scan-shaders.ts",
+      "start": 796,
+      "end": 817,
+      "symbol": "SCAN_CAMERA"
+    },
+    {
+      "path": "engine/machina/gl/scan.ts",
+      "start": 324,
+      "end": 333,
+      "symbol": "chargeOf"
+    },
+    {
+      "path": "engine/machina/gl/scan.ts",
+      "start": 337,
+      "end": 376,
+      "symbol": "develop"
+    },
+    {
+      "path": "engine/machina/gl/scan.ts",
+      "start": 379,
+      "end": 391,
+      "symbol": "persist"
+    },
+    {
+      "path": "engine/machina/video/scan.ts",
+      "start": 69,
+      "end": 84,
+      "symbol": "SPREAD"
+    },
+    {
+      "path": "engine/machina/video/scan.ts",
+      "start": 256,
+      "end": 314,
+      "symbol": "zMark"
+    },
+    {
+      "path": "engine/machina/video/scan.ts",
+      "start": 386,
+      "end": 402,
+      "symbol": "rasterOf"
+    },
+    {
+      "path": "engine/machina/video/scan.ts",
+      "start": 504,
+      "end": 525,
+      "symbol": "polesOf"
+    }
+  ],
+  "files": [
+    "engine/machina/gl/scan-shaders.ts#L459-L479",
+    "engine/machina/gl/scan-shaders.ts#L481-L514",
+    "engine/machina/gl/scan-shaders.ts#L592-L647",
+    "engine/machina/gl/scan-shaders.ts#L655-L686",
+    "engine/machina/gl/scan-shaders.ts#L688-L726",
+    "engine/machina/gl/scan-shaders.ts#L728-L752",
+    "engine/machina/gl/scan-shaders.ts#L296-L304",
+    "engine/machina/gl/scan-shaders.ts#L754-L762",
+    "engine/machina/gl/scan-shaders.ts#L796-L817",
+    "engine/machina/gl/scan.ts#L324-L333",
+    "engine/machina/gl/scan.ts#L337-L376",
+    "engine/machina/gl/scan.ts#L379-L391",
+    "engine/machina/video/scan.ts#L69-L84",
+    "engine/machina/video/scan.ts#L256-L314",
+    "engine/machina/video/scan.ts#L386-L402",
+    "engine/machina/video/scan.ts#L504-L525"
+  ],
+  "blobs": {
+    "engine/machina/gl/scan-shaders.ts": "69d28b04cd6dbda63aa0dba2a28f9b53a5980f6a",
+    "engine/machina/gl/scan.ts": "1c3e5fe7eb28a04af6cf68589977cb5dc7e30dae",
+    "engine/machina/video/scan.ts": "6c2a8ddd77b0eb76064defd90d84f765efaafbbf"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:30:22.819Z"
+  },
+  "brief": "A sculpted head in three-quarter view, rendered in-engine on black entirely from widely spaced, upright, phosphor-white scan lines. Brighter areas push each line leftward, turning light into bold relief. Fast-swept stretches are faint; turns glow hot. Beside the cheek, one highlighted trace carries a thin cyan overlay: its original straight path, joined to the bent line by short leftward arrows, longest at highlights. No text, numbers, logos or interface."
+}

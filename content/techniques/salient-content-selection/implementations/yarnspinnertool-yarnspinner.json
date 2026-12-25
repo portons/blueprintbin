@@ -1,0 +1,134 @@
+{
+  "id": "salient-content-selection--yarnspinnertool-yarnspinner",
+  "technique": "salient-content-selection",
+  "variant": "Condition-scored, least-viewed storylet picking",
+  "repo": "YarnSpinnerTool/YarnSpinner",
+  "sha": "be40c83ca03812590194fde354d216a44311c0c9",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Drop candidates with any failed condition, pick the least-viewed, break ties by highest complexity score and then by input order or at random, and record the view only when the choice is committed.",
+  "needs": "You need:\n- A stable, non-empty string ID for each content item.\n- A way to evaluate boolean conditions against current game state.\n- A persistent key-value store that is included in save games.\n- A seedable random generator, only for the random tie-break.\n- A host that can run the chosen payload.\n\nNo third-party library is needed.",
+  "mechanism": "**Observed candidate data.** Each option has an ID, passing and failing condition counts, an integer complexity score, a content type (node or line) and an internal jump destination. The view-count key is the prefix `$Yarn.Internal.Content.ViewCount.` followed by the ID. An empty or missing ID raises an error.\n\n**Observed selection.** Only options with a failing count of 0 survive. If none survive, the result is null. Each survivor's count is read from storage as a float, defaults to 0 if absent, and is truncated to an integer. The priority is lexicographic: fewer views first, then higher complexity. The deterministic strategy uses a stable sort, so full ties keep input order. The random strategy takes the minimum-view group, then its maximum-complexity subgroup, then a random member. A single member is returned without drawing a random number.\n\n**Observed commit.** Querying is specified as read-only. A separate \"content was selected\" call reads the count (default 0), adds 1 and writes it back as an integer.\n\n**Why it works.** View count rotates material. An unseen generic item beats a specific item already seen once. Specificity only matters between items seen equally often. Filtering first means ineligible items never affect the minimum.\n\n**Observed node-group compilation.**\n- Each `when` header becomes a generated boolean smart variable, keyed by group, node title and header index.\n- `always` pushes true.\n- `once` pushes the negation of the node's content-viewed variable. With an accompanying expression, the two are ANDed.\n- The node stores the list of condition variable names and the sum of its headers' complexity scores.\n- A generated hub registers every member as a candidate and asks for a selection. With no result, it returns. Otherwise it jumps to the chosen member's block.\n- That block sets the once flag to true (if the node has `once`), then detours into the node and returns.\n\n**Limits of the supplied files.** They do not show how a header's complexity score is computed, how the VM turns condition variables into passing and failing counts, when it calls the commit method, or how line groups are compiled.",
+  "contract": "**Proposed representation.**\n- `Candidate {id: non-empty string, conditions: list of pure predicates, complexity: int ≥ 0, once: bool, payload}`.\n- The candidate list is ordered; that order is the deterministic tie-break.\n- `views[id]`: non-negative integer count of committed selections, not seconds or frames.\n- `used[id]`: boolean for once-only items, kept separate from `views`.\n\n**Ownership and lifetime.** The content database owns candidates, which are immutable at run time. The save system owns `views` and `used`, which persist across sessions. Eligibility results are temporary and live for one query. There are no coordinate spaces.\n\n**Outputs.** `select` returns a candidate or `none` and changes no persistent state. The random variant does advance its random generator. `commit(candidate)` updates the store.\n\n**Boundaries.**\n- An empty list, or all candidates failing, gives `none`.\n- A candidate with no conditions is eligible.\n- IDs must be unique across all groups sharing a store, otherwise they share history. Namespace them if needed.",
+  "steps": [
+    "Define the candidate record and a store with `get(key, default)` and `set(key, value)`. Reject empty and duplicate IDs at load time. Build view keys from a reserved prefix plus the ID.",
+    "Write eligibility: evaluate every predicate and count failures. For once-only candidates, treat `used[id] == true` as one more failure.",
+    "Write `select` as one pass. Skip candidates with failures. Compare the key (views, -complexity). A smaller key replaces the best and clears the tie list; an equal key appends to it. Return the first tie, or a uniform random tie in random mode.",
+    "Write `commit`: set `views[id]` to the old value (default 0) plus 1. If the candidate is once-only, set `used[id]` to true.",
+    "Connect to the host: gather the group, call `select`, handle `none`, call `commit`, then run the payload.",
+    "Add a debug dump listing each candidate's failure count, views, complexity and the reason it lost."
+  ],
+  "integration": "**Update order (proposed).** On a content request (not every frame): snapshot game state, evaluate conditions, `select`, `commit`, then run. Committing before running means a re-entrant request sees the new count. It also means an interrupted item counts as viewed. If you need \"completed\" semantics, commit at the end and block re-entry.\n\nThe observed hub sets the once flag before detouring. The point at which the view count is committed is not visible in the supplied files.\n\n**Decision rule.** eligible = {c : failures(c) = 0}. m = minimum views over eligible. k = maximum complexity over eligible items with views = m. The result is chosen from the items with views = m and complexity = k.\n\n**Initial values.** Views are 0 and used is false.\n\n**Complexity (proposed, not the upstream formula).** Count the atomic predicates in the authored condition: `hasKey AND night` scores 2, and an unconditional item scores 0. Optionally add 1 for once-only. Allow an author override to force priority. Keep the scale consistent within a group.\n\n**Tuning.** Deterministic mode suits authored sequences and tests. Random mode suits ambient barks. No other constants need tuning.\n\n**Fallback.** On `none`, do nothing and continue the caller's flow. If a group must always speak, include one unconditional, non-once item with complexity 0. It will still compete on view count, so it can appear ahead of more specific items that have been seen more often. If it should be a true last resort, handle it outside the selector.\n\n**Previews.** UI that asks \"is anything available?\" should call `select`, or only the eligibility check, and never `commit`. In random mode, use a separate generator or check eligibility only.",
+  "cost": "**Derived budget (proposed one-pass design).** With n candidates and p predicates each, a query needs at most n·p predicate evaluations, n history lookups (plus n once-flag lookups) and n key comparisons. The tie list holds at most n indices. For n = 64 and p = 3, that is 192 evaluations, 64 view lookups and up to 256 bytes of 4-byte indices. The upstream sort-based selection is O(n log n) after filtering.\n\n**Persistent memory.** Only committed IDs need entries. The observed key prefix is 33 characters. With a 24-character ID, a key is about 57 bytes as ASCII, plus the value and map overhead. A thousand seen items is therefore about 57 KB of raw key text. UTF-16 strings roughly double that.\n\n**Profiling plan.** Time eligibility and selection separately for n = 8, 64 and 512. Count allocations per query, and precompute keys if string building shows up. Predicate evaluation is likely to dominate if predicates query the world, but measure before optimising.",
+  "risks": "- **Same line repeats forever.** Commit is never called, or the store is reset. Log the count before and after commit.\n- **History lost after loading.** `views` or `used` is not serialized, or IDs changed between builds. Diff saved keys against content IDs.\n- **Specific content appears late.** This is expected, because views outrank complexity. Inspect the debug dump before changing scores.\n- **Once-only item returns.** The `used` flag was not set on commit, or was keyed differently from the check.\n- **Choice changes between preview and run.** State changed, or the random generator advanced. Select once and pass the result through.\n- **Non-reproducible tests.** The random generator is unseeded or shared. Inject it. A shared .NET `Random` like the one observed is also a concern if called from several threads (general platform knowledge).\n- **Two items share history.** Their IDs collide. Validate at load.",
+  "fixture": "Input order is below. All views start at 0 except B, which is 1.\n\n| Item | Complexity | Views | Failures |\n|---|---|---|---|\n| A | 1 | 0 | 0 |\n| B | 3 | 1 | 0 |\n| C | 2 | 0 | 0 |\n| D | 5 | 0 | 1 |\n| E | 2 | 0 | 0 |\n\nNo item is once-only. Use deterministic mode and commit after every query.\n\n1. D is removed. The minimum view count is 0, giving A, C, E. The maximum complexity is 2, giving C, E. Pick **C**; C's count becomes 1.\n2. The zero-view items are A and E. Pick **E** (complexity 2 beats 1).\n3. Only A has 0 views. Pick **A**.\n4. A, B, C and E all have 1 view. Pick **B** (complexity 3); B's count becomes 2.\n5. A, C and E have 1 view. C and E tie at complexity 2. Pick **C**.\n\nExpected sequence: C, E, A, B, C. Final counts: A=1, B=2, C=2, D=0, E=1. In random mode, the first query must return C or E only.",
+  "test": "These are tests to write; none have been run.\n\n**Normal.**\n- The fixture produces exactly the sequence and final counts above.\n\n**Boundary.**\n- An empty list and an all-failing list both return `none` and leave the store unchanged.\n- A missing view key behaves as 0.\n- An empty or duplicate ID is rejected at load.\n- A single eligible item in random mode does not advance the generator.\n\n**Random tie.**\n- Run 10,000 first-query selections on the fixture with a fixed seed and no commit.\n- A, B and D never appear.\n- C and E each fall within 5,000 ± 200 (four standard deviations).\n\n**Regression.**\n- 100 `select` calls without `commit` leave the store identical.\n- A once-only item is returned once, then excluded even after save and load.\n- A high-complexity item with 1 view loses to a zero-complexity item with 0 views.\n- A failing item with the best score never affects the result.\n- If you import float counts, 1.9 truncates to 1, matching the observed read behaviour.\n\n**Acceptance.** All exact assertions pass, and replaying with the same seed and state gives the same sequence.",
+  "evidence": [
+    {
+      "path": "YarnSpinner/Saliency/BestLeastRecentlyViewedSaliencyStrategy.cs",
+      "start": 61,
+      "end": 98,
+      "symbol": "QueryBestContent"
+    },
+    {
+      "path": "YarnSpinner/Saliency/BestLeastRecentlyViewedSaliencyStrategy.cs",
+      "start": 44,
+      "end": 58,
+      "symbol": "ContentWasSelected"
+    },
+    {
+      "path": "YarnSpinner/Saliency/RandomBestLeastRecentlyViewedSaliencyStrategy.cs",
+      "start": 93,
+      "end": 107,
+      "symbol": "GroupBy"
+    },
+    {
+      "path": "YarnSpinner/Saliency/RandomBestLeastRecentlyViewedSaliencyStrategy.cs",
+      "start": 136,
+      "end": 152,
+      "symbol": "RandomElement"
+    },
+    {
+      "path": "YarnSpinner/Saliency/ContentSaliencyOption.cs",
+      "start": 38,
+      "end": 89,
+      "symbol": "ViewCountKey"
+    },
+    {
+      "path": "YarnSpinner/Saliency/IContentSaliencyStrategy.cs",
+      "start": 14,
+      "end": 38,
+      "symbol": "ContentWasSelected"
+    },
+    {
+      "path": "YarnSpinner.Compiler/NodeGroupCompiler.cs",
+      "start": 88,
+      "end": 146,
+      "symbol": "IsOnce"
+    },
+    {
+      "path": "YarnSpinner.Compiler/NodeGroupCompiler.cs",
+      "start": 148,
+      "end": 165,
+      "symbol": "Operator"
+    },
+    {
+      "path": "YarnSpinner.Compiler/NodeGroupCompiler.cs",
+      "start": 181,
+      "end": 193,
+      "symbol": "ContentSaliencyConditionComplexityScoreHeader"
+    },
+    {
+      "path": "YarnSpinner.Compiler/NodeGroupCompiler.cs",
+      "start": 243,
+      "end": 288,
+      "symbol": "SelectSaliencyCandidate"
+    },
+    {
+      "path": "YarnSpinner.Compiler/NodeGroupCompiler.cs",
+      "start": 292,
+      "end": 331,
+      "symbol": "DetourToNode"
+    }
+  ],
+  "files": [
+    "YarnSpinner/Saliency/BestLeastRecentlyViewedSaliencyStrategy.cs#L61-L98",
+    "YarnSpinner/Saliency/BestLeastRecentlyViewedSaliencyStrategy.cs#L44-L58",
+    "YarnSpinner/Saliency/RandomBestLeastRecentlyViewedSaliencyStrategy.cs#L93-L107",
+    "YarnSpinner/Saliency/RandomBestLeastRecentlyViewedSaliencyStrategy.cs#L136-L152",
+    "YarnSpinner/Saliency/ContentSaliencyOption.cs#L38-L89",
+    "YarnSpinner/Saliency/IContentSaliencyStrategy.cs#L14-L38",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs#L88-L146",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs#L148-L165",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs#L181-L193",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs#L243-L288",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs#L292-L331"
+  ],
+  "blobs": {
+    "YarnSpinner/Saliency/BestLeastRecentlyViewedSaliencyStrategy.cs": "f87fc6f6e5c530fd46a6d44d4067882cacca0db5",
+    "YarnSpinner/Saliency/RandomBestLeastRecentlyViewedSaliencyStrategy.cs": "5747b10c41c1d64d08482947165910fca5fa8727",
+    "YarnSpinner/Saliency/ContentSaliencyOption.cs": "b8512ff3a0dd0ce0b76870a2883abe3d3fe4eb13",
+    "YarnSpinner.Compiler/NodeGroupCompiler.cs": "1d469ab7a25b69c2d412f47c3da8bf2e06fa605f",
+    "YarnSpinner/Saliency/IContentSaliencyStrategy.cs": "af0e434c3b4b322378d53c6d2de6215ef24ea4e4"
+  },
+  "verify": {
+    "score": 0.957,
+    "supported": 22,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "cost",
+        "claim": "The upstream sort-based selection is O(n log n) after filtering.",
+        "verdict": "unsupported",
+        "note": "The lines show LINQ ordering followed by First, but not its running cost, which depends on the runtime and may be linear."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:44:42.719Z"
+  },
+  "brief": "In-engine view: a tavern storyteller beneath four large hanging lanterns, each a possible tale. Thin cyan overlay: rings under lanterns show past tellings; small diamonds above show conditions. One lantern is crossed out and unlit. A diamond-rich lantern with three rings stays dim. Two lanterns tie with one ring each; the one with more diamonds blazes, linked by a single bright thread to the storyteller. No text, numbers, logos or interface."
+}

@@ -1,0 +1,233 @@
+{
+  "id": "probe-surfel-gi--tr-nc-re-flora",
+  "technique": "probe-surfel-gi",
+  "variant": "DDGI with voxel visibility",
+  "repo": "tr-nc/re-flora",
+  "sha": "ec5e76d52d75724cd2d85a2b152d33fc9273f27a",
+  "tech": "SLANG / Rust",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Place grid probes in clear voxel space, weight the eight-probe gather by distance moments and/or an exact bit-volume segment test, and fail closed around terrain edits until a rebuilt field is published.",
+  "needs": "You need:\n- A dense voxel occupancy volume on the GPU, with an integer voxels-per-world-unit scale and the domain starting at the world origin.\n- Compute shaders with 3D integer images and groupshared memory.\n- A regular probe grid with per-probe metadata.\n- A ray tracer or voxel marcher for probe rays.\n- A sky irradiance source.\n- A geometry revision counter and an AABB for each edit.\n\nThe supplied sources cover relocation, gather, occupancy packing policy, segment visibility and refresh arbitration. They do not include probe ray generation, ray shading, atlas blending, gutter copies, the octahedral and tile-origin helpers, the pack shader or the frame scheduler. Choices for those below are marked PROPOSED.",
+  "mechanism": "All observations below are from the supplied files.\n\n**Relocation (voxel units).** Let S be probe spacing in voxels and C = max(floor(S/4), 1). Probe g has nominal voxel corner n = g·S. A candidate is an integer voxel c, placed at its centre.\n- It is usable only if it and all 26 neighbours are inside the volume and empty. A glass build variant instead tests a \"relocation solid\" material flag.\n- Clearance starts at 1. It grows to k (up to C) while the six voxels at axis distance k are also free, stopping at the first failure.\n- D = |2c + 1 − 2n|², an exact integer. Require D ≤ S², which means a displacement of at most S/2.\n- Ranking: a candidate reaching C beats one that does not. If both reach C, prefer smaller D, then larger clearance, then lower linear index. Otherwise prefer larger clearance, then smaller D, then lower index.\n\nThe search has stages, run by 64 threads with a pairwise groupshared reduction:\n1. The 8 voxels touching n. Stop if the best reaches C.\n2. All offsets in [−C, C]³. Stop if the best reaches C.\n3. If stage 2 found something usable: offsets along the 26 directions at multipliers C+1 to floor(S/2), seeded with the stage 2 best.\n4. Otherwise: every offset in [−R, R−1]³, with R = floor(S/2).\n\nFailure marks the probe relocation-failed, and the gather skips it.\n\n**Occupancy.** Bits pack along X: word (x>>5, y, z), bit x&31. A coarse byte volume records whether each 8³ block holds anything. Out-of-domain voxels count as occupied.\n\n**Segment test.** This is a 3D DDA from the biased receiver to the relocated probe. In empty blocks it jumps to the block face. When axes tie, it advances all of them, so zero-area edge or corner contact does not occlude.\n\n**Gather.** Each of the eight cage probes gets a spatial weight times a visibility. The moment test is a variance upper bound, cubed to suppress its tail. Normalisation keeps a single weak outlier from being amplified to full brightness.\n\n**Which query uses what.** The public diffuse and terrain-smooth entry points use distance moments; the terrain-smooth one passes its moment toggle as true. The transport (recursive bounce) query multiplies moments by the exact segment test. Exact-only paths exist in reference queries and in the toggle's other branch. Callers are not supplied, so do not assume every visible pixel runs the DDA.\n\n**Refresh.** Edit bounds coalesce into one request. One candidate field builds at a time, and terrain work has priority over density changes.",
+  "differs": "WickedEngine relocates probes by accumulating push vectors from short ray hits, and allocates rays by variance. This one instead searches voxels deterministically for a clear position, can multiply moment visibility by an exact DDA through a bit volume, and manages edit-driven invalidation. The O3DE entry documents host scheduling and scene-TLAS ray dispatch, not the relocation or filter math. Pick this approach when you own authoritative voxel occupancy and edit it at runtime. Its tracing and atlas filtering are not in the supplied files.",
+  "contract": "**Spaces and units.** Relocation and edit bounds use voxels; AABB maxima are exclusive for packing. Probe positions, distances and moments use world units. Grid position = world × world_to_grid_scale, where the scale is the reciprocal of spacing.\n\n**Probe record** (48 bytes: three 4-vectors):\n- Nominal position, plus a minimum clearance of 1/min(voxels per unit).\n- Actual position, plus clearance in world units.\n- State, terrain revision, D, and the chosen voxel index.\n\nA failed probe keeps its nominal position and zero clearance. Its D is all ones and its last field is the probe index.\n\n**Indexing.** Probe index = x + Nx(y + Ny·z).\n\n**Atlases.** Irradiance tiles are 8² interior in 10². Values are diffuse irradiance divided by π. Distance tiles are 16² interior in 18² and hold (mean d, mean d²). Sample at (tile origin + 1 + oct01·interior) / atlas size, with oct01 in [0,1]².\n\n**Ownership.** A gather must read positions from the same field generation as its atlases. Recursive transport therefore binds the source field's metadata, never the destination's newly relocated records.\n\n**Domains, in this order.**\n- Inside the enabled invalidation box (inclusive): zero.\n- Not ready, any grid dimension below 2, non-positive scale, or outside [0, N−1]: global sky.\n- Otherwise: local probes.\n\nIf all local probes are rejected, the result is zero, never sky.\n\n**Visibility publication.** The volume carries a ready flag and a geometry revision. A segment test returns 0 if either check fails.\n\n**Output.** RGB irradiance/π, total and base weight, mean visibility, contributor count and dominant probe.",
+  "steps": [
+    "Pack occupancy. On first publication, rebuild everything. Later, rebuild only the edit clamped to the volume: word X from floor(min/32) to ceil(max/32), Y and Z unchanged, and block range from floor(min/8) to ceil(max/8). Recompute each touched word and block from all their voxels, not only the edited ones. Clear ready before packing. Set ready and the revision only after the GPU work has completed. Skip the pack if that revision is already published. If a pack was begun but never published, rebuild fully.",
+    "Relocate probes with the staged search in the mechanism, one workgroup per probe. Run it against the same terrain revision as the field you are building. PROPOSED: require S ≥ 4 so that floor(S/2) − C cannot underflow.",
+    "PROPOSED trace: for each valid probe, cast 128 rotated spherical-Fibonacci rays. Store radiance and world hit distance. On a miss use sky radiance, with distance clamped to the cell diagonal. Treat a back-face hit as black with a shortened distance.",
+    "PROPOSED filter: for each interior texel direction, irradiance = Σ max(0,cos)·L / Σ max(0,cos). This equals E/π. Moments use weights max(0,cos)^50 over d and d². Blend as new = lerp(current, old, 0.97), taking the current value directly on first build. Then copy the octahedral border texels.",
+    "Implement the gather and visibility test using the rules under integration.",
+    "Implement the refresh state machine: request, publish terrain, claim, build, promote. Keep a complete published field readable while the single staging field builds."
+  ],
+  "integration": "**Frame order (PROPOSED).** Apply edits and record a request. Upload terrain, pack occupancy and mark the revision published. Claim a build token. Relocate, trace and filter. Promote by swapping the atlases and metadata together.\n\n**Cage (observed).** base = min(floor(gridPos), N−2). f = clamp(positionSample·scale − base, 0, 1). The position sample may differ from the receiver to smooth voxel faces.\n\n**Position weight**, using the product over axes:\n- Nominal: lerp(1−f, f, corner).\n- Relocation-aware: o = (nominal − actual)/spacing; t = (corner − o)/max(1e-5, 1−o); axis weight = clamp(lerp(1−f, f, t), 0, 1).\n\n**Surface weight.** a = normal · unit(actual − positionSample).\n- Hard: sqrt(max(a,0)).\n- Wrap: ((a+1)/2)² + 0.2.\n- Volume or air: 1.\n\n**Gates.** Reject invalid probes and position or surface weights ≤ 1e-6. Let q = receiver + normal·max(bias,0) and r = |q − actual|. Reject if r > |spacing vector| + |actual − nominal|.\n\n**Moment visibility.** Sample along unit(q − actual). If r ≤ μ, V = 1. Otherwise v = max(0, m2 − μ²) and V = [v / max(v + (r−μ)², 1e-8)]³.\n\n**Accumulate.** b = position weight × surface weight, and w = b·V. Add b to B even when w is negligible. If w > 1e-6, add w to W, add w·value to the sum, and count it.\n\n**Normalisation.**\n- Plain: divide by W.\n- Confidence (moment queries): c = sat(W/B); low = lerp(B, W, c); s = max(0, W − largest w)/B; t = sat((s − 1/128)/(1/16 − 1/128)); k = t²(3−2t) if count > 1, else 0; divide by lerp(low, W, k).\n\nIf the divisor is ≤ 1e-6, output zero.\n\n**Query recipes.**\n- Diffuse: relocation-aware, hard, moments, confidence normalisation.\n- Terrain smooth: first nominal position, wrap, moments, plain W; return if W > 1e-6. Otherwise evaluate the diffuse recipe at the receiver, and return it if it is zero. Otherwise try nominal/hard with confidence normalisation, falling back to the diffuse result if that is zero.\n- Transport: relocation-aware, hard, moments × exact, plain W, invalidation disabled, live geometry revision.\n- Volume: zero bias, nominal/no-surface, confidence normalisation. Probe value is the mean of the six axis samples.\n\n**Segment test.** Convert both ends to voxels.\n- Return 0 for non-finite values or an endpoint more than 0.5 voxel outside.\n- Length ≤ 1e-4 is visible.\n- Clip the parameter range to the domain. Shrink both ends by min(1e-4/length, span/4), then clamp to [0, dim − 1e-4].\n- For each cell: if its block is occupied, test the voxel; if the block is empty and contains the end cell, the segment is visible. Reaching the end cell is visible.\n- Advance every axis within 1e-4 (parameter units) of the minimum crossing.\n- In empty blocks, take the minimum block-face crossing and advance each eligible axis by 1 + floor(max(0, crossing + 1e-4 − next)/delta).\n- Return 0 past parameter 1.0001 or after max_steps = Nx+Ny+Nz+3 (limit 3072).\n\nThe source also consults a separate tree-scene occluder and ignores some tree voxels. Omit both unless your engine has an equivalent.\n\n**Refresh rules (observed).**\n- The edit box is the union of pending edits. The invalidation box is that union grown by S voxels and clamped. Convert it to world units for the query (PROPOSED).\n- Claim only when no candidate exists and the published revision equals the latest requested one.\n- Edits made during a terrain build are also recorded separately. A candidate may promote once the latest revision is published, even though it was built for an older one. The pending request then becomes only the newer edits.\n- A density candidate promotes only if no terrain request and no newer spacing is queued.\n- The source reports any non-promotable candidate as obsolete, including one merely waiting for upload. PROPOSED: defer discarding while the newest upload is in flight.\n\n**Starting values (PROPOSED).** S = 32 or 16. Bias = 0.25 voxel in world units.",
+  "cost": "These are derived figures, not measurements.\n\n**Occupancy at 512³.**\n- Bits: 16×512×512 words = 16 MiB.\n- Blocks: 64³ = 0.25 MiB.\n- max_steps = 1539.\n\n**Probe field (PROPOSED assumptions).** 17³ = 4913 probes at S = 32, RGBA16F irradiance and RG32F moments. That is 100×8 + 324×8 = 3392 bytes per probe, about 15.9 MiB per field, plus 48 bytes of metadata per probe. Double it for staging.\n\n**Relocation at S = 32.**\n- Each candidate reads at most 27 + 6×7 = 69 voxels.\n- Stage 1: at most 552 reads.\n- Stage 2: 4913 candidates, about 339k reads at most.\n- Stage 3: 208 candidates.\n- Stage 4: 32,768 offsets, with distance rejection before any voxel read.\n\n**Gather.** Each query makes up to 8 irradiance and 8 moment fetches. Exact queries add up to 8 DDAs. The terrain fallback can repeat the cage up to three times. Volume queries fetch 6 irradiance samples per probe.\n\n**Profiling plan.** Time the pack, relocation, trace, filter and gather passes separately. Count relocation path outcomes, DDA iterations and terrain fallback frequency, and compare open terrain with caves.",
+  "risks": "- **Black patch after an edit.** The invalidation box is zeroing results while promotion waits. Display the requested, published and candidate revisions.\n- **Everything dark with exact visibility.** Check the ready flag and revision match, then world-to-voxel scale and step budget.\n- **Light leaks in bounce light or with moments.** Stale or mismatched metadata, or moments lacking distance variance near thin walls. Compare against the exact-only gather.\n- **Probes invalid in tight caves.** The 3×3×3 safety cage needs a 3-voxel-wide opening. Visualise probe state.\n- **Seams at voxel faces.** Hard surface weights reject every probe on one side. Inspect the per-probe rejection reasons and the position sample.\n- **Missed geometry after incremental packing.** Edit bounds may be too tight or a block bit may not be cleared. Compare against a full rebuild.\n- **Continuous editing.** Progressive promotion shows older lighting, and invalidation then covers only newer edits. Distant bounce changes update only when a later field is built.\n- **Revision wraparound during a build.** Promotion compares the request and token revisions with ≥, so a wrap can block it. Use a wider counter.",
+  "fixture": "**Gather.** Unit spacing, unrelocated probes, f = (0.25, 0.5, 0.5), no surface weight, zero bias. The four x=0 probes each have weight 0.1875 and r = 0.75. The four x=1 probes each have 0.0625 and r ≈ 1.0308. All are within the √3 support.\n- Give x=0 probes value (1,0,0) and moments (1, 1), so V = 1.\n- Give x=1 probes value (0,1,0) and moments (0.5, 0.25), so v = 0 and V = 0.\n\nThen B = 1, W = 0.75 and s = 0.5625, so k = 1. The expected output is exactly (1,0,0).\n\n**Outlier.** Leave only one x=0 probe visible. W = 0.1875, c = 0.1875 and low = 0.84765625. The output red is 48/217 ≈ 0.221198.\n\n**Moment tail.** μ = 2, m2 = 4.25, r = 3 gives 0.2³ = 0.008.\n\n**Relocation.** S = 32, nominal voxel (64,64,64), all empty, 32 voxels per unit. All eight candidates have D = 3 and clearance 8. The lowest index is voxel (63,63,63), so the actual position is 63.5/32 = 1.984375 on each axis.",
+  "test": "These tests are to be run; none were executed for this guide.\n\n**Normal.**\n- Reproduce the fixtures with absolute error below 1e-5.\n- In a 4³ volume with voxel (2,1,1) set, the segment (0.25,1.25,1.25)→(3.75,1.25,1.25) is blocked.\n\n**Boundaries.**\n- With only (1,0,0) set, (0.25,0.25,0.5)→(2.75,2.75,0.5) is visible.\n- With only (1,1,1) set, the body diagonal from 0.25 to 2.75 is blocked.\n- A start at x = −0.25 is clipped, and x = −0.75 fails.\n- Not ready, a wrong revision or a zero step budget each give 0.\n- A 35-wide row with bits 31, 32 and 34 gives words 0x80000000 and 0x5.\n\n**Packing.** In 512³, edit [31,7,8)–[33,9,17) gives word offset (0,7,8), size (2,2,9), block offset (3,0,1) and size (2,2,2).\n\n**Regression.**\n- Run several thousand seeded random segments with and without block skipping. Results must match exactly.\n- Incremental packing must equal a full rebuild bit for bit.\n\n**Refresh.**\n- S = 32, edit 100–120 gives invalidation 68–152.\n- Claim revision 7, then request 8. Promotion fails until 8 is published, then succeeds, and invalidation still covers the revision 8 edit.\n- A retired token never promotes twice.",
+  "evidence": [
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 44,
+      "end": 47,
+      "symbol": "preferredClearanceVoxels"
+    },
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 71,
+      "end": 113,
+      "symbol": "candidateClearance"
+    },
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 121,
+      "end": 176,
+      "symbol": "candidateIsBetter"
+    },
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 217,
+      "end": 240,
+      "symbol": "minimumVoxelsPerWorldUnit"
+    },
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 320,
+      "end": 377,
+      "symbol": "localRadius"
+    },
+    {
+      "path": "shader/slang/ddgi_probe_relocate.slang",
+      "start": 397,
+      "end": 450,
+      "symbol": "outerCandidateCount"
+    },
+    {
+      "path": "src/ddgi/voxel_visibility.rs",
+      "start": 35,
+      "end": 75,
+      "symbol": "plan_visibility_update"
+    },
+    {
+      "path": "src/ddgi/voxel_visibility.rs",
+      "start": 229,
+      "end": 285,
+      "symbol": "begin_pack"
+    },
+    {
+      "path": "src/ddgi/voxel_visibility.rs",
+      "start": 100,
+      "end": 114,
+      "symbol": "max_steps"
+    },
+    {
+      "path": "shader/slang/ddgi_voxel_visibility.slang",
+      "start": 24,
+      "end": 32,
+      "symbol": "ddgiVoxelIsOccupied"
+    },
+    {
+      "path": "shader/slang/ddgi_voxel_visibility.slang",
+      "start": 147,
+      "end": 202,
+      "symbol": "ddgiVoxelSegmentVisibility"
+    },
+    {
+      "path": "shader/slang/ddgi_voxel_visibility.slang",
+      "start": 217,
+      "end": 269,
+      "symbol": "cachedBlockOccupied"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 169,
+      "end": 180,
+      "symbol": "ddgiAtlasUv"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 275,
+      "end": 312,
+      "symbol": "ddgiMomentNormalizationWeight"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 314,
+      "end": 350,
+      "symbol": "ddgiRelocationAwarePositionWeight"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 474,
+      "end": 529,
+      "symbol": "supportDistance"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 669,
+      "end": 725,
+      "symbol": "accumulateDdgiContribution"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 1101,
+      "end": 1160,
+      "symbol": "canonicalResult"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 1164,
+      "end": 1185,
+      "symbol": "sampleDdgiTerrainSmoothEnvironment"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 1272,
+      "end": 1286,
+      "symbol": "getDdgiMomentExactProbeContributionFromAtlases"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 150,
+      "end": 167,
+      "symbol": "ddgiTransportQueryInfo"
+    },
+    {
+      "path": "shader/slang/ddgi_query.slang",
+      "start": 360,
+      "end": 402,
+      "symbol": "ddgiQueryUsesGlobalSky"
+    },
+    {
+      "path": "src/ddgi/terrain_refresh.rs",
+      "start": 89,
+      "end": 103,
+      "symbol": "terrain_invalidation_bound"
+    },
+    {
+      "path": "src/ddgi/terrain_refresh.rs",
+      "start": 173,
+      "end": 204,
+      "symbol": "claim_next_build"
+    },
+    {
+      "path": "src/ddgi/terrain_refresh.rs",
+      "start": 254,
+      "end": 294,
+      "symbol": "token_can_promote"
+    },
+    {
+      "path": "src/ddgi/terrain_refresh.rs",
+      "start": 318,
+      "end": 330,
+      "symbol": "terrain_invalidation_bound"
+    }
+  ],
+  "files": [
+    "shader/slang/ddgi_probe_relocate.slang#L44-L47",
+    "shader/slang/ddgi_probe_relocate.slang#L71-L113",
+    "shader/slang/ddgi_probe_relocate.slang#L121-L176",
+    "shader/slang/ddgi_probe_relocate.slang#L217-L240",
+    "shader/slang/ddgi_probe_relocate.slang#L320-L377",
+    "shader/slang/ddgi_probe_relocate.slang#L397-L450",
+    "src/ddgi/voxel_visibility.rs#L35-L75",
+    "src/ddgi/voxel_visibility.rs#L229-L285",
+    "src/ddgi/voxel_visibility.rs#L100-L114",
+    "shader/slang/ddgi_voxel_visibility.slang#L24-L32",
+    "shader/slang/ddgi_voxel_visibility.slang#L147-L202",
+    "shader/slang/ddgi_voxel_visibility.slang#L217-L269",
+    "shader/slang/ddgi_query.slang#L169-L180",
+    "shader/slang/ddgi_query.slang#L275-L312",
+    "shader/slang/ddgi_query.slang#L314-L350",
+    "shader/slang/ddgi_query.slang#L474-L529",
+    "shader/slang/ddgi_query.slang#L669-L725",
+    "shader/slang/ddgi_query.slang#L1101-L1160",
+    "shader/slang/ddgi_query.slang#L1164-L1185",
+    "shader/slang/ddgi_query.slang#L1272-L1286",
+    "shader/slang/ddgi_query.slang#L150-L167",
+    "shader/slang/ddgi_query.slang#L360-L402",
+    "src/ddgi/terrain_refresh.rs#L89-L103",
+    "src/ddgi/terrain_refresh.rs#L173-L204",
+    "src/ddgi/terrain_refresh.rs#L254-L294",
+    "src/ddgi/terrain_refresh.rs#L318-L330"
+  ],
+  "blobs": {
+    "shader/slang/ddgi_query.slang": "98138269a2f7a43357154876e6a7b2a057f8d10f",
+    "src/ddgi/voxel_visibility.rs": "80d421f7b90f2ac4941f5b5978c4acdb33e65069",
+    "shader/slang/ddgi_probe_relocate.slang": "50078afc2067f3bd0dca9c7a8b6c29a63fb9a148",
+    "src/ddgi/terrain_refresh.rs": "a1b05f9ca8dc8315fab44bd045ab3cfe92fd1093",
+    "shader/slang/ddgi_voxel_visibility.slang": "6eb3593098d17e4bf16e02968617c9430ff5a7ff"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:14:02.101Z"
+  },
+  "brief": "In-engine cutaway: a blazing sunlit courtyard and a dim room, split by one chunky voxel wall. Focus on a single ringed point on the wall's indoor face. Thin overlay: a cube of eight probe spheres straddles the wall, each linked toward that point. Four indoor links arrive unbroken. Four links from bright outdoor probes stop dead at highlighted wall voxels. The room stays convincingly dark, showing sunlight cannot leak through."
+}

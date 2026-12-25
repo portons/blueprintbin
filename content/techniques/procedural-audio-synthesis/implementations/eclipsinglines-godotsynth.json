@@ -1,0 +1,185 @@
+{
+  "id": "procedural-audio-synthesis--eclipsinglines-godotsynth",
+  "technique": "procedural-audio-synthesis",
+  "variant": "string loop and modal resonators",
+  "repo": "EclipsingLines/GodotSynth",
+  "sha": "86556f5a4380924fa77822866f0f74852c3a89c1",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A per-note voice plucks a filtered delay loop, compensated for pitch and decay at the fundamental, or strikes ten material-dependent decaying rotators, and ends itself when silent.",
+  "needs": "You need mono float DSP with double-precision coefficient math, a sample rate fs, per-note pitch, velocity and note-off, and a per-voice state block. You need no libraries.\n\nThe supplied files do not include the parameter table, so ranges and defaults for decay, damping, stiffness, release, pick position, brightness, noise, strike position, pitch and amplitude are unknown. The pitch helper, note context, envelope and effect chain are also not supplied. No bowed excitation appears; only pluck and strike are covered.",
+  "mechanism": "**Common terms.** share = 0.98·damping². Partial k is meant to decay in T/(1+share·(k²−1)) seconds, where T is the decay time (60 dB). L60 = ln 1000.\n\n**String loop.** Each sample reads a delay line with third-order Lagrange interpolation. It then applies, in order:\n- a one-pole low-pass, v = (1−p)·in + p·v_prev;\n- four all-pass sections with coefficient k and c = √(1−k²): out = k·v + c·z, then z_new = c·v − k·z, giving (k+z⁻¹)/(1+kz⁻¹);\n- a DC shelf: h = v − v_prev + (1−a)·h_prev, result (1−D)·v + D·(1−a/2)·h;\n- the loop gain.\n\nThe filtered value is clamped to ±2 and written back. The voice outputs the interpolated read, taken before the filters. Every filter has gain at most 1, so a loop gain below 1 is stable.\n\n**Why it stays in tune.** At w = 2πf/fs, the line length is the period minus the phase delays of the other filters. The loss per round trip uses group delay. The low-pass tuning delay is evaluated for a decaying sinusoid (pole scaled up by the decay), which avoids flat, short, damped low notes.\n\n**Stiffness.** The all-passes have negative k, so they delay low partials more than high ones.\n\n**Pluck.** A short burst is shaped into one cycle, combed at the pick point, stripped of DC and normalised to velocity. It is then resampled to the fractional period and preloaded as if the string had already been vibrating.\n\n**Modal.** Each mode is a 2-D state rotated and shrunk every sample. The excitation feeds x, and the weighted y values are summed. Pitch and decay are therefore set directly per mode.\n\n**Control.** Coefficients update every U samples (default 8, clamped to 1..64), counted from note start, so output does not depend on block size.\n\n**Unused value.** The source computes an all-pass group delay but does not include it (or the all-pass phase delay correction) in the round-trip estimate used for loss.",
+  "differs": "The catalogued jungle-trail approach bakes seeded sample variants and schedules their playback, so rate changes move pitch and duration together. This one synthesises each note live in a resonator, keeping pitch and decay as separate controls and allowing retuning while the note rings. It costs per-voice DSP every sample, extra work at pluck time and careful delay compensation. Pick it for playable pitched plucks and struck objects. Pick the baked bank for ambient wildlife textures.",
+  "contract": "**Pitch.** semitones = note − 69 + offset + pitch parameter; f = 440·2^(semitones/12). The note is held to 0..127, with NaN treated as 0.\n- String range: max(8, fs/8128) to fs/10 Hz.\n- Modal range: 8 to 0.45·fs Hz.\n- A NaN frequency goes to the lower limit.\n\n**Units.** Time is in seconds, delay in samples, pick and strike are dimensionless, velocity is 0..1, material is 0..5. A parameter read clamps to its range and sends NaN to the minimum.\n\n**Ownership.** Each voice owns:\n- an 8192-float circular line (mask indexing) and an 8192-float scratch buffer;\n- the damping, DC and four all-pass states;\n- ten modal x/y pairs and weights;\n- the noise generator state and smoothers.\n\nNo state is shared between voices. There are no spatial coordinates.\n\n**Lifetime.** Excitation saves the last output as a declick value, clears all resonator state and resets the sample counter. Velocity ≤ 0 ends the note at once. Changing mode clears state.\n- String mode ends when a whole window of int(period)+8 written samples peaks below 2e-5.\n- Modal mode ends, checked at control boundaries, when the excitation is done and the sum of |x|+|y| is below 2e-5.\n- An external finish stops on that exact sample.\n- A note also ends when a qualifying amplitude envelope has reached zero.\n\n**Output.** Each sample is resonator × amplitude + declick, then effects. Declick is multiplied by exp(−1/(0.002·fs)) per sample and zeroed below 1e-6.",
+  "steps": [
+    "Build the exciter. Seed a 32-bit state from the note's float bit pattern: (bits × 2654435761) XOR 0x9E3779B9, using 1 if the result is zero. Use xorshift shifts left 13, right 17, left 5; white = (state>>8)·2/2²⁴ − 1. Set hardness h = brightness·(0.3+0.7·velocity) and duration = 0.003−0.0026h seconds. The limit is one period (string) or half a period (modal). If limit/(0.003·fs) < 1, multiply the sample count by that ratio. N = max(2, floor(samples)).",
+    "Set cutoff = min(f + 200·2^(6.6h), 0.45fs), alpha = 1−exp(−2π·cutoff/fs), active length = N+2+floor(12/alpha). Window Wi = 0.5−0.5cos(2π(i+0.5)/N). String raw sample: velocity·((1−noise)·Wi + noise·white), with noise unwindowed. Modal raw sample: velocity·((1−0.5·noise)·Wi·2/N + noise·(white−fit)·Wi/√(0.375N)). Both are zero after N. The modal signal then passes two cascaded one-poles y += alpha·(x−y).",
+    "For modal noise > 0, preview the same N random values on a copy of the state. Use φi = w·(i−(N−1)/2). Using W-weighted means, set m = mean(cos φ), even = ΣWx(cos φ−m)/ΣW(cos φ−m)², odd = ΣWx sin φ/ΣW sin² φ, offset = mean(x)−even·m. Set even or odd to zero if its denominator is ≤ 1e-12·ΣW. fit = offset+even·cos φ+odd·sin φ. This stops noise from cancelling the fundamental.",
+    "Build the pluck cycle. n = clamp(round(fs/f), 2, 8191). Fill min(N,n) raw samples and zeros after. Run the two one-poles over the cycle twice without resetting state, keeping the second pass. If pick > 0, q = clamp(round(pick·n), 1, n−1) and x[i] −= original x[(i−q) mod n]. Remove the mean and scale the peak to velocity (scale 0 if peak ≤ 1e-9).",
+    "Compute the string coefficients (see integration) and snap them. Define a periodic Catmull-Rom reader over the cycle, advancing n/P cycle samples per output sample, where P = fs/f. Define first(s) as the delay-line Lagrange interpolation of that reader, i.e. exactly what the loop would return at time 0 if the cycle started at s.",
+    "Among integer intervals [i−1,i] where first() changes sign or touches zero, choose the one with the smallest sum of end magnitudes. Bisect 16 times (use s=0 if none). With line delay d, write reader(s+(d−k)·n/P) at index 8192−k for k = 1..min(floor(d)+4, 8192). Set the write index to 0.",
+    "Warm up the filters on R = clamp(4·ceil(P), 512, 16384) samples preceding s, initialising the low-pass state to the first earlier value. The slow DC state needs a closed form. Let x be the shelf input, r = 1−a, W = floor(P). Sum r^j·x[−1−j] for j = 0..W−1, plus (P−W)·r^W·x[−1−W]. Let M = a·sum/(1−r^P) and held = (M−a·x[−1])/r. Set h = x[−1]−held.",
+    "Build the modal bank and the per-sample loops. For each mode: xn = C·x − S·y + u·gate; yn = S·x + C·y, both from the old state; out += yn·weight; then advance the weight ramp. Flush modes with |x|+|y| < 1e-15. In the string loop, zero the value and the low-pass and DC states below 1e-15."
+  ],
+  "integration": "**Order at a control boundary (observed).** Read the note-off state and compute f. On the first sample, start the exciter. Then either update the string (and pluck, on the first) or flush-check and update the modes. Then read amplitude. Each sample then runs the resonator, multiplies by amplitude and adds declick.\n\n**String coefficients.** w = 2πf/fs, P = fs/f, s = sin²(w/2).\n- All-pass: longest = clamp(P/16,1,12); m = 1+stiffness·(longest−1); k = (1−m)/(1+m). Phase delay A = 4·(1−2·atan2(k sin w, 1+k cos w)/w).\n- DC shelf: u = min(0.05, cbrt(0.69·(1−share)/(T·f))); D = 4u; a = 1−exp(−2πu·f/fs). Its response is re = 1−D + D(1−a/2)·2s(2−a)/den and im = D(1−a/2)·a·sin w/den, with den = a²+4(1−a)s. Phase delay is dd = −atan2(im,re)/w. Group delay dg is minus the derivative of the phase (analytic or numeric).\n- Loss and pole: start with pole phase delay pd = 0 and group delay pg = 0. Three times: RT = P−pd+pg−dd+dg; g = exp(−L60·RT/(fs·T)); K = max(g^share, 0.001); q = (1/K²−1)/(4s); p = 2q/(2q+1+√(4q+1)); pd = atan2(p sin w, 1−p cos w)/w; pg = (p cos w−p²)/(1−2p cos w+p²).\n- Tuning: p' = min(p·exp(L60/(fs·T)), 0.9999); td = atan2(p' sin w, 1−p' cos w)/w.\n- Line: wanted = P−td−A−dd. Start d = wanted. Twice: clamp d to [2,8188]; base = floor(d)−1; z = d−base. Taps at delays base..base+3 have weights −(z−1)(z−2)(z−3)/6, z(z−2)(z−3)/2, −z(z−1)(z−3)/2, z(z−1)(z−2)/6. Evaluate their response H at w. On the first pass only, add wanted−(base−arg(H)/w) to d.\n- Gain: G = g / (|p response|·|H|·|re+j·im|), where |p response| = (1−p)/√(1−2p cos w+p²).\n- On release: G = min(G,0.999999)·exp(−L60·RT·max(0, 1/release−1/T)/fs). Finally, G = min(G, 0.999999).\n\n**Modes.** row = min(floor(material),4); linearly blend rows row and row+1. For mode index i = 0..9:\n- pos = 0.07+0.43·strike; wi = gain·sin(π(i+1)pos);\n- norm = max(0.5(Σ|w|+√Σw²), 1e-6);\n- rel = f·ratio/fs; audible = clamp((0.47−rel)/0.07, 0, 1); weight = audible·wi/norm; input gate = 1 if audible > 0;\n- t60 = T·decayFactor/(1+share·(max(ratio,1)²−1)), capped at release after note-off;\n- radius = exp(−L60/(t60·fs)); angle = 2π·min(rel,0.47); C = radius·cos, S = radius·sin.\n\n**Material rows (ratio; decay factor; gain).**\n- 0 wood: 1,4,10,16.5,24.6,34.4,45.8,58.9,73.6,89.9; 1,.22,.09,.06,.045,.035,.03,.025,.02,.018; 1,.45,.22,.11,.07,.05,.04,.03,.02,.015.\n- 1 metal: 1,2.756,5.404,8.933,13.344,18.638,24.814,31.872,39.812,48.635; 1,.8,.65,.5,.4,.32,.26,.21,.17,.14; 1,.7,.55,.42,.32,.24,.18,.14,.1,.08.\n- 2 glass: 1,2.32,4.25,6.63,9.38,12.6,16.3,20.5,25.1,30.2; 1,.65,.45,.32,.23,.17,.13,.1,.08,.06; 1,.55,.4,.28,.2,.14,.1,.07,.05,.04.\n- 3 bell: .5,1,1.2,1.5,2,2.5,2.667,3,4,5.333; 1.6,1,.85,.6,.7,.45,.4,.35,.25,.18; .55,.9,.7,.35,1,.4,.3,.35,.25,.15.\n- 4 membrane: 1,1.594,2.136,2.296,2.653,2.918,3.156,3.501,3.6,3.652; 1,.6,.45,.4,.32,.28,.24,.2,.18,.17; 1,.75,.55,.45,.35,.3,.25,.2,.17,.15.\n- 5 tube: odd numbers 1..19; 1,.65,.48,.36,.28,.22,.18,.15,.12,.1; 1,.5,.3,.2,.14,.1,.075,.055,.04,.03.\n\nThe source states the decay factors and gains are untuned rules of thumb.\n\n**Smoothing.** sigma = 1−exp(−U/(0.002fs)). At each update: value = goal; goal += sigma·(target−goal); ramp linearly over U samples. This applies to all seven string values (d, G, p, k, c, a, D), modal weights and non-envelope amplitude. Modal C and S change stepwise. The delay ramp is limited to 0.5 sample per sample, with goal adjusted to match. First-note values and envelope amplitude snap. Skip recomputing when the inputs are unchanged, but keep ramping.\n\n**Proposed defaults, not observed.** decay 2 s (0.05..20), release 0.15 s (0.005..5), damping 0.3, stiffness 0, pick 0.2 (range 0..0.5), brightness 0.5, noise 0.3, material 0, strike 0.5, amplitude 1. Keep decay and release strictly positive. Optionally add the all-pass group-minus-phase delay to RT, and compare measured decay before adopting it.",
+  "cost": "These are estimates from operation counts, not measurements.\n- **String sample:** 4 line reads, roughly 20 operations for Lagrange weights and sum, 3 for damping, about 24 for four all-passes, 8 for the shelf, plus ramps. Expect about 70 floating-point operations.\n- **Modal sample:** 10 modes × about 11 operations, about 110 plus the excitation.\n- **Memory:** two 8192-float buffers are 64 KiB per voice, so 64 voices need 4 MiB. Modal arrays are a few hundred bytes.\n- **Control rate:** at 48 kHz and U = 8, up to 6000 updates per second per modulated voice. Each uses several transcendental calls; modal needs about 40 plus per-mode work.\n- **Note-on spike:** about 4·(n+18) spline reads for the crossing search, up to about n+4 to preload, and up to 16384 warm-up filter steps. At 8 Hz and 48 kHz, n = 6000.\n\n**Profiling plan:** time steady string, steady modal, modulated pitch and simultaneous low-note starts separately at 1, 16 and 64 voices. Record worst-block time against the block deadline.",
+  "risks": "- **Flat or sharp high notes:** a missing filter delay or wrong sign. Note that the DC shelf has negative phase delay. Log P, d, A, td and dd, and check they sum to P up to the small decaying-pole difference.\n- **Short damped low notes flat:** tuning used p instead of p'.\n- **Slow few-Hz swell or release tail:** DC shelf too deep, or DC state not initialised. Plot the loop mean.\n- **Click at note-on:** wrong start search, preload indexing or warm-up. Dump the first two periods.\n- **Stiff notes decay off-target:** the omitted all-pass group term is a likely cause. Measure at stiffness 0 and 1.\n- **Weak modal notes:** noise fit missing, or the strike position nulls modes.\n- **Zipper noise on fast modal pitch bends:** C and S are not smoothed. Try a smaller U.\n- **CPU rise in tails:** denormals. Check the flush thresholds.\n- **Block-size-dependent output:** the control counter is tied to blocks instead of note samples.",
+  "fixture": "**String.** fs = 48000, f = 480, T = 2, damping = 0, stiffness = 0, held.\n- P = 100, w = 0.0628319, share = 0, k = 0, c = 1, A = 4, p = 0, td = 0.\n- u = 0.05 (the cube-root term is about 0.0896), D = 0.2, a = 0.00313666.\n- re ≈ 0.999502, im ≈ 0.009972, |shelf| ≈ 0.999552.\n- dd ≈ −0.15878, dg ≈ 0.15824, RT ≈ 100.3170, g ≈ 0.992808.\n- d ≈ 96.1588 (base 95, z 1.1588), |H| ≈ 1.000000.\n- **Expected:** G ≈ 0.993253 (±1e-5), silence window 108 samples.\n- With release = 0.1 after note-off: G ≈ 0.86596.\n\n**Exciter.** Same pitch, brightness 0.5, velocity 1: h = 0.5; 81.6 samples × (100/144) gives N = 56; cutoff ≈ 2449.8 Hz; alpha ≈ 0.27435; active length 101.\n\n**Modal.** Material 0, strike 1, same f and T, damping 0.\n- pos = 0.5, so the odd-numbered modes have weights 1, −0.22, 0.07, −0.04, 0.02 and the others are 0.\n- Σ|w| = 1.35, √Σw² = 1.02728, norm = 1.18864.\n- Mode 1: weight 0.84130, radius 0.999928, C ≈ 0.997955, S ≈ 0.062786.\n- The 45.8 mode has audible = 0.17143 and weight −0.00577. Higher modes are muted.\n- A unit impulse through mode 1 alone gives outputs 0, then ≈ 0.05282.",
+  "test": "These tests are proposed and have not been run.\n- **Fixture:** assert the values above to the stated rounding (relative 1e-4 where no tolerance is given).\n- **Tuning:** render notes 36, 60 and 84 with damping 0 and 0.7. Estimate the fundamental by interpolated spectral peak or phase slope. Proposed acceptance: within 2 cents.\n- **Decay:** fit the fundamental envelope for T = 0.5, 2 and 8. Proposed acceptance: within 5% at stiffness 0.\n- **Boundaries:** test note 0, note 127, NaN note, velocity 0, pick 0, noise 1, stiffness 1, material 5 and fs = 44100 and 192000. Require finite output, |x| bounded, no out-of-range indices and eventual voice release.\n- **Block invariance:** render with blocks of 1, 7, 64 and 1024 and identical event sample times. Require identical output.\n- **Repeatability:** the same note twice after reset must match bit for bit on one build.\n- **Modulation:** jump two octaves mid-note. The delay change must never exceed 0.5 sample per sample.\n- **Retrigger:** restart a loud voice. The first output must continue from the previous sample through the declick term without a full-scale step.\n- **Release:** release must never lengthen the decay, including when release exceeds T.",
+  "evidence": [
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 33,
+      "end": 37,
+      "symbol": "damping_share"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 161,
+      "end": 174,
+      "symbol": "filter_loop"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 178,
+      "end": 232,
+      "symbol": "fill_string"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 233,
+      "end": 284,
+      "symbol": "first_read"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 286,
+      "end": 309,
+      "symbol": "run_in"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 311,
+      "end": 327,
+      "symbol": "excite"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 342,
+      "end": 397,
+      "symbol": "tuning_delay"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 399,
+      "end": 453,
+      "symbol": "string_target"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 456,
+      "end": 496,
+      "symbol": "limit_step"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 498,
+      "end": 544,
+      "symbol": "compute_modes"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 546,
+      "end": 587,
+      "symbol": "next_string_sample"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 589,
+      "end": 632,
+      "symbol": "flush_modes"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 673,
+      "end": 720,
+      "symbol": "update_modes"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.cpp",
+      "start": 722,
+      "end": 758,
+      "symbol": "declick"
+    },
+    {
+      "path": "src/synth/resonator/resonator_exciter.h",
+      "start": 47,
+      "end": 83,
+      "symbol": "separate_noise"
+    },
+    {
+      "path": "src/synth/resonator/resonator_exciter.h",
+      "start": 91,
+      "end": 133,
+      "symbol": "hardness"
+    },
+    {
+      "path": "src/synth/resonator/resonator_exciter.h",
+      "start": 139,
+      "end": 164,
+      "symbol": "next_raw"
+    },
+    {
+      "path": "src/synth/resonator/resonator_materials.h",
+      "start": 40,
+      "end": 65,
+      "symbol": "RESONATOR_MATERIAL_TABLE"
+    },
+    {
+      "path": "src/synth/resonator/resonator_engine.h",
+      "start": 39,
+      "end": 69,
+      "symbol": "Smoothed"
+    }
+  ],
+  "files": [
+    "src/synth/resonator/resonator_engine.cpp#L33-L37",
+    "src/synth/resonator/resonator_engine.cpp#L161-L174",
+    "src/synth/resonator/resonator_engine.cpp#L178-L232",
+    "src/synth/resonator/resonator_engine.cpp#L233-L284",
+    "src/synth/resonator/resonator_engine.cpp#L286-L309",
+    "src/synth/resonator/resonator_engine.cpp#L311-L327",
+    "src/synth/resonator/resonator_engine.cpp#L342-L397",
+    "src/synth/resonator/resonator_engine.cpp#L399-L453",
+    "src/synth/resonator/resonator_engine.cpp#L456-L496",
+    "src/synth/resonator/resonator_engine.cpp#L498-L544",
+    "src/synth/resonator/resonator_engine.cpp#L546-L587",
+    "src/synth/resonator/resonator_engine.cpp#L589-L632",
+    "src/synth/resonator/resonator_engine.cpp#L673-L720",
+    "src/synth/resonator/resonator_engine.cpp#L722-L758",
+    "src/synth/resonator/resonator_exciter.h#L47-L83",
+    "src/synth/resonator/resonator_exciter.h#L91-L133",
+    "src/synth/resonator/resonator_exciter.h#L139-L164",
+    "src/synth/resonator/resonator_materials.h#L40-L65",
+    "src/synth/resonator/resonator_engine.h#L39-L69"
+  ],
+  "blobs": {
+    "src/synth/resonator/resonator_engine.cpp": "dcb689fa9d88fb4e1b02c5918b8ab11ba25b12f0",
+    "src/synth/resonator/resonator_exciter.h": "8d85032d480d4a244d54032a92b22789a3fab0df",
+    "src/synth/resonator/resonator_materials.h": "c8951c882f9f0a7b966647f194d71c27edc2f169",
+    "src/synth/resonator/resonator_engine.h": "64a0028d0c01056a6d78db31204b5c2adb4faf51"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:14:30.544Z"
+  },
+  "brief": "In-engine close-up of a lute on a tavern table, one string freshly plucked and visibly vibrating, large and diagonal across the frame. A thin cyan overlay draws a single closed loop from the string: a sharp, jagged pulse travels around it, growing smoother and fainter with each lap, passing through a small filter-shaped gate before rejoining the string. Warm, dim background; strong contrast; no text, numbers, logos or interface."
+}

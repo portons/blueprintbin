@@ -1,0 +1,130 @@
+{
+  "id": "cutscene-cue-sequencing--giusdp-bevy-talks",
+  "technique": "cutscene-cue-sequencing",
+  "variant": "Script-scheduled cues as ECS entities",
+  "repo": "giusdp/bevy_talks",
+  "sha": "fdd4f0fb80393f05a429f19d1f233520245c7f30",
+  "tech": "Rust",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A per-line script only records timed cues, and a per-frame driver turns them into short-lived child entities, gates them on delays and messages, and ends the line normally or by skipping.",
+  "needs": "You need:\n- An ECS, or any entity store with parent links, components and events.\n- A per-frame delta time in seconds.\n- An embeddable script language, or a builder API, whose calls can append to a list.\n- A way to register game handlers by name.\n- A runner object that presents one dialogue line at a time.\n\nThe observed implementation uses Bevy and Rhai, but neither is essential.",
+  "mechanism": "**Separating scheduling from execution.** Running the line's script has no staging side effects from the cue commands. Each command appends a record: name, arguments, start delay (seconds, default 0), optional awaited message, optional emitted message, and a required flag (default false). The call returns a handle, the record's list index, on which chained modifiers edit those fields. The list is cleared before each evaluation and moved out afterward. A read-only script value holds the line's reading time. Registered game commands accept up to four arguments.\n\n**Reading time.** It is max(character count / max(speed, 1), floor). Observed defaults are 30 characters per second and a 1 s floor. The default script waits for exactly that time. It is used when a line has no script or its script fails. An empty or broken default yields no cues.\n\n**Frame step.** For each playing sequence:\n1. A pending skip request takes priority over normal driving.\n2. Otherwise, add the frame delta to the sequence's elapsed time.\n3. Among cues already alive, finish those marked done or whose one-shot timer completes with this delta.\n4. Repeatedly select every pending cue with delay ≤ elapsed and either no awaited message or that message already fired. Start the batch in list order. Stop when a pass selects nothing.\n5. If nothing is pending or alive, remove the sequence and report the line finished.\n\nFired messages stay in a set for the sequence's lifetime, so a late listener still passes. The delay is measured from sequence start, not from the message. Both conditions must hold. The repeated passes let instant chains resolve in one frame. Timers started in this frame are first ticked on the next one.\n\n**Starting a cue.** A cue entity is created, then dispatched:\n- The built-in wait lives for its number of seconds, using 0 if the argument is not numeric.\n- The built-in signal fires its message argument and is instant.\n- Any other name calls the registered handler with the cue entity and converted arguments. The handler answers instant, timed, or open-ended.\n- An unknown name or handler error logs a warning and counts as instant.\n\nAn instant cue fires its emitted message and disappears at once. Timed and open-ended cues join the alive list and fire their message when finished.\n\n**Skip.** Pending required cues all start now, ignoring delays and gates, and are tagged as skipped. Other pending cues are dropped. Then every alive cue, including required ones just started, receives a skip notification and is finished. Instant required cues are already gone and get only the tag. The sequence is removed and completion is reported.\n\n**Replacement.** When a new step replaces the line, the same convergence runs without reporting completion, and any stale skip request is cleared.\n\n**Limits.** The script-to-world access helper, argument conversion, engine rebuilding, system scheduling and the runner's calls are not in the supplied files.",
+  "contract": "**Ownership.** The runner owns a sequence entity as its child. The sequence owns cue entities as its children. The sequence stores:\n- the runner ID;\n- the pending records, an ordered list;\n- the alive cue IDs;\n- elapsed seconds as a float;\n- the fired message names, a set.\n\nA cue stores its command name and emitted message, plus an optional timer, done mark or skipped mark.\n\n**Units and space.** Time is in seconds. Text length counts Unicode scalar values, not bytes or visible glyphs. No coordinate spaces are involved. Any positions belong to game handlers.\n\n**Lifetime.** Records live from evaluation until they are started or dropped. A cue lives until instant completion, timer expiry, an explicit finish request, or skip. The sequence lives until it drains or is stopped.\n\n**Outputs.** The outputs are handler calls, a per-cue skip notification sent just before removal, and a line-finished event addressed to the runner. Finishing does not itself advance the conversation. The game observes the event and decides.\n\n**Boundaries.** A sequence with no cues completes on its first drive, not when created. An open-ended cue that is never finished holds the line until skip or replacement. So does a gate whose message never fires, even with nothing alive.",
+  "steps": [
+    "Define the record, sequence and cue data, and the lifetime variants instant, timed(seconds) and open-ended. Add a registry mapping command names to handlers that take the cue ID and argument list and return a lifetime or an error.",
+    "Build the recording front end. Clear a scratch list, expose the reading time to the script, make each command append a record and return its index, and let delay, gate, emit and required modifiers edit that index. Move the list out on success. Discard it on failure and use the default.",
+    "Write the start and finish helpers. Start creates the cue, dispatches built-ins or the handler, then either completes at once or stores it as alive with any timer. Finish copies the emitted message, removes the cue from the store and alive list, then adds the message to the fired set.",
+    "Write the driver: tick and finish previously alive cues, loop over ready pending cues until a pass is empty, then test for completion. Snapshot sequence IDs before iterating, because handlers can change the world.",
+    "Add finish requests and skip requests as marks that the driver consumes. Add the stop routine for skip (reporting) and line replacement (silent). Wire completion to the dialogue advance policy."
+  ],
+  "integration": "**Observed rules.** Presenting a line builds its cues and attaches a new sequence to the runner. The driver runs each frame. A finish request only marks the cue, and the next drive acts on it. A skip request only marks the runner.\n\n**Proposed update order** (not observed):\n1. Collect input and game events.\n2. Apply deferred finish and skip marks.\n3. Stop the old sequence if the runner changed lines, then begin the new one.\n4. Drive sequences.\n5. Let animation, audio and UI consume handler results.\n6. Handle line-finished events, deferring any advance to the next frame to avoid re-entrancy.\n\n**Gate rule.** Start when elapsed ≥ delay AND (no gate OR gate is in the fired set).\n\n**Tuning.** Start with 30 characters per second and a 1 s floor, and tune per language. For voiced lines, a proposed option is to pass the audio duration as the reading time.\n\n**Proposed safeguards:**\n- Reject negative or non-finite durations and delays. The observed Rust duration conversion would panic on a negative or non-finite wait.\n- Tie each open-ended handler to a watcher that requests finish when its animation or sound ends.\n- Cancel external tweens or sounds when a skip notification arrives, and snap them to their end state.\n- Make a handler that sees the skipped tag apply its end state immediately.\n- Check that the sequence still exists after every handler call.",
+  "cost": "Let P be pending cues and A alive cues in one sequence.\n\n**Time.** Ticking costs O(A) lookups. Each readiness pass costs O(P) checks. A dependency chain of instant cues can need P passes, so the worst case is about P(P+1)/2 checks. Removing finished cues from a flat alive list can cost O(A²) if all end together. The observed code also copies the alive list each frame and the fired set on each pass.\n\n**Budget example (assumed load).** Take 100 sequences with 32 pending cues each. A quiet frame makes 3,200 readiness checks. A worst-case full chain in each makes 100 × 528 = 52,800 checks, plus message set copies. At an assumed 160 bytes per record, excluding argument and string heap data, records use 512,000 bytes. Typical dialogue has very few sequences, so the load should be far smaller.\n\n**Profiling plan:**\n- Count passes, checks, starts and allocations per frame.\n- Time the driver separately from handlers and script evaluation.\n- Compare 1, 10 and 100 sequences with independent cues and with chains.\n- If copies matter, borrow the fired set while partitioning, or index pending cues by gate.\n\nNone of this has been measured.",
+  "risks": "- **Line never finishes.** Likely a misspelled gate, or an open-ended cue with no finish request. Log each sequence's pending gates and alive cue names.\n- **A gated cue starts later than expected.** Its delay counts from sequence start and also applies. Log elapsed time, delay and gate state.\n- **A timed cue seems one frame long.** It is not ticked on its start frame. Compare the start frame with the first tick.\n- **Skip leaves the scene half-changed.** A state-changing cue was not marked required, or its handler ignores the skip tag or notification. Audit both paths.\n- **Finish request appears late.** The mark is deferred to the next drive. Check command flushing and system order.\n- **Silent loss of timing.** Unknown commands and handler errors become instant cues, and a failed script falls back to the default. Surface these warnings in content validation.\n- **Stale completion advances the wrong line.** Stop the old sequence before beginning another for the same runner.\n- **Endless frame.** A handler that adds to the pending list during the start loop could prevent it from settling. Forbid that, or cap passes and report it.",
+  "fixture": "The line has 75 characters, so reading time is max(75 / 30, 1) = 2.5 s. Every frame is 0.25 s.\n\n**Cues, in list order:**\n- A: built-in signal of \"ready\".\n- B: wait 0.5 s, gated on \"ready\", emits \"moved\".\n- C: custom open-ended \"pose\", gated on \"moved\".\n- D: wait for the reading time.\n- E: custom instant \"door\", delay 10 s, required.\n\n**Frame 1** (elapsed 0.25): the first pass starts A and D. A fires \"ready\" and vanishes. The second pass starts B.\n\n**Frame 2** (0.50): B and D have each accumulated 0.25 s.\n\n**Frame 3** (0.75): B reaches 0.5 s, finishes and fires \"moved\". C starts in the same frame.\n\n**Frame 11** (2.75): D has received ten ticks, totaling 2.5 s, and finishes. C stays alive and E stays pending.\n\n**Skip** requested before frame 12: E starts with the skipped tag and completes at once. C receives one skip notification and is removed. D receives none.\n\n**Expected result:** \"pose\" was called once, on frame 3. \"door\" was called once, tagged, on frame 12. There is exactly one line-finished event, and no sequence or cue entities remain.",
+  "test": "These are proposed checks for your implementation. They have not been run here. Use a manually advanced clock, fake handlers that log calls, and a completion counter.\n\n**Normal.** Run the fixture and assert the call frames, tags, notification count and empty entity set. Further frames must not add completions.\n\n**Boundaries:**\n- Empty text gives 1 s. A configured speed of 0 is treated as 1.\n- A cue list with nothing in it completes on the first drive, and the count is still zero right after creation.\n- A timed cue of 1 s started on the first frame survives until ticks after that frame total 1 s.\n- A cue whose gate is already satisfied but whose delay is not stays pending.\n- A chain of instant cues listed in reverse dependency order resolves in one frame.\n- Under your proposed validation, negative and non-finite times are rejected without a crash.\n\n**Regression:**\n- An open-ended cue survives large time steps and ends only on the drive after a finish request.\n- Skip runs required cues despite unmet gates and never starts optional pending ones.\n- Line replacement converges the same way but adds no completion, and a stale skip mark does not affect the next line.\n- A script that records one cue and then errors leaves none of its partial list behind, and the default plays.\n- A broken default yields an empty, completing sequence.\n- An unknown handler reaching dispatch logs a warning, counts as instant and still fires its emitted message.\n\n**Acceptance:** exact call order and counts, at most one completion per sequence, and no leftover entities after completion or stop.",
+  "evidence": [
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 36,
+      "end": 44,
+      "symbol": "default_sequence"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 130,
+      "end": 177,
+      "symbol": "build_line_cues"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 194,
+      "end": 227,
+      "symbol": "stop_sequences"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 232,
+      "end": 257,
+      "symbol": "stop_sequence"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 261,
+      "end": 318,
+      "symbol": "drive_sequence"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 322,
+      "end": 380,
+      "symbol": "start_cue"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 383,
+      "end": 399,
+      "symbol": "finish_cue"
+    },
+    {
+      "path": "src/runtime/sequencer.rs",
+      "start": 117,
+      "end": 125,
+      "symbol": "on_skip_line"
+    },
+    {
+      "path": "src/scripting/cues.rs",
+      "start": 56,
+      "end": 109,
+      "symbol": "schedule"
+    },
+    {
+      "path": "src/scripting/cues.rs",
+      "start": 158,
+      "end": 188,
+      "symbol": "install_shim"
+    },
+    {
+      "path": "src/scripting/cues.rs",
+      "start": 207,
+      "end": 230,
+      "symbol": "run_system_with"
+    },
+    {
+      "path": "src/scripting/cues.rs",
+      "start": 236,
+      "end": 246,
+      "symbol": "eval_cues"
+    }
+  ],
+  "files": [
+    "src/runtime/sequencer.rs#L36-L44",
+    "src/runtime/sequencer.rs#L130-L177",
+    "src/runtime/sequencer.rs#L194-L227",
+    "src/runtime/sequencer.rs#L232-L257",
+    "src/runtime/sequencer.rs#L261-L318",
+    "src/runtime/sequencer.rs#L322-L380",
+    "src/runtime/sequencer.rs#L383-L399",
+    "src/runtime/sequencer.rs#L117-L125",
+    "src/scripting/cues.rs#L56-L109",
+    "src/scripting/cues.rs#L158-L188",
+    "src/scripting/cues.rs#L207-L230",
+    "src/scripting/cues.rs#L236-L246"
+  ],
+  "blobs": {
+    "src/runtime/sequencer.rs": "44c4936bbb408e7635dead23cb3640d9f4d84870",
+    "src/scripting/cues.rs": "fc39fa0032420be6158f4181bb4ae835fed579f3"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:30:57.787Z"
+  },
+  "brief": "In-engine cutscene view: a stylized knight completing a deep bow, large on a dim stage. Across the foreground runs one thin luminous thread with a bright vertical playhead. Three bold diamond beads sit behind the playhead: one faded and spent, one solid and tethered to the knight, one still hollow and waiting. A fine arc leaps from the knight into the hollow bead, igniting it as its tethered banner starts unfurling. No text, numbers, logos or interface."
+}

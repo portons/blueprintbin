@@ -1,0 +1,184 @@
+{
+  "id": "deterministic-lockstep--forgottenhistory-archon-engine",
+  "technique": "deterministic-lockstep",
+  "variant": "command sync with desync resync",
+  "repo": "ForgottenHistory/Archon-Engine",
+  "sha": "f326222e532182893a0765321bbd7c15d3d70553",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A host validates, executes and rebroadcasts serialized commands, peers compare periodic state checksums, and a mismatch triggers a state transfer; you must add tick scheduling to make it true lockstep.",
+  "needs": "You need:\n- Reliable ordered and unordered messaging with stable peer IDs, and one elected host.\n- A fixed-step simulation that no input can change outside commands.\n- 64-bit integers with an arithmetic right shift and a way to form a 128-bit product.\n- A canonical state serializer and loader.\n\nThe supplied files do not include the transport, network bridge, peer type, state checksum function, state-transfer handler or random number generator. Design those yourself.",
+  "mechanism": "**Observed command flow.** Each command type gets a 16-bit ID in registration order, starting at 1. The wire form is the ID (low byte first) followed by the command's own fields.\n- A client validates locally, sends to the host and reports optimistic success. It does not execute yet.\n- The host validates, executes and broadcasts.\n- For a remote command the host drops data shorter than 2 bytes or with an unknown ID. It then deserializes, validates, executes and rebroadcasts the same bytes to everyone, including the sender.\n- A client receiving from the host executes without revalidating.\n- An unregistered type runs only on the submitting machine.\n- Execution exceptions are caught and logged.\n\nThe host gives a single execution order. However, submissions pass tick 0, and nothing shown schedules a command for a tick or stalls a peer until its input arrives. Peers can therefore apply the same command at different simulation times. This is command replication, not gated lockstep.\n\n**Handshake.** The host requires an equal protocol version and an equal registry hash. The hash is 32-bit FNV-1a (offset 2166136261, prime 16777619). In ascending ID order it absorbs the ID's low byte, its high byte, then each character of the full type name as one XOR-and-multiply step. If no hash provider is wired up, both sides send 0 and the check passes.\n\n**Detection.** Every N ticks (default 60) a connected peer stores its checksum, sends it, and discards entries older than the current tick minus 300.\n- The host compares a client report only if it already holds its own value for that tick. An early report is stored as that peer's latest but is never compared later.\n- A client compares in either arrival order.\n\n**Recovery.** On a mismatch the host marks the peer as resyncing and calls the late-join handler to send full state. The client only sets a resyncing flag, records the tick and notifies the UI, ignoring further mismatches. It sends no request. Success or failure clears the flag. No timeout or host-side duplicate suppression is visible.\n\n**Math.** Values are signed 32.32 fixed point.\n- Multiply takes the 128-bit signed product and arithmetic-shifts it right 32, so it rounds toward negative infinity.\n- Divide works on magnitudes and truncates toward zero. It takes the integer quotient, then produces 32 fraction bits in chunks of at most 31, shrinking a chunk so the remainder shift cannot overflow. Zero divisors throw.\n- Square root returns 0 for non-positive input. Otherwise the first guess is raw 2^((bitLength+32)/2), followed by exactly 8 Newton averages.\n- Sine reduces modulo 2π, folds into ±π/2 and evaluates the Taylor series through x^11 in Horner form. Raw constants are π = 13493037705, 2π = 26986075409 and π/2 = 6746518852. Reciprocal factorials from 1/11! to 1/3! are 108, 11836, 852176, 35791394 and 715827883. Cosine is sine(x+π/2).",
+  "differs": "Unlike voidstrike's turn-gated input delay or OpenRA's per-client frame queues, the supplied code has the host execute and relay commands on arrival, with no tick gating. It uses signed 32.32 integer math rather than quantized floats, treats the host checksum as reference instead of OpenFrontIO's vote, and transfers state to recover. Pick it for slow-paced, host-authoritative games where recovery matters, after adding tick scheduling.",
+  "contract": "**Numbers (observed).** A fixed value is one signed 64-bit integer, meaning raw/2^32. The range is about ±2.1e9. Addition, subtraction and multiplication have no overflow checks, so keep magnitudes bounded. Integer conversion by right shift floors negative values. Round is floor(x + 0.5). The 8-byte fixed serialization is high byte first, whereas command IDs are low byte first. Float conversion constructors are for initialization only.\n\n**Messages (observed).** Each message is a header (type, 32-bit tick, payload length) plus payload. The length is cast to 16 bits, so a payload over 65535 bytes would be mislabeled. The receiver checks for a short header, but not that the declared length fits the data.\n\n**Ownership (proposed).**\n- The host owns the roster, sequence numbers, tick bundles and snapshots.\n- Each peer owns its simulation state, RNG state and checksum history.\n- A command is {type u16, sender, sequence u32, fields}.\n- A bundle is {tick u32, ordered commands} and may be empty.\n- A snapshot is the complete state after tick S, including S, RNG state, entity ID allocator and queued future commands.\n\nTicks count simulation steps, not milliseconds. World coordinates, if any, are fixed-point in one shared simulation space; rendering converts them one way only.",
+  "steps": [
+    "Build the fixed type on raw signed 64-bit integers. Implement floor multiplication, truncating division, fixed-iteration square root and series sine. Test negative operands first. Ban floats, unordered iteration and wall-clock reads from the simulation.",
+    "Add a seeded RNG inside simulation state (proposed: 32-bit xorshift with shifts left 13, right 17, left 5 and a nonzero seed). Draw from it only during tick execution.",
+    "Build an explicit command registry with stable ID order, bounds-checked codecs and the registry FNV-1a hash. Reject mismatches at handshake and fail startup if the hash provider is missing.",
+    "Proposed lockstep layer: the host validates sender ownership, stamps each accepted command with an execute tick and sequence, and emits one reliable ordered bundle per tick. Clients advance only when the next bundle is present.",
+    "Serialize state canonically, hash it with FNV-1a at each interval, and buffer reports on both sides until both values for a tick exist.",
+    "Implement chunked snapshot transfer and a per-peer recovery state machine with acknowledgement, timeout and retry limit."
+  ],
+  "integration": "**Proposed values, not observed.**\n- Input delay D = 3 ticks; raise it if commands often miss their slot.\n- Checksum interval N = 60 ticks, matching the observed default.\n- Checksum history 300 ticks, matching observed.\n- Snapshot chunk at most 60000 bytes.\n- Recovery timeout 10 s, 3 attempts.\n\n**Host, each tick T.**\n1. Take the commands queued for T, sorted by sequence. A command received while the host's next tick is h gets execute tick h + D.\n2. Send the bundle for T.\n3. Validate each command against the current state, apply it, then step systems in a fixed order. Every peer validates at execution time, so rejection is identical everywhere. This replaces the observed trust-the-host path.\n4. If T mod N = 0, hash the state after the step.\n\n**Client, each update.** While bundle tick+1 exists, run the same steps. Do not apply commands on arrival.\n\n**Checksums.** Keep host[T] and peer[p][T]. Compare whenever the second value arrives, whichever side it is. A mismatch for a peer already in recovery is ignored, as are reports from ticks at or before its last snapshot.\n\n**Recovery per peer:** active → resyncing → awaiting acknowledgement → active.\n- At a tick boundary the host captures snapshot S and keeps queueing bundles after S on the same ordered channel.\n- The client pauses, loads into a fresh state, verifies the snapshot hash, clears old checksum maps, applies bundles S+1 onward and acknowledges.\n- On load failure or timeout, resend a new snapshot. After 3 failures, disconnect that peer with a visible error.\n\n**Connecting outputs.** UI and audio read state and events; they never write it. AI either runs identically on every peer or issues commands from the host only.\n\n**Fallbacks.** Refuse unregistered commands in multiplayer. If simulation execution throws, treat it as divergence and resync rather than continue.",
+  "cost": "**Derived estimates, not measurements.**\n- Multiply uses four 32×32 partial products plus carries.\n- Divide uses one integer division for the quotient and one per chunk, usually few and at worst about 32.\n- Square root uses 8 fixed divisions. Sine uses 7 fixed multiplications plus one remainder.\n- At 60 ticks per second with 1 MiB of canonical state and N = 60, hashing reads 1 MiB per second, delivered as one spike per second.\n- With ticks T−300 through T retained at N = 60, each map holds at most 6 entries.\n- With a proposed 8-byte empty bundle and 7 clients, host payload is 8×60×7 = 3360 bytes/s before transport overhead.\n- A 1 MiB snapshot needs ceil(1048576/60000) = 18 chunks.\n\n**Profiling plan.** Time the step, serialization, hashing and fixed division separately on the slowest target. Log bundle wait time, bytes per peer and snapshot duration. If hashing spikes, maintain per-subsystem hashes, but verify them against a full rehash in tests.",
+  "risks": "- **Immediate mismatch after play starts:** commands applied on arrival. Log the execute tick on every peer and require equality.\n- **Wrong command types decoded:** registry order differs or the hash is unwired. Print the ID-to-name table from both peers.\n- **Host never detects a client:** its report arrived before the host's value. Buffer both sides.\n- **Client stuck \"resyncing\":** it waits for a host that did not detect. Send an explicit request and use a timeout.\n- **Repeated snapshots:** stale mismatches restart recovery. Gate on peer state and snapshot tick.\n- **Large snapshot corrupt:** the 16-bit length wrapped. Chunk it and check total length and hash.\n- **Resync succeeds, then diverges again:** RNG, allocator or queued commands are missing from the snapshot or hash. Compare per-subsystem hashes tick by tick.\n- **Client acts for another player:** no sender-ownership check is visible here. Bind the actor to the authenticated peer ID.\n- **Crash on a short or hostile packet:** bounds-check every declared length before reading.",
+  "fixture": "**Arithmetic.**\n- −7.25 has raw −31138512896 and −3.125 has raw −13421772800. Their product is 22.65625, raw 97307852800.\n- Raw −1 times 0.5 (raw 2147483648): the product −2147483648 shifted by 32 gives raw −1 (floor).\n- Raw −1 divided by 2.0 (raw 8589934592) gives raw 0 (truncation).\n\n**RNG.** With seed 1: after the left 13 step the value is 8193; the right 17 step leaves it at 8193; the left 5 step gives 8193 XOR 262176 = 270369.\n\n**Hash.** FNV-1a of no bytes is 0x811C9DC5. Of the single byte 0x61 it is 0xE40C292C.\n\n**Lockstep.** D = 3 and gold = 100.\n- With the host's next tick at 100, it accepts \"add 50\" (sequence 1) then \"multiply by 0.5\" (sequence 2). Both get tick 103.\n- At 103 every peer computes 100+50 = 150, then 75, raw 322122547200. Reversed order would give 100.\n- Now add raw 1 to one client's gold after tick 110. Tick 120 hashes should differ, and the host starts exactly one recovery for that client.\n- If the snapshot is at S = 121, the client loads it, applies bundles from 122, and its gold equals the host's raw 322122547200.",
+  "test": "These are tests to write; none have been run.\n\n**Normal.** Run a host and two clients for 10000 ticks with random valid commands. Require identical hashes at every tick in test mode and no recoveries.\n\n**Boundary.**\n- Check the fixture values, sqrt(0) and sqrt(−1) equal 0, sqrt(4) is within 4 raw units of 2, sine(0) = 0, and round(−2.5) = −2.\n- Compare multiply and divide with a big-integer oracle over random operands whose results fit.\n- Send 1-byte commands, unknown IDs and truncated headers. Require rejection with no state change.\n- Transfer a 200000-byte snapshot and require identical bytes.\n\n**Network.** Add delay, jitter and pauses. Clients may stall but hashes must match. Deliver a checksum before and after the host computes its own; both must detect an injected mismatch.\n\n**Regression.**\n- Both-negative fractional multiplication and division of 1000 by 180 (non-zero, about 5.5556).\n- A repeated mismatch during recovery yields one snapshot.\n- A dropped snapshot triggers timeout and retry.\n- Swapped registration order is rejected at handshake.\n- Run the same recorded command log on each target architecture and require equal final hashes.",
+  "evidence": [
+    {
+      "path": "Scripts/Core/Commands/CommandProcessor.cs",
+      "start": 69,
+      "end": 83,
+      "symbol": "RegisterCommandType"
+    },
+    {
+      "path": "Scripts/Core/Commands/CommandProcessor.cs",
+      "start": 98,
+      "end": 140,
+      "symbol": "GetRegistrationChecksum"
+    },
+    {
+      "path": "Scripts/Core/Commands/CommandProcessor.cs",
+      "start": 176,
+      "end": 219,
+      "symbol": "SubmitCommand"
+    },
+    {
+      "path": "Scripts/Core/Commands/CommandProcessor.cs",
+      "start": 367,
+      "end": 426,
+      "symbol": "HandleRemoteCommand"
+    },
+    {
+      "path": "Scripts/Core/Commands/CommandProcessor.cs",
+      "start": 437,
+      "end": 450,
+      "symbol": "SerializeCommand"
+    },
+    {
+      "path": "Scripts/Network/NetworkManager.cs",
+      "start": 164,
+      "end": 203,
+      "symbol": "SendChecksum"
+    },
+    {
+      "path": "Scripts/Network/NetworkManager.cs",
+      "start": 510,
+      "end": 524,
+      "symbol": "HandleDataReceived"
+    },
+    {
+      "path": "Scripts/Network/NetworkManager.cs",
+      "start": 614,
+      "end": 649,
+      "symbol": "rejectReason"
+    },
+    {
+      "path": "Scripts/Network/NetworkManager.cs",
+      "start": 860,
+      "end": 874,
+      "symbol": "CreateMessage"
+    },
+    {
+      "path": "Scripts/Network/DesyncDetector.cs",
+      "start": 40,
+      "end": 78,
+      "symbol": "checksumIntervalTicks"
+    },
+    {
+      "path": "Scripts/Network/DesyncDetector.cs",
+      "start": 83,
+      "end": 130,
+      "symbol": "HandleChecksumReceived"
+    },
+    {
+      "path": "Scripts/Network/DesyncDetector.cs",
+      "start": 154,
+      "end": 177,
+      "symbol": "PruneOldChecksums"
+    },
+    {
+      "path": "Scripts/Network/DesyncRecovery.cs",
+      "start": 63,
+      "end": 118,
+      "symbol": "RequestResync"
+    },
+    {
+      "path": "Scripts/Network/DesyncRecovery.cs",
+      "start": 123,
+      "end": 145,
+      "symbol": "HandleStateSyncFailed"
+    },
+    {
+      "path": "Scripts/Core/Data/FixedPoint64.cs",
+      "start": 118,
+      "end": 159,
+      "symbol": "resultHigh"
+    },
+    {
+      "path": "Scripts/Core/Data/FixedPoint64.cs",
+      "start": 162,
+      "end": 211,
+      "symbol": "bitsRemaining"
+    },
+    {
+      "path": "Scripts/Core/Data/FixedPoint64.cs",
+      "start": 316,
+      "end": 349,
+      "symbol": "guessShift"
+    },
+    {
+      "path": "Scripts/Core/Data/FixedPoint64.cs",
+      "start": 389,
+      "end": 444,
+      "symbol": "HalfPi"
+    },
+    {
+      "path": "Scripts/Core/Data/FixedPoint64.cs",
+      "start": 566,
+      "end": 578,
+      "symbol": "ToBytes"
+    }
+  ],
+  "files": [
+    "Scripts/Core/Commands/CommandProcessor.cs#L69-L83",
+    "Scripts/Core/Commands/CommandProcessor.cs#L98-L140",
+    "Scripts/Core/Commands/CommandProcessor.cs#L176-L219",
+    "Scripts/Core/Commands/CommandProcessor.cs#L367-L426",
+    "Scripts/Core/Commands/CommandProcessor.cs#L437-L450",
+    "Scripts/Network/NetworkManager.cs#L164-L203",
+    "Scripts/Network/NetworkManager.cs#L510-L524",
+    "Scripts/Network/NetworkManager.cs#L614-L649",
+    "Scripts/Network/NetworkManager.cs#L860-L874",
+    "Scripts/Network/DesyncDetector.cs#L40-L78",
+    "Scripts/Network/DesyncDetector.cs#L83-L130",
+    "Scripts/Network/DesyncDetector.cs#L154-L177",
+    "Scripts/Network/DesyncRecovery.cs#L63-L118",
+    "Scripts/Network/DesyncRecovery.cs#L123-L145",
+    "Scripts/Core/Data/FixedPoint64.cs#L118-L159",
+    "Scripts/Core/Data/FixedPoint64.cs#L162-L211",
+    "Scripts/Core/Data/FixedPoint64.cs#L316-L349",
+    "Scripts/Core/Data/FixedPoint64.cs#L389-L444",
+    "Scripts/Core/Data/FixedPoint64.cs#L566-L578"
+  ],
+  "blobs": {
+    "Scripts/Network/NetworkManager.cs": "e8d44c89c72efa5b5c82690f1ffef5ef287866f6",
+    "Scripts/Network/DesyncDetector.cs": "cd83e44b9ad3d8e379ecbde4a8f70e1f71ae797e",
+    "Scripts/Network/DesyncRecovery.cs": "8d4597cafc7b96e4f9b6a719fdd42b4aeccb440a",
+    "Scripts/Core/Commands/CommandProcessor.cs": "358fc2eb3031dbb39005e29b6a2c62f366acbb57",
+    "Scripts/Core/Data/FixedPoint64.cs": "e848c0a25278c22676e18ffd053590e6a39ea30e"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:21:11.064Z"
+  },
+  "brief": "Isometric in-engine view of one armored rover on a tiled arena, solid to represent the host's authoritative state. Overlapping it, a translucent client copy has visibly drifted and turned off course. Thin overlay: one command pulse travels to the host, then forks to both rovers; above them, two abstract geometric fingerprints clearly mismatch in shape and color; a fine cyan stream carries the host's full state into the stray copy, pulling its outline back into alignment."
+}

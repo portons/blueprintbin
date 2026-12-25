@@ -1,0 +1,132 @@
+{
+  "id": "map-border-rendering--forgottenhistory-archon-engine",
+  "technique": "map-border-rendering",
+  "variant": "jump-flood distance field borders",
+  "repo": "ForgottenHistory/Archon-Engine",
+  "sha": "f326222e532182893a0765321bbd7c15d3d70553",
+  "tech": "HLSL / C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Seed the texels beside each ID boundary, jump-flood the nearest seed position across the map, convert positions to clamped distances in two channels, and threshold those distances in the map shader.",
+  "needs": "- Compute shaders with random-write textures, or a CPU loop for a reference version.\n- A per-texel province ID map, unfiltered.\n- A per-texel owner ID map with the same size and orientation.\n- Two full-size two-channel 32-bit float scratch textures.\n- A two-channel output that supports bilinear sampling.\n- A fragment shader that can sample that output.",
+  "mechanism": "**Why it works.** Each texel stores the coordinate of a candidate nearest seed, not a distance. It can therefore compare candidates received from far away using true Euclidean distance. Halving the sampling offset spreads seeds across the map in logarithmically many passes. Jump flooding is approximate in general.\n\n**Observed ID decoding.** The province ID is two 8-bit channels: round each channel times 255, then ID = G*256 + R. The owner ID is a float rounded to an integer.\n\n**Observed seeding.** Each texel checks its 4 orthogonal neighbours and skips any outside the map.\n- A province seed has a neighbour with a different province ID.\n- A country seed has a neighbour with a different province ID and a different owner.\n\nBoth sides of an edge become seeds, so the zero-distance core is two texels across. A seed stores its own integer (x, y); any other texel stores (-1, -1). The map's outer edge does not create a border.\n\n**Observed flooding.** Each texel starts from its own stored candidate. It examines 8 offsets made of -step, 0 and +step. Out-of-map and invalid samples are skipped, and a candidate replaces the current one only if strictly closer. Each pass reads one buffer and writes the other.\n\nThe first step is nextPowerOfTwo(max(W,H))/2. The pass count is ceil(log2(max(W,H))). The step halves with a floor of 1. If the result ends in the second buffer, it is copied back to the first.\n\n**Observed order.** Seed, flood and finalize run for country borders into R, then repeat for province borders into G.\n\n**Observed finalize.** Value = clamp(distance/32, 0, 1), in full-map texels. A missing seed is treated as distance 999, so it stores 1. Each finalize keeps the other channel.\n\n**Observed reduced-resolution variant.** It averages the distances in each 4x4 input block, using 32 for a missing seed and skipping out-of-map samples. It stores clamp(average/16, 0, 1). The average is still in full-map texels, so the range is 16 full-map texels, despite comments suggesting otherwise. Some comments also say half resolution, but the arithmetic is quarter resolution per axis.\n\n**Separate path.** BorderDetection.compute writes hard or radius-based strength masks. It is not the input to the jump flood, and you do not need it here.\n\n**Limits of the source.** Creation and filling of the owner and output textures, and the event that triggers regeneration, are not supplied. A comment says borders regenerate on ownership changes.",
+  "contract": "**Coordinates.** Seeds are integer texel indices held as floats, with x in [0,W) and y in [0,H). Distances are measured between texel indices, in texels. A negative x means \"no seed\".\n\n**Inputs.** Province and owner maps are W by H and read by exact integer load. Equal owner values mean the same country.\n\n**Scratch.** Two W by H RG32F textures, point-sampled and clamped. The generator owns them, keeps them between rebuilds, recreates them on a size change and releases them on destruction.\n\n**Output.** R is country distance and G is province distance, each normalized to [0,1]. The source comments describe it as 16-bit unsigned normalized; its allocation is not shown. The map system owns it, and it must survive until the next rebuild.\n\n**Display.** The source shader samples at (u, 1-v), bilinearly. Choose your own flip to match your engine's texture origin. Do not copy the flip blindly.\n\n**Boundaries.** There is no horizontal wrap. For a wrapping world (PROPOSED), wrap neighbour x with modulo W and use the shortest horizontal delta, min(|dx|, W-|dx|), in every distance calculation, including finalize.",
+  "steps": [
+    "**Seeding.** Allocate scratch buffers A and B. Dispatch over ceil(W/8) by ceil(H/8) groups of 8x8 threads and reject out-of-range IDs. Write own coordinates or (-1,-1) into A according to a border-type uniform. Check the seeds against a small hand-made map.",
+    "**Flooding.** For each pass, bind the current source and destination, set the step, dispatch, then swap. Compare the self candidate and 8 offset candidates. Never read and write the same texture in one pass. Return or copy whichever buffer holds the last result.",
+    "**Finalizing.** Convert each nearest coordinate to distance, divide by 32 and clamp. Write R after the country flood and G after the province flood. PROPOSED: if your API cannot read the typed output as a writable texture, write two single-channel textures or combine both results in one final pass.",
+    "**Compositing.** Sample the output bilinearly, multiply by 32, compute the alphas and blend province first, then country.",
+    "**Updating.** Rebuild once after all ownership edits for a frame have been uploaded and before drawing the map. PROPOSED: rebuild province distances only when province IDs change, and country distances when IDs or owners change."
+  ],
+  "integration": "**Per-change order.** Upload IDs and owners, seed, flood, finalize (country, then province), then draw. In Unity-like APIs, issue these on one ordered graphics timeline so each pass sees the previous writes. In explicit APIs, add the required UAV barriers (PROPOSED).\n\n**Observed compositing values.**\n- d = sample * 32.\n- alpha = (1 - smoothstep(0.3, 1.0, d)) * strength.\n- color = lerp(base, provinceColor, provinceAlpha).\n- color = lerp(color, countryColor, countryAlpha).\n\nsmoothstep uses t = clamp((d-0.3)/0.7, 0, 1) and returns t*t*(3-2t). Country borders are also province borders, so the country color lands on top.\n\n**Appearance.** Across a straight edge, the zero core plus bilinear ramps give about 1.6 texels at full strength and 3 texels of nonzero coverage. Lines scale with map zoom. PROPOSED: for constant screen width, derive the two thresholds from screen-space derivatives of the map coordinate. Widths near or above 32 texels need a larger range in both finalize and decode.\n\n**Observed gating.** Borders are skipped when the mode is off or mesh-based, or when both strengths are below 0.01. The distance-field mode is one of two shader modes.\n\n**Reduced output (PROPOSED).** Use one shared range constant for encode and decode. The source's reduced path divides by 16 while the shown shader multiplies by 32, which would double distances if connected directly; the binding is not shown. Averaging also raises the minimum distance near thin lines, so compare against full resolution before adopting it.\n\n**Fallbacks (PROPOSED).** If compute support or a kernel is missing, disable this layer and report it. The source generator logs and returns when its inputs are missing. Its missing-reduced-kernel path writes the full-resolution target instead of the requested one, despite a log message mentioning a blit. Do not reproduce that behaviour.\n\n**Small maps (PROPOSED).** Compute the pass count with integers. When max(W,H) is 1, run no flood passes and never dispatch with step 0.",
+  "cost": "Let N = W*H and P = ceil(log2(max(W,H))). For each channel:\n- Seeding visits N texels with at most 5 province reads and 5 owner reads each.\n- Flooding makes at most 9*N*P position reads and N*P writes.\n- Finalizing visits N texels.\n\n**Assumed example, 4096 x 2048.** N = 8,388,608 and P = 12.\n- Flooding reads at most 905,969,664 positions per channel, about 1.81 billion for both.\n- Scratch memory is 2*N*8 bytes = 128 MiB.\n- A full RG16 output adds 32 MiB.\n- A quarter-per-axis RG16 output is 2 MiB, but the 128 MiB of scratch remains.\n\nAn odd P adds one full-size copy per channel if you copy back. Binding the final buffer directly avoids it (PROPOSED).\n\n**Profiling plan.** Use GPU timestamps around seeding, flooding, copy and finalize for both channels. Test your smallest and largest maps on target hardware. Submission-side CPU timers, like the one in the source generator, do not measure GPU execution. Also record peak video memory and hitching during repeated ownership changes.",
+  "risks": "| Symptom | Likely cause | Diagnostic or action |\n|---|---|---|\n| Noisy borders everywhere | IDs filtered, sRGB-converted or compressed | Display decoded IDs; use linear, uncompressed, exact loads |\n| Vertically mirrored borders | Texture origin mismatch | Test with an asymmetric map |\n| Streaks or stale regions | Ping-pong bindings wrong, missing barrier, or odd-pass result ignored | Dump seed coordinates after each pass |\n| Thin gaps or wrong distances in rare spots | Jump-flood approximation | Compare with brute force; PROPOSED: add one extra step-1 pass |\n| Borders faint or missing with the small output | Encode/decode range mismatch or block averaging | Show the raw distance channels |\n| Country color inside one country | Owner map stale or inconsistent with province IDs | Overlay owner edges and province edges |\n| Lines too thick up close | Width is in map texels and seeds sit on both sides | Tune thresholds or use screen-space widths |\n| Seam at the world wrap | No wrapping in seeding or flooding | Apply the wrap proposal |\n| Stutter on conquest | Two full floods per rebuild | Cache the province channel and batch edits |",
+  "fixture": "**Input.** W=8, H=1.\n- Province IDs for x=0..7: 1,1,2,2,2,3,3,3.\n- Owners: 7,7,7,7,7,9,9,9.\n\nP=3 with steps 4, 2, 1. Values below are the seed x coordinate; \"-\" is none.\n\n**Country channel.**\n- Initial: -,-,-,-,4,5,-,-\n- After step 4: 4,5,-,-,4,5,-,-\n- After step 2: 4,5,4,5,4,5,4,5\n- After step 1: 4,4,4,4,4,5,5,5\n- Distances: 4,3,2,1,0,0,1,2\n- Stored values: distance/32, so 0.125, 0.09375, 0.0625, 0.03125, 0, 0, 0.03125, 0.0625\n\n**Province channel.**\n- Initial: -,1,2,-,4,5,-,-\n- After step 4: 4,1,2,-,4,5,2,-\n- After step 2: 2,1,2,1,4,5,4,5\n- After step 1: 1,1,2,2,4,5,5,5\n- Distances: 1,0,0,1,0,0,1,2\n\nBecause P is odd, the result is in B.\n\n**Shading** halfway between the centres of texels 3 and 4: both distances interpolate to 0.5.\n- t = 0.2/0.7 = 0.285714.\n- smoothstep = 0.198251, so alpha = 0.801749.\n- With strengths 1, black base, province color (0.5,0.5,0.5) and country color (1,0,0), the province blend gives 0.400875 in each component.\n- The country blend gives about (0.8812, 0.0795, 0.0795).\n\nAt the centre of texel 3, both alphas are 0.",
+  "test": "These are proposed checks; none were run.\n\n**Normal.**\n- Run the fixture and require the exact seed rows. Stored distances must be within 1/65535 and the color within 0.002.\n- Change the owners at x=5..7 to 7. The country channel must become all 1. The province channel must not change.\n\n**Boundary.**\n- A single-province map stores 1 in both channels and draws no border.\n- A 1x1 map completes without a step-0 dispatch.\n- Province ID 258 decodes from bytes R=2, G=1.\n- On a non-power-of-two width of 10, the steps are 8, 4, 2, 1.\n- On a map wider than 32 texels with one edge, far texels store exactly 1.\n- Sizes not divisible by 8 leave no unwritten edge texels.\n\n**Regression.**\n- Compare against a brute-force nearest-seed pass on random small province maps. Compare distances, not seed coordinates, because ties can differ. Require a maximum clamped error of 1 texel as an initial proposed tolerance, and record the mismatch count.\n- Run maps with both odd and even P.\n- Change an owner twice and confirm no stale borders.\n- Finalizing R must leave G unchanged, and the reverse.\n- If using reduced output, verify that a given true distance decodes to the same value at encode and decode.",
+  "evidence": [
+    {
+      "path": "Resources/Shaders/BorderDistanceField.compute",
+      "start": 46,
+      "end": 58,
+      "symbol": "DecodeOwnerID"
+    },
+    {
+      "path": "Resources/Shaders/BorderDistanceField.compute",
+      "start": 76,
+      "end": 127,
+      "symbol": "isCountryBorder"
+    },
+    {
+      "path": "Resources/Shaders/BorderDistanceField.compute",
+      "start": 139,
+      "end": 184,
+      "symbol": "closestBorderPos"
+    },
+    {
+      "path": "Resources/Shaders/BorderDistanceField.compute",
+      "start": 201,
+      "end": 234,
+      "symbol": "normalizedDistance"
+    },
+    {
+      "path": "Resources/Shaders/BorderDistanceField.compute",
+      "start": 254,
+      "end": 296,
+      "symbol": "avgDistance"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs",
+      "start": 120,
+      "end": 132,
+      "symbol": "RunJumpFloodingPasses"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs",
+      "start": 197,
+      "end": 237,
+      "symbol": "distanceFieldB"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs",
+      "start": 265,
+      "end": 311,
+      "symbol": "stepSize"
+    },
+    {
+      "path": "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs",
+      "start": 348,
+      "end": 381,
+      "symbol": "FinalizeDistanceFieldQuarterRes"
+    },
+    {
+      "path": "Shaders/Includes/MapModeCommon.hlsl",
+      "start": 98,
+      "end": 119,
+      "symbol": "provinceAlpha"
+    },
+    {
+      "path": "Shaders/Includes/MapModeCommon.hlsl",
+      "start": 170,
+      "end": 198,
+      "symbol": "ApplyBorders"
+    },
+    {
+      "path": "Resources/Shaders/BorderDetection.compute",
+      "start": 346,
+      "end": 394,
+      "symbol": "DualBorderTexture"
+    }
+  ],
+  "files": [
+    "Resources/Shaders/BorderDistanceField.compute#L46-L58",
+    "Resources/Shaders/BorderDistanceField.compute#L76-L127",
+    "Resources/Shaders/BorderDistanceField.compute#L139-L184",
+    "Resources/Shaders/BorderDistanceField.compute#L201-L234",
+    "Resources/Shaders/BorderDistanceField.compute#L254-L296",
+    "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs#L120-L132",
+    "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs#L197-L237",
+    "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs#L265-L311",
+    "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs#L348-L381",
+    "Shaders/Includes/MapModeCommon.hlsl#L98-L119",
+    "Shaders/Includes/MapModeCommon.hlsl#L170-L198",
+    "Resources/Shaders/BorderDetection.compute#L346-L394"
+  ],
+  "blobs": {
+    "Resources/Shaders/BorderDistanceField.compute": "3007da7488246014ebc766a27e864153dfb380f4",
+    "Resources/Shaders/BorderDetection.compute": "59f174ee37e6ebab0e475083b1113193cc3af39e",
+    "Scripts/Map/Rendering/Border/BorderDistanceFieldGenerator.cs": "0a33e8c935d3a07dc396b785844f17b5fa11806b",
+    "Shaders/Includes/MapModeCommon.hlsl": "e4cbc9531017e7b5e8d0dbdcdc5c01c0509a7346"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:21:08.745Z"
+  },
+  "brief": "Top-down in-engine view of a strategy map: a few earthy-colored provinces with crisp, glowing, smoothly curved borders separating two nations. Over one region, a thin translucent overlay shows seed dots along a border edge, then long arrows leaping outward in eight directions, each successive ring of jumps half as long, filling a soft distance gradient that hugs the coastline-like frontier. Clean, high contrast, no text, numbers, logos or interface."
+}

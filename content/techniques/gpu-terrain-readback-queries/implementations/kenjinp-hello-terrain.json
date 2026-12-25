@@ -1,0 +1,132 @@
+{
+  "id": "gpu-terrain-readback-queries--kenjinp-hello-terrain",
+  "technique": "gpu-terrain-readback-queries",
+  "variant": "Async snapshot with matching spatial index",
+  "repo": "kenjinp/hello-terrain",
+  "sha": "1d2aa65ae5f6602ffbd232fb35ba377b56dc7c1c",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Freeze the tile index when a GPU height readback is scheduled, publish both together on completion, and answer CPU height and normal queries by tile lookup and bilinear sampling.",
+  "needs": "You need:\n- A GPU pass that writes a fixed-size height grid per leaf tile, in leaf-slot order.\n- A CPU-readable quadtree index mapping (space, level, x, y) to a leaf slot.\n- Asynchronous buffer copy and map.\n- A generation counter that changes whenever the index changes.\n\nThe observed source relies on helpers that were not supplied: hash lookup, staging readback, local-to-grid mapping, bounds stride and offsets, the elevation-range pyramid, sphere arc length and curved-surface operations. Build your own. The proposals below fill only what the core path needs.",
+  "mechanism": "**Why it works (observed).** A readback finishes later, and the live quadtree may have reassigned leaf slots by then. Before scheduling, the index is therefore deep-copied into a back index: mask, generation stamp, per-slot stamps, key arrays and values. Source and target must have equal size. On completion the back elevations and back index become front together. Queries read only the front pair.\n\n**Scheduling (observed).** Nothing is scheduled if a readback is pending, the renderer cannot read back, or the index generation equals the last scheduled one. Otherwise the code clones the index, records the generation, captures the leaf count, sizes, height scale and Y origin, and sets the pending flag. The flag clears when the work settles.\n\n**Device path (observed).** Back elevations are zeroed, then leafCount × verticesPerNode floats are read. Bounds, if present, are zeroed and read only after the elevation await finishes. A fallback path reads whole buffers in parallel.\n\n**Publish (observed).**\n- Elevations, index and leaf count are always promoted.\n- Bounds count as valid if the leaf count is zero, or bounds were read and at least one active tile has a nonzero maximum.\n- Bounds are swapped only if they were read and are valid. With at least one leaf, the global range and a range pyramid are then rebuilt.\n- The snapshot is marked ready and its counter increments.\n\n**Lookup (observed).** Levels are probed from finest (maxLevel) down to 0, and the first hit wins. At level L, tile size T = rootSize / 2^L and tileX = floor((worldX − originX + rootSize/2) / T). tileY uses Z in the same way. Local coordinates are (position − tile minimum) / T.\n\n**Sampling (observed).** A tile has E = segments + 3 vertices per edge, stored row-major at leafSlot·E² + iy·E + ix. Grid coordinates are clamped to [0, E−1] and bilinearly interpolated. Normals use central differences of samples one grid unit either side, with world step T / segments.",
+  "contract": "**Data.**\n- Heights are unscaled 32-bit floats, maxNodes × E² per buffer.\n- World height is originY + raw × elevationScale. Root size and origins are in world units; the grid is in vertex units.\n- Flat mapping is u → world X, v → world Z, Y up. The root square is centred on (originX, originZ).\n\n**Ownership.** The cache owns front and back heights, indices, bounds and two staging slots. Disposal destroys the staging slots, and the resulting abort error is ignored on the device path. The live index stays owned by the quadtree.\n\n**Lifetime.** Front data stays valid until the next publish. Query results lag the GPU by at least the readback latency.\n\n**Outputs.**\n- A flat height query returns a number, or null when there is no snapshot or no tile.\n- A full sample returns height, unit normal and a valid flag. Invalid samples carry height 0 and normal (0,1,0). The observed normal-only accessor returns that up vector instead of null.\n- Tile bounds are null when the slot is at or beyond the front leaf count.\n\n**Curved surfaces (observed).** A surface operation converts a position to (face, u, v). At each level, the tile count per axis is base × 2^level (base defaults to 1). The tile index is floor(u × count), clamped to the valid range, and local coordinates are clamped to [0,1]. Surface height is raw × scale with no Y origin.",
+  "steps": [
+    "Build the index. Proposed: an open-addressed table with power-of-two capacity at least 2 × maxNodes. Each slot holds a stamp, space, level, x, y and leaf slot. Probe linearly and treat a slot as occupied only if its stamp equals the current generation. Provide lookup (returning an empty sentinel on a miss) and a full copy into an equal-sized table.",
+    "Allocate two sets of CPU heights and index tables (and bounds, if used). Store per set the leaf count, height scale, Y origin, root size, origins, maxLevel and segment count. Storing all query parameters with the set is a proposed improvement. The observed queries use the live config for them.",
+    "Schedule. After the GPU pass for index generation g, check the pending flag, capability and g. Clone the index, capture metadata and encode the copies of the height prefix (and bounds) into one command submission, before any later pass can overwrite them. The single submission is proposed.",
+    "Publish on the query thread. Swap the whole set in one non-interruptible operation and increment the snapshot counter. In a multithreaded engine (proposed), use a lock or a third buffer so that no reader holds a set while it is being overwritten.",
+    "Implement fine-to-coarse lookup, grid mapping, bilinear sampling and central-difference normals. Add a batch call only after single queries pass."
+  ],
+  "integration": "**Per frame (proposed order).**\n1. Update the quadtree and index.\n2. Upload tile data and run the height and bounds compute.\n3. Call the scheduler with an explicit active leaf count.\n4. Run gameplay queries against the front set.\n\nThe observed public trigger defaults a missing leaf count to 0. On the device path that requests no heights and leaves the zeroed buffer, so make the count mandatory.\n\n**Grid mapping (proposed, since the original helper was not supplied).** With S segments, vertex 0 and vertex S+2 form a border ring, and gx = 1 + localU × S, gy = 1 + localV × S. The GPU must generate heights at exactly these positions.\n\n**Equations.** step = T / S. dhdu = (h(gx+1, gy) − h(gx−1, gy)) × scale / (2·step). dhdv is the same along gy. normal = normalize(−dhdu, 1, −dhdv).\n\n**Initial values (proposed, untuned).** S = 16, maxNodes = 1024, maxLevel = 10, scale = 1, one readback in flight.\n\n**Failure handling (proposed).**\n- On any readback error, keep the old front set, clear the pending flag and reset the last scheduled generation so the same generation retries. The observed code records the generation before completion and does not reset it.\n- Include a content revision in the dedupe key. Height edits that leave the index unchanged are otherwise never read back.\n- Publish heights, index and bounds all together or not at all. Use an explicit validity marker rather than a nonzero maximum, so that flat zero terrain is accepted.\n- When the leaf count is 0, clear the global range.\n- When the buffer shape changes, discard the snapshot, reallocate, and ignore older in-flight completions using an epoch number.\n\n**Batch lookup (observed).** The last hit rectangle is reused with inclusive edges. On a shared edge this can pick a different tile from a single query. Proposed: use half-open edges.",
+  "cost": "**Assumptions (proposed).** S = 16 gives E = 19 and 361 floats per tile. maxNodes = 1024, 4 bytes per float.\n\n**Memory.**\n- One height buffer is 1024 × 361 × 4 = 1,478,656 bytes.\n- Front plus back is 2,957,312 bytes.\n- A full-size staging buffer would add 1,478,656 bytes.\n- Indices and bounds are extra and depend on your layout.\n\n**Transfer.** 200 active leaves need 288,800 bytes of heights per readback. At 60 completions per second that is about 17.3 MB/s. This is arithmetic, not a measurement.\n\n**CPU work.**\n- Lookup costs at most maxLevel + 1 table searches.\n- Height costs 4 buffer reads.\n- A normal costs 4 bilinear samples, or 16 reads.\n- Each schedule copies the whole index, O(capacity).\n- A bounds range scan is O(leaves).\n\n**Profiling plan.** Time index cloning, mapped-data copy and publish separately. Record the latency from schedule to publish in frames. Time batches of 1, 1,000 and 10,000 queries, both spatially coherent and random. Count probes per lookup.",
+  "risks": "- **Heights jump to another tile's terrain.** Cause: the live index is queried, or the copy happened after slots were reused. Diagnose by tagging each tile's data with its key and generation and comparing on publish.\n- **Bounds disagree with heights.** Causes: bounds copied after the height await while the GPU moved on, or old front bounds kept after a rejected read while the index advanced. Both orderings are visible in the observed flow. Log a generation per buffer.\n- **All heights equal originY.** Check for a zero leaf count.\n- **Terrain never refreshes.** Check for a stuck pending flag, an unchanged generation after a height edit, or a failed generation that is never retried.\n- **Seams in normals or heights.** Compare the GPU vertex positions with the CPU grid mapping, including the border ring.\n- **Wrong values after a config change.** Old buffers are being read with a new shape, scale or origin. The observed config update changes the shape without reallocating.\n- **Unhandled rejection.** The observed fallback path has no error handler. Add one.",
+  "fixture": "**Input.** rootSize = 100, originX = originZ = 0, originY = 10, scale = 2, maxLevel = 2, S = 2 (E = 5, 25 floats per tile). The only matching entry is level 1, tile (1,0), in leaf slot 3. Its raw heights are h(ix,iy) = 2·ix + 3·iy. Query (x,z) = (10, −20). The grid mapping is the proposed one.\n\n**Lookup.**\n- Level 2: T = 25, tile (2,1), miss.\n- Level 1: T = 50, tile (floor(60/50), floor(30/50)) = (1,0), hit.\n- Tile minimum is (0, −50), so local = (0.2, 0.6).\n\n**Height.**\n- Grid = (1.4, 2.2).\n- Buffer offsets are 86, 87, 91 and 92, holding 8, 10, 11 and 13.\n- Interpolating in X gives 8.8 and 11.8, and in Y gives 9.4.\n- World height = 10 + 9.4 × 2 = **28.8**.\n\n**Normal.**\n- step = 25.\n- Left and right samples are 7.4 and 11.4, so dhdu = 4 × 2 / 50 = 0.16.\n- Lower-gy and higher-gy samples are 6.4 and 12.4, so dhdv = 0.24.\n- Length of (−0.16, 1, −0.24) is about 1.04077.\n- Normal ≈ **(−0.15373, 0.96083, −0.23060)**, valid.",
+  "test": "These tests are proposed and have not been run. Use a fake readback whose completion you control, and a tolerance of 1e-4.\n\n**Normal cases.**\n- The fixture gives the stated height and normal.\n- Before the first publish, height is null and the sample is invalid.\n\n**Consistency.**\n- Schedule generation A, move the live index to B, then complete. Queries must return A's data through A's index.\n- A second trigger while pending must not issue a copy.\n- The same key after success must not issue a copy.\n\n**Boundaries.**\n- Points outside the root square are invalid.\n- x = −50 is inside, and x = +50 is outside for a single lookup.\n- Grid coordinates below 0 or above E−1 clamp.\n- A point on a shared tile edge returns the same tile from single and batch calls, in either query order.\n\n**Regressions.**\n- A rejected readback keeps the old snapshot and allows a retry.\n- All-zero bounds publish as valid.\n- Zero leaves clears the range and makes all queries miss.\n- A config or shape change with a copy in flight never publishes stale data.\n- A height edit with an unchanged index triggers a new readback.\n- Disposal during a pending map raises no unhandled error.",
+  "evidence": [
+    {
+      "path": "packages/three/src/query/terrain-snapshot.ts",
+      "start": 85,
+      "end": 99,
+      "symbol": "cloneSpatialIndex"
+    },
+    {
+      "path": "packages/three/src/query/terrain-snapshot.ts",
+      "start": 124,
+      "end": 136,
+      "symbol": "lastScheduledStampGen"
+    },
+    {
+      "path": "packages/three/src/query/terrain-snapshot.ts",
+      "start": 139,
+      "end": 190,
+      "symbol": "boundsValid"
+    },
+    {
+      "path": "packages/three/src/query/terrain-snapshot.ts",
+      "start": 192,
+      "end": 231,
+      "symbol": "readStorageBufferInto"
+    },
+    {
+      "path": "packages/three/src/query/terrain-snapshot.ts",
+      "start": 235,
+      "end": 274,
+      "symbol": "onComplete"
+    },
+    {
+      "path": "packages/three/src/query/cpu-terrain-cache.ts",
+      "start": 149,
+      "end": 189,
+      "symbol": "computeNormal"
+    },
+    {
+      "path": "packages/three/src/query/cpu-terrain-cache.ts",
+      "start": 332,
+      "end": 356,
+      "symbol": "triggerReadback"
+    },
+    {
+      "path": "packages/three/src/query/elevation-field-sampling.ts",
+      "start": 14,
+      "end": 49,
+      "symbol": "sampleGridBilinear"
+    },
+    {
+      "path": "packages/three/src/query/elevation-field-sampling.ts",
+      "start": 64,
+      "end": 82,
+      "symbol": "elevationGradientAt"
+    },
+    {
+      "path": "packages/three/src/query/tile-lookup.ts",
+      "start": 53,
+      "end": 83,
+      "symbol": "lookupTile"
+    },
+    {
+      "path": "packages/three/src/query/tile-lookup.ts",
+      "start": 90,
+      "end": 128,
+      "symbol": "lookupTileByFaceUV"
+    }
+  ],
+  "files": [
+    "packages/three/src/query/terrain-snapshot.ts#L85-L99",
+    "packages/three/src/query/terrain-snapshot.ts#L124-L136",
+    "packages/three/src/query/terrain-snapshot.ts#L139-L190",
+    "packages/three/src/query/terrain-snapshot.ts#L192-L231",
+    "packages/three/src/query/terrain-snapshot.ts#L235-L274",
+    "packages/three/src/query/cpu-terrain-cache.ts#L149-L189",
+    "packages/three/src/query/cpu-terrain-cache.ts#L332-L356",
+    "packages/three/src/query/elevation-field-sampling.ts#L14-L49",
+    "packages/three/src/query/elevation-field-sampling.ts#L64-L82",
+    "packages/three/src/query/tile-lookup.ts#L53-L83",
+    "packages/three/src/query/tile-lookup.ts#L90-L128"
+  ],
+  "blobs": {
+    "packages/three/src/query/terrain-snapshot.ts": "ab420a0b030184bcb8cb35f4027a52d0b682209f",
+    "packages/three/src/query/cpu-terrain-cache.ts": "f675665e85b9211c8484b837b079cdb28fb3eae6",
+    "packages/three/src/query/elevation-field-sampling.ts": "daf7d72c8f853bb950a93d7b6445b4839779990c",
+    "packages/three/src/query/tile-lookup.ts": "7168d25da2010ab66254a63d295b7944d36238de"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "With a zero count, the device path leaves the back elevation buffer zeroed.",
+        "verdict": "unsupported",
+        "note": "The buffer is zeroed first, but the readStorageBufferInto helper that decides how a zero count is handled is not supplied."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:29:19.071Z"
+  },
+  "brief": "In-engine view of a lone rover planted firmly on a rugged hillside. A thin cyan overlay lifts a snapshot of the terrain's quadtree grid and its height dots, clamped together as one rigid sheet. A single probe drops from the rover into the smallest cell, where four dots blend into the contact point. On the ground, faint orange dashed tiles have already re-split differently, visibly disconnected from the probe. Muted landscape; no text, numbers, logos or interface."
+}

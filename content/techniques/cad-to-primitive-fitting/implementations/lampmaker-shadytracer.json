@@ -1,0 +1,177 @@
+{
+  "id": "cad-to-primitive-fitting--lampmaker-shadytracer",
+  "technique": "cad-to-primitive-fitting",
+  "variant": "STEP/STL to analytic CSG",
+  "repo": "lampmaker/ShadyTracer",
+  "sha": "3cca824be81626aec642fc2b46fd1afdd9926d91",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Recover planes, cylinders, cones, spheres and tori from a closed CAD tessellation, then build a union and intersection formula over their half-spaces that keeps analytic normals.",
+  "needs": "You need:\n- Vector math, a symmetric eigen-solver and small damped least squares.\n- A closed, indexed triangle mesh whose vertices lie on the CAD surfaces. Scans and sculpts are unsuitable.\n- Your own surface library. For each of the five types it needs a signed distance g (negative inside), a unit gradient, projection, parameters (u, v), and a same-surface test returning 0, +1 (same orientation) or -1 (complement). The upstream geom.js was not supplied, so these are yours to define.\n\nThis guide builds the STL path. A STEP path also needs a B-rep reader, trimmed-face containment, face sampling and exact ray hits. Upstream refuses faces on unsupported surfaces such as B-splines. Upstream also special-cases rounded rectangles and fillets; this minimal build omits both.",
+  "mechanism": "**Why it works.** A solid bounded by known surfaces is, where those surfaces can separate inside from outside, a Boolean formula over their sides. Intersection is max, union is min, and complement is negation. With exact 1-Lipschitz signed distances, this gives a conservative marching value rather than true distance. The active surface supplies the normal.\n\n**Surface recovery (observed).**\n- Let scale be the bounding-box diagonal and tol = 2e-5·scale.\n- Flat patches flood across shared edges. A triangle joins when its normal dotted with the seed normal is at least 1-1e-8 and its vertices are within tol of the seed plane.\n- Patch adjacency is smooth when the normals differ by less than 40 degrees.\n- Curved seeds are taken by ascending area. A neighbourhood list starts with the seed and is capped at 12 entries total, so it holds at most 11 neighbours. It expands breadth-first over unassigned smooth neighbours, preferring areas closest to the seed's in log ratio.\n- Prefixes of length 12, 8, 5 and 3 are tried until one fits. The surface type is then fixed during growth.\n- A patch joins if it touches a member smoothly, all its vertices are within tol, and its probes do not stray. The probes are triangle centroids and edge midpoints. Each allows max(tol, 0.1·longest edge).\n- A counter records patches added since the last refit. A refit happens when it reaches half the current total, which means the region has at least doubled since the previous fit. A final refit follows growth. A failed refit keeps the old surface.\n\n**Cells and cover (observed).** Each sample gets one inside/outside bit per surface; this vector is its cell. A separate classifier labels the sample inside or outside the solid. Union terms are grown from inside cells by removing literals while no outside cell enters. Cells never sampled are unconstrained.\n\n**Seams.** Two inside cells differing in one surface must also share a single product. Otherwise two merely touching products can leave a zero-valued wall inside the solid.",
+  "contract": "**Input.** Positions are 3-vectors in one world length unit (the STEP reader converts to mm; STL has whatever unit you assign). Triangles are index triples with consistent outward winding. Every edge should have two triangles.\n\n**Face.** A face holds:\n- one surface;\n- a sense flag, true when the outward normal agrees with the surface gradient;\n- projected boundary points;\n- an area-weighted sampler (choose a triangle by area, pick a uniform barycentric point, project it).\n\n**Solid.** A solid holds the faces, the box, scale, inside(p) and band. Band is the largest |g| found at triangle centroids and edge midpoints.\n\n**Mesh classifier (observed).** Use parity along three fixed oblique rays with a majority vote. Upstream bins projected triangles into a 2D grid per ray, with side ceil(sqrt(triangles/2)).\n\n**Formula.** A node is one of:\n- literal(j, s), worth s·g_j with s = ±1;\n- box(lo, hi), an axis-aligned signed distance;\n- and, the max of its children;\n- or, the min of its children.\n\nAn empty and is -infinity (everywhere). Negative means inside and zero is the boundary.\n\n**Ownership and lifetime.** The formula owns its surface list, renumbered to only the surfaces used. Samples, cells and items are temporary build data.\n\n**Limits.** The face limit is 400. An open mesh is rejected. Features smaller than the sampling can be missed.",
+  "steps": [
+    "Build patches and fits. Sphere: solve |p|^2 = 2c·p + k, with R = sqrt(k + |c|^2). Cylinder: the axis is the smallest eigenvector of the sum of n·n^T; reject if the smallest eigenvalue exceeds 1e-3 of the largest; then fit a 2D circle. Cone: the axis direction is the smallest eigenvector of the covariance of the normals; its position is the least-squares meeting point of the normal lines projected along it; fit rho = r0 + k·z and take the half-angle atan k. Torus: find the axis, then solve 2R·rho + 2z0·z + k = rho^2 + z^2, with tube radius sqrt(k + R^2 + z0^2). For torus axes, try both the normal-based estimate and the revolution-axis estimate (the axis line a, moment abar, minimising the squared sum of a·(c×n) + abar·n with |a| = 1), keeping the smaller worst vertex error.",
+    "Refine each fit with damped Gauss-Newton on vertex distances: 12 iterations, forward-difference step 1e-7·(1+|x|), normal-matrix diagonal multiplied by 1+lambda, lambda starting at 1e-3, times 0.3 on improvement and times 10 otherwise. Fit at most 120 evenly indexed vertices, but validate against all of them.",
+    "Grow regions as described, then post-process. Refit regions of 8 or more patches with all types. Repeatedly absorb a region into a neighbour with more patches if all its patches lie on the neighbour's surface. Attach leftover patches to adjacent curved regions. Merge equal surfaces (distance tolerance 10·tol, angle 1e-8). Make every remaining patch its own plane face.",
+    "Collect unique face surfaces. Store each face's inside sign, flipping for a complemented duplicate or a false sense. Add separator surfaces where curved faces end.",
+    "Sample points, form cells, and label them with inside counts and outside counts.",
+    "Find global literals, form inside-cell and wall items, expand products, and remove redundant ones.",
+    "Factor the products, intersect with the global literals and a bounding box, drop unused surfaces, and check against fresh points."
+  ],
+  "integration": "All values below are **observed** unless marked proposed.\n\n**Fit selection.**\n- Fewer than 8 patches: try cylinder, then sphere. Otherwise also try cone, then torus.\n- A fit needs at least parameter count + 3 vertices: cylinder 8, sphere 7, cone 9, torus 10.\n- Reject radii above 2·scale and cone half-angles below 0.5 or above 89.5 degrees.\n- Require every vertex within tol and no straying probe.\n- Sag is the maximum |g| over the probes. A later candidate replaces an earlier one only if its sag is more than 0.1·tol lower.\n- The post-growth type change uses the same margin.\n\n**Separators.** Group all faces on one surface before finding their extent; per-face ends add false cuts. Use loop points plus 48 samples per face.\n- Around an axis, find the largest angular gap. If it is under 0.2 rad, add nothing. Otherwise add two planes through the axis at the ends. Ignore points within 1e-6·radius of the axis (radius 1 if the type has no r).\n- Cylinder and cone: add planes across the axis at the minimum and maximum axial coordinate.\n- Sphere: add cap planes at height r·sin v, unless v is within 0.01 rad of a pole.\n- Torus: for each end of a partial tube-angle span, add the cone, plane or cylinder through the ring circle at that angle.\n\n**Sampling.**\n- Surface tolerance t = max(1e-6·scale, solid surface tolerance). For meshes the latter is 10·tol.\n- delta = max(2e-4·scale, 3·band).\n- pad = 0.05·box extent + 4·delta, per axis.\n- Take 64 samples per face, each offset ±delta along the normal.\n- At every second loop point, take 2 random directions at distance delta to 3·delta.\n- Take 6000 uniform points in the padded box.\n- Skip a point if any |g| < t, or if band > 0 and any face surface has |g| < 1.5·band.\n- Bit j is 1 when g_j < 0.\n- A cell is inside when its inside count exceeds its outside count. Report a conflict when both counts exceed 1, and 'lone' when the smaller count is 1.\n\n**Cover.**\n1. A global literal is one satisfied by every inside cell. Prune globals farthest first (|g| at the box centre). Drop one unless some outside cell excluded by the globals fails only that literal. Keep O = outside cells that satisfy all globals.\n2. Free surfaces are those not retained as global. Items are each inside cell (weight = inside count), plus a weight-0 wall item for each inside pair differing in one free bit. A wall item forbids that surface's literal.\n3. If O is empty, use one empty product. Otherwise visit items by descending weight, skipping covered ones. Start with all the item's allowed free literals.\n4. A literal is removable only if no cell in O fails that literal alone. Remove the one that would newly cover the largest sum of (1 + weight). Break ties by the largest |g| at the item's sample point. Repeat until none is removable.\n5. Scan products in reverse and delete any whose items are all covered at least twice, updating the counts.\n\n**Factoring.** Extract the literal shared by the most products (at least 2), recurse on both groups, and flatten. A product left empty after extraction absorbs the others in its group.\n\n**Bounding and output order.** The root is and(box expanded by pad/2, globals, factored union). Evaluate it for the value. **Proposed:** take the normal from the child that wins each max or min, flipping it for complements. For ray marching, **proposed:** step by |f| and tune the hit epsilon to your renderer.\n\n**Fallbacks.** Planar leftovers are observed behaviour. **Proposed:** if conflicts, uncovered items or check mismatches are nonzero, reject the conversion and keep the mesh. Upstream reports these counts.",
+  "cost": "**Symbols.** F faces, E sampled loop points used (every second one), H surfaces, I items, O outside cells that pass the globals, L free literals.\n\n**Sampling.** P is about 128F + 2E + 6000, before optional extras. Sign evaluation costs O(P·H), plus P classifier queries.\n\n**Cover.** One expansion has at most L removal rounds, each testing up to L literals against O + I cells: O(L²(O+I)) per product in the worst case.\n\n**Memory.** Each cell needs ceil(H/32) 32-bit words. With H = 100 that is 16 bytes of signature, excluding object overhead.\n\n**Example.** With F = 7 and H = 7, the face and volume samples are 896 + 6000 = 6896, about 48,000 surface evaluations before edge samples.\n\n**Source-reported figures, not reproduced here.** A comment reports a 121-face part taking 8.6 s to classify 27,320 points and 12.4 s to cover 6650 cells in Node.\n\n**Profiling plan.** Time fitting, separator creation, sign evaluation, inside queries, expansion and checking separately. Record P, H, cell count, I, product count and literal count. Vary one of face count or volume samples at a time.",
+  "risks": "- **A rounded strip fits a torus or sphere instead of a cylinder.** Vertex-only validation is ambiguous. Check the centroid and midpoint probes and the sag comparison.\n- **Every facet becomes a plane.** The mesh is noisy or the tolerance is wrong. Log the worst vertex residual per candidate and check the units.\n- **Cone axis is badly wrong.** A narrow band makes the revolution-line estimate ill-conditioned. Use the normal-spread estimate, as upstream does for cones.\n- **Conflicting cells.** A separator is missing, or two nearly equal surfaces were not merged. Print the conflicting cell's sample and its nearest surfaces.\n- **A ray hits an invisible internal wall.** Wall items are missing. Evaluate f across adjacent inside cells.\n- **Outside points pass as inside.** A cell was never sampled. Add samples near that location and rebuild; increasing only the check count does not fix it.\n- **Small thin features vanish near curved faces.** The 1.5·band exclusion removed their samples. Re-export with a finer tessellation.\n- **Slow marching.** Too many literals. Check for duplicate surfaces and per-face separators.",
+  "fixture": "**Input.** A plate spanning x, y in [-10,10] and z in [0,5], with a through hole of radius 4 on the z axis. Supply exact surfaces and an exact classifier, so band = 0.\n\n**Surfaces.** There are six outward planes and one cylinder, g = sqrt(x²+y²) - 4. The hole goes all the way round, so there are no angular separators. Its end planes duplicate the caps, so H = 7.\n\n**Cover.** There is one inside signature: inside all six planes and outside the cylinder. All seven literals are global and each is needed, so O is empty and the union term is 'everywhere'. The result is and(box, six plane literals, -g).\n\n**Numbers.**\n- scale = sqrt(825) = 28.723.\n- delta = 0.0057446.\n- pad = (1.02298, 1.02298, 0.27298).\n- The box extends half of that: ±10.5115 in x and y, and -0.1365 to 5.1365 in z.\n\n**Expected values (to 1e-9, assuming exact surfaces).**\n- (0,0,2.5): max includes -g = 4, so f = +4.\n- (7,0,2.5): the z planes give -2.5, the nearest plane x = 10 gives -3, -g = -3 and the box about -2.636, so f = -2.5.\n- (12,0,2.5): the x = 10 plane gives 2 and the box about 1.489, so f = +2.\n- (7,0,6): the top plane gives 1 and the box about 0.864, so f = +1.",
+  "test": "These tests are proposed and have not been run.\n\n**Normal.** Build the plate fixture. Require 7 surfaces, the four values above, and zero conflicts and mismatches.\n\n**Seam regression.** Use an L prism: the square [0,2]² minus [1,2]², with z in [0,1].\n- Expect the union (x<1 or y<1), intersected with the outer planes and box.\n- At (0.5,0.5,0.5) and (1,0.5,0.5), f = -0.5.\n- At (1.5,1.5,0.5), f = +0.5.\n- Sample along x = 1 and y = 1 inside the L. f must stay strictly negative.\n\n**Mesh.** Tessellate a capped cylinder, r = 4 and height 5, with 24 sides.\n- Expect one cylinder face and two planes.\n- The radius should be within tol of 4.\n- band should be about 4·(1 - cos 7.5°) = 0.0342.\n- No sphere should be chosen. A sphere through both rims strays by about 0.72 at mid-height, beyond the allowance of about 0.51.\n\n**Boundary.**\n- An open mesh and a 401-face solid are rejected.\n- A full cylinder produces no angular separators.\n- A point on a surface is skipped during cell building.\n- A cone within 0.5 degrees of a cylinder is rejected as a cone.\n\n**Regression.**\n- With a fixed random seed, surfaces and formula repeat exactly.\n- Split the cylinder wall into four faces; no extra axial planes should appear.\n- Check 3000 fresh points, alternating uniform box points with near-face points offset by up to ±0.05·scale. Skip points within t of a used surface or inside the band. Accept zero sign mismatches.",
+  "evidence": [
+    {
+      "path": "import/fit.js",
+      "start": 248,
+      "end": 266,
+      "symbol": "patchOf"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 274,
+      "end": 319,
+      "symbol": "FIT_POINTS"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 320,
+      "end": 354,
+      "symbol": "frontier"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 355,
+      "end": 411,
+      "symbol": "regionOf"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 413,
+      "end": 458,
+      "symbol": "band"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 81,
+      "end": 103,
+      "symbol": "refine"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 118,
+      "end": 134,
+      "symbol": "fitCylinder"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 185,
+      "end": 219,
+      "symbol": "torusAbout"
+    },
+    {
+      "path": "import/fit.js",
+      "start": 466,
+      "end": 504,
+      "symbol": "meshInside"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 69,
+      "end": 102,
+      "symbol": "separatorsOf"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 250,
+      "end": 300,
+      "symbol": "addSurface"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 303,
+      "end": 360,
+      "symbol": "perEdgePoint"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 363,
+      "end": 385,
+      "symbol": "conflicts"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 408,
+      "end": 417,
+      "symbol": "byKey"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 458,
+      "end": 508,
+      "symbol": "OUTG"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 197,
+      "end": 238,
+      "symbol": "factor"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 178,
+      "end": 193,
+      "symbol": "evaluate"
+    },
+    {
+      "path": "import/csg.js",
+      "start": 510,
+      "end": 541,
+      "symbol": "mismatches"
+    }
+  ],
+  "files": [
+    "import/fit.js#L248-L266",
+    "import/fit.js#L274-L319",
+    "import/fit.js#L320-L354",
+    "import/fit.js#L355-L411",
+    "import/fit.js#L413-L458",
+    "import/fit.js#L81-L103",
+    "import/fit.js#L118-L134",
+    "import/fit.js#L185-L219",
+    "import/fit.js#L466-L504",
+    "import/csg.js#L69-L102",
+    "import/csg.js#L250-L300",
+    "import/csg.js#L303-L360",
+    "import/csg.js#L363-L385",
+    "import/csg.js#L408-L417",
+    "import/csg.js#L458-L508",
+    "import/csg.js#L197-L238",
+    "import/csg.js#L178-L193",
+    "import/csg.js#L510-L541"
+  ],
+  "blobs": {
+    "import/csg.js": "622b7df93b38d4ed0f151c8231ea7af49b4bad8e",
+    "import/fit.js": "7e8352544521a2b6dad27f319b5b83e90c4bbd7c",
+    "import/shapes.js": "76376610ebb12ccf3f13072da21201d916b2b9a0",
+    "import/brep.js": "beb38450b323d25c6616f55a2bc207b8ae12ed7d",
+    "import/step.js": "a2cd495d04495fbedab3a616de48c7ed2263d088"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:54:32.773Z"
+  },
+  "brief": "A chunky machined bracket with one large bored boss, shown in-engine at three-quarter view, filling the frame against a dark backdrop. Its left half is a coarse, faceted grey triangle mesh; its right half is a perfectly smooth solid, each recovered surface tinted a distinct flat colour. Thin glowing outlines extend those surfaces beyond the part: a long cylinder through the bore and flat planes past the faces, revealing a shape built from intersecting mathematical primitives."
+}

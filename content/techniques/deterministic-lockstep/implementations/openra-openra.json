@@ -7,40 +7,49 @@
   "tech": "C#",
   "license": "GPL-3.0",
   "origin": "pipeline",
-  "verified_at": "2026-12-24",
-  "needs": "A fixed-step simulation, identical initial state and rules, an agreed roster and random seed, ordered command batches, and a transport that assigns execution frames; an in-memory relay is enough to build and test the mechanism offline.",
-  "mechanism": "Observed: The order manager starts at network frame 1 and local frame 0 with one FIFO per non-bot lobby client. A network boundary occurs when the local frame is divisible by the configured interval. At that boundary, all nonlocal FIFOs must be nonempty before the manager attempts to send its accumulated orders. It sends at most once per network frame, even for an empty batch. Consumption requires every FIFO, including the local one, to be nonempty. It takes one entry per sender in the enumeration order of the FIFO table, checks its frame exactly, and applies the commands in the sequence the packet yields them. A wrong frame number throws before that sender's commands run. A disconnect marker invokes the synchronized world callback at that frame; its FIFO is removed after traversal. A batch that arrives for a sender without a FIFO, such as one already retired, is written to the debug log and dropped, so a late packet does not end the session. Lobby UI status changes on receipt instead. A blocked boundary advances neither counter; a successful boundary advances both, and an intervening local step advances only the local counter. The echo transport assigns execution frame f+1 and seeds an empty batch for frame 1. The network transport instead follows the server's acknowledgment frame, consuming and combining the indicated count from its sent FIFO. The server's scheduling policy and packet codec are not supplied. After order application and before incrementing the network frame, the manager emits a hash and defeat mask. The first tuple received for a frame becomes the reference, whether local or remote; either field differing triggers a one-shot report, world desync handler, and notification. Network sync messages wait for the next send path. Detailed capture is lobby-enabled and disabled for replay; its seven-slot ring records orders, shared RNG last value and total count, and nonzero-hash trait and effect details. It snapshots marked member values, converting reference values to text at capture time. If the requested frame is missing, the log lists retained frames rather than reconstructing it.",
-  "contract": "Use integer frame indices, not timestamps: a local frame counts accepted simulation opportunities, and a network frame indexes command batches and sync samples. Each command batch has a sender, execution frame, and ordered payload; a disconnect marker is distinct from a valid empty payload. The connection owns buffered sends and hands received data to the order manager, which owns sender FIFOs and frame comparisons for the session. The world owns gameplay state and canonical player slots. The sync output is a signed 32-bit hash and unsigned 64-bit mask, with bit i set for a lost player at world-player array index i, not client ID. No coordinate transformation occurs here; command payload coordinates, if any, must already use the agreed simulation space. For the port, reject intervals below 1 and player arrays above 64, and snapshot diagnostic values before live state changes.",
+  "verified_at": "2026-12-25",
+  "summary": "Each peer consumes one order packet per active sender for every network frame, stalls when one is missing, then reports a state hash and defeated-player bitmask that peers compare by frame number.",
+  "needs": "A simulation that is deterministic given the same ordered commands and seed; reliable, ordered message delivery; a relay or peer layer that assigns each batch a network frame and announces disconnect frames; stable IDs for clients, players and simulation objects; a seeded shared random generator.",
+  "mechanism": "**Observed.** At start, the order manager creates one FIFO queue for each non-bot client, sets the network frame N to 1 and the local frame L to 0. A lobby setting K, the network frame interval, makes L a network frame when L mod K = 0. Its value is not in the supplied files.\n\nOn a network frame there are two gates. First, every queue except the local client's must be non-empty. If so, the local batch for N is sent. It is sent even when empty, at most once per N, and the buffer is then cleared. Second, every queue, including the local one, must be non-empty. Only then is one packet dequeued from each. A packet whose frame differs from N raises an error. Commands are applied, the report is sent, and N increments. L increments on every successful tick. Ticks between network frames advance without any queue check. A stall changes neither counter.\n\nA disconnect is a null marker queued with a given frame. When consumed, the world runs its disconnect handling, and the queue is removed after all clients have been processed. The code comments say the server sends nothing more from that client from that frame on. The server is not supplied.\n\nThe report is (N, hash, mask), taken after that frame's commands are applied. Bit i of the 64-bit mask is set when player i has lost. During save restoration, while N is below a saved sync frame, zeros are sent for both values.\n\nThe first report received for a frame is stored. Each later report for it must match both values, otherwise the game is declared out of sync. No step waits for all reports, and the supplied order manager never removes stored entries.\n\nThe hash keeps a counter n, starting at 0 and incremented once per term across three passes: actors (n·(1+actorID)·actorHash), synced trait hashes (n·(1+actorID)·traitHash), then synced effects (n·effectHash). It adds the shared generator's last value, and a player hash for each player with an unlocked render view. Actors are stored sorted by ID. Because n starts at 0, the first actor's actor-pass term is always zero. The actor, trait and player hash functions and the trait enumeration order are not supplied.\n\n**Why it works.** Identical start state plus identical commands in identical frames should give identical state. Keying reports by N compares equal simulation points, so a lagging peer is not mistaken for a divergent one.",
+  "differs": "OpenFront's summary describes committing whatever intents are pending as a turn, then checking hashes every tenth turn by modal vote. Here, each peer waits for a batch from every active human client at each network frame, and compares a hash plus defeat mask at every network frame. Any mismatch ends the game, with no vote. Choose this for strict input lockstep and early detection, accepting that one slow sender stalls everyone.",
+  "contract": "**Batch:** (senderID, frame, ordered command list). Frames are positive integers. An empty list is a valid batch and is required for pacing. In the observed receive path, a parsed order packet with frame 0 is an immediate command and bypasses the queues.\n\n**Report:** (frame: int32, hash: int32, defeatMask: uint64).\n\n**Ownership:** the order manager owns the queues, the frame counters and the report table. The connection owns unacknowledged outgoing batches. The world owns simulation state. All of these last for one match.\n\n**Coordinate spaces:** none. Positions enter only through whatever the object hashes include.\n\n**Boundaries:** frames count network steps, not simulation ticks. The mask holds at most 64 players, and player indices must agree on all peers.\n\n**Output:** TryTick returns true when the caller may advance. A mismatch sets a sticky out-of-sync flag. The caller of TryTick and World.Tick is not supplied.",
   "steps": [
-    "1. Build the deterministic world first: fix the initial roster, stable entity IDs, synchronized fields, system traversal order, and seeded gameplay RNG. Keep presentation RNG and wall-clock reads out of gameplay updates.",
-    "2. Add an in-memory relay and per-sender FIFOs. For the minimal port, deliver every submission made at frame f to all peers, including its sender, as execution frame f+1. Seed each sender's frame 1 with an empty batch. Keep immediate messages on a separate path.",
-    "3. Implement the boundary gate and once-per-frame send marker. Once ready, check that every FIFO head matches the required frame. For the port, validate all heads before applying any commands, use ascending client ID for traversal, and retire disconnect senders after the batch. Log and drop a batch from a sender that has no FIFO.",
-    "4. At the post-order checkpoint, compute the world hash and defeat mask, publish them with the execution frame, and compare incoming tuples against a frame-indexed reference. On the first mismatch, stop gameplay advancement and expose the frame and both tuples.",
-    "5. Add the optional seven-checkpoint diagnostic ring. Use explicit field descriptors and copied values instead of requiring reflection. Dump the matching snapshot or an explicit missing-frame message with the retained frame IDs."
+    "Define batch, disconnect marker and report types. Create one queue per participating human client, initialise N=1 and L=0, and seed the shared generator identically on every peer.",
+    "Build a loopback connection first. At start, queue an empty batch tagged 0. On receive, retag every local batch from f to f+1, so the initial batch serves frame 1 and input sent during frame N runs in N+1. Return reports to the manager on receive.",
+    "Implement TryTick with the two gates, the one-send-per-frame guard, the frame-number assertion, command dispatch, disconnect handling and increment of N.",
+    "Implement the canonical state hash and defeat mask. Call them after dispatching the frame's commands and before incrementing N.",
+    "Implement the report table, comparison and a sticky desync handler. Add a ring of diagnostic snapshots.",
+    "Replace loopback with the network transport. The observed client keeps its sent batches and, on an acknowledgement (frame, count), removes the oldest count batches, combines them and queues them locally at that frame. A count larger than the number held is an error."
   ],
-  "integration": "Observed hash: start H=0 and ordinal n=0. Traverse base actors in actor-ID order, then synchronized trait hashes in the world trait traversal; add n(1+actorID)h per item. Traverse synchronized effects next and add nh per effect. Advance n after every item, including zero contributions. Add the shared RNG's last value and the hash of each player with unlocked rendering. Leaf hash implementations and the trait dictionary's traversal rules are not supplied. Save thresholds default to -1: normal submission requires the frame to exceed the saved-frame threshold, and sync emits (0,0) below the saved-sync threshold. Suggested pacing starts at scale 1, uses configured world timestep normally, and when scaled truncates the product and clamps it to at least 1. The supplied code shows order processing and world ticking separately, not the outer scheduler. Proposed port: use a 20 ms fixed step, interval 2, one-frame lead, and explicit 32-bit wraparound with stable leaf hashes over canonical fields. Pump messages, attempt the gate, apply and sample boundary orders, then run one world step only if accepted. Publish sync immediately through the toy relay. On missing input, keep pumping and rendering the last state; never fabricate a batch after startup. Omit save and replay modes initially.",
-  "cost": "With C active senders, Q commands in a batch, and S hash contributions, a successful boundary does O(C+Q+S) dispatch and aggregation work, excluding command handlers and leaf hashing. At the proposed cadence there are 25 boundaries per second when unstalled, so eight peers require 200 FIFO pops per second per peer. Comparison storage in the observed manager grows with distinct received sync frames; no eviction is shown. Seven snapshots with 1,000 copied 8-byte values each would use 56,000 bytes for values alone, excluding records, strings, and buffers. Profile receive pumping, gate wait, command execution, hash traversal, and report capture separately; compare allocations and checkpoint times with reports on and off.",
-  "risks": "A frozen local counter suggests a missing batch or local acknowledgment; inspect each FIFO head and depth before changing pacing. A wrong head frame indicates a relay, ordering, or startup-seeding error; compare assigned execution frames against send IDs. Equal commands but different hashes call for checking traversal order, RNG draw counts, and the first differing copied field. A matching hash is not proof of equality: collisions are possible, and ordinal zero contributes nothing. A missing report can mean capture was disabled, the comparison arrived before capture, or the ring wrapped; inspect retained frame IDs.",
-  "fixture": "Proposed two-peer relay, interval 2: one actor ID 2 has base hash 7 and a trait whose hash is integer x. Start x=5; each accepted world step adds 1. One effect hashes to 4, RNG last=11, neither of two players has unlocked rendering, and neither starts lost. At frame 1 the seeded empty batches give H=0×3×7+1×3×5+2×4+11=34, mask 0. Submit a frame-1 command that adds 2 to x and marks player slot 1 lost. The first two accepted steps leave local frame 2 and x=7. At the frame-2 boundary its relayed command gives x=9, H=46, mask 2. After the accepted world step, local frame is 3, network frame is 3, and x=10. Comparing frame-2 tuples (46,2) and (46,0) must flag frame 2 despite the equal hashes.",
-  "test": "Run the fixture twice with opposite inter-peer arrival order while preserving each sender's FIFO order; require identical tuples and state. Delay one remote batch at a boundary: repeated attempts must leave counters and world state unchanged; after release, accept exactly once. Delay the local echo separately and verify that retries do not resend. Inject a wrong frame at a FIFO head and require rejection before world mutation in the port. Supply a disconnect marker and verify one synchronized callback and no requirement for that sender at the next boundary. Then deliver one more batch from the retired sender and require a log entry, no exception, and no change to the counters or the world. With reports enabled, capture frames 1–8, then request frames 1 and 2 separately: frame 1 must be missing, and frame 2 must still show its original values after live state changes.",
+  "integration": "**Update order per loop iteration (proposed):** pump the connection, delivering batches and reports; call TryTick; run one simulation step only if it returned true.\n\n**Gate rules:** net = (L mod K = 0). If net, ready = all non-local queues non-empty; if ready, send once for N. Then, if ready, proceed = all queues non-empty. If not net, proceed = true.\n\n**Observed transport behaviour:** the network client holds a report until its next outgoing write (orders, immediate orders or ping reply), appends it after that packet, and only then feeds it back to itself on a later receive. Each receive pass handles local immediate commands, then own reports, then remote packets.\n\n**Observed desync response:** once only, dump the diagnostic report, call the world's out-of-sync handler, set the flag and post a notice. The handler ends the game and sets the replay timestep to 0. Ending the game, if not already over, issues a pause order and sets the predicted-pause flag, marks the game over, notifies every game-over trait on the world actor, records the final world tick and raises the GameOver event. TryTick itself does not check the desync flag.\n\n**Observed pacing:** the suggested timestep is the UI timestep with no world; 1 while loading a save; the replay timestep during a replay that is in sync and unfinished; max(int(scale·worldTimestep), 1) when the server's tick scale differs from 1; otherwise the world timestep. The supplied lines give no time unit.\n\n**Diagnostics:** observed, a ring of 7 snapshots, one per network frame, only when enabled and not replaying. Each holds the frame, shared random value and draw count, nonzero trait and effect hashes with marked field values, and the orders.\n\n**Proposed choices:** K = 3, to be tuned for latency against jitter. Iterate clients in ascending ID order rather than relying on map iteration. Start the hash counter at 1 and use explicit 32-bit wraparound. Discard table entries only after every active peer's report for that frame has arrived. Stop advancing after a desync. If a peer stays silent, keep stalling until the relay sends a disconnect frame.",
+  "cost": "Let A be actors, T synced trait instances, E synced effects, P players and C active clients.\n\n**Time:** each network frame costs O(A+T+E+P) hash work plus the cost of each object's hash, O(commands) dispatch and O(C) readiness checks, run up to twice. A peer compares about C reports per frame. Averaged over simulation ticks, the hash cost is divided by K.\n\n**Memory:** queued batches scale with how far senders run ahead. A report payload is 4+4+8 = 16 bytes including the frame key. Without pruning, 10,000 network frames use 160,000 bytes of payload, plus map overhead. Diagnostics hold 7 snapshots, each O(T·fields + E·fields + commands).\n\n**Profiling plan (not run):** time the hash, dispatch and snapshot capture separately while sweeping A and T. Count stalled loop iterations against K and injected jitter. Record table size over a long match.",
+  "risks": "**Permanent stall:** a queue has no batch. Log N, L and each queue length. Check that empty batches are sent and that disconnect markers arrive.\n\n**Frame-number error:** a batch was skipped, duplicated or retagged wrongly. Log sender, tagged frame and N at enqueue time.\n\n**Desync with identical inputs:** unordered iteration, unseeded randomness, simulation code using local-only state, or floating-point differences. Compare the matching snapshots field by field.\n\n**Divergence not detected:** state is left out of the hash, contributes with weight 0, cancels in a weighted sum, or comes from a peer whose report never arrived. Add per-field diagnostics and check report counts.\n\n**Missing snapshot:** the mismatched frame has left the 7-entry ring. Enlarge it if reports can lag further.\n\n**Table growth:** entries are never pruned. Apply the proposed pruning rule.",
+  "fixture": "Peer A is the local client and B is remote. K=3, L=12 and N=5 (network frames ran at L = 0, 3, 6 and 9). A's queue holds a batch for frame 5 and B's is empty.\n\nTryTick: 12 mod 3 = 0 and B is missing, so it returns false. Nothing is sent, and L=12, N=5.\n\nB's empty batch for 5 arrives. TryTick sends A's batch for 5 if not already sent, then consumes both queues.\n\nState after commands (proposed hash, n from 1): actors 0, 1, 2 have hashes 7, 5, 3; actor 1 has one trait hash 11; no effects or unlocked players; shared random value 100; player index 1 has lost.\n\nActor terms: 1·1·7=7, 2·2·5=20, 3·3·3=27. Trait term: 4·2·11=88. Hash = 7+20+27+88+100 = 242. Mask = 2.\n\nExpected: report (5, 242, 2), N=6, L=13, returns true.\n\nIf B's actor 2 hashes to 4, its term is 36 and B reports (5, 251, 2), so both peers flag desync at frame 5 once they receive both reports.",
+  "test": "These are specified checks and have not been run.\n\n**Normal:** run two peers for 1,000 network frames with scripted commands. Accept if every frame's reports match and both end with identical state.\n\n**Loopback:** with one client and K=3, pump before each tick. Accept if a command issued before L=0's send executes while N=2, at L=3.\n\n**Stall:** repeat TryTick many times with a remote queue empty on a network frame. Accept if L and N are unchanged and no duplicate batch is sent.\n\n**Boundaries:** check that an empty batch advances; that a wrong frame number raises; that a disconnect marker at frame 8 runs disconnect handling at N=8 on every remaining peer and removes the queue; that bit 63 round-trips.\n\n**Comparison:** deliver reports in both orders, then change only the mask. Accept if each mismatch triggers exactly one desync handling, even with further bad reports.\n\n**Regression:** in the fixture, changing actor 0's hash must change the result with n from 1. With the observed start of 0, the same data hashes to 194 (0+10+18+66+100) whatever actor 0's actor hash is.",
   "evidence": [
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
-      "start": 86,
-      "end": 115,
-      "symbol": "OutOfSync"
+      "start": 98,
+      "end": 116,
+      "symbol": "StartGame"
     },
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
-      "start": 126,
-      "end": 170,
-      "symbol": "ReceiveSync"
+      "start": 300,
+      "end": 332,
+      "symbol": "TryTick"
     },
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
-      "start": 189,
+      "start": 197,
+      "end": 203,
+      "symbol": "IsReadyForNextFrame"
+    },
+    {
+      "path": "OpenRA.Game/Network/OrderManager.cs",
+      "start": 224,
       "end": 232,
-      "symbol": "SuggestedTimestep"
+      "symbol": "sentOrdersFrame"
     },
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
@@ -50,115 +59,102 @@
     },
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
-      "start": 293,
-      "end": 332,
-      "symbol": "TryTick"
+      "start": 147,
+      "end": 170,
+      "symbol": "ReceiveSync"
     },
     {
       "path": "OpenRA.Game/Network/OrderManager.cs",
-      "start": 24,
-      "end": 66,
-      "symbol": "GameSaveLastSyncFrame"
+      "start": 86,
+      "end": 96,
+      "symbol": "OutOfSync"
+    },
+    {
+      "path": "OpenRA.Game/Network/OrderManager.cs",
+      "start": 204,
+      "end": 222,
+      "symbol": "SuggestedTimestep"
     },
     {
       "path": "OpenRA.Game/Network/Connection.cs",
-      "start": 42,
-      "end": 91,
-      "symbol": "EchoConnection"
+      "start": 52,
+      "end": 92,
+      "symbol": "immediateOrders"
     },
     {
       "path": "OpenRA.Game/Network/Connection.cs",
-      "start": 234,
-      "end": 282,
+      "start": 248,
+      "end": 283,
       "symbol": "queuedSyncPackets"
     },
     {
       "path": "OpenRA.Game/Network/Connection.cs",
-      "start": 299,
-      "end": 355,
-      "symbol": "ackFrame"
+      "start": 285,
+      "end": 344,
+      "symbol": "ackCount"
     },
     {
-      "path": "OpenRA.Game/Network/SyncReport.cs",
-      "start": 23,
-      "end": 70,
-      "symbol": "NumSyncReports"
-    },
-    {
-      "path": "OpenRA.Game/Network/SyncReport.cs",
-      "start": 72,
-      "end": 105,
-      "symbol": "DumpSyncTrait"
-    },
-    {
-      "path": "OpenRA.Game/Network/SyncReport.cs",
-      "start": 107,
-      "end": 164,
-      "symbol": "DumpSyncReport"
-    },
-    {
-      "path": "OpenRA.Game/Network/SyncReport.cs",
-      "start": 203,
-      "end": 252,
-      "symbol": "VerifySyncAttribute"
-    },
-    {
-      "path": "OpenRA.Game/World.cs",
-      "start": 194,
-      "end": 216,
-      "symbol": "SharedRandom"
-    },
-    {
-      "path": "OpenRA.Game/World.cs",
-      "start": 30,
-      "end": 66,
-      "symbol": "actors"
-    },
-    {
-      "path": "OpenRA.Game/World.cs",
-      "start": 438,
-      "end": 467,
-      "symbol": "WorldTick"
+      "path": "OpenRA.Game/Network/Connection.cs",
+      "start": 347,
+      "end": 357,
+      "symbol": "TryParseOrderPacket"
     },
     {
       "path": "OpenRA.Game/World.cs",
       "start": 482,
-      "end": 532,
+      "end": 512,
       "symbol": "SyncHash"
     },
     {
       "path": "OpenRA.Game/World.cs",
-      "start": 549,
-      "end": 563,
-      "symbol": "OnClientDisconnected"
+      "start": 75,
+      "end": 88,
+      "symbol": "EndGame"
+    },
+    {
+      "path": "OpenRA.Game/World.cs",
+      "start": 399,
+      "end": 406,
+      "symbol": "SetPauseState"
     },
     {
       "path": "OpenRA.Game/World.cs",
       "start": 621,
       "end": 627,
-      "symbol": "OutOfSync"
+      "symbol": "ReplayTimestep"
+    },
+    {
+      "path": "OpenRA.Game/Network/SyncReport.cs",
+      "start": 25,
+      "end": 32,
+      "symbol": "NumSyncReports"
+    },
+    {
+      "path": "OpenRA.Game/Network/SyncReport.cs",
+      "start": 56,
+      "end": 105,
+      "symbol": "GenerateSyncReport"
     }
   ],
   "files": [
-    "OpenRA.Game/Network/OrderManager.cs#L86-L115",
-    "OpenRA.Game/Network/OrderManager.cs#L126-L170",
-    "OpenRA.Game/Network/OrderManager.cs#L189-L232",
+    "OpenRA.Game/Network/OrderManager.cs#L98-L116",
+    "OpenRA.Game/Network/OrderManager.cs#L300-L332",
+    "OpenRA.Game/Network/OrderManager.cs#L197-L203",
+    "OpenRA.Game/Network/OrderManager.cs#L224-L232",
     "OpenRA.Game/Network/OrderManager.cs#L234-L285",
-    "OpenRA.Game/Network/OrderManager.cs#L293-L332",
-    "OpenRA.Game/Network/OrderManager.cs#L24-L66",
-    "OpenRA.Game/Network/Connection.cs#L42-L91",
-    "OpenRA.Game/Network/Connection.cs#L234-L282",
-    "OpenRA.Game/Network/Connection.cs#L299-L355",
-    "OpenRA.Game/Network/SyncReport.cs#L23-L70",
-    "OpenRA.Game/Network/SyncReport.cs#L72-L105",
-    "OpenRA.Game/Network/SyncReport.cs#L107-L164",
-    "OpenRA.Game/Network/SyncReport.cs#L203-L252",
-    "OpenRA.Game/World.cs#L194-L216",
-    "OpenRA.Game/World.cs#L30-L66",
-    "OpenRA.Game/World.cs#L438-L467",
-    "OpenRA.Game/World.cs#L482-L532",
-    "OpenRA.Game/World.cs#L549-L563",
-    "OpenRA.Game/World.cs#L621-L627"
+    "OpenRA.Game/Network/OrderManager.cs#L147-L170",
+    "OpenRA.Game/Network/OrderManager.cs#L86-L96",
+    "OpenRA.Game/Network/OrderManager.cs#L204-L222",
+    "OpenRA.Game/Network/Connection.cs#L52-L92",
+    "OpenRA.Game/Network/Connection.cs#L248-L283",
+    "OpenRA.Game/Network/Connection.cs#L285-L344",
+    "OpenRA.Game/Network/Connection.cs#L347-L357",
+    "OpenRA.Game/World.cs#L482-L512",
+    "OpenRA.Game/World.cs#L75-L88",
+    "OpenRA.Game/World.cs#L399-L406",
+    "OpenRA.Game/World.cs#L621-L627",
+    "OpenRA.Game/Network/SyncReport.cs#L25-L32",
+    "OpenRA.Game/Network/SyncReport.cs#L56-L105"
   ],
   "blobs": {
     "OpenRA.Game/Network/OrderManager.cs": "a0cc33c858205acd4461a606cd4699df0ea7e25a",
@@ -168,14 +164,13 @@
   },
   "verify": {
     "score": 1,
-    "supported": 30,
+    "supported": 25,
     "unsupported": 0,
     "contradicted": 0,
     "flagged": [],
     "overlap": 0,
-    "auditor": "claude",
-    "at": "2026-12-24T06:38:24.597Z"
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:27:09.219Z"
   },
-  "brief": "Elevated isometric viewport of three realistic armored tanks in muted olive, slate blue, and weathered tan halted abreast on flat neutral concrete before a single thin pale mint vertical wireframe checkpoint plane. Behind each tank, a thin pale mint segmented track of uniform dashes converges on a white crosshair dot along the plane, joined by one crisp white hairline, while pale mint wireframe ghosts project all three tanks one locked step ahead.",
-  "summary": "Advance the simulation only when every active sender has supplied the required network frame, then compare a hash and defeat mask at the same checkpoint on every peer."
+  "brief": "Elevated isometric viewport of three realistic armored tanks in muted olive, slate blue, and weathered tan halted abreast on flat neutral concrete before a single thin pale mint vertical wireframe checkpoint plane. Behind each tank, a thin pale mint segmented track of uniform dashes converges on a white crosshair dot along the plane, joined by one crisp white hairline, while pale mint wireframe ghosts project all three tanks one locked step ahead."
 }

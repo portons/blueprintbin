@@ -1,0 +1,153 @@
+{
+  "id": "paged-wind-field--nicozweifel-bevy-feronia",
+  "technique": "paged-wind-field",
+  "variant": "Sparse compute-filled wind pages",
+  "repo": "NicoZweifel/bevy_feronia",
+  "sha": "49de7b618b69857b3bf22b420dd8c0797b51bb65",
+  "tech": "Rust / WESL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Chunks near a focus borrow fixed-size GPU pages through a small relocatable page table, a compute pass rewrites every resident page each frame, and materials sample the result by world position with a hand-written trilinear filter.",
+  "needs": "You need compute shaders with storage buffers, buffer-to-buffer copies, a tiling two-channel noise texture with a repeat/linear sampler, half-float packing (or f16 storage), a focus position (usually camera or player) and, optionally, frustum planes.",
+  "mechanism": "**Observed layout.** The world is cut into cubic chunks of 16³ texels. A texel is the horizontal velocity (world x, z) in m/s as two f16: 4 bytes, so a page is 16384 bytes. All pages live in one linear buffer. The page table covers a box around the focus with half extent (radius+hysteresis, vertical_radius, radius+hysteresis). Capacity equals the number of cells in the box, so allocation cannot run out. Defaults are radius 1, vertical 1, hysteresis 1: a 5×3×5 box with 75 pages. Note that vertically there is no hysteresis.\n\n**Residency update.** Set origin = focus_chunk − half_extent. Free pages whose chunk is more than half_extent from the focus on any axis, or is rejected by a `keep` predicate. If the origin moved or anything was freed, rebuild the table. Then visit offsets within (radius, vertical_radius, radius), z outer and x inner. Give each non-resident chunk accepted by `want` the lowest free page, and list that page as fresh. A chunk keeps its page number while the origin moves; only its table cell changes.\n\n**Fill.** For each resident (chunk, page), and each local texel, p = (chunk·16 + local + 0.5)·texel_size. Then uv = p.xz·noise_scale + time·scroll_speed·d, where d is the unit wind direction. With noise r and g in 0..1, speed = strength·(2r−1) + micro_strength·(2g−1) and v = d·speed. There is no constant mean term. The result ignores p.y, so vertical layers are identical.\n\n**Scroll sign.** Because the offset is added to the lookup coordinate, features move toward −d in world space, at scroll_speed/noise_scale m/s. A source description says gusts travel along the wind, so choose the sign deliberately in your version.\n\n**Lookup.** The half-texel shift places samples at texel centres. Each of 8 taps resolves its own chunk, so filtering crosses page borders without gutters. An arithmetic shift makes negative texels floor correctly.\n\n**History.** Resident pages are copied current→previous before the dispatch. Fresh pages are copied again after it, so a reused page never carries another chunk's velocity into motion vectors.\n\n**Limits of the supplied files.** The system that calls the update (frustum culling, margins), the function that reads the pool and handles missing pages, the globals struct, the noise generation and the pass scheduling are not included. Culling is visible only as the `want`/`keep` predicates and a chunk bounding box grown by a margin.",
+  "contract": "**Coordinates.** Chunk = floor(world / (16·texel_size)). Global texel = floor(world / texel_size), and local = texel & 15. Chunk bounds have centre (chunk+0.5)·size and half extent size/2 + margin.\n\n**CPU state (owner: main thread, lives for the whole run).**\n- `pages[capacity]`: optional chunk coordinate.\n- `table[capacity]`: u32 page number, or 0xFFFFFFFF for none.\n- `region_origin`, and `fresh[]` (valid for one update).\n\nTable index = c.x + c.y·size.x + c.z·size.x·size.y, where c = chunk − origin. It is valid only if 0 ≤ c < size.\n\n**GPU state (owner: renderer).**\n- `current` and `previous` pools, each capacity·16384 bytes.\n- A compact list of int4 (chunk xyz, page).\n- A globals block holding origin, region size, the table, 1/texel_size, ambient velocity and reference speed.\n\nPool index = page·4096 + x + 16y + 256z. In the packed u32, velocity x is in the low half and z in the high half. Freed pages are not cleared; the table must never point to them.\n\n**Output.** A filtered (vx, vz) in m/s. Derive magnitude after filtering, not before.",
+  "steps": [
+    "CPU allocator: implement the settings, page array, table, origin and the update in the observed order (clear fresh, recentre, free, rebuild table, allocate). Return a changed flag. Use a boolean 'uninitialized' rather than a minimum-integer origin, to avoid overflow. Unit-test this before any GPU work.",
+    "GPU resources: create both pools zero-filled at capacity size, the page list and the globals block. When residency changes, upload the table and origin together, build the compact page list, and merge consecutive page numbers into (first, count) copy runs.",
+    "Compute pass: use workgroup size 4×4×4 and dispatch (4, 4, 4·resident). Entry = list[gid.z >> 4], local = (gid.x, gid.y, gid.z & 15). Evaluate the fill formula, sample noise at mip 0, and write the packed velocity. Skip the dispatch if resident is 0.",
+    "Sampler: compute q = world/texel_size − 0.5, base = floor(q), f = q − base. For k in 0..7, offset = (k&1, (k>>1)&1, (k>>2)&1), and the weight is the product over axes of f or 1−f. Per tap, find chunk = texel >> 4 and its table cell, then read the page texel or the fallback. Sum the weighted velocities.",
+    "History and consumers: each frame copy runs current→previous, dispatch, then copy fresh pages current→previous. Sample `current` for shading and `previous` for last-frame deformation. Map velocity to animation parameters as described under integration.",
+    "Culling: supply want(chunk) = bounds intersect the frustum with a small margin, and keep(chunk) = the same test with a larger margin. Test against all views that will sample the field."
+  ],
+  "integration": "**Frame order.** Update focus and residency → upload globals and page list → copy history → compute → copy fresh pages → draw. Put a compute-to-copy and compute-to-vertex barrier wherever your API needs one. Upload only when residency, wind, volume or noise changes, but dispatch every frame.\n\n**Observed initial values.** Wind direction (1, 0.5) normalized, with +x used if zero. Strength 0.4 m/s, micro 0.1 m/s, noise_scale 0.01 per metre, scroll_speed 0.05 per second. Other presets (strength, scroll, micro):\n- Mild: 0.2, 0.025, 0.05\n- Strong: 0.6, 0.1, 0.2\n- Storm: 0.8, 0.15, 0.3\n\n**Observed consumer rules.**\n- m = length(v). Direction is v/m if m > 1e-5, else (1, 0).\n- Base strength = m·material_strength.\n- i = m/reference_speed, and A = max(i, 2i−1). Bend and bop amplitudes are multiplied by A. Animation speeds are not scaled, to avoid phase shudder.\n- Twist = base_twist·i, negated if dot(v, ambient_velocity) < 0.\n\nA helper computes typical speed = sqrt((strength·RMS_r)² + (micro·RMS_g)²), with RMS taken over the signed noise. Its use as reference_speed is a likely but unverified link.\n\n**Proposed choices (not observed).**\n- texel_size = 1 m.\n- Fallback per missing tap = d·strength, or zero if you want continuity with the zero-mean field.\n- reference_speed = max(typical speed, 1e-5).\n- Culling margins of 2 m for `want` and half a chunk for `keep`.\n- Accumulate the scroll offset modulo 1 on the CPU. The source uses wrapped elapsed time, which can jump at the wrap unless the offset is periodic there.\n- Fill `previous` for fresh pages only after a dispatch has actually run. While the pipeline is still compiling, keep the table empty or keep the pages marked fresh.",
+  "cost": "**Derived, not measured.** Memory for the default 75 pages is 75·16384 = 1,228,800 bytes per pool, 2,457,600 for both, plus a 300-byte table and at most 1200 bytes of page list. The noise texture is extra.\n\n**Compute.** Each resident page is 4096 invocations (64 groups). Reach alone gives 27 pages: 110,592 invocations. All 75 pages give 307,200 invocations and 4800 groups. Each invocation does one texture sample and one 4-byte write.\n\n**Copies.** 442,368 bytes per frame at 27 pages, up to 1,228,800 at 75, plus 16,384 per fresh page.\n\n**Sampling.** Up to 8 table reads and 8 texel reads per sample. Proposed fast path: if base & 15 < 15 on every axis, do one table lookup and add offsets ox + 16·oy + 256·oz. This covers about (15/16)³ ≈ 82% of uniformly distributed positions.\n\n**Profiling plan.** Record GPU timestamps around the history copy, the dispatch and the vegetation vertex work. Compare 9, 27 and 75 resident pages, with and without the fast path, and log resident and fresh counts.",
+  "risks": "- **Wind jumps or swaps between places after the focus moves:** the table and origin are out of step. Rebuild and upload them atomically, and dump the table against the page array.\n- **Seams at chunk borders:** a single chunk was used for all 8 taps. Visualize the chunk index per tap.\n- **Wrong wind only at negative coordinates:** truncating division was used. Check that texel −1 gives chunk −1, local 15.\n- **Pages flicker at screen edges:** `keep` is not looser than `want`. Plot fresh count per frame while rotating the camera.\n- **Vegetation shadows stop moving or snap:** frustum culling ignored shadow or secondary views. Include their frusta.\n- **Motion-vector streaks:** fresh pages were copied before the dispatch, or the fresh list persisted into later frames. Capture both pools.\n- **Gusts move upwind:** this is the scroll sign. Subtract the offset if you want downwind travel.\n- **Changing radius at runtime overflows buffers:** capacity is fixed at startup. Recreate all state together.",
+  "fixture": "**Settings:** radius 1, vertical 0, hysteresis 1, giving a 5×1×5 box with 25 pages. Predicates always true.\n\n1. Focus (0,0,0): origin (−2,0,−2). Nine pages 0..8 are allocated in z then x order. Chunk (0,0,0) gets page 4 at table index 2 + 5·2 = 12.\n2. Focus (1,0,0): 12 resident. New chunks (2,0,−1), (2,0,0), (2,0,1) get pages 9, 10, 11. Chunk (0,0,0) keeps page 4, now at index 1 + 10 = 11.\n\n**Texel check in state 2:** chunk (2,0,−1), page 9, local (3,2,1), texel_size 1.\n- Table index = 3 + 5·1 = 8.\n- Pool index = 9·4096 + 3 + 32 + 256 = 37155.\n- World position = (35.5, 2.5, −14.5).\n- At time 10, d = (0.894427, 0.447214), so uv = (0.355, −0.145) + 0.5·d = (0.802214, 0.078607).\n- Use a constant noise texture r = 0.75, g = 0.25: speed = 0.4·0.5 − 0.1·0.5 = 0.15.\n- Expected v ≈ (0.134164, 0.067082), within 1e-4 after f16.\n\n3. Focus (2,0,0): pages 0, 3, 6 (x = −1) are freed, then reused by (3,0,−1), (3,0,0), (3,0,1). Fresh = [0,3,6], resident = 12, copy runs = [(0,12)].\n\n**Consumer check:** with reference_speed 0.15, m = 0.15 gives A = 1, and m = 0.30 gives A = 3.",
+  "test": "These are tests to write and run; none were executed for this guide.\n\n**Normal.**\n- The fixture states match exactly.\n- Repeating an update with the same focus returns unchanged with an empty fresh list.\n- A GPU readback of the constant-noise texel matches within 1e-4.\n\n**Boundaries.**\n- With world x = 16 and texel_size 1, base x = 15 and f = 0.5, so taps split evenly between chunks 0 and 1.\n- Focus (−5,−3,−7) resolves chunk (−6,−3,−8) correctly.\n- Zero resident pages issues no dispatch.\n- A tap outside the region or with no page returns the chosen fallback and reads no pool memory.\n- Zero velocity yields direction (1,0) and no NaN.\n\n**Regression.**\n- Over 50 jumps of 5 chunks in x, there are always 9 residents with unique pages below 25.\n- With want = keep = (chunk.z ≥ 0), 6 are resident. Switching to chunk.z ≤ 0 leaves 6 resident with exactly 3 fresh.\n- A uniform noise field samples identically on both sides of every page face.\n- For each fresh page, previous equals current after the frame.\n\n**Accept** if all integer results are exact, float results are within tolerance and graphics validation reports no errors.",
+  "evidence": [
+    {
+      "path": "src/wind/resources.rs",
+      "start": 32,
+      "end": 46,
+      "symbol": "WIND_PAGE_BYTES"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 119,
+      "end": 145,
+      "symbol": "page_capacity"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 196,
+      "end": 202,
+      "symbol": "table_index"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 231,
+      "end": 290,
+      "symbol": "rebuild_table"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 81,
+      "end": 97,
+      "symbol": "chunk_aabb"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 23,
+      "end": 29,
+      "symbol": "typical_speed"
+    },
+    {
+      "path": "src/wind/resources.rs",
+      "start": 313,
+      "end": 354,
+      "symbol": "unit_direction"
+    },
+    {
+      "path": "src/wind/volume_compute.wesl",
+      "start": 30,
+      "end": 56,
+      "symbol": "wind_texel_index"
+    },
+    {
+      "path": "src/wind/volume.wesl",
+      "start": 18,
+      "end": 70,
+      "symbol": "wind_texel_address"
+    },
+    {
+      "path": "src/wind/volume.wesl",
+      "start": 73,
+      "end": 96,
+      "symbol": "wind_from_velocity"
+    },
+    {
+      "path": "src/wind/render.rs",
+      "start": 131,
+      "end": 139,
+      "symbol": "elapsed_secs_wrapped"
+    },
+    {
+      "path": "src/wind/render.rs",
+      "start": 156,
+      "end": 189,
+      "symbol": "inputs_changed"
+    },
+    {
+      "path": "src/wind/render.rs",
+      "start": 233,
+      "end": 276,
+      "symbol": "copy_pages"
+    }
+  ],
+  "files": [
+    "src/wind/resources.rs#L32-L46",
+    "src/wind/resources.rs#L119-L145",
+    "src/wind/resources.rs#L196-L202",
+    "src/wind/resources.rs#L231-L290",
+    "src/wind/resources.rs#L81-L97",
+    "src/wind/resources.rs#L23-L29",
+    "src/wind/resources.rs#L313-L354",
+    "src/wind/volume_compute.wesl#L30-L56",
+    "src/wind/volume.wesl#L18-L70",
+    "src/wind/volume.wesl#L73-L96",
+    "src/wind/render.rs#L131-L139",
+    "src/wind/render.rs#L156-L189",
+    "src/wind/render.rs#L233-L276"
+  ],
+  "blobs": {
+    "src/wind/resources.rs": "4d6371644cd97d90787b80435240a2c7a6548e12",
+    "src/wind/volume_compute.wesl": "77ba4c77dc6e5762e5445e8b0afb3be49a9b1502",
+    "src/wind/volume.wesl": "3ccfadab607c1b9093928c5d421d1fb1991a5f33",
+    "src/wind/render.rs": "cfe674eff1c4c772255bcc17bcf7a9740290e703"
+  },
+  "verify": {
+    "score": 0.931,
+    "supported": 27,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "The globals block holds the origin, region size, page table, inverse texel size, ambient velocity and reference speed.",
+        "verdict": "unsupported",
+        "note": "The globals struct definition is not supplied, and although shaders read several of these fields, nothing shows the table stored there."
+      },
+      {
+        "section": "contract",
+        "claim": "The current and previous pools are each capacity·16384 bytes.",
+        "verdict": "unsupported",
+        "note": "The buffer creation code is not in the supplied lines."
+      }
+    ],
+    "overlap": 13,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:05:23.727Z"
+  },
+  "brief": "In-engine, high three-quarter view: a lone character crosses a vast tall-grass meadow as one broad gust flattens a swath. Thin overlay: a three-by-three block of large wireframe cubes, three high, surrounds the character; the rest of the landscape has none. Horizontal arrows inside share one heading, long where grass bends hard, short where calm, repeating identically up each stack. Behind, one row of cubes fades out; ahead, a new row lights up."
+}

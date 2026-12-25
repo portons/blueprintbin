@@ -1,0 +1,147 @@
+{
+  "id": "rewindable-replay-playback--heatxd-gekkonet",
+  "technique": "rewindable-replay-playback",
+  "variant": "block-compressed snapshots with resimulation",
+  "repo": "HeatXD/GekkoNet",
+  "sha": "daee0288953fb6e55d101b68ce53d3b8c0d8e42e",
+  "tech": "C++ / C",
+  "license": "BSD-2-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Keep a sparse rolling history of compressed snapshots plus every input, then reach any retained frame by loading the nearest stored state and resimulating, caching checkpoints so reverse playback stays cheap.",
+  "needs": "- A deterministic step `advance(state, input)`: the same state and input must give the same bytes.\n- Complete save and load of simulation state as bytes, with a known maximum size S > 0.\n- A fixed input record size N > 0 covering all players.\n- A host loop that processes a list of save, load and advance requests.\n- Consecutive integer frame numbers and a null-frame sentinel.\n- XOR and a byte run-length coder. No library is needed.",
+  "mechanism": "**Observed in the source.** State F means the state after applying input F.\n\n**Two snapshot tiers**\n- Long-lived snapshots sit every I frames, aligned to the first recorded frame. I is at least 1.\n- A temporary block cache covers one interval. Slot index is frame minus the interval's snapshot frame.\n- Checkpoint spacing is C = ceil(sqrt(I)).\n\n**Deferred saves**\n- A save request hands the host a buffer, a length (preset to S) and a checksum slot.\n- A later compaction pass clamps the length to S, compresses the data and recycles the buffer. The calling loop is not in the supplied files. Compaction must run after the host has filled the buffer.\n- At nonnegative speed the buffer pool is trimmed to one. In reverse it is kept.\n\n**Compression**\n- Run-length coding stores (count, value) byte pairs with count 1–255. The raw bytes are kept unless the encoding is strictly smaller.\n- A long-lived snapshot may be XORed against the previous one first, so unchanged bytes become zero runs.\n- Delta is used only if the entry is not the oldest, the last packed raw state belongs to the immediately preceding entry, and fewer than 7 deltas precede it. This gives 1 keyframe plus at most 7 deltas.\n- XOR covers the overlapping length. Extra bytes stay literal, so state length may vary.\n- Block-cache states are never delta coded.\n- The newest packed long-lived state is also kept raw, serving both delta encoding and fast decoding.\n\n**Reaching frame F**\n1. If F is stored, decode it and load it.\n2. Otherwise, reset the block cache if it belongs to another interval.\n3. Walk back from F−1 to the nearest stored state and load it.\n4. If the gap is at most C, save every resimulated frame. Otherwise save frames whose offset from the snapshot is a multiple of C, and always save F.\n\nThe first jump into an interval therefore lays coarse checkpoints. Later reverse steps fill one short segment at a time, and most are then direct loads.\n\n**Time control**\n- Speed is fixed point: round(multiplier × 1000), initially 1000.\n- Each update adds speed to an accumulator. The integer quotient by 1000, truncated toward zero, is the number of frames to move. The remainder carries over.\n- Changing speed clears the accumulator.\n\n**History limit.** With a window of M frames (0 means unlimited), the oldest reachable frame is max(first snapshot, last − M). Old entries are dropped from the front. A delta that becomes the new front is first decoded and repacked as a keyframe.\n\nA separate checksum queue records expected checksums against either a retained save checksum or a save into a scratch buffer, for later comparison. It is not needed for rewind.",
+  "contract": "**Snapshot entry:** frame, written flag, encoded flag, keyframe flag, unpacked length in bytes, and packed bytes. The playback object owns these. Entries form a double-ended queue ordered by frame, with index = (F − firstSnapshot) / I.\n\n**Block cache:** I slots of the same entry type. Slot 0 is unused because the long-lived snapshot covers it. A slot is valid only when written and its frame tag equals the requested frame.\n\n**Pending save:** frame, tier, length, checksum, buffer of S bytes. Addresses given to the host must stay stable until compaction. A deque of records achieves this; a reallocating array does not.\n\n**Input log:** one flat byte array with stride N, the frame number of its first live record, and a byte offset to that record.\n- Appends are accepted only for exactly the next frame. Others are silently ignored.\n- A lookup outside the stored range returns nothing.\n- Trimming advances the offset, and physically erases once the offset reaches half the array.\n\n**Units:** frames, bytes, and speed in thousandths of a frame per update. There are no coordinate spaces.\n\n**Reachable range:** oldest = max(firstSnapshot, lastPlayed − M), or firstSnapshot when M = 0. Newest is whatever input or live limit the caller supplies.\n\n**Output:** an ordered request list of the form load(state), advance(frame, input, flag), save(frame, buffer). The source passes a true flag on resimulated advances; its meaning is defined outside these files.\n\n**Lifetime:** starting or resetting drops snapshots and block cache. Reset also clears inputs and pending seek, but not speed.",
+  "steps": [
+    "**Codec.** Write an RLE encoder and decoder with runs capped at 255, a raw fallback flag, and XOR delta over the overlapping length. Round-trip test these alone.",
+    "**Input log.** Add contiguous append, random lookup, and front trim with lazy erase.",
+    "**Recording.** At start, save the initial frame as entry 0. After each new frame F aligned to I, append an entry and request a save. Implement compaction, keyframe choice and buffer recycling.",
+    "**Restore.** Implement chain decoding: walk back to a keyframe, unpack it, then unpack and XOR each later delta up to the target.",
+    "**Resimulation.** Add the block cache and the reach-frame procedure with C = ceil(sqrt(I)). Mark a slot's frame tag when requesting its save, and mark it written at compaction.",
+    "**Retention.** Drop front entries with rekeying, then trim inputs.",
+    "**Transport.** Add fixed-point speed, seek, boundary clamping and a pending-memory cap."
+  ],
+  "integration": "**Update order (proposed, since the caller is not supplied):**\n1. Compact the previous update's saves.\n2. Ingest inputs.\n3. Choose the target frame.\n4. Emit requests.\n5. The host executes them in order.\n\n**Target rule (observed)**\n- A pending seek overrides speed: clear it and the accumulator, then clamp to [first, max(first, last)].\n- Otherwise set acc += speed, steps = trunc(acc / 1000), acc −= 1000 × steps, target = shown + steps.\n- If target > last, flag blocked, zero acc and return max(shown, last).\n- If target < first, zero acc and return min(shown, first).\n- Here first = min(shown, oldest) once recording has started.\n\n**Recording a new frame F = lastPlayed + 1 (observed)**\n- Set lastPlayed = F.\n- While more than one entry exists and firstSnapshot + I ≤ F − M, drop the front. This applies only when M > 0.\n- After dropping (M > 0), trim inputs to min(firstSnapshot, lastPlayed) + 1.\n- If F is not aligned, stop.\n- If M > 0 and F + I ≤ target − M (fast catch-up, the frame would expire immediately), clear all entries, set firstSnapshot = F + I and save nothing.\n- Otherwise append and request a save.\n\n**Memory cap (observed):** once pendingCount × S ≥ 64 MiB, signal an interrupt. If the move was a seek, re-arm it with the same target.\n\n**Proposed dispatch**\n- Forward over recorded or new frames: emit one advance per frame up to target. Call the recording routine only for frames beyond lastPlayed.\n- Seek or reverse: call the reach-frame procedure once for the target only.\n- On interrupt: stop, keep the current frame as shown, and continue next update.\n- Present only the final frame of each update.\n\n**Proposed hardening**\n- Copy the loaded bytes into the load request, or issue at most one restore per update. The source passes a pointer into one reused decode buffer, and whether the event system copies it is not shown.\n- Tag pending saves with a generation number that start and reset increment, and discard stale ones. The source's reset routine does not clear pending saves.\n- Before resimulating, require the interval's own long-lived snapshot to be written, so no slot offset can be negative. Compacting between updates normally guarantees this.\n- On missing input or a failed decode, report an error and keep the current frame. The source asserts on missing input.\n\n**Initial values:** speed 1000, keyframe period 8, pending cap 64 MiB. I and M are caller settings; I = 16 and M = 600 are proposed starting points to tune.",
+  "cost": "**Assumptions:** S = 256 KiB, I = 16, M = 600, N = 8 bytes, raw fallback everywhere (worst case).\n\n**Memory**\n- Long-lived entries: at most floor((M + I − 1) / I) + 1 = 39, about 9.75 MiB.\n- Block cache: at most 15 slots, 3.75 MiB.\n- Raw previous and decode buffers: 0.5 MiB.\n- Live input while playing at the recorded edge: about 616 × 8 ≈ 4.8 KiB, up to about double before lazy erase. Inputs received ahead of playback add to this.\n- Pending buffers: the check triggers at 256 buffers (64 MiB). Work already in progress can overshoot, and the reverse-mode pool can retain them.\n- Encoding temporaries can reach 2S before the raw fallback is chosen.\n\n**CPU**\n- A restore with the interval snapshot written needs at most I − 1 = 15 advances.\n- Its decode unpacks at most one keyframe and 7 deltas, plus 7 XOR passes of S.\n- A continuous reverse pass over one interval costs under 2 advances per frame. The fixture gives 26 for 16 frames.\n- Forward recording costs one XOR and one RLE pass, O(S), every I frames.\n\n**Profiling plan:** time advance, save, encode, decode and load separately. Record packed bytes divided by raw bytes, the peak pending count and the worst update time. Sweep I over 4, 16 and 64 at speeds −4, −1, +1 and +4. No timings have been measured here.",
+  "risks": "- **State diverges after a seek.** Cause: nondeterminism or state missing from the save. Diagnose by comparing per-frame checksums between the first play and resimulation.\n- **Off-by-one after load.** Cause: confusing state-before-input with state-after-input. Check that loading F and advancing starts at F+1.\n- **Garbage after old history is dropped.** Cause: the new front is still a delta. Assert that entry 0 is a keyframe when written.\n- **Corrupt saves or crashes.** Cause: compaction ran before the host filled buffers, or buffer and length addresses moved. Poison buffers and check address stability.\n- **Poor compression.** Cause: shifting layouts, uninitialised padding, or data without runs (RLE only helps repeats). Zero padding and keep a stable field order.\n- **Reverse playback spikes every step.** Cause: checkpoints are never marked written, or several reverse requests occur before compaction. Log advances per request.\n- **Missing input assertion.** Cause: a gap in appends, which is silently ignored, or trimming past a needed frame. Log the first stored and next expected input frames.\n- **Range jumps after fast-forward.** This is the deliberate history discard when catching up past the window. Surface the new oldest frame in the UI.",
+  "fixture": "**Codec**\n- Previous state: [5,5,5,5,0,0,9,1]. Its runs (4,5)(2,0)(1,9)(1,1) take 8 bytes, which is not smaller than 8, so it is stored raw.\n- Current state: [5,5,5,5,0,0,9,2].\n- XOR: [0,0,0,0,0,0,0,3], encoded as (7,0)(1,3), 4 bytes, so encoded.\n- Decoding XORs that with the previous state and gives exactly the current state.\n\n**Speed**\n- Speed −0.5 (−500) from frame 100: update 1 has acc −500, 0 steps, frame 100. Update 2 has acc −1000, −1 step, frame 99, acc 0.\n- Speed 1.5 from frame 10: update 1 has acc 1500, frame 11, remainder 500. Update 2 has acc 2000, frame 13, remainder 0.\n\n**Reverse descent.** I = 16, C = 4, stored snapshot at frame 16, block cache empty. State is an integer, every input adds 1, and state F = F. Request 31 down to 16, compacting after each request.\n\n| Request | Loaded | Advanced | Saved |\n|---|---|---|---|\n| 31 | 16 | 17–31 | 20, 24, 28, 31 |\n| 30 | 28 | 29, 30 | 29, 30 |\n| 29, 28 | itself | none | none |\n| 27 | 24 | 25–27 | 25–27 |\n| 26–24 | itself | none | none |\n| 23 | 20 | 21–23 | 21–23 |\n| 22–20 | itself | none | none |\n| 19 | 16 | 17–19 | 17–19 |\n| 18–16 | itself | none | none |\n\nExpected: 16 loads, 26 advances, 15 saves, and the final state after each request equals the requested frame.",
+  "test": "These are proposed checks; none were run.\n\n**Normal**\n- Record 1000 frames of a deterministic simulation and keep a reference checksum per frame.\n- Seek to random reachable frames and play at −2, −1, −0.5, 0.5, 1 and 3. Every presented state must match its checksum.\n- Run the fixture and require the exact counts.\n\n**Boundary**\n- Codec lengths 0, 1, 255, 256 and 257 identical bytes, plus random data. Round trips must be exact and stored size must not exceed raw size.\n- State length growing and shrinking across deltas.\n- I = 1 (no block slots used) and I = 16.\n- M = 0, M < I, and M = 600.\n- Seeks before oldest and after newest must clamp.\n- Speed 0 must not move.\n- S large enough to trigger the cap: the seek must finish over later updates at the same target.\n\n**Regression**\n- With no drops and entries numbered from 0, entries 0 and 8 are keyframes and entries 1–7 are deltas.\n- After many front drops, every retained entry still decodes to its reference.\n- Reset with saves pending, then restart at the same frame: stale data must not appear.\n- Skip an input frame: the append must be rejected and restore must fail cleanly.\n- Catch up by more than M frames: the oldest frame advances and no invalid entry is read.\n\n**Acceptance:** zero checksum mismatches, no out-of-bounds or lifetime errors under memory sanitizers, and entry count within the budget bound.",
+  "evidence": [
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 49,
+      "end": 56,
+      "symbol": "EnableRewind"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 68,
+      "end": 84,
+      "symbol": "_first_snapshot"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 106,
+      "end": 131,
+      "symbol": "Compact"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 133,
+      "end": 192,
+      "symbol": "_accumulated"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 198,
+      "end": 232,
+      "symbol": "AddRewindEvents"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 239,
+      "end": 267,
+      "symbol": "PlayNewFrame"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 278,
+      "end": 315,
+      "symbol": "TrimInputs"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 317,
+      "end": 339,
+      "symbol": "Pack"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 355,
+      "end": 406,
+      "symbol": "StoreSnapshot"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 438,
+      "end": 474,
+      "symbol": "DecodeSnapshot"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 487,
+      "end": 512,
+      "symbol": "DropOldFrames"
+    },
+    {
+      "path": "GekkoLib/include/private/playback.h",
+      "start": 91,
+      "end": 113,
+      "symbol": "KEYFRAME_INTERVAL"
+    },
+    {
+      "path": "GekkoLib/include/private/compression.h",
+      "start": 10,
+      "end": 48,
+      "symbol": "RLEEncode"
+    },
+    {
+      "path": "GekkoLib/src/playback.cpp",
+      "start": 22,
+      "end": 36,
+      "symbol": "ChecksumQueue"
+    }
+  ],
+  "files": [
+    "GekkoLib/src/playback.cpp#L49-L56",
+    "GekkoLib/src/playback.cpp#L68-L84",
+    "GekkoLib/src/playback.cpp#L106-L131",
+    "GekkoLib/src/playback.cpp#L133-L192",
+    "GekkoLib/src/playback.cpp#L198-L232",
+    "GekkoLib/src/playback.cpp#L239-L267",
+    "GekkoLib/src/playback.cpp#L278-L315",
+    "GekkoLib/src/playback.cpp#L317-L339",
+    "GekkoLib/src/playback.cpp#L355-L406",
+    "GekkoLib/src/playback.cpp#L438-L474",
+    "GekkoLib/src/playback.cpp#L487-L512",
+    "GekkoLib/include/private/playback.h#L91-L113",
+    "GekkoLib/include/private/compression.h#L10-L48",
+    "GekkoLib/src/playback.cpp#L22-L36"
+  ],
+  "blobs": {
+    "GekkoLib/src/playback.cpp": "fc0ed521373ee5298b7b1b231b839f30eb1c2483",
+    "GekkoLib/include/private/playback.h": "52bee356ded95d37830103fa33fc3fa74ce5ff60",
+    "GekkoLib/include/private/compression.h": "dbc1c219ff87d791aeba13c0add8abd950a8a7e7"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:37:57.310Z"
+  },
+  "brief": "In-engine view of one armored runner mid-leap across a sunlit stone courtyard, motion rewinding. Behind it trail translucent past poses: a few solid, bright keyframe ghosts evenly spaced, with fainter wireframe ghosts between them. A thin arc runs back from the runner to the nearest solid ghost, then steps forward again through small dots, showing snapshot restore and resimulation. Clean silhouette, warm scene, cool cyan overlay."
+}

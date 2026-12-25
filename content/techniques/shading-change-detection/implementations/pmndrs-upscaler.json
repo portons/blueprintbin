@@ -1,0 +1,116 @@
+{
+  "id": "shading-change-detection--pmndrs-upscaler",
+  "technique": "shading-change-detection",
+  "variant": "Luminance memory history response",
+  "repo": "pmndrs/upscaler",
+  "sha": "eb9324936b0b36e2f69a0bf9568e45be07b1958d",
+  "tech": "TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A half-resolution compute pass compares current and previous 4×4 and 8×8 block mean luminance, uses a short per-block history to discount recurring alias flicker, and outputs a 0–1 change response.",
+  "needs": "You need compute shaders with shared workgroup memory and barriers, two ping-ponged float luma images and two ping-ponged four-channel uint32 memory images, and f16 pack/unpack.\n\nPer-frame inputs:\n- Linear HDR colour at render resolution.\n- Motion in UV units, pointing so that previousUV = currentUV − motion.\n- Current and previous sub-pixel jitter, in render pixels.\n- A disocclusion value in [0,1].\n- A reset signal.\n- Current and previous exposure records.\n\nThe source's luma function and constant layout are not supplied. As a proposed substitute, use Rec.709 weights (0.2126, 0.7152, 0.0722). If you have no exposure system, use conditioning = 1 and host pre-exposure = 1.",
+  "mechanism": "**Why it works.** A lighting change can alter brightness without motion. Averaging over blocks before taking a ratio damps jitter and alias noise. A contrast-dependent noise floor makes textured blocks less sensitive. A memory of recent means recognises values that a still block has already taken.\n\n**Previous luma (observed).**\n- Current value C = host luma × K, where K = max(exposure.r, 1e-4).\n- Host ratio H = current.b / previous.b if both exceed 1e-4, otherwise 1.\n- uvM = (pixel+0.5)/size − motion. If uvM is outside [0,1], or the frame is a reset, previous = current.\n- Otherwise sample position = (uvM + (jitter − jitterPrev)/size)·size − 0.5.\n- Load the four surrounding history texels, clamping their coordinates, and scale them by H·K.\n- P = C clamped to the four taps' [min,max], then blended toward C by disocclusion d.\n- For spread, bilinearly interpolate the scaled taps to B. The previous square is lerp(B², C², d).\n- In the neutral case both squares are C².\n\n**Block statistics.** Sum (C, P, C², previous square) over N = 16 or 64 texels. With means a and b and variances clamped to at least 0: cv = sqrt((varC+varP)/2) / max((a+b)/2, 1e-4).\n\n**Memory.** Each block stores 8 half-float means, newest first, of host luma with host pre-exposure removed. That is conditioned mean / (K·host), where host = current.b if above 1e-4, else 1.\n\nDefine D(x,y) = 0 if max(x,y) ≤ 1e-8, else 1 − min/max. The memory allowance M is computed as follows:\n- F is the largest D between adjacent stored values.\n- If D(current, newest) > 1.5·F, then M = 1.\n- Otherwise M = D(current, clamp(current, lo, hi)), where lo and hi are the stored minimum and maximum.\n- If any texel in the block is moving, M = 1.\n\nAn all-zero memory has F = 0. For a current mean above 1e-8, the jump is 1, so M = 1. For a mean at or below 1e-8, both the jump distance and the range distance are 0, so M = 0. In both cases the update restarts the memory from the current mean.\n\n**Response.** If max(sum C, sum P) ≤ 1e-5, the response is 0. Otherwise f = floor + 0.35·cv, r = min(D-like ratio 1 − min(sum)/max(sum), M), and response = smoothstep(f, 3f, r). The base floor is 0.08 for 4×4 and 0.04 for 8×8. The output is the larger of the two scales. The 2×2 sums only feed these scales.\n\n**Limits.** The files give shader code. They supply no CPU owner, allocation, dispatch or texture-swap code, and no consumer of the response.",
+  "contract": "**Images (W×H is render size).**\n- Luma history: one float32 per render texel, unconditioned host-domain luma.\n- Response: float32, ceil(W/2)×ceil(H/2), in [0,1]. One texel covers 2×2 render pixels.\n- Memory: four uint32 per texel, size ceil(W/4) × (ceil(H/4)+ceil(H/8)). 4×4 blocks occupy the first ceil(H/4) rows. 8×8 blocks follow.\n\n**Packing.** Slot 0 is the low 16 bits of word 0, slot 1 is its high 16 bits, and so on to slot 7. Values are capped at 65000 before packing.\n\n**Exposure record.** r = conditioning, b = host pre-exposure, a > 0.5 = reset. In the supplied exposure shader, a zero or missing host input publishes b = 1.\n\n**Lifetime and ownership.** History and memory persist across frames, with read and write copies kept separate. The shader comments describe ping-ponging, but the owning code is not shown. Proposed: your pass owns both pairs, recreates them on resize, and raises reset for that frame.\n\n**Boundaries.**\n- Current-texel coordinates are clamped, so edge blocks repeat edge texels.\n- History taps are clamped.\n- The off-screen test uses motion only, without the jitter shift.\n- Guard out-of-range writes if your API does not discard them.",
+  "steps": [
+    "Stage 1, resources and reset: allocate the two history copies, two memory copies and the response image. A frame is reset if the CPU reset flag, the current exposure.a > 0.5, or a priming flag is set. Proposed: set priming on the first frame after enabling the detector mid-history.",
+    "Stage 2, per-thread gather: use an 8×8 workgroup with one thread per 2×2 render quad. For each of the four texels, store raw host luma to the new history, compute the current/previous 4-vector, and mark moving if reset, or |motion × renderSize| >= 0.05 px, or disocclusion >= 0.5. Save the quad's sum and moving flag to shared arrays, then barrier.",
+    "Stage 3, reductions: only after the barrier, return for threads outside the response image. Each remaining thread sums its aligned 2×2 group of quads (4×4 pixels) and its aligned 4×4 group (8×8 pixels), taking the maximum of the moving flags.",
+    "Stage 4, memory: every thread reads both of its old memory blocks and computes M from the values before this update. Only the top-left thread of each block writes. Moving or all-zero memory is filled with the current mean. Otherwise shift all slots by one, insert the mean in slot 0 and drop slot 7.",
+    "Stage 5, resolve: apply the gated smoothstep at both scales, store the maximum, then make the newly written history and memory the next frame's inputs."
+  ],
+  "integration": "**Proposed order.** The files do not show the frame schedule, so derive it from data dependencies:\n- Produce this frame's exposure, motion and disocclusion before the detector.\n- Run the detector before anything that reads its response.\n- Swap history, memory and exposure copies only after all their readers finish.\n\n**Proposed dispatch.** ceil(ceil(W/2)/8) × ceil(ceil(H/2)/8) workgroups.\n\n**Observed values.** Memory has 8 slots. The jump gain is 1.5, the stillness threshold 0.05 render px, the floors 0.08 and 0.04, and the contrast gain 0.35.\n\n**Proposed use of the output.** For temporal accumulation with current-frame weight alpha, sample the response R and use alphaFinal = lerp(alpha, max(alpha, 0.5), R). The 0.5 is an untuned starting value; adjust it against ghosting and flicker.\n\n**Fallbacks.** If the detector is disabled, feed R = 0. On reset, comparisons are neutral, so R = 0, and every memory block restarts.\n\n**Exposure (observed, optional).** The supplied auto-exposure targets 0.18 / host-independent average luma, clamped to [0.02, 8]. It adapts by 1 − 2^(−2.5·dt), with dt in seconds, only when the error exceeds 0.0625 stop. It also supports manual and external overrides. The detector needs only the resulting record.",
+  "cost": "**Per thread, derived upper bound on a normal frame.**\n- 28 texture loads for the four texels (colour, motion, mask and four history taps each), plus 2 exposure loads and 2 memory loads: 32 in total.\n- 4 history writes and 1 response write.\n- 20 shared-sum reads and 20 moving-flag reads for the reductions.\n- A memory write on 1/4 of threads (4×4) and on 1/16 of threads (8×8).\n\nShared memory is 64×16 B + 64×4 B = 1280 B.\n\n**At 1920×1080.**\n- Response: 960×540, 2,073,600 B.\n- History: 8,294,400 B per copy, 16,588,800 B for two.\n- Memory: 480×405 texels, 3,110,400 B per copy, 6,220,800 B for two.\n- Dispatch: 120×68 = 8,160 groups.\n\nThese figures exclude API alignment and input images.\n\n**Profiling plan.** Time the pass with GPU timestamps on still, panning, reset and light-step scenes at your target resolutions. Compare against a build with memory disabled (M = 1) to get its time cost and its effect on false positives. No timing has been measured for this guide.",
+  "risks": "- **Still edges light up.** Check the jitter-delta sign and units, and the motion direction. Visualise P against C, and confirm you compare block means rather than per-texel ratios.\n- **A light step is hidden after enabling the detector.** Zeros may have been pushed into memory instead of restarting it. Dump the eight slots.\n- **Response jumps when exposure changes.** Check H, the use of the same K on both sides, and that memory divides out both K and host.\n- **Memory never helps.** The moving flag may be stuck, perhaps because UV motion was not multiplied by render size, or the images were not swapped.\n- **Garbage at frame edges.** Check the post-barrier guard, coordinate clamps and the coarse row offset. Do not return some threads before the barrier.\n- **Small or thin features are missed.** This is a tradeoff of block averaging and the contrast floor. Inspect cv for each block.\n- **A real change is suppressed.** A value inside the remembered range with a jump no larger than 1.5·F reads as recurrence. Visualise M.",
+  "fixture": "**Input.** An 8×8 render with K = 1, host = 1 in both frames, zero motion, zero jitter delta, d = 0 and no reset. Every history texel is 0.2 and every current texel is 0.22. All memory slots hold 0.2.\n\n**Calculation.**\n- Every tap is 0.2, so P = 0.2 and C = 0.22. Variances and cv are 0, within float error.\n- r before the memory limit is 1 − 0.2/0.22 = 0.090909.\n- F = 0 and the jump is about 0.091, so M = 1.\n- 4×4: t = (0.090909 − 0.08)/0.16 = 0.068182. t²(3−2t) = 0.013312.\n- 8×8: t = (0.090909 − 0.04)/0.08 = 0.636364. t²(3−2t) = 0.699474.\n\n**Expected.** All 16 response texels are 0.6995 ± 0.001. Each updated memory block holds about 0.22 in slot 0 and about 0.2 in slots 1–7. The new history is 0.22 everywhere.\n\n**Recurrence variant.** Set current to 0.25 and memory, newest first, to alternate 0.2 and 0.25. F is about 0.2 and the jump about 0.2, which is at most 0.3. The value lies inside the range, so M = 0 and the response is 0, although previous luma is still 0.2.",
+  "test": "These are proposed tests; none has been run. Use an absolute tolerance of 0.001, allowing for half-float rounding.\n\n**Normal.**\n- Run both fixture variants and require the stated outputs.\n- Change current luma to 0.4 with constant memory at 0.2. Require a response of 1.\n\n**Boundary.**\n- Reset: response 0, and all slots equal the current mean.\n- All-zero memory with current 0.22 and history 0.2: M = 1, response 0.6995, and memory is refilled with 0.22.\n- All-zero memory with black current and black history: M = 0, response 0, and memory stays zero.\n- Motion of 0.049 px keeps memory active. Motion of 0.051 px restarts it. Avoid testing exact float equality at 0.05.\n- At render sizes such as 9×7, require no out-of-bounds access and the stated image dimensions.\n\n**Regression.**\n- Change host from 1 to 2 while current host luma goes from 0.2 to 0.4. Require response 0 and a stored mean still near 0.2.\n- Start from zeroed memory for one frame at 0.4, then drop to 0.2 on a still view. Require memory to have refilled with 0.4 and the second frame's response to be 1.\n- Replay a still jittered scene, then a light step. Record false-positive pixel fraction and step response. Set your acceptance thresholds from a reviewed baseline.",
+  "evidence": [
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 137,
+      "end": 187,
+      "symbol": "lumaPair"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 189,
+      "end": 225,
+      "symbol": "memoryDistance"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 227,
+      "end": 250,
+      "symbol": "memoryUpdate"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 252,
+      "end": 272,
+      "symbol": "scaleResponse"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 282,
+      "end": 311,
+      "symbol": "frameReset"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 313,
+      "end": 366,
+      "symbol": "coarseMean"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 98,
+      "end": 128,
+      "symbol": "SHADING_MEMORY_JUMP_GAIN"
+    },
+    {
+      "path": "packages/core/src/shaders/shadingChange.ts",
+      "start": 46,
+      "end": 58,
+      "symbol": "rgba32uint"
+    },
+    {
+      "path": "packages/core/src/shaders/luminancePyramid.ts",
+      "start": 54,
+      "end": 96,
+      "symbol": "hostPreExposure"
+    },
+    {
+      "path": "packages/core/src/shaders/luminancePyramid.ts",
+      "start": 21,
+      "end": 50,
+      "symbol": "ADAPT_DEADBAND_STOPS"
+    }
+  ],
+  "files": [
+    "packages/core/src/shaders/shadingChange.ts#L137-L187",
+    "packages/core/src/shaders/shadingChange.ts#L189-L225",
+    "packages/core/src/shaders/shadingChange.ts#L227-L250",
+    "packages/core/src/shaders/shadingChange.ts#L252-L272",
+    "packages/core/src/shaders/shadingChange.ts#L282-L311",
+    "packages/core/src/shaders/shadingChange.ts#L313-L366",
+    "packages/core/src/shaders/shadingChange.ts#L98-L128",
+    "packages/core/src/shaders/shadingChange.ts#L46-L58",
+    "packages/core/src/shaders/luminancePyramid.ts#L54-L96",
+    "packages/core/src/shaders/luminancePyramid.ts#L21-L50"
+  ],
+  "blobs": {
+    "packages/core/src/shaders/shadingChange.ts": "cbbaf5983bf4e5d40486c09f27783712a9529850",
+    "packages/core/src/shaders/luminancePyramid.ts": "988eb92a68fb6e11a35c506e37a0ceccb4b434e4"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 12,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:42:11.698Z"
+  },
+  "brief": "In-engine view of a still, textured stone wall as a warm lantern beam suddenly lights one broad patch. A thin cyan grid divides the wall into square blocks. Blocks whose brightness clearly jumped have bold amber outlines; unchanged blocks stay faint. A leader line from one amber block opens into eight similarly dark square swatches, the remembered history, followed after a gap by one bright swatch, the current value. Large shapes, strong contrast, no text or interface."
+}

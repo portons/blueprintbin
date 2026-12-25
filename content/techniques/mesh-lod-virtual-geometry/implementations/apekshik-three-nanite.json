@@ -1,0 +1,139 @@
+{
+  "id": "mesh-lod-virtual-geometry--apekshik-three-nanite",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "offline meshlet DAG builder",
+  "repo": "apekshik/three-nanite",
+  "sha": "b730aac13ab0ea67b75214613eea56c14151f6e5",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Repeatedly group 128-triangle clusters, simplify each group toward half with shared borders locked, and re-split it, storing nested bounding spheres and non-decreasing errors so a runtime can choose a consistent cut.",
+  "needs": "An indexed triangle mesh with positions, normals and UVs. From libraries already on hand (meshoptimizer is what the source calls), or your own code:\n- a meshlet splitter with per-meshlet bounding spheres;\n- an attribute-aware edge-collapse simplifier that accepts per-vertex lock and seam-protect flags and returns an error;\n- a lock-aware vertex-clustering simplifier;\n- a position-weld remap.\nThe library internals are not in the supplied file. GLB loading is optional.",
+  "mechanism": "**Why it works.** A group of clusters is simplified as one mesh. Positions shared with other groups stay fixed, so either side of a group border can change level independently. Regrouping at the next level can free earlier borders.\n\n**Preparation (observed).** Triangles with repeated indices are dropped and vertices compacted. A position remap gives coincident vertices one representative. If a vertex's UV differs from its representative's, that whole position gets protect flag 2. Normal-only seams are not flagged.\n\n**Clusters.** At most 128 triangles and 192 vertices, cone weight 0. Each leaf starts with error 0 and its own sphere.\n\n**Grouping.** With 16 or fewer clusters, all form one group. Otherwise:\n- Adjacency counts distinct welded positions. Each position links later clusters only to its first owner, not to each other.\n- Up to 5 greedy matching rounds run, smallest groups first. The partner maximizes w/sqrt(partner size), where w is the shared weight, with combined size at most 16. Matching stops early if nothing merges.\n- Groups with fewer than 4 clusters are sorted by Morton code and concatenated up to 16. The code uses 10 bits per axis of the first cluster's sphere centre, normalized to the mesh bounding box.\n\n**Simplification.** A position used by two or more current groups gets lock flag 1. The target index count is 3·floor(0.5·triangles).\n- Edge collapse uses weights 0.5 for normals and 0.1 for UVs, absolute error, permissive and clamped modes, and error limit max(0.15·R, 1e-6). R is the group sphere radius.\n- If more than 70% of indices remain, the protect bits are cleared (locks kept) and vertex clustering runs with relative error limit 1. It is used only if non-empty and smaller. Its error is e·meshScale·2, and the 0.15·R cap does not apply to it.\n- An optional edge limit (off by default) takes, per triangle, max(shortest², longest²/4). It takes the maximum over the group, and clamps error to sqrt(that)·limit.\n\n**State transitions.** If the result is empty or keeps more than 85% of indices, each member's failure count rises. A member with two failures, or any member when there is only one group, retires to the root. Others stay in the pool.\n\nOtherwise:\n- group error = max(simplifier error, members' errors);\n- group sphere = merge of the members' LOD spheres;\n- members are consumed by this group;\n- the result is re-split into clusters that record this group as their source and inherit its sphere and error.\n\nThe loop ends when one cluster or fewer remains, or no group progresses. Leftovers join root group 0, whose error is infinite.\n\n**Sphere merge.** Start with the first sphere. For each next one at centre distance d: keep the current sphere if it contains the other; take the other if it contains the current one; else R' = (d+r+R)/2 and move the centre toward the other by R'−R. Finally multiply the radius by 1.0001.",
+  "differs": "Compared with Bevy's METIS partitioning into groups of about 8, this builder uses greedy pairwise matching up to 16 with Morton chaining, so it needs no graph partitioner but gives rougher groups. It adds a vertex-clustering fallback for stalled seams, trading topology and UV fidelity for further reduction. The three.js and niagara summaries describe whole-object LOD chains; this builds a cluster DAG that allows mixed detail within one mesh. Pick it for a small offline tool handling seam-heavy meshes.",
+  "contract": "**Space and units.** Meshes are merged into world space. Errors and radii are world-length units. Only the first material is kept.\n\n**Vertices.** Position is 3×f32, normal 4×signed byte (xyz scaled by 127, fourth unused), UV 2×f32: 24 bytes in total. Simplification creates no new vertices here; cluster indices point into the source set.\n\n**Indices and clusters.** Indices are u32 and global. Per cluster:\n- its own sphere (4×f32), for culling;\n- 4×i32: first index, index count, source group (−1 for a leaf), level.\n\n**Groups.** Each has 5×f32 (LOD sphere, error). The root error is written as 3.0e38. A memberOff array of length G+1 plus memberIds lists the clusters each group consumes. A cluster's consuming group is therefore found by inverting these lists.\n\n**LOD bounds.** The source-side LOD sphere and error come from the source group, not the cluster's own sphere. A leaf has error 0.\n\n**Order and ownership.** Clusters are sorted coarsest level first, and vertices numbered by first use. Each level threshold is then a prefix of both buffers, recorded as indexEnd and vertexEnd. The builder owns all arrays until it writes a binary file (sections padded to 4 bytes) and JSON offsets. The result is immutable.\n\n**Extras.** The source can also append separate discrete LODs; the DAG does not need them.",
+  "steps": [
+    "Prepare: load and transform the mesh, drop repeated-index triangles, compact vertices, build the position remap and the UV-seam protect flags, and compute the bounding box.",
+    "Cluster: split into meshlets of at most 128 triangles and 192 vertices. Convert local indices to global ones, compute spheres, and set source −1, error 0, LOD sphere = own sphere, failures 0.",
+    "Group: build first-owner adjacency over welded positions, run the capped greedy matching, then chain small groups by Morton code.",
+    "Lock: scan all groups of this round and flag every welded position seen by two different groups.",
+    "Simplify each group: make a compact local mesh, combine flags per vertex (lock bit OR protect bit), run collapse, then the clustering fallback if needed. Accept or reject by the 85% rule.",
+    "Link: on acceptance, append the group, assign members to it and re-split the output. Loop, then put leftovers in the root.",
+    "Serialize: sort by descending level (ties by creation order), remap member IDs, renumber vertices by first use and write the arrays."
+  ],
+  "integration": "**Observed.** The file header states the runtime rule: draw a cluster when proj(source) ≤ t < proj(consumer). The projection, threshold and traversal are not in the supplied file.\n\n**Proposed runtime.**\n1. Each frame, after updating the camera, compute f = viewportHeight/(2·tan(fovY/2)) in pixels.\n2. For a group, proj = error·f / max(distance(camera, centre) − radius, near), with distance and lengths in the same space.\n3. Use proj = 0 for source −1 and infinity for the root.\n4. Draw iff projSource ≤ t and projConsumer > t, with t starting at 1 px (tune 0.5–4).\n5. Then frustum-cull with the cluster's own sphere and submit its index range.\n\nBecause the consumer sphere contains the source sphere and its error is no smaller, this projection is monotonic. Under uniform instance scale, scale centre, radius and error together. Non-uniform scale needs a conservative choice.\n\n**Proposed streaming fallback.** Keep the coarsest prefix resident. If finer data is missing, do not just hide clusters. Treat the group that would need them as acceptable, and apply that decision to all its members and replacement clusters together.\n\n**Observed build tunables and defaults.** Seam fallback threshold 0.7, error cap 0.15, normal weight 0.5, UV weight 0.1, edge limit 0. Group size 16, ratio 0.5 and stall ratio 0.85 are constants. An optional source pre-reduction is off by default.\n\n**Proposed fix for retired clusters.** A retired cluster leaves the pool, so later lock passes no longer see its border. Also permanently lock every welded position it uses, so neighbours cannot move that border and open cracks.",
+  "cost": "**Derived estimate** for T = 1,000,000 source triangles, about 500,000 vertices, ideal full clusters and halving every level:\n- Leaf clusters: about 7,813. All levels: about 15,600.\n- Total triangles: about 2T, so 6M u32 indices = 24 MB.\n- Vertices: 500,000 × 24 B = 12 MB.\n- Cluster records: 32 B each plus a 4 B member ID, about 0.56 MB.\n- Groups: about 1,000 if full, a negligible size at 24 B each including the offset.\n\nStalls, seams and partial clusters raise these figures.\n\n**Build work.** Each level processes its pool's triangles once through grouping and locking, and once or twice through simplification. The source also allocates arrays of length V on every level.\n\n**Profiling plan (proposed).** Time clustering, grouping, collapse, fallback and writing separately. Record per level: cluster fill, triangles in and out, stuck and fallback counts, and error/R median and maximum. Measure peak memory. No performance was measured for this guide.",
+  "risks": "**Cracks between a root-retired cluster and coarser neighbours** (derived from the code). Its borders drop out of later lock sets. Diagnose by comparing border edges across mixed cuts; use the permanent lock above.\n\n**Holes, UV smearing or popping in one area.** The clustering fallback ignores topology and UV charts, and doubling its error is a heuristic, not a bound. Visualize which groups used it.\n\n**Coarsest cut stays heavy.** Locked borders or protected seams stall groups until they retire. Check the root triangle count and stuck count.\n\n**Fragmented groups.** First-owner adjacency under-counts links at positions shared by three or more clusters. Morton chaining can also join disconnected islands. Log group connectivity.\n\n**Error looks too small.** The optional edge limit can lower the error below what attribute distortion needs. Leave it off while validating.\n\n**Inward normals on mirrored meshes without normals** (derived). Generated normals use the original winding with already mirrored positions. Generate them from the flipped indices instead.\n\n**Wrong transitions.** Using a cluster's own sphere for LOD, not the group's, breaks the shared decision.",
+  "fixture": "The simplifier outputs below are hypothetical stub values. Two clusters of 128 triangles each:\n- A is a leaf: LOD sphere (0,0,0; r=1), error 0.\n- B has a source group: LOD sphere (4,0,0; r=1), error 0.1.\n\n**Merge.** d = 4, R' = (4+1+1)/2 = 3, centre (2,0,0), radius 3.0003. Error cap = 0.450045.\n\n**Simplify.** There are 768 indices and the target is 384. The collapse stub returns 600, above 537.6, so the fallback runs. It returns 390 indices, relative error 0.02, mesh scale 6. Its error is 0.02×6×2 = 0.24. Since 390 ≤ 652.8, accept. Group error = max(0.24, 0, 0.1) = 0.24.\n\n**Cut (proposed projection).** Viewport 1080, fovY 60°, so f = 935.307; t = 1.\n- Camera at (2,0,103.0003): group distance − radius = 100, so proj = 2.2447. A has source projection 0. B's is 93.5307/102.0197 = 0.9168. Draw A and B, not the replacements.\n- Camera at (2,0,303.0003): group proj = 0.7482. Draw the replacement clusters (their consumer is the root), not A or B.\n\nAssume A and B's consumer is this new group.",
+  "test": "These are proposed and have not been run.\n\n**Normal.** On a welded grid of a few thousand triangles:\n- every cluster is within 128 triangles and 192 vertices;\n- every group has at most 16 members;\n- every cluster appears in exactly one member list;\n- every consumer sphere contains its members' LOD spheres, within float tolerance, and its error is at least theirs.\n\n**Cut.** For many cameras and thresholds, no source group's outputs and inputs are both drawn. Border edges of the cut match the original open boundary after position welding.\n\n**Boundary.**\n- A mesh of 128 triangles or fewer that yields one cluster: no groups beyond the root, source −1, drawn at every distance.\n- Coincident spheres: no division by zero.\n- An all-stuck stub: the loop terminates and every cluster is in the root.\n- A stub result of exactly 85% is accepted; one triangle more is rejected.\n- Exactly 70% retained does not trigger the fallback.\n\n**Regression.**\n- The fixture values above, to 1e-3.\n- Two adjacent patches where one stalls twice: the retired border must remain unchanged.\n- A mirrored mesh without normals: normals point outward.\n- A UV-seam sphere: record root triangle count and fallback count, and compare them between builds.\n- Level prefixes: no index before indexEnd reaches vertexEnd or beyond.",
+  "evidence": [
+    {
+      "path": "src/build.js",
+      "start": 10,
+      "end": 18,
+      "symbol": "MAX_TRIS"
+    },
+    {
+      "path": "src/build.js",
+      "start": 84,
+      "end": 97,
+      "symbol": "faceNormals"
+    },
+    {
+      "path": "src/build.js",
+      "start": 152,
+      "end": 178,
+      "symbol": "generatePositionRemap"
+    },
+    {
+      "path": "src/build.js",
+      "start": 181,
+      "end": 192,
+      "symbol": "mergeSpheres"
+    },
+    {
+      "path": "src/build.js",
+      "start": 195,
+      "end": 207,
+      "symbol": "buildMeshlets"
+    },
+    {
+      "path": "src/build.js",
+      "start": 210,
+      "end": 246,
+      "symbol": "partition"
+    },
+    {
+      "path": "src/build.js",
+      "start": 247,
+      "end": 262,
+      "symbol": "small"
+    },
+    {
+      "path": "src/build.js",
+      "start": 270,
+      "end": 285,
+      "symbol": "locked"
+    },
+    {
+      "path": "src/build.js",
+      "start": 298,
+      "end": 318,
+      "symbol": "simplifySloppy"
+    },
+    {
+      "path": "src/build.js",
+      "start": 319,
+      "end": 332,
+      "symbol": "EDGE_LIMIT"
+    },
+    {
+      "path": "src/build.js",
+      "start": 335,
+      "end": 356,
+      "symbol": "STUCK"
+    },
+    {
+      "path": "src/build.js",
+      "start": 376,
+      "end": 409,
+      "symbol": "newV"
+    },
+    {
+      "path": "src/build.js",
+      "start": 415,
+      "end": 446,
+      "symbol": "groupF"
+    }
+  ],
+  "files": [
+    "src/build.js#L10-L18",
+    "src/build.js#L84-L97",
+    "src/build.js#L152-L178",
+    "src/build.js#L181-L192",
+    "src/build.js#L195-L207",
+    "src/build.js#L210-L246",
+    "src/build.js#L247-L262",
+    "src/build.js#L270-L285",
+    "src/build.js#L298-L318",
+    "src/build.js#L319-L332",
+    "src/build.js#L335-L356",
+    "src/build.js#L376-L409",
+    "src/build.js#L415-L446"
+  ],
+  "blobs": {
+    "src/build.js": "f35d8b36d43bd8fb7f1d63b05b6b7b2e8018deff"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:09:47.098Z"
+  },
+  "brief": "A weathered stone guardian head, three-quarter view, in a neutrally lit engine viewport. Thin lines divide its surface into small triangle clusters. One large cheek patch, merged from neighbouring clusters, stands out: a bright amber outline with pinned vertex dots marks its locked border. Inside, triangles are visibly half as dense, re-split into newly tinted clusters. A faint ghost of the original dense patch floats just outward, its identical amber rim joined by hair-thin guides."
+}

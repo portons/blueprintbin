@@ -1,0 +1,195 @@
+{
+  "id": "shadow-maps--hh-hang-spark-shadow--alpha-clipped-gaussian-splat-casters",
+  "technique": "shadow-maps",
+  "variant": "alpha-clipped Gaussian splat casters",
+  "repo": "hh-hang/spark-shadow",
+  "sha": "87acb5734b261a5a42d728dd60a94f3e9b59ab92",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Draw each Gaussian as a light-space quad, keep only texels where its opacity-weighted falloff passes a threshold, and write a tilted per-splat depth into a separately managed shadow map.",
+  "needs": "You need:\n- Instanced quad drawing, a vertex stage that can fetch per-splat data, fragment discard and fragment depth output.\n- A depth texture you can render to and sample later.\n- Per splat: centre, three standard deviations, unit quaternion (x,y,z,w) and opacity.\n- An object-to-view matrix and a view-to-clip matrix for the light.\n- A separate receiver shader that samples the map. The supplied files call one but do not include it.",
+  "mechanism": "**Observed: footprint.** Each instance is a quad with corners at ±1, drawn as two triangles. The corner is multiplied by 3 to give g in [-3,3]². Each of the three scaled local axes is rotated by the splat quaternion, then by the 3×3 part of the model-view matrix, then projected with w=0.\n\nWith centre clip position c and projected axis h, the axis derivative in normalized device coordinates (NDC) is d = (h.xyz − (c.xyz/c.w)·h.w)/c.w. Collect the three x components into vector X, the y components into Y and the z components into Z.\n\nThe screen covariance, for a map or face of W×H texels, is:\n- A = X·X + 0.35·4/W²\n- B = X·Y\n- C = Y·Y + 0.35·4/H²\n\nThe added terms equal a variance of 0.35 texel², so tiny or edge-on splats keep some area.\n\nA Cholesky factor is taken: l = √max(A,1e-12), m = B/l, n = √max(C−m²,1e-12). The NDC corner offset is (l·gx, m·gx+n·gy). In the fragment stage, q = |g|² is therefore the squared Mahalanobis distance.\n\n**Observed: depth.** Set zx = (Z·X)/l and zy = (Z·Y − m·zx)/n. The stored depth is (c.z/c.w + zx·gx + zy·gy)·0.5 + 0.5. This is the Gaussian's conditional mean depth at that screen offset, using the regularized covariance. It gives each splat a tilted plane instead of a flat depth.\n\n**Observed: clipping.** The vertex stage moves the instance off screen when c.w ≤ 0, opacity a < τ, or centre, scale, quaternion or opacity is NaN or infinite (opacity, centre, scale and quaternion are all checked).\n\nA fragment is discarded if q > 9 or a·exp(−q/2) < τ. It is also discarded if its depth is ≤ 0 or ≥ 1. The default τ is 0.35.\n\nOpacity is tested one splat at a time. Several faint overlapping splats never add up to an occluder.\n\nAll four corners keep the centre's z and w. Under ordinary hardware clipping, a centre outside near/far therefore removes the whole quad, even if part of the Gaussian lies inside.\n\n**Observed: data selection.** The source is the renderer context's splat set when the object is not paged, its LoD is not disabled and context LoD is on. Otherwise it is the object's own splat set, packed set or extended set, in that order. The instance count comes from the paged object, the context or the source.\n\nFor a non-paged LoD source, the instance index i is first remapped through an unsigned integer texture. The texel is x = (i>>2)&4095, y = i>>14, and the component is i&3.\n\n**Limits.** The data fetch itself belongs to the Spark library. Shadow lookup, filtering and mesh casters are called from these files but implemented elsewhere.",
+  "differs": "Unlike the Filament entry, which centres on atlas allocation and fitting shadow cameras to receivers, this one takes the light camera largely from the host and focuses on rasterizing Gaussian casters. Unlike the moment-map entry, it stores one hard depth per texel using a per-splat opacity cutoff and a tilted depth plane. Pick it for splat casters where cutout silhouettes are acceptable and accumulated translucency is unnecessary.",
+  "contract": "**Spaces.** Splat data is in object space. The covariance is in light NDC. The stored depth is in [0,1], exclusive at both ends for splat fragments, using the conventional −1..1 NDC z mapping with reversed depth turned off. τ must be finite and in (0,1]. Opacity is unitless.\n\n**Output.** The product is a depth attachment with unsigned-integer depth type and nearest filtering. A colour attachment also receives the depth value, and the map is cleared with white colour and alpha 1. The receivers are handed the depth texture.\n\n**Sizes.** A directional or spot light uses W×H. A point light uses one 3W×2H atlas. Face k sits at x = (k mod 3)·W, y = floor(k/3)·H. Faces are ordered +X, −X, +Y, −Y, +Z, −Z, with up vectors −Y, −Y, +Z, −Z, −Y, −Y. The field of view is 90°, aspect 1. Far is the light distance, or the existing camera far if the distance is zero. W, H and the atlas dimensions must not exceed the device texture limit.\n\n**Owners and lifetime.** The shadow manager owns the render target, the private scene and camera, and one depth geometry and material per registered splat object. The splat data stays with its original owner. Removing an object disposes its depth resources. Disposing the manager removes all registrations and releases the target.",
+  "steps": [
+    "Build the quad: four corners at (±1,±1,0), two triangles, instance count equal to the currently selected splat count. Disable object frustum culling.",
+    "Fetch splat i in the vertex shader, applying the LoD index indirection if your data needs it. Cull invalid, faint or behind-light splats by emitting an off-screen position such as (2,2,2,1).",
+    "Project the three axes, form the regularized covariance, factor it, offset the corners and pass g, opacity and (centre NDC z, zx, zy). Opacity and depth coefficients are flat-interpolated.",
+    "In the fragment shader apply the radius and opacity tests, evaluate and range-check the depth, and write it to fragment depth and colour. Use depth test, depth write and no face culling.",
+    "Create the depth target and render into it: save the renderer state, disable XR and auto-clear, force non-reversed depth, set white clear colour, upload map size and τ, clear once, draw one view or six atlas tiles, and restore the state even on error.",
+    "Add caching and lifecycle handling, then connect your receiver to the depth texture and the light matrix."
+  ],
+  "integration": "**Observed update order, before the main render:**\n1. Validate the sizes and resize the target.\n2. Update the light camera and compute lightMatrix = projection × view. Point lights use face 0 for this change check.\n3. Mark the map dirty if that matrix or the camera layer mask changed.\n4. For each splat object, hide it if it has no source, or is paged without a pager.\n5. Rebuild geometry and material if none exists, data was invalidated or the source object changed.\n6. For paged or LoD objects, refresh the instance count and mark dirty on every update.\n7. Track the world matrix, layer mask and visibility. Visibility is castShadow and the visible flags of the object and all its ancestors.\n8. Render only if the light casts shadows and the map is dirty. Then remember the matrix and layers.\n9. Push the receiver parameters.\n\n**Other triggers.** A threshold change, resize, registration change, context restore or explicit invalidation also dirties the map. Call invalidation after editing splat data in place. The shader program's fetch data is refreshed before each draw.\n\n**Receiver values observed being forwarded:** shadow intensity (zero if the light or object opts out), bias, radius, near/far, light position and direction, spot cone cosines, distance, texel size 1/W and 1/H, and the light matrix after a render.\n\n**Proposed for your engine (not taken from the files).** The supplied lines set neither a depth clear value nor a depth compare function. Set them explicitly: clear depth to 1 and use less-or-equal.\n\nAs a first receiver, project the world point with lightMatrix and remap xyz from −1..1 to 0..1. Treat outside-map points as lit. Call a point lit when its depth ≤ stored depth + b, with b = 0.001 as a starting value to tune. For point lights, choose the face by the dominant axis of the light-to-point vector, rebuild that face matrix and remap uv into its tile.\n\nKeep τ = 0.35 at first. Lowering it widens and fills casters. Raising it thins them.",
+  "cost": "**Vertex work per redraw.** N instances × F views × 4 unique vertices, with F = 1, or 6 for point lights. Each view submits all N instances.\n\n**Raster work.** A splat's quad covers about 9·W·H·l·n texels before clipping. The surviving ellipse area is π·q_max·√det(Σ_texel), where q_max = min(9, 2·ln(a/τ)) and Σ_texel is the covariance in texel units. At a = 1 and τ = 0.35, q_max ≈ 2.10. The quad is then much larger than the kept area, and many fragments are discarded. Writing fragment depth and discarding typically limits early depth rejection.\n\n**Memory, assuming 4 bytes of depth plus 4 bytes of colour per texel** (the colour format is a library default, not set here):\n- A 2048² map uses about 32 MiB.\n- A point light with 1024² faces has 6,291,456 texels, about 48 MiB.\n\n**Profiling plan (not yet run).** Time the shadow pass on the GPU while sweeping N, W, τ and F. Count redraws for a static and an LoD scene. Then try a tighter quad with half-width √q_max in place of 3, and check that the image is identical. This tighter quad is a proposal, not an observed feature.",
+  "risks": "- **Holes or missing faint surfaces:** per-splat thresholding does not accumulate opacity. Lower τ and inspect the opacity distribution.\n- **Splats vanish near the near or far plane:** clipping follows the centre depth. Widen the light depth range.\n- **Acne or detached shadows:** splat planes overlap at slightly different depths. Visualize the map and tune bias.\n- **Shimmer:** nearest sampling, hard discard and LoD changes can all cause it. Freeze LoD to isolate the cause.\n- **Stale shadows:** splat data was edited without invalidation.\n- **Redraw every frame:** expected for paged or LoD objects.\n- **Stretched footprints close to a perspective light:** the projection is a first-order approximation at the centre. Compare with a more distant light.\n- **Corrupted main render:** state was not restored, especially render target, reversed depth or auto-clear.",
+  "fixture": "**Input.** W = H = 64, τ = 0.35, a = 0.8, centre NDC (0, 0, 0.2). The three projected axis derivatives are (0.1, 0, 0.02), (0, 0.1, 0) and (0, 0, 0.05). So X = (0.1,0,0), Y = (0,0.1,0) and Z = (0.02,0,0.05).\n\n**Covariance.** A = C = 0.01 + 1.4/4096 = 0.010341797 and B = 0. So l = n ≈ 0.101695 and m = 0. Then zx = 0.002/l ≈ 0.019667 and zy = 0.\n\n**Texel centre (34.5, 32.5).**\n- NDC offset is (0.078125, 0.015625).\n- g ≈ (0.768232, 0.153646).\n- q = 26/42.36 ≈ 0.613787.\n- Tested opacity is 0.8·exp(−q/2) ≈ 0.588583, so the fragment is kept.\n- NDC z = 0.2 + zx·gx ≈ 0.215109.\n- Stored depth ≈ 0.607554.\n\n**Texel centre (40.5, 32.5).** q = 290/42.36 ≈ 6.846. This is below 9, but tested opacity is about 0.026, so the fragment is discarded.\n\n**Cutoff.** q_max = 2·ln(0.8/0.35) ≈ 1.6534.",
+  "test": "These checks are proposed and have not been run.\n\n- **Normal:** render the fixture and read both texels. The first depth should match 0.607554 within 1e-5 for a 24-bit or better depth readback. The second should keep the clear value you set.\n- **Opacity boundary:** a = 0.3499 draws nothing at τ = 0.35. a = 0.36 draws only near the centre.\n- **Degenerate size:** zero scales with a = 1, centred on a texel centre, still cover that texel.\n- **Invalid input:** NaN scale, c.w ≤ 0, or τ of 0 or above 1 must produce, respectively, no pixels, no pixels and a rejected setting.\n- **Indirection:** index 70000 maps to texel (1116, 4), component 0.\n- **Point atlas:** place one splat on each of the six axes. Each must appear in its specified tile.\n- **Caching regression:** a second update of a static non-LoD scene draws nothing. Moving the object or light, or changing τ, triggers exactly one redraw.\n- **State regression:** renderer target, cube face, mip, clear colour and alpha, auto-clear, XR and reversed-depth flags are unchanged after an update, including when a draw throws.",
+  "evidence": [
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 5,
+      "end": 15,
+      "symbol": "getDepthSource"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 18,
+      "end": 23,
+      "symbol": "createDepthGeometry"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 31,
+      "end": 43,
+      "symbol": "lodIndices"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 44,
+      "end": 49,
+      "symbol": "uAlpha"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 72,
+      "end": 80,
+      "symbol": "iOpacity"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 83,
+      "end": 92,
+      "symbol": "modelViewMatrix"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 93,
+      "end": 107,
+      "symbol": "depthInfo"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 116,
+      "end": 123,
+      "symbol": "gl_FragDepth"
+    },
+    {
+      "path": "src/ShadowMap.ts",
+      "start": 134,
+      "end": 137,
+      "symbol": "prepareFetchSplat"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 9,
+      "end": 18,
+      "symbol": "pointUps"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 41,
+      "end": 46,
+      "symbol": "depthBuffer"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 67,
+      "end": 68,
+      "symbol": "DepthTexture"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 119,
+      "end": 127,
+      "symbol": "dispose"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 135,
+      "end": 139,
+      "symbol": "alphaThreshold"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 159,
+      "end": 170,
+      "symbol": "targetWidth"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 173,
+      "end": 189,
+      "symbol": "lightMatrix"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 193,
+      "end": 221,
+      "symbol": "geometryDirty"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 222,
+      "end": 237,
+      "symbol": "castShadow"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 298,
+      "end": 325,
+      "symbol": "renderDepth"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 348,
+      "end": 354,
+      "symbol": "updatePointCamera"
+    },
+    {
+      "path": "src/SparkShadow.ts",
+      "start": 356,
+      "end": 397,
+      "symbol": "setReversed"
+    }
+  ],
+  "files": [
+    "src/ShadowMap.ts#L5-L15",
+    "src/ShadowMap.ts#L18-L23",
+    "src/ShadowMap.ts#L31-L43",
+    "src/ShadowMap.ts#L44-L49",
+    "src/ShadowMap.ts#L72-L80",
+    "src/ShadowMap.ts#L83-L92",
+    "src/ShadowMap.ts#L93-L107",
+    "src/ShadowMap.ts#L116-L123",
+    "src/ShadowMap.ts#L134-L137",
+    "src/SparkShadow.ts#L9-L18",
+    "src/SparkShadow.ts#L41-L46",
+    "src/SparkShadow.ts#L67-L68",
+    "src/SparkShadow.ts#L119-L127",
+    "src/SparkShadow.ts#L135-L139",
+    "src/SparkShadow.ts#L159-L170",
+    "src/SparkShadow.ts#L173-L189",
+    "src/SparkShadow.ts#L193-L221",
+    "src/SparkShadow.ts#L222-L237",
+    "src/SparkShadow.ts#L298-L325",
+    "src/SparkShadow.ts#L348-L354",
+    "src/SparkShadow.ts#L356-L397"
+  ],
+  "blobs": {
+    "src/ShadowMap.ts": "9da0aed80b939e54df6af2f2bc3e618de91dab35",
+    "src/SparkShadow.ts": "e0cb7a8ff8415d168c82d96015e53e833db8ff7a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:44:09.748Z"
+  },
+  "brief": "In-engine view: a fuzzy Gaussian-splat fern under one low, hard light casts a crisp leaf-shaped shadow on a plain pale floor. Thin cyan overlay: one oversized soft splat ellipse on a frond, tilted in depth, with a sharp inner ellipse marking its opacity cutoff. Fine light rays trace only that inner rim and land as a matching solid ellipse beside the fern's shadow; the faint outer halo casts nothing. High contrast, uncluttered, no text, numbers, logos or interface."
+}

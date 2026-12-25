@@ -1,0 +1,154 @@
+{
+  "id": "ground-deformation--guzhezao-sandcove",
+  "technique": "ground-deformation",
+  "variant": "GPU sand heightfield with grains",
+  "repo": "guzhezao/sandcove",
+  "sha": "17dc2910dc895ceeb7a39a0bbc88c33da928d1a5",
+  "tech": "TypeScript",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A ping-pong compute heightfield lets swept tool contacts cut or pile sand, relaxes steep slopes with outflow-limited eight-neighbour flux, and moves small height amounts into ballistic grains that later redeposit through an atomic fixed-point buffer.",
+  "needs": "You need compute shaders with storage buffers, 32-bit integer atomics and memory barriers between dispatches; a fixed-timestep loop; tool input giving previous and current position, radius, pressure, velocity and mode; and a heightfield renderer plus point or instanced grain rendering, both of which you write yourself. The supplied files omit the config values, the depth-scale function, rendering and the wave-reset shader.",
+  "mechanism": "OBSERVED. Each cell holds (height h, activity a, velocity vx, vz). One substep runs four dispatches in order: contact (only if contacts exist), transport, grain animation, integrate. Then the state buffers swap.\n\nContact. For each swept segment, find the closest point to the cell centre; t is the clamped segment parameter and d is the distance divided by radius r. Dig coverage is c = clamp((1−d)·r·μd·0.9/D, 0, 1), where μd is the dynamic repose slope and D the maximum dig depth. Other modes use c = max(0, 1−d²)². The contact with the largest c·pressure p wins. Its p, mode, depth scale, velocity, radius and reference height (interpolated by t) are stored. Water mode writes zero contact and pressure, so it does not move sand. A \"shell\" falloff, 1−smoothstep(0.9, 1.55, d), is also stored but these shaders never read it.\n\nImpact strength is I = smoothstep(s0, s1, speed)·p·c^1.75. Penetration is P = min(D, c·min(1, p/0.75)·D·held + I·K), where held = mix(0.8, 1, clamp((scale−1)/(scaleMax−1), 0, 1)) and K is the impact indentation. The dig coverage formula gives cut banks a slope below μd, so they tend not to slump back.\n\nTransport. For each in-bounds neighbour n, friction μ = mix(static repose, μd, clamp(35·max(a, a_n), 0, 1)). Excess is e = max(0, h − h_n − μ·Δ·L), with cell size Δ and L = 1 or √2. Flux is f = e·min(dt·rate, 0.12)·w, with w = 2/3 axial and 1/6 diagonal. The weights sum to 10/3, so the combined coefficient is at most 0.4, which suppresses checkerboard overshoot. All eight fluxes are then scaled so their sum does not exceed h − floor.\n\nImpact budget. Also in transport: if digging, cut = max(0, h − max(floor, base − P)). Each cell offers min(0.01·(h−floor), 0.012·cut·I) of height to grains, stored as an integer in units of 1e-9.\n\nGrains. A grain stores position, mass (in cell-height units), velocity and a signed age; a negative age marks an impact grain. A dead grain reuses the age slot as a retry counter. Impact grains claim from the budget. Other dead grains may lift from agitated cells. Either way the mass is atomically subtracted from an exchange buffer. A landing grain adds its mass back.\n\nIntegrate. New height = h + inflow − outflow + exchange + pile deposit − cut. Exchange is read and zeroed atomically. Because grains run before integrate, this step's emissions and landings apply immediately. Transport and grain exchange conserve height apart from rounding and floor clamping. Digging deliberately discards sand and piling creates it.",
+  "differs": "The folio-2025 entry renders wheel and chassis trails into a moving 512² mask that scales terrain elevation; its described mechanism moves no material. This one keeps a persistent simulated bed: tools cut or add height, slopes avalanche between neighbours, and grains carry height away and back. Pick it when piles, trenches and collapse must behave physically within a bounded grid. Pick the trail mask for cheap tracks over a large, camera-followed area.",
+  "contract": "Grid: Nx × Nz cells, row-major, with square cells of Δ = extent/Nx. Cell centre is (index + 0.5)·Δ − extent/2 on both axes. The source scene uses a separate row count, so the z range need not be symmetric. Heights and positions share one world length unit (gravity 9.81 implies metres), y is up, and grid y maps to world z.\n\nBuffers per cell: two states (4 floats each), flux (8 floats: axial and diagonal), contact (coverage, shell, velocity x, velocity z), pressure (1 float), metadata (mode, depth scale, base, radius), budget (1 atomic i32), exchange (1 atomic i32). Grains are 8 floats. The solver owns and destroys all of them.\n\nNeighbour order: (−1,0), (1,0), (0,−1), (0,1), (−1,−1), (1,1), (1,−1), (−1,1). The opposite of direction k is k XOR 1.\n\nBoundaries: missing neighbours carry no flux, so the walls are closed. Grains are clamped one cell inside the half extent.\n\nLifetimes: flux and budget are rewritten every substep. Contact data is stale when the contact count is zero, so every reader must check the count. State persists until reset. The output is the current state buffer for height, activity and velocity, plus the grain buffer (mass 0 means inactive).",
+  "steps": [
+    "Allocate the buffers. Initialise both states to h = depth + 0.00015·(hash−0.5) + 0.0004·sin(31x + sin 23z)·sin 27z, with zero activity and velocity. Zero the grains, budget and exchange. A custom terrain instead writes terrain(x,z) to both states and uses it as the tool reference height.",
+    "Implement transport and integrate with no tools. Transport writes all eight outgoing fluxes. Integrate reads neighbour n's flux in direction k XOR 1 as its inflow from direction k. Verify conservation before going on.",
+    "Add the uniforms and contact pass: grid (Nx, Δ, extent, dt), physics (depth, floor, static repose, dynamic repose), tool (count, pile height, rate, dig depth), then three 4-vectors per contact: (from, radius, pressure), (to, depth scale, mode), (velocity, base at from, base at to). Keep only active contacts with p > 0, up to the maximum.",
+    "Add digging and piling in integrate, using the rules under integration.",
+    "Add grain flight, bounce and landing with atomic deposit into the exchange buffer.",
+    "Add the two emitters (impact claim and agitated-bed lift), then connect velocity and activity to shading."
+  ],
+  "integration": "OBSERVED RULES.\nPile: remaining R = max(0, base + H − h), with H the pile height. Deposit = min(R, c·p·pileRate·clamp(H/0.014, 0.4, 5)·dt·smoothstep(0, 0.4H, R)). Base and c come from the contact pass.\nDig: target = max(floor, base − P). Response β = mix(1−e^(−24dt), 0.95, smoothstep(0.025, 0.12, speed)). Remove β·max(0, transported − target). Finally clamp height to at least floor.\nActivity: a' = max(a·e^(−10dt), (inflow+outflow)/dt, c·p·speed·0.004).\nVelocity: net = (V(out) − V(in))·Δ / max((h'−floor)·dt, 1e-7), where V sums flux times neighbour offset. Tool term = tool velocity·c·p·0.38/(1+0.3·speed). Store mix(old, net + tool, 0.4).\n\nGrain flight: impact grains first scale velocity by max(0, 1 − Cd·|v|·dt), with Cd = 2.35/max(cbrt(m/m_ref), 0.55). All grains then subtract 9.81·dt from vy, advance position and age. Surface height and gradient come from a two-triangle interpolation of the four surrounding cell centres, split where the fractional coordinates sum to 1. On y ≤ surface + 0.00014: if normal speed vn < −0.08 and age < 0.22, set y = surface + 0.00018, scale tangent velocity vt by max(0, 1 − 1.22·μd·|vn|/|vt|), and reflect the normal part times 0.22. Otherwise deposit the mass and deactivate.\n\nDead grains: increment the counter; seed = 991·index + counter, fed to a PCG-style integer hash giving values in [0,1]. Below, rN means the random value at seed+N.\nImpact emitter: if contacts exist and contact (index mod count) has nonzero speed response, set j = floor(index/count), s = j mod 256, cycle = floor(j/256). Forward offset = mix(−0.08, 1.08, (s mod 16 + random(seed+17·cycle+3))/16)·r. Lateral = mix(−1.05, 1.05, (floor(s/16) + random(seed+23·cycle+11))/16)·r. Measure from the segment end along the motion direction. If the cell has I > 0, request mix(mMin, mMax, r13): atomically subtract max(1, units), grant min(previous, request) if previous > 0, and refund the rest. Spawn at the cell centre, surface + 0.0003. Using that cell's tool speed u: direction = normalize(motion + 0.28·flux direction). Horizontal = direction·u·(0.42+0.38·r5) + side·(r31−0.5)·0.26·u. Vertical = 0.12 + u·(0.16 + 0.45·r7² + 0.62·r41⁹ + 0.30·min(uphill, 0.8)), where uphill = max(0, gradient·motion). Age = −1e-6.\nBed emitter (when no impact grain launched): stride = max(1, floor(cells/grains)); cell = min(index·stride + counter mod stride, cells−1). Let M be its outflow, q its stored speed, m = mix(2.5e-6, 5.5e-6, r13), A = smoothstep(0.055, 0.24, q). Chance = min(1, max(M, 0.35·a·dt)·stride·A·0.004/m). Skip cells under active impact contact (contacts exist, c > 0.001, speed response > 0). Require h − M − floor > 1.2m and random(seed) < chance. Direction is bed velocity if q > 0.01, else flux. Horizontal = bedVel·(0.68+0.22·r5) + direction·(0.018+0.12q) + side·(r31−0.5)·(0.02+0.12q). Vertical = 0.018 + √q·(0.16+0.055·r7). Age = 0.\n\nPROPOSED values (the source config is not supplied; tune them): 256² cells over 1 m, dt 1/120, at most 4 substeps and 4 contacts, depth 0.04, floor 0.005, static repose 0.6, dynamic 0.45, rate 12, D 0.012, H 0.014, pileRate 0.03, s0 0.15 and s1 0.8 m/s, K 0.002, mMin 4e-6, mMax 2e-5, m_ref 1e-5, scaleMax 2, 16384 grains, mode ids dig 0, pile 1, water 2.\nPROPOSED fallbacks: with zero contacts skip the contact pass. Give each substep its own uniform buffer so later CPU writes cannot overwrite earlier parameters. If atomics are unavailable, disable grains. Draw grain size from cbrt(mass).",
+  "cost": "Derived from the layout: 108 bytes per cell (32 two states, 32 flux, 16 contact, 4 pressure, 16 metadata, 4 budget, 4 exchange). At the proposed 256² that is 7,077,888 bytes. 16384 grains add 524,288 bytes. Each substep does up to three full-grid dispatches (8×8 workgroups) and one grain dispatch (64-wide). Transport and integrate each visit 8 neighbours. Contact costs cells × contacts. Full-grid work runs even where sand is still. Profiling plan: take GPU timestamps per dispatch at 1 and 4 substeps, with 0 and 4 contacts, idle and fast digging. Scale the grid to 128² and 512² to separate bandwidth from arithmetic. No timings have been measured.",
+  "risks": "Needle and pit oscillation: the flux coefficient cap or diagonal weights are wrong; check that the sum is at most 0.4.\nMass drifts sideways: inflow is not using the opposite direction; test a single spike.\nMass grows near the floor: the final clamp can create height if grain removal and flux together overdraw a cell; count clamp events.\nGhost digging after release: stale contact buffers are read without the count check.\nRepeating grain patterns: the counter returns to zero on landing, so seeds recur. A global frame number in the seed is a proposed fix.\nFixed-point error or overflow: amounts below 0.5e-9 round away and i32 holds about ±2.1 height units; change the scale for other world units.\nImpact budget partly unclaimed: concurrent claimers can briefly see a depressed value, and few grains may sample a cell. This under-emits; it never over-claims.\nSand volume falls while digging: expected, since only the small spray returns. Add a carried-load reservoir if your design needs conservation.\nCanals refill: μd is below the bank slope; compare the 0.9·μd cut slope with the relaxation threshold.",
+  "fixture": "Proposed values, Δ = 0.004, dt = 1/120, rate 12, so the coefficient is min(0.1, 0.12) = 0.1. Use a 3×3 grid with centre h = 0.040, the other eight 0.030, zero activity, friction 0.6, floor 0.005, no tools or grains.\nAxial excess = 0.010 − 0.0024 = 0.0076, so flux = 0.000506667. Diagonal excess = 0.010 − 0.003394113 = 0.006605887, so flux = 0.000110098. Total outflow 0.002467059 is below the available 0.035, so no limiting.\nExpected after one step: centre 0.037532941, axial cells 0.030506667, diagonal cells 0.030110098, total 0.280000. Centre activity = 0.296047 and centre velocity 0.\nDig case on a flat 0.040 bed: r = 0.02, d = 0.5, μd = 0.45, D = 0.012, p = 1, depth scale 1, speed 0. c = 0.00405/0.012 = 0.3375. P = 0.3375·0.012·0.8 = 0.00324. β = 1 − e^(−0.2) = 0.181269. Evaluate that cell alone with no flux: new height = 0.040 − 0.000587312 = 0.039412688.",
+  "test": "These are proposed checks and have not been run.\nNormal: run both fixtures and accept heights within 1e-6.\nConservation: with no tools, relax a random bed with grains off for 1000 steps; total height drift should stay within float tolerance (for example 1e-5 relative). Repeat with grains on, summing bed, live grain mass and unconsumed exchange.\nBoundary: put spikes in all corners and along edges; no mass may leave. Put a cell at the floor; its outflow must be zero. Throw a grain at a wall; it must stay inside and eventually deposit.\nStability: a tall spike at rate 1000 must not alternate sign against its neighbours.\nRegression: water mode leaves the bed bit-identical to the no-tool run. Releasing all contacts stops cutting on the next substep. A stationary dig approaches base − P monotonically, apart from avalanche inflow. Claimed impact units per cell never exceed the budget.",
+  "evidence": [
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 55,
+      "end": 93,
+      "symbol": "sampleTool"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 106,
+      "end": 117,
+      "symbol": "penetrationFor"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 118,
+      "end": 143,
+      "symbol": "initialize"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 145,
+      "end": 179,
+      "symbol": "transport"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 181,
+      "end": 224,
+      "symbol": "integrate"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 252,
+      "end": 262,
+      "symbol": "claimImpactMass"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 270,
+      "end": 284,
+      "symbol": "contactAt"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 286,
+      "end": 322,
+      "symbol": "animate"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 323,
+      "end": 372,
+      "symbol": "claimImpactMass"
+    },
+    {
+      "path": "src/simulation/shaders.ts",
+      "start": 373,
+      "end": 403,
+      "symbol": "agitation"
+    },
+    {
+      "path": "src/simulation/flux.ts",
+      "start": 1,
+      "end": 17,
+      "symbol": "fluxVector"
+    },
+    {
+      "path": "src/simulation/solver.ts",
+      "start": 40,
+      "end": 56,
+      "symbol": "impactBudget"
+    },
+    {
+      "path": "src/simulation/solver.ts",
+      "start": 112,
+      "end": 128,
+      "symbol": "writeParams"
+    },
+    {
+      "path": "src/simulation/solver.ts",
+      "start": 143,
+      "end": 181,
+      "symbol": "resetWithTerrain"
+    },
+    {
+      "path": "src/simulation/solver.ts",
+      "start": 224,
+      "end": 246,
+      "symbol": "encode"
+    }
+  ],
+  "files": [
+    "src/simulation/shaders.ts#L55-L93",
+    "src/simulation/shaders.ts#L106-L117",
+    "src/simulation/shaders.ts#L118-L143",
+    "src/simulation/shaders.ts#L145-L179",
+    "src/simulation/shaders.ts#L181-L224",
+    "src/simulation/shaders.ts#L252-L262",
+    "src/simulation/shaders.ts#L270-L284",
+    "src/simulation/shaders.ts#L286-L322",
+    "src/simulation/shaders.ts#L323-L372",
+    "src/simulation/shaders.ts#L373-L403",
+    "src/simulation/flux.ts#L1-L17",
+    "src/simulation/solver.ts#L40-L56",
+    "src/simulation/solver.ts#L112-L128",
+    "src/simulation/solver.ts#L143-L181",
+    "src/simulation/solver.ts#L224-L246"
+  ],
+  "blobs": {
+    "src/simulation/shaders.ts": "debc110bd30c59c66dae5be0c9bb0470134f2743",
+    "src/simulation/solver.ts": "27d6dd72a3c095d956ae4cf1b9673bb39a9cbf46",
+    "src/simulation/flux.ts": "56991fa54a000d54ac5d880eb494e8cf5430fd60"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 10,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:56:34.539Z"
+  },
+  "brief": "Low, close in-engine view of a wheel carving a deep rut through dry golden sand, crisp berms heaping beside it and a spray of loose grains arcing off the trailing edge. A thin cyan overlay drapes a square heightfield lattice over the ground, dipping into the rut and rising over the berms, with tiny arrows showing sand sliding from steep cells to neighbors and a few dotted arcs linking lifted grains back to landing cells."
+}

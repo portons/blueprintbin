@@ -1,0 +1,192 @@
+{
+  "id": "job-system--nem0-lumixengine",
+  "technique": "job-system",
+  "variant": "Fibers with signals and pinning",
+  "repo": "nem0/LumixEngine",
+  "sha": "b4490031ca9b5e39463a2d86599fec187c60eaff",
+  "tech": "C++ / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Worker threads run jobs on pooled fibers; a blocked job's fiber is parked on an atomic signal word only after the thread has switched away, and is later requeued to any worker or to one pinned worker.",
+  "needs": "- OS threads, a mutex, and a condition variable or per-thread event.\n- A user-space context switch (Windows fibers, ucontext, or your own).\n- 64-bit atomics: load, add, OR, exchange and compare-and-swap (CAS).\n- A way to stop the compiler reusing a thread-local address across a context switch.\n- Familiarity with owner-end/thief-end work-stealing deques.",
+  "mechanism": "**Data and queues (observed).** A job holds a function, a data pointer, an optional completion counter and an 8-bit worker index. 255 means any worker. A queue entry is either a new job or a suspended fiber.\n\n- Each worker has a 512-slot work-stealing ring with signed 32-bit ends. The owner pushes and pops at the producing end. Thieves take from the stealing end.\n- Each worker also has a pinned queue: a mutex-guarded array popped from the back (LIFO).\n- One global queue of the same LIFO type serves non-worker submitters and ring overflow.\n\n**Search order.** Own pinned queue, own ring, steal, then global. The steal scan visits all workers circularly, starting at the last successful victim.\n\n**Ring protocol.** The owner pop decrements the producing end, issues a full barrier and reads the stealing end. If stealing > producing, the ring is empty and the ends are equalized. If more than one item remained, the owner takes it. For the last item it must CAS the stealing end forward. A thief reads the stealing end, then the producing end, copies the slot and CASes the stealing end. The source assumes a strong memory model.\n\n**Fibers.** There are 1024 pool slots. A 64 KiB fiber is created the first time a slot is popped. Each worker thread becomes a primary context, takes a pool fiber and runs the scheduler loop on it. When that loop pops a suspended fiber, it switches to it and marks itself to be freed.\n\n**Why parking is safe.** A fiber cannot publish itself as waiting while still running, because another thread could resume it. It records the request on the worker, using a list node on its own stack, and switches to a free fiber. The code that runs after the switch performs, in order:\n1. Return the marked fiber to the free ring.\n2. Push a fiber that is moving queues.\n3. Park a waiting fiber.\n\nTo park, it reads the signal state. If the low 16 bits are zero, it reschedules the fiber at once. Otherwise it links the node at the list head and CASes, retrying on change. This closes the race between going green and parking.\n\n**Signal word.** Bits 0–15 hold the count or lock bit. The higher bits hold the waiter pointer shifted left by 16.\n\n**Operations.**\n- Red: OR in 1.\n- Green: exchange with 0 and schedule every waiter.\n- Counter submit: add the job count before publishing the jobs.\n- Counter finish: CAS a decrement. The 1→0 transition installs 0 and schedules all waiters.\n- Wait: read up to 40 times for a zero low half, then park. After resuming, it returns without rechecking.\n- Mutex enter: test-and-set bit 0. On failure, read up to 40 times with a CPU relax (stopping early if the whole word is 0), try again, then park. After resuming, loop.\n- Mutex exit: CAS to (second waiter, count 0), then schedule the old head. Other waiters stay listed.\n\n**Affinity.** A resumed fiber goes to the pinned queue of its current job's worker index, or else to the resuming worker's ring. Moving a job returns immediately if it is already on that worker. Otherwise it rewrites the job's index, switches away, and the next fiber pushes it to the target's pinned queue. Yield is a move to 255. It goes to the global queue and removes any pin.\n\n**Sleep.** A worker tries the queues 20 times. It then increments a sleeper count, sets its sleeping flag, locks the sleep mutex, rechecks, lists itself and sleeps. A pinned push wakes its target. Other pushes wake listed sleepers.\n\n**Limits.** The implementations of atomics, the ring of free fibers, thread sleep and the profiler were not supplied. Their return conventions are inferred from how they are used.",
+  "differs": "Unlike enkiTS's partitioned priority pipes and dependency edges, or Filament's deque with a ready tally and random victims, this system can suspend a job mid-function on a fiber. Waits, a fiber-aware mutex and migration between workers all share that path. It uses 512-slot per-worker rings with global overflow, sticky circular stealing and locked LIFO pinned queues. Pick it when jobs must block in nested code; the price is stack memory, context-switch machinery, and no observed priorities or fairness.",
+  "contract": "**Units and ranges.** Counts are jobs. Stack size is bytes. Worker indices are 0..N−1, plus 255 for any worker. The counter must stay below 65535. There are no coordinate spaces.\n\n**Pointers.** The shifted waiter pointer must fit in 48 bits. A port must verify this or use a wider or tagged representation.\n\n**Ownership and lifetime.**\n- Job data belongs to the submitter and must live until the job ends.\n- A Signal, Counter or Mutex must be non-copyable and must outlive all submitted jobs and waiters that use it.\n- A wait node lives on the suspended fiber's stack. Read its fiber and next pointers before making that fiber runnable.\n- A fiber enters the free ring only after its thread has left it.\n\n**Calling context.** Wait, mutex, green and move operations require a worker. Submission also works from outside threads.\n\n**Boundaries.** Waiting on a zero counter returns without switching. Job execution order is unspecified. Mutexes have no recorded owner and are not recursive. There is no fairness guarantee. Running out of pool fibers is an assertion failure.\n\n**Output.** Each job runs once, then its counter is decremented. The counter reaching zero releases the waiters.",
+  "steps": [
+    "Build the context layer: convert each worker thread to a primary context, create fibers with an entry argument, and switch between them. Add a non-inlined, optimization-safe current-worker accessor. Re-fetch it after every switch.",
+    "Build the queues: a locked global queue, a locked pinned queue per worker, and a 512-slot stealing deque per worker. Use sequentially consistent atomics for the deque ends first, and weaken them only after testing.",
+    "Build the fiber pool and scheduler loop. Handle both entry kinds. Add the after-switch hook at every resume point, including first entry, and defer fiber freeing to it.",
+    "Add the signal word and Counter: add before publishing, CAS-decrement after the job, detach all waiters on reaching zero, and park only from the after-switch hook.",
+    "Add red, green, mutex enter (retry loop) and mutex exit (release plus wake one).",
+    "Add pinning and yield through the deferred push, using the affinity rules under integration.",
+    "Add idle sleep with a locked recheck, then shutdown: set the finished flags, wake until every thread exits its loop and returns to its primary context, join, and destroy the fibers."
+  ],
+  "integration": "**Worker loop.**\n1. Exit if finished.\n2. Take work in the order pinned, local, steal, global.\n3. For a job: store it in the fiber slot, call it, clear the task, refresh the worker pointer, and decrement the counter. In the observed code the decrement happens inside the execution helper, before the task pointer is cleared.\n4. For a fiber: mark the current fiber to free, switch, and run the after-switch hook.\n\n**Submission (observed).**\n- A pinned index is taken modulo N and goes to that pinned queue.\n- Otherwise a worker pushes to its own ring, and an outside thread pushes to global.\n- A single push goes global if size = producing − stealing equals 512.\n- A batch goes entirely to global if size + n > 512.\n\n**Parallel range (observed).** For count ≤ step, call inline. Otherwise jobs = min(ceil(count/step), N). Submit jobs−1 and let the caller participate. Each repeatedly fetch-adds step to a shared offset and processes [i, min(i+step, count)). Then wait.\n\n**Values.** Stacks 64 KiB, pool 1024, ring 512, idle attempts 20, spin reads 40. Each worker i is given affinity bit i. N is at least 1.\n\n**Proposed choices (not observed).**\n- Always store the requested affinity before the early return in move. Otherwise an unpinned job \"moved\" to its current worker can resume elsewhere after a wait.\n- Normalize the target modulo N before comparing and asserting.\n- Make yield preserve the pin and use a FIFO queue.\n- Keep N at 64 or below for a 64-bit affinity mask, or skip affinity above that.\n- Sleep on a per-worker wake flag to tolerate spurious wakeups.\n- To connect to a non-worker frame loop, submit one root job that signals an OS event when its child counter wait finishes.\n- If thread creation fails, remove that worker before others can see it.",
+  "cost": "**Derived memory, assuming 64-bit layout.** A job is about 32 bytes and a queue entry about 40, so a ring is 512 × 40 = 20 KiB per worker, plus alignment. At the requested size, 1024 stacks total at most 64 MiB, allocated lazily. Platform reserve, guard pages and locked-queue growth are extra.\n\n**Operations.**\n- Submit: one counter atomic plus one push. A batch of n makes n slot writes.\n- Failed work search: up to N steal probes, so about 20 × N before sleeping, plus the locked recheck.\n- A blocking wait: one switch out and one switch back, at least one park CAS, and one queue push.\n- Green or a final decrement: linear in the number of waiters.\n- A contended mutex can add wake–retry–repark cycles.\n\n**Profiling plan.** No performance was measured. Count switches, steals and failed probes, global overflows, park retries, sleeps and wakes, and the peak number of fibers in use. Sweep N and job duration. Compare empty-job throughput and frame time against a plain thread pool.",
+  "risks": "- **Fiber resumed on two threads, or a corrupted stack.** A fiber was published or freed before the switch. Log fiber id and owner thread at each switch and assert a single owner.\n- **Wrong worker after a resume.** A thread-local address was cached across the switch. Re-fetch through the barrier accessor.\n- **Hang with idle workers.** A wakeup was lost, or the recheck was skipped. Record queue depths and sleeping flags. Use sequentially consistent ordering between publish and flag read.\n- **Yield-polling never progresses.** Yield goes to the global LIFO, searched last. One worker can repeatedly pop the yielding fiber above older work. Use FIFO, or wait on a counter.\n- **Pool assertion.** Too many jobs are parked at once. Track the high-water mark and limit nesting or fan-out.\n- **Counter corruption.** 16-bit overflow. Check before adding.\n- **Deadlock.** Recursive mutex entry. Add a debug owner keyed by fiber, not thread.\n- **Pinned job runs elsewhere after yield.** Yield overwrites the affinity.\n- **Crash after failed thread creation.** The observed init deletes the task but leaves its pointer in the worker list.\n- **Failures on weakly ordered CPUs.** The ring relies on barriers chosen for a strong model. Long runs can also overflow the signed 32-bit ends.\n- **Portability.** The ucontext path passes contexts by value and does not free fibers. Validate your own switch layer. A source note also flags a possible race in move/yield, so stress-test that path.",
+  "fixture": "**Counter trace.** N = 1. An outside thread submits parent P. P runs on fiber F1, so 1023 fibers are free. P submits A, B, C against one counter, and the state goes 0 → 1 → 2 → 3.\n\nP waits. Its 40 reads fail and it switches to F2, leaving 1022 free. Suppose P's wait node is at 0x00007F0012340000. F2 parks it, giving state (node << 16) | 3 = 0x7F00123400000003.\n\nF2 pops the ring from the newest end: C, B, A. The low half goes 3 → 2 → 1. A's final decrement sets the whole word to 0 and pushes F1 to the ring. F2 pops it and switches. F1 then frees F2, leaving 1023 free.\n\n**Expected:** execution order C, B, A, then P continues; the counter is 0.\n\n**Mutex trace.** The lock is held (state 1). Waiter W1 (node 0x1000) parks: 0x10000001. W2 (node 0x2000) parks: 0x20000001, with W2 → W1. Exit writes 0x10000000 and schedules W2. W2 acquires: 0x10000001. Its exit writes 0 and schedules W1.",
+  "test": "These checks are proposed and have not been run.\n\n**Normal.**\n- Run both fixtures with test hooks, parking in the stated order. Accept the exact order and state words, using real node addresses.\n- Run a parallel range with count 10, step 3, N = 4. Accept ranges [0,3), [3,6), [6,9), [9,10), each exactly once, in any order.\n\n**Boundary.**\n- Count 0 calls nothing. count ≤ step calls once without switching.\n- With no thieves, the 513th unconsumed push lands in global.\n- With 510 queued, a batch of 3 goes wholly to global.\n- Turn a signal green between the switch and the park. The waiter must still resume.\n- A counter of 65534 is accepted. A further add is rejected.\n\n**Regression and stress.**\n- Run a million tiny jobs with random nested waits at N = 1, 2 and the core count. Each runs exactly once, counters end at 0, and all fibers are accounted for (free plus one per worker).\n- Protect a plain integer with the fiber mutex across 1000 jobs of 1000 increments. Expect 1,000,000.\n- Pin a job to worker 1, make it wait, and check it resumes on worker 1. Repeat for move-to-current (with the proposed fix) and for yield.\n- Submit one pinned job at random delays around the target's sleep. Every one must complete under a watchdog.\n- Run thread and address sanitizers where your fiber layer supports their fiber annotations.",
+  "evidence": [
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 33,
+      "end": 47,
+      "symbol": "worker_index"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 89,
+      "end": 128,
+      "symbol": "tryPop"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 130,
+      "end": 155,
+      "symbol": "trySteal"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 160,
+      "end": 204,
+      "symbol": "WorkQueue"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 245,
+      "end": 271,
+      "symbol": "makeStateValue"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 281,
+      "end": 298,
+      "symbol": "initThread"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 323,
+      "end": 371,
+      "symbol": "scheduleFiber"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 376,
+      "end": 409,
+      "symbol": "popWork"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 416,
+      "end": 460,
+      "symbol": "afterSwitch"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 483,
+      "end": 542,
+      "symbol": "decCounter"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 562,
+      "end": 597,
+      "symbol": "m_fiber_to_free"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 603,
+      "end": 627,
+      "symbol": "setAffinityMask"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 665,
+      "end": 696,
+      "symbol": "turnRed"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 698,
+      "end": 732,
+      "symbol": "waitAndTurnRed"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 738,
+      "end": 788,
+      "symbol": "moveJobToWorker"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 790,
+      "end": 832,
+      "symbol": "addCounter"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 835,
+      "end": 869,
+      "symbol": "m_sleeping_workers"
+    },
+    {
+      "path": "src/core/job_system.cpp",
+      "start": 872,
+      "end": 911,
+      "symbol": "pushAndWakeN"
+    },
+    {
+      "path": "src/core/job_system.h",
+      "start": 131,
+      "end": 180,
+      "symbol": "num_jobs"
+    },
+    {
+      "path": "src/core/linux/fibers.cpp",
+      "start": 20,
+      "end": 55,
+      "symbol": "swapcontext"
+    }
+  ],
+  "files": [
+    "src/core/job_system.cpp#L33-L47",
+    "src/core/job_system.cpp#L89-L128",
+    "src/core/job_system.cpp#L130-L155",
+    "src/core/job_system.cpp#L160-L204",
+    "src/core/job_system.cpp#L245-L271",
+    "src/core/job_system.cpp#L281-L298",
+    "src/core/job_system.cpp#L323-L371",
+    "src/core/job_system.cpp#L376-L409",
+    "src/core/job_system.cpp#L416-L460",
+    "src/core/job_system.cpp#L483-L542",
+    "src/core/job_system.cpp#L562-L597",
+    "src/core/job_system.cpp#L603-L627",
+    "src/core/job_system.cpp#L665-L696",
+    "src/core/job_system.cpp#L698-L732",
+    "src/core/job_system.cpp#L738-L788",
+    "src/core/job_system.cpp#L790-L832",
+    "src/core/job_system.cpp#L835-L869",
+    "src/core/job_system.cpp#L872-L911",
+    "src/core/job_system.h#L131-L180",
+    "src/core/linux/fibers.cpp#L20-L55"
+  ],
+  "blobs": {
+    "src/core/job_system.cpp": "51b0f770e0a37d6c5a40233cfbfef12507ab00f1",
+    "src/core/job_system.h": "99cbe103dcd302105373d309a8d526faf729419e",
+    "src/core/fibers.h": "d348abf2fe14e1305ac81b2ec0cfaefbc9f6ea22",
+    "src/core/win/fibers.cpp": "29f32aca00e19bacb93e1995b19852f6b5c3136d",
+    "src/core/linux/fibers.cpp": "395affa041b422bc966c6e68c39a3396e3356ae4"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:43:28.522Z"
+  },
+  "brief": "In-engine view of a large articulated mech mid-stride, one leg frozen and tinted amber. Over it, thin luminous lines form four parallel worker tracks carrying small solid blocks. The leg’s block is lifted off its track and hooked to a glowing red ring, while another block slides into the vacated slot. A dashed arc curves from the ring back to the same track, ending in a small pin, showing the parked job will resume there."
+}

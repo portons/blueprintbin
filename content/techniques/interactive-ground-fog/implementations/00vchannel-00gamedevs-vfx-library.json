@@ -1,0 +1,145 @@
+{
+  "id": "interactive-ground-fog--00vchannel-00gamedevs-vfx-library",
+  "technique": "interactive-ground-fog",
+  "variant": "terrain-aware simulated fog layer",
+  "repo": "00vchannel/00GameDevs-VFX-Library",
+  "sha": "d52b8c17dced5ee41eaff437aa92368555f821f4",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Analytic bursts, drags and noise build a 2D velocity and divergence field that transports a density and displacement texture, which shapes a terrain-relative layer that is raymarched against scene depth.",
+  "needs": "You need:\n- A GPU API with fragment or compute passes, half-float RGBA render targets with linear filtering and clamp-to-edge sampling, and a float height texture.\n- An opaque scene depth texture and the camera inverse-projection and world matrices.\n- A CPU callback heightAt(x,z) that returns a finite height.\n\nDefinitions used below:\n- sat(x) = clamp(x,0,1).\n- S(a,b,x) = t²(3−2t), where t = sat((x−a)/(b−a)).\n- mix(a,b,t) = a+(b−a)t.\n- N(p) is 2D value noise in [0,1]. The four integer-lattice hashes are blended with S-shaped weights. The observed hash is the fractional part of sin(p·(127.1,311.7))·43758.5453.\n- perp(x,y) = (−y,x).",
+  "mechanism": "This is not a pressure-solving fluid. Velocity is rebuilt from analytic primitives at every step, so it carries no momentum. The history lives in a second texture that is transported semi-Lagrangially.\n\n**Background flow.** Let n = 0.11p + (0.015t, 0) and e = 0.2. Then vx = 0.8[N(n+(0,e)) − N(n−(0,e))] and vy = 0.8[N(n−(e,0)) − N(n+(e,0))]. This is a finite-difference curl, so it swirls without intentionally adding sources.\n\n**Gaussian source(d, r, A).** Here d is the offset from the centre, q = |d|² and g = exp(−q/r²). Velocity is A·d·(1−g)/max(q, 0.001). Divergence is 2A·g/r². Negative A makes a sink.\n\n**Vortex(d, r, s).** Velocity is perp(d)·(s/r)·exp(−|d|²/r²). It adds no divergence.\n\n**Burst** of age τ seconds, unit forward f and side s = perp(f):\n- Front radius R = 2.4 + 3.2(1 − e^(−1.5τ)).\n- Push P = (e^(−3τ) − 0.085·τ·e^(1−τ))·strength. P turns negative later, giving a weak return flow.\n- One source at b+1.4f with r = 1.5 and A = 18P.\n- Five sinks at b + R(f cos θk + s sin θk), with θk = 0.32(k−2) rad, k = 0..4, r = 1.35 and A = −18P/5 each. The total source strength is therefore zero.\n- Curl C = 9·swirl·(1−e^(−12τ))·e^(−τ/2.8).\n- Two vortices with r = 2.2 at b + 0.72R·f ± 0.58R·s, with strength ±C (matching signs). They push forward along the centreline.\n\n**Drag** (a moving stirrer) with offset d and faded velocity w. Let g = exp(−|d|²/3) and c = wx·dy − wy·dx. Add g(w + (2c/3)·perp(d)). This is the curl of the stream function g·c, so it is divergence-free.\n\n**Transport.** The state is (offset.x, offset.y, density, activity). Divergence thins or compresses density, which then relaxes toward 1. The accumulated offset warps the detail noise, so wisps visibly follow the flow.",
+  "contract": "**Coordinates.** The fog has a local frame covering x,z ∈ [−48,48] local units, with y up. uv = (x,z)/96 + 0.5. Velocity is in units/s, divergence in 1/s and time in seconds. The fog root may be translated, yawed and positively, uniformly scaled, but not tilted. World points are transformed by the inverse root matrix. World vectors are inverse-rotated and divided by the scale.\n\n**Textures**, all linear-filtered:\n\n| Texture | Size | Format | Channels |\n|---|---|---|---|\n| flow | 256² | RGBA16F | vx, vz, divergence, unused |\n| state A/B (ping-pong) | 512² | RGBA16F | offset x, offset z, density, activity |\n| layer | 256² | RGBA16F | thickness, base thickness, ground height, wisp factor |\n| terrain | 256² | RGBA32F | red = height |\n\nTerrain texel (i,j) is baked at x = ((i+0.5)/256 − 0.5)·96, with z computed the same way from j. Row j must correspond to increasing v, with no vertical flip. Non-finite heights are rejected.\n\nThe state is initialised to (0,0,1,0) and flow to zero. The effect instance owns all textures, events and materials, and frees them once on dispose. One instance belongs to one renderer.\n\n**Output.** Straight (not premultiplied) linear RGB and alpha, followed by the engine's tone mapping and colour conversion, alpha-blended with depth test and depth write off.\n\nActivity (channel 4 of the state) and base thickness are written but never read by the supplied drawing path.",
+  "steps": [
+    "Bake terrain and create the targets. Record the minimum and maximum height. Set the vertical march slab to [min−0.1, max+2.4]. When terrain changes, rebake, update the slab and reset all simulation state.",
+    "Keep event lists on the CPU. A blast stores local x,z, the normalised horizontal direction and its birth time; ignore it if the horizontal length is below 0.001. Keep at most 8, dropping the oldest, and expire those older than 18 s. A drag stores x,z, velocity and birth time. Clamp each velocity component to ±6, then multiply by gain clamped to [0,5] (non-finite gain becomes 1). If the newest drag is younger than 1/30 s, overwrite it. Keep at most 16 and expire those older than 2 s.",
+    "Write the flow pass. For each texel, p = (uv−0.5)·96. Add background noise, all active bursts and all drags, using w = stored velocity·exp(−4·age). Multiply velocity only (not divergence) by S(0, 0.04, distance to the nearest uv border). Unused slots must be skipped or contribute exactly zero.",
+    "Write the advection pass into the other state texture, then swap. Sample the old state at clamp(uv − v·dt/96, 0.001, 0.999) and apply the update rules in the integration section.",
+    "Write the layer pass. Blur the new state with weight 0.4 at the centre and 0.15 at each of four neighbours, offset 1/256 in uv. Compute thickness and wisps from the terrain height and the displaced noise.",
+    "Raymarch the layer in a fullscreen pass with 24 samples, clipped by the slab and by opaque depth. Composite front to back.",
+    "Add the controls: reset, stop with fade-out, parameter clamping and disposal."
+  ],
+  "integration": "**Clock.** Add clamp(frameDt, 0, 0.067) to an accumulator. While it is at least 1/30 − 1e−9:\n1. Subtract 1/30, flooring at 0.\n2. Advance t by 1/30.\n3. Expire events.\n4. Upload events. Ages are t − birth, so an event is first simulated at age 1/30. Mark empty burst slots with age −1.\n5. Run flow, advection, swap, then layer.\n\n**Advection**, with dt = 1/30 and old sample q:\n- offset = (q.offset − v·dt)·e^(−0.09dt).\n- ρ = clamp(q.ρ·e^(−div·dt), 0.03, 2.2).\n- ρ = mix(1, ρ, e^(−0.18·recovery·dt)).\n- Optional obstacle at o with velocity u: k = exp(−|p−o|²/0.65)·S(0.1, 1, |u|). Then ρ = mix(ρ, 0.04, 1 − e^(−12k·dt)). It only clears fog and adds no velocity. It stays until changed.\n- activity = mix(q.a, sat(0.2|v|), 1 − e^(−3dt)).\n\n**Layer**, with blurred state Q and ground H:\n- m = p + Q.offset.\n- base = (0.5 + 1.2·N(0.18m + (0.025t, 0)))·mix(1, 0.65, S(−0.4, 0.8, H)).\n- thickness h = base·clamp(Q.ρ, 0.12, 1.3).\n- wisps = 0.4 + 0.6·N(0.38m + (0.025t, 0)).\n\n**Raymarch.**\n- Build the eye and normalised ray in fog-local space.\n- Reconstruct the opaque hit from depth (OpenGL convention: NDC z = 2d−1). Its local distance from the eye is the stop distance.\n- If |ray.y| < 1e−4, use −1e−4 as the divisor. Intersect the slab, then set near = max(0, entry) and far = min(stop, exit). If far ≤ near, output zero.\n- stride = (far−near)/24. Sample at near + (i+j)·stride, where j is a per-pixel screen hash in [0,1).\n- At each sample, read the layer (H, h, wisps) and the raw state density ρ. Let z = y − H.\n- profile = (1 − S(0, max(h, 0.04), z))·S(−0.06, 0.04, z).\n- edge = S(0, 0.06, nearest uv border distance).\n- τs = 0.72·profile·edge·wisps·clamp(ρ, 0.03, 1.25)·density·opacity·stride.\n- a = 1 − e^(−τs).\n- L = sat(z/max(h, 0.1)).\n- colour = mix((0.38,0.36,0.43), (0.72,0.69,0.78), 0.35+0.45L).\n- total += (1−α)·a·colour, then α += (1−α)·a. Stop once α > 0.98.\n- Output (total/max(α, 1e−5), α).\n\n**Scene order (observed).** Hide all fog, render the scene into an offscreen colour-plus-depth target at viewport size, restore visibility, then render the scene again with fog. Save and restore renderer state around the offscreen passes. **Proposed:** if your engine already has an opaque depth prepass, use it instead and draw fog after opaque geometry.\n\n**Controls.** All default to 1. The clamps are density 0.3–2, strength 0.3–2 (scales burst push only), swirl 0–2 and recovery 0.5–2. Stop clears the obstacle, rejects new events, fades opacity 1→0 over 1 s of clamped update time, then hides the fog. Reset restores state and opacity.\n\n**Fallback.** Observed: initialisation fails without WebGL2 or float colour buffers. **Proposed:** disable the effect instead. If float textures cannot be linearly filtered, upload terrain as half float.",
+  "cost": "**Derived from sizes, not measured.**\n\nEach fixed step shades 65,536 flow + 262,144 advection + 65,536 layer = 393,216 pixels. That is about 11.8 million per second at 30 Hz.\n\nThe flow pass is the arithmetic hotspot. With 8 bursts, each texel evaluates 8×8 = 64 Gaussian primitives (about 4.2 million per step), plus 16 drags and 4 noise lookups.\n\nRaymarching at 1920×1080, if every pixel takes 24 samples, is about 49.8 million samples and 99.5 million texture reads per frame.\n\n**Memory.**\n- Two 512² half-float states: 4 MiB.\n- Flow and layer: 1 MiB.\n- Float terrain: 1 MiB on the GPU, plus 1 MiB of CPU staging if retained.\n- A 1080p RGBA8 plus 32-bit depth target: about 15.8 MiB more.\n\n**Profiling plan (proposed).** Time each pass with GPU queries at 0 and 8 bursts. Time the raymarch with a near-horizontal camera, and time the duplicate scene render separately. If over budget, try in order: half-resolution raymarch with depth-aware upsampling, reusing the engine depth, 256² state, then fewer march samples.",
+  "risks": "- **Fog is mirrored against terrain.** The terrain rows or uv.y/z mapping are flipped. Bake a ramp in z only and display the H channel.\n- **Fog cuts through hills or floats.** Height units or the local transform disagree. Draw z = y − H as false colour.\n- **Fog shows through walls.** Depth is from the wrong camera or uses another depth convention. Compare reconstructed hit positions with known geometry. Adapt the formula for reversed-Z or 0..1 clip space.\n- **Fog disappears into its own depth.** It was not excluded from the depth render.\n- **Density stuck at 0.03 or 2.2.** Divergence has the wrong sign or units. Visualise the flow blue channel.\n- **Events freeze or vanish.** The shader clock or slot sentinel is wrong. Log ages per step.\n- **Banding or noise.** 24 samples over a long grazing ray is coarse. Freeze the jitter and vary the sample count to confirm.\n- **Small leaks near ridges.** Sampling is bilinear over about 0.375-unit terrain texels. Check against the mesh.\n- **Hard border or lost motion.** The domain is fixed at 96 units and does not scroll. Events outside it have little or no useful effect.\n- **Slow motion after hitches.** This is expected, because frame time is capped at 0.067 s.\n- **Sinks look uncompensated near the border.** The edge fade changes velocity but not the stored divergence.",
+  "fixture": "These are hand calculations, with background noise disabled and edge = 1.\n\n**A. Source and transport.** d = (1.5, 0), r = 1.5, A = 18.\n- q = 2.25 and g = e^(−1) = 0.367879.\n- v.x = 18·1.5·0.632121/2.25 = 7.58545.\n- div = 36·0.367879/2.25 = 5.88607.\n\nAdvect a uniform old state (0,0,1,0) with this v and div, dt = 1/30, recovery = 1 and no obstacle.\n- Before relaxation, ρ = e^(−0.196202) = 0.821846.\n- After relaxation, ρ = 1 − 0.178154·e^(−0.006) = **0.822912**.\n- offset.x = −0.252848·e^(−0.003) = **−0.252091**.\n- activity = 1 − e^(−0.1) = **0.095163**.\n\n**B. Drag.** Stored velocity (3,0), first simulated at age 1/30, so w.x = 3·e^(−4/30) = 2.62552.\n- At d = (1,0): c = 0, so v = e^(−1/3)·w = **(1.88127, 0)**.\n- At d = (0,1): c = 2.62552 and v = e^(−1/3)·(w.x/3, 0) = **(0.62709, 0)**.\n\n**C. One ray sample.** H = 0, y = 0.5, h = 1, wisps = 0.7, ρ = 1, density = opacity = edge = 1, stride = 0.5.\n- profile = 0.5.\n- τs = 0.72·0.5·0.7·0.5 = 0.126.\n- a = **0.118385**.\n- colour = **(0.5755, 0.54975, 0.63125)**.",
+  "test": "These tests are proposed and have not been run. Use 1e−4 tolerance for CPU reference maths and 0.01 relative (or 0.002 absolute near zero) for half-float readback.\n\n**Normal**\n- Reproduce fixtures A–C.\n- Sum the burst's source strengths and expect 0.\n- Finite-difference the drag and vortex fields away from borders and expect |div| < 1e−3 on the CPU.\n- One +x blast should move centreline fog toward +x and give mirrored results across z about the blast line.\n\n**Boundaries**\n- A zero-length blast adds nothing.\n- A 9th blast leaves 8 and a 17th distinct-step drag leaves 16.\n- Two stirs within one step leave one entry holding the latest values.\n- Velocity 10 with gain 2 stores 12.\n- Opaque depth nearer than the slab gives alpha 0.\n- A horizontal ray yields no NaN.\n- A position exactly on a source centre stays finite.\n\n**Regression**\n- From reset, run 1 s of simulation with identical events tied to step numbers, once with 60 Hz and once with 30 Hz frames. Compare the state after equal step counts, within tolerance on the same GPU.\n- Call reset and verify state (0,0,1,0), empty event lists and t = 0.\n- Call stop, advance 1 s in frames of at most 0.067 s, and expect invisible fog.\n- Change the terrain to a constant 3 and verify the slab is [2.9, 5.4] and the fog sits on it.\n- Create and dispose repeatedly and expect the GPU resource count to return to baseline.",
+  "evidence": [
+    {
+      "path": "runtime/groundFog.js",
+      "start": 38,
+      "end": 55,
+      "symbol": "HalfFloatType"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 63,
+      "end": 69,
+      "symbol": "flowMat"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 77,
+      "end": 83,
+      "symbol": "advect"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 84,
+      "end": 88,
+      "symbol": "terrainData"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 101,
+      "end": 120,
+      "symbol": "slab"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 121,
+      "end": 136,
+      "symbol": "optical"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 138,
+      "end": 160,
+      "symbol": "reset"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 161,
+      "end": 195,
+      "symbol": "accumulator"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 229,
+      "end": 256,
+      "symbol": "stir"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 295,
+      "end": 313,
+      "symbol": "heightAt"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 333,
+      "end": 355,
+      "symbol": "velocity"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 388,
+      "end": 416,
+      "symbol": "endAge"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 435,
+      "end": 463,
+      "symbol": "setOptions"
+    },
+    {
+      "path": "runtime/groundFog.js",
+      "start": 492,
+      "end": 539,
+      "symbol": "depthTexture"
+    }
+  ],
+  "files": [
+    "runtime/groundFog.js#L38-L55",
+    "runtime/groundFog.js#L63-L69",
+    "runtime/groundFog.js#L77-L83",
+    "runtime/groundFog.js#L84-L88",
+    "runtime/groundFog.js#L101-L120",
+    "runtime/groundFog.js#L121-L136",
+    "runtime/groundFog.js#L138-L160",
+    "runtime/groundFog.js#L161-L195",
+    "runtime/groundFog.js#L229-L256",
+    "runtime/groundFog.js#L295-L313",
+    "runtime/groundFog.js#L333-L355",
+    "runtime/groundFog.js#L388-L416",
+    "runtime/groundFog.js#L435-L463",
+    "runtime/groundFog.js#L492-L539"
+  ],
+  "blobs": {
+    "runtime/groundFog.js": "4e74584aa8f37e67653c640bb79fb614be52455d"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:49:35.689Z"
+  },
+  "brief": "Three-quarter in-engine view at dusk: a lone glowing orb blasts forward through thick, pale ground fog pooled between dark rocky rises, carving a bold clear channel. The fog piles into a bright front and curls into two large mirrored swirls. A thin cyan overlay traces the velocity field: short flow streaks bending around terrain, one forward arrow, two spiral loops. High contrast, uncluttered, readable at thumbnail size. No text, numbers, logos or interface."
+}

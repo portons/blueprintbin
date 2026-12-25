@@ -1,0 +1,137 @@
+{
+  "id": "instanced-flipbook-animation--antzgames-godot-compatibility-decal-node",
+  "technique": "instanced-flipbook-animation",
+  "variant": "Per-instance custom data timestamps",
+  "repo": "antzGames/Godot-Compatibility-Decal-Node",
+  "sha": "85ad43c99aae8310a9119e425fbb9b716db1b947",
+  "tech": "Godot shader / GDScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each instance stores a start time, phase and alpha in a four-float attribute, so one shared shader can pick a different atlas frame and opacity for every instance in a single instanced draw.",
+  "needs": "You need:\n- Instanced rendering with a per-instance transform and one vec4 of float data.\n- A flat (non-interpolated) vertex-to-fragment value.\n- A time uniform that you control.\n- A row-major sprite atlas with C columns and R rows, frame 0 at UV origin, sampled clamp-to-edge.\n- Alpha blending.\n\nFor decal projection, as opposed to plain sprites, you also need a readable scene depth texture and inverse projection, view and model matrices.",
+  "mechanism": "OBSERVED\n\n**Why it works.** Animation state is a function of a shared clock and a per-instance constant. The CPU writes an instance only when it starts, resets or fades, not once per frame of animation.\n\n**Per-instance channels.**\n- r: one-shot start timestamp in seconds.\n- g: described in the header as a frame offset in [0, C·R−1].\n- b: unused.\n- a: opacity.\n\nThe vertex stage passes the vec4 flat to the fragment stage.\n\n**Frame selection.** With speed f in frames per second (node default 12, editor range 1–60):\n- One-shot progress is p = (TIME − r)·f.\n- Looping progress is p = (TIME + g)·f. So g actually acts as **seconds**, not frames, giving a shift of g·f frames. This contradicts the header.\n- One-shot mode ignores g.\n\nThe frame is k = floor(mod(p, C·R)). The atlas coordinate reduces algebraically to ((u + k mod C)/C, (v + floor(k/C))/R).\n\n**End of a one-shot.** When p ≥ C·R, the function returns the constant coordinate (C, R). The texture has repeat disabled, so this should clamp to the far corner texel. It does not select the last frame, although the node's property comment says the last frame stays. A sheet with a transparent corner would appear to vanish.\n\n**Negative age.** mod wraps a negative p to a positive frame, so a start time in the future shows late frames.\n\n**CPU clock.** The timestamp is (engine ticks in ms / 1000) mod the project's time rollover setting, minus 0.5 s. The shader uses its own TIME. The files do not show that the two clocks stay aligned, or why 0.5 s is subtracted. If they are aligned, a new one-shot begins at age 0.5 s, which is frame 6 at 12 fps.\n\n**State transitions.**\n- Setting the instance count resets every instance.\n- Reset writes r = now and a = 1, and preserves g and b.\n- The one-shot restart writes only r, and does nothing unless one-shot is enabled. A faded instance therefore stays invisible.\n- Fade in and fade out use a CPU tween from the alpha read at call time to 1 or 0. Default duration is 1 s and default delay 0 s. Each step rewrites that instance's data.\n- A negative duration or too-large index is rejected. Fade out skips a ≤ 0, and fade in skips a ≥ 1.\n- No code shown cancels an earlier tween, and no code shown writes g.\n\n**Projection and output.** Fragments with a < 0.001 are discarded first. The shader then rebuilds the world position from depth, moves it into instance-local space and discards it outside the box half-size. UV is local.xz / size.xz + 0.5. Output alpha is texture alpha × tint alpha × mix × vertical fade × instance alpha.\n\n**Limits.** The one-draw-call and \"thousands of decals\" statements are documentation claims. No measurement is supplied.",
+  "contract": "PROPOSED contract, deliberately different from the observed one where noted.\n\n**Instance record** (16 bytes of floats):\n- `start`: seconds in [0, P), or −1 meaning \"one-shot finished\".\n- `phase`: in **frames**, an integer in [0, N) with N = C·R.\n- `reserved`: 0.\n- `alpha`: [0, 1].\n\n**Transform.** It maps decal-local space to world space. The local box is centred on the origin with full size (sx, sy, sz), all > 0. Projection is along local Y.\n\n**Clock.** T is a game-time value in seconds, wrapped to [0, P) with P = 3600. The same T value is used for CPU stamping and the shader uniform. Choose P so that P·f is an integer multiple of N, or looping animations jump at the wrap. 3600 × 12 = 43200 = 1728 × 25 satisfies this.\n\n**Ownership.** A pool owns the CPU array and GPU buffer for its lifetime. Slots are recycled by overwriting the whole record. Recycling also cancels any fade belonging to the slot.\n\n**Uniforms per pool.** C, R, f, one-shot flag, size, tint, mix and the atlas. All instances share them, so different atlases or speeds need separate pools.\n\n**Output.** Straight-alpha RGBA blended over the scene. UV (0,0) is at local x = −sx/2, z = −sz/2.",
+  "steps": [
+    "Build the instance buffer: per instance a 3×4 transform plus the vec4 record. Initialise alpha to 0 so unused slots are invisible. Draw a unit box (or a quad for sprites) instanced, and forward the vec4 flat.",
+    "Write frame selection in integers. Compute k as specified in integration, then column = k % C and row = k / C (integer division). Atlas UV = (local UV + (column, row)) / (C, R). Test it with a numbered atlas before adding projection.",
+    "Add projection. Draw box back faces only, with depth test off. This is a proposed simplification that also works with the camera inside the box, provided the far plane does not cut the box. Reconstruct the surface position using your API's depth range and UV orientation, transform it by the inverse instance matrix, and discard it if any |component| exceeds the half-size or if the depth is background.",
+    "Add CPU operations: spawn (write transform, start = T, phase, alpha = 1, and cancel any old fade), restart (start = T, alpha = 1, cancel fade) and fade (keep at most one fade record per slot). Mark changed slots dirty.",
+    "Add the per-tick sweep that retires finished one-shots, advances fades and uploads dirty ranges. Then verify against the fixture."
+  ],
+  "integration": "Everything here is PROPOSED.\n\n**Update order each tick:**\n1. Advance T by the game delta (it stops when paused) and wrap it by P.\n2. Apply spawn, restart and fade requests.\n3. Sweep one-shots and advance fades.\n4. Upload dirty records.\n5. Set the time uniform to this same T and draw.\n\n**Age.** age = T − start; if age < 0, add P.\n\n**Frame rule.**\n- One-shot with start < 0: k = N − 1.\n- One-shot otherwise: k = min(floor(age·f), N − 1).\n- Looping: k = mod(floor(T·f) + phase, N).\n\nThis holds the last frame. If finished effects should disappear, set alpha = 0 on retirement instead.\n\n**Retirement.** In the sweep, when age ≥ N/f, set start = −1. This stops a clock wrap from replaying old effects. Every active one-shot must be checked before its age reaches P, so require N/f plus the maximum sweep interval to be less than P.\n\n**Fades.** Keep a separate unwrapped game time U. A request stores t0 = U + delay, the duration d and the target.\n- When U first reaches t0, capture `from` as the current alpha.\n- Then alpha = from + (target − from)·clamp((U − t0)/d, 0, 1).\n- If d = 0, set the target at t0. Reject d < 0 and out-of-range indices, including negative ones.\n- A new request replaces the old one.\n\n**Shading.** Discard if alpha < 0.001. RGB = texel RGB × tint RGB. A = texel A × tint A × mix × alpha, with any vertical fade multiplied in.\n\n**Initial values.** f = 12, mix = 1, tint white, C and R from the atlas, P = 3600. To desynchronise looping instances, give each a random integer phase.\n\n**Fallbacks.**\n- If the pool is full, overwrite the slot with the oldest spawn, tracked by a CPU sequence number.\n- Without readable depth, render flat quads aligned to the surface with a small normal offset.\n\n**Atlas bleeding.** With linear filtering, clamp the local UV to half a texel inside the cell and avoid mips that merge neighbouring frames.",
+  "cost": "These are derived estimates, not measurements.\n\n**Memory.** A float 3×4 transform (48 B) plus the record (16 B) is 64 B per instance. 1,000 instances take 64,000 B on the GPU, plus the CPU copy and any fade and sequence data.\n\n**CPU.** The sweep is O(n). Upload is 16 B per changed record: 100 simultaneous fades at 60 Hz is 96,000 B/s of record data, more if your API uploads whole ranges or the whole buffer. Animation alone needs no uploads apart from one retirement write per one-shot.\n\n**GPU.** Cost scales with covered box pixels summed over instances. 1,000 instances × 2,000 pixels is 2,000,000 fragment invocations per frame. Each surviving one needs one depth and one atlas fetch, plus a matrix transform or two. Discarded pixels still cost rasterisation and usually the depth fetch.\n\n**Profiling plan.**\n- Measure GPU time for 1, 100 and 1,000 instances, at both small and near-full-screen coverage.\n- Measure CPU sweep and upload time with 0% and 100% of instances fading.\n- Confirm the draw count in a frame capture.\n- If matrix inversion shows up, upload inverse transforms per instance instead of inverting in the vertex shader.",
+  "risks": "**Symptom → cause → check.**\n- A one-shot starts partway through, or never appears: CPU and shader clocks differ, or an offset is applied to the stamp. Output age·f as a colour right after spawn; it should be 0.\n- A finished effect shows a flat colour or vanishes: an out-of-range UV is used as the end state. Clamp k, not UV.\n- Old one-shots replay after an hour: clock wrap without retirement. Test with P = 10.\n- Looping effects jump at the wrap: P·f is not a multiple of N.\n- Phase has the wrong spacing: seconds and frames are mixed.\n- A wrong frame at row ends: float division or floor error. Use integers.\n- Alpha flickers: two fades are driving one slot. Log the fade owners.\n- A restarted effect is invisible: alpha is still 0.\n- Thin lines at cell edges: filtering or mip bleed. Switch temporarily to nearest filtering.\n- Overlapping decals change look when slots are recycled: blending follows instance draw order. Sort, or accept it.\n- Decals land on characters: depth projection affects any surface inside the box. Add a stencil or layer mask. The observed shader uses a stencil comparison for exclusion.",
+  "fixture": "**Input.** C = 5, R = 5 (N = 25), f = 12, one-shot, start = 10.0, T = 11.0. Size = (2,2,2), reconstructed local point = (−0.5, 0, 0.5). Texel alpha 0.8, tint alpha 1, mix 1, instance alpha 0.5.\n\n**Calculation.**\n1. The point is inside the half-size (1,1,1).\n2. Local UV = (−0.5/2 + 0.5, 0.5/2 + 0.5) = (0.25, 0.75).\n3. age = 1.0 s, so k = floor(12) = 12.\n4. Column = 12 % 5 = 2, row = 12 / 5 = 2.\n5. Atlas UV = ((0.25+2)/5, (0.75+2)/5).\n\n**Expected (proposed design).** Atlas UV = (0.45, 0.55) and output alpha = 0.8 × 0.5 = 0.4.\n\n**Contrast with the observed formulas**, assuming aligned clocks:\n- A stamp taken at time 10 is stored as 9.5. At T = 11 the age is 1.5 s and k = 18, not 12.\n- In looping mode with g = 3 and T = 0, the observed frame is 36 mod 25 = 11. The proposed phase = 3 gives frame 3.",
+  "test": "These are tests to run; none has been executed. Compare integers exactly and floats within 1e−5.\n\n**Normal.** Run the fixture. Spawn two instances 0.5 s apart at f = 10 and T = 1.0 with starts 0.0 and 0.5: expect k = 10 and 5.\n\n**Boundaries** (f = 10, N = 25):\n- age 0 → k = 0.\n- age 0.55 → k = 5, which is column 0, row 1.\n- age 2.45 → k = 24.\n- age 2.5 or 100 → k = 24, and after the sweep start = −1.\n- alpha 0 → no pixels.\n- A surface point at |x| = sx/2 + 0.01 → discarded.\n\n**Wrap.**\n- P = 3600, start = 3599.5, T = 0.5, f = 12 → age 1.0 and k = 12.\n- Looping at f = 12, phase 0: T = 3599.99 → k = 24, and T = 0 → k = 0.\n- A retired instance stays on k = 24 across three wraps with P = 10.\n\n**Regression.**\n- Restarting a faded slot gives alpha 1 and k = 0.\n- A fade-out followed immediately by a fade-in leaves one fade record and ends at 1.\n- A recycled slot inherits no fade.\n- Pausing for 5 s leaves k unchanged.\n- A looping phase of 3 frames gives k = 3 at T = 0.\n\n**Acceptance.** All checks pass, a frame capture shows one draw per pool, and no upload occurs in a tick with no spawns, fades or retirements.",
+  "evidence": [
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 1,
+      "end": 9,
+      "symbol": "custom_data"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 17,
+      "end": 25,
+      "symbol": "repeat_disable"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 43,
+      "end": 46,
+      "symbol": "INSTANCE_CUSTOM"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 90,
+      "end": 103,
+      "symbol": "flipbook"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 105,
+      "end": 128,
+      "symbol": "cube_half_size"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance.gdshader",
+      "start": 140,
+      "end": 154,
+      "symbol": "time_stamp"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 1,
+      "end": 14,
+      "symbol": "_rollover_value"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 26,
+      "end": 32,
+      "symbol": "reset_all_instances"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 67,
+      "end": 92,
+      "symbol": "flipbook_speed"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 123,
+      "end": 133,
+      "symbol": "use_custom_data"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 148,
+      "end": 158,
+      "symbol": "reset_instance"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 164,
+      "end": 199,
+      "symbol": "_do_tween_fade"
+    },
+    {
+      "path": "addons/decal_compatibility/decal_instance_compatibility.gd",
+      "start": 244,
+      "end": 252,
+      "symbol": "get_current_timestamp"
+    }
+  ],
+  "files": [
+    "addons/decal_compatibility/decal_instance.gdshader#L1-L9",
+    "addons/decal_compatibility/decal_instance.gdshader#L17-L25",
+    "addons/decal_compatibility/decal_instance.gdshader#L43-L46",
+    "addons/decal_compatibility/decal_instance.gdshader#L90-L103",
+    "addons/decal_compatibility/decal_instance.gdshader#L105-L128",
+    "addons/decal_compatibility/decal_instance.gdshader#L140-L154",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L1-L14",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L26-L32",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L67-L92",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L123-L133",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L148-L158",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L164-L199",
+    "addons/decal_compatibility/decal_instance_compatibility.gd#L244-L252"
+  ],
+  "blobs": {
+    "addons/decal_compatibility/decal_instance.gdshader": "fd6ee448c0677b247f3f5a6c5a2b297adde9ae34",
+    "addons/decal_compatibility/decal_instance_compatibility.gd": "a6f79eb89ee35dfca2a9bf0e4aa5ba809716d7d1"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 21,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:41:19.182Z"
+  },
+  "brief": "In-engine three-quarter view of a dark stone floor with five identical magic-burst decals, each frozen at a clearly different stage: spark, small ring, full bloom, broken ring, faint ember. A thin cyan overlay draws a flat wireframe projection box around each decal. A fine line drops from each box to one shared horizontal track below, meeting it at staggered points, showing one clock with separate start times. Large shapes, high contrast, no text or interface."
+}

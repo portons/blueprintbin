@@ -1,0 +1,183 @@
+{
+  "id": "offset-geometric-contact--opopina-fashioncraft",
+  "technique": "offset-geometric-contact",
+  "variant": "Displacement-bounded cloth self-contact",
+  "repo": "opopina/fashioncraft",
+  "sha": "92852a2a01f63c01eba02dfe46b0102b6d896970",
+  "tech": "Rust / WGSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Detect nearby vertex-triangle and edge-edge pairs, give each moving vertex a motion ball of radius γ times its nearest detected distance, and add a C2 repulsive energy inside a contact radius r, so bounded steps cannot make non-adjacent features cross.",
+  "needs": "- A triangle mesh with unique edges, double-precision 3D vectors, and an iterative position solver (VBD, projected Newton or gradient descent) that lets you clamp each vertex update.\n- A start state with no intersections or touching between non-adjacent features, and no degenerate triangles.\n- Moving vertices stored first (indices 0..M−1), fixed obstacle vertices after them.\n- Point-triangle and segment-segment closest distance (formulas are given in the build steps).\n- Nothing from the source repository is needed. Its geometry kernels, candidate cache, canonicalization, directional-bound builder and solver loop were not supplied.",
+  "mechanism": "**Why it works (derivation).** Let two non-adjacent primitives be d apart at detection, with q the query radius and γ < 1/2. Every vertex of both gets a ball of radius at most γ·min(d, q). Any point of a primitive is a convex combination of its vertices, so it moves no farther than the largest vertex motion. For d ≤ q the separation therefore stays at least d − 2γd = (1−2γ)d > 0. For d > q it stays at least d − 2γq > (1−2γ)q. This also holds at every instant of a straight-line move, so nothing tunnels. It does not cover primitives that share a vertex, excluded pairs, or moving obstacles.\n\n**Observed detection.**\n1. Each vertex's distance starts at q.\n2. A vertex-triangle pair closer than the search radius lowers the value for the vertex and all three triangle vertices. An edge-edge pair lowers it for all four endpoints.\n3. Each moving vertex gets ball radius γ·distance, centred at its detection position.\n4. Later proposals are clipped to that ball. The centre is not reset between local solves.\n\nA pair is skipped if the two sides share a vertex, contain an inert vertex, or hit an explicit excluded vertex pair. Fixed-fixed pairs are omitted.\n\n**Observed settings.**\n- r = 0.003 m. This is a contact shell, not material thickness.\n- Stiffness k = 100000 N/m per feature pair.\n- γ = 0.45, validated to lie in (0, 0.5).\n- refresh_fraction = 0.01, validated to lie in [0, 1]. It is documented as the fraction of moving vertices reaching their ball before a refresh. The loop using it was not supplied.\n- q must be at least the largest contact radius.\n\n**Observed energy**, with τ = r/2:\n- E = 0 for d ≥ r.\n- E = k(r−d)²/2 for τ ≤ d < r.\n- E = kτ²/2 − kτ²·ln(d/τ) for 0 < d < τ.\n- E is infinite for d ≤ 0.\n\nValue, first and second derivative match at τ.\n\n**Edge-edge mollifier.** With n the cross product of the two edge vectors, ε = 10⁻³·|e_rest|²·|f_rest|² (m⁴). If |n|² < 10⁻³⁰ the energy is zero. Otherwise, if s = |n|²/ε < 1, multiply E by s(2−s).\n\n**Per-fabric radius.** A pair's radius is the mean of its two sides' radii. Each side takes the maximum over its vertices, and fixed vertices use the default.\n\n**Broad phase (observed).** The bounding-volume hierarchy (BVH) has separate roots for moving and fixed primitives and leaves of at most 8. Splits are at the median along the longest box axis. Moving nodes are refitted in reverse preorder. Pairs are pruned by squared box-to-box distance.\n\n**Optional paths.** The source also has directional half-space limits: each caps the step so that normal·offset stays within a limit. Their construction was not supplied, so build the isotropic balls only. A GPU filter pads boxes and rejects pairs conservatively; you do not need it for a minimal build.",
+  "contract": "**Inputs.**\n- x: N positions in metres in one shared world frame, moving ones first.\n- Triangles as vertex-index triples, unique edges as pairs, and squared rest length per edge (m²).\n- Excluded vertex pairs.\n- Settings r (m), k (N/m), γ, and q (m).\n\n**Detection output (ContactSet).**\n- Contacts: kind (point-point, point-edge, point-face, edge-edge), up to 4 vertex ids, count, ε.\n- centers[M]: copy of the moving positions at detection (m).\n- radii[M]: ball radii (m).\n- Minimum distance over moving vertices, capped at q.\n- Optional per-contact radius.\n\n**Lifetime.** The contact world owns topology, fixed positions and BVHs. The solver owns x. A ContactSet is immutable and valid until the next detection. Keep terms with zero energy too, because a later iterate may cross r.\n\n**Boundary conditions.**\n- Reject non-finite positions or a wrong array length.\n- Reject any face with |(b−a)×(c−a)|² < 10⁻²⁴ m⁴.\n- Fixed positions must equal the stored ones. Changing them requires an explicit update that refits and drops cached candidates.\n- A distance of zero gives a zero radius and infinite energy, so it must never be accepted as a start state.\n\n**Initial validation (observed).** Test non-adjacent triangle pairs for edge-through-triangle intersection. Then detect with r = q = 10⁻⁵ m and require a minimum distance above 10⁻¹⁰ m.",
+  "steps": [
+    "Distances (proposed implementation). Point-segment: t = clamp((p−a)·(b−a)/|b−a|², 0, 1). Point-triangle: project onto the plane; if all barycentrics are non-negative use the face, otherwise take the nearest of the three edges. Segment-segment: with u = p1−p0, v = p3−p2, w = p0−p2, A = u·u, B = u·v, C = v·v, D = u·w, E = v·w and den = |u×v|², compute s = (BE−CD)/den and t = (AE−BD)/den. Accept these if den > 10⁻³⁰ and both lie in (0,1). Otherwise take the minimum of the four endpoint-to-segment distances, keeping its s and t. Return the distance and the closest feature.",
+    "Brute-force detector. Loop over all vertex-triangle pairs and unordered edge-edge pairs that involve a moving vertex, apply the exclusions, lower the per-vertex distances, emit contacts, and set radii = γ·distance for moving vertices. Keep this as your test oracle.",
+    "BVH. Build point, edge and triangle trees once, partitioned moving/fixed, leaf size at most 8. Refit moving nodes at every detection. Traverse point×triangle and edge×edge, pruning when box distance exceeds the search radius plus 64·machine_epsilon·max(q, largest |coordinate|). Visit unordered edge pairs once. Check that the output matches the oracle exactly.",
+    "Contact classification. Map the closest feature to a kind. A vertex-face result becomes point-point, point-edge or point-face. For edge-edge, s or t at 0 or 1 selects an endpoint, giving point-point, point-edge or edge-edge. Sort ids canonically. The source also applies feasibility (cone) tests whose code was not supplied. Proposed substitute: deduplicate by (kind, canonical ids).",
+    "Energy and derivatives. Implement activation and the mollifier. Differentiate analytically or with forward-mode second-order dual numbers, one 3-vector variable per vertex, to obtain a gradient and a 3×3 block.",
+    "Solver coupling. Clamp every moving-vertex write to its ball, then add the re-detection rule described under integration."
+  ],
+  "integration": "**Clamp (observed, isotropic case).** δ = proposed − center_v and b = radius_v. If |δ| > b, return center_v + δ·b/|δ| and flag the vertex as clipped. Apply this to the inertial prediction and to every solver update, always from the detection centre.\n\n**Loop (proposed; the source loop is unseen).**\n1. At the start of a substep, detect at the current feasible x.\n2. Move toward the inertial prediction through the clamp.\n3. Run solver iterations, clamping each update. Evaluate the retained contacts at current positions.\n4. After each iteration, count clipped moving vertices. If the count is at least max(1, ceil(0.01·M)), detect again at the current x and reset the flags.\n5. Accept the state, then derive velocity from the accepted positions.\n\nRe-detection is safe because the current state was reached inside valid balls.\n\n**Radii (proposed).** q = 2r = 6 mm, so the largest ball is 2.7 mm.\n\n**Force completeness (proposed).** Use search radius S = max(q, r + 2γq) = 8.4 mm. A pair beyond S cannot reach r before the next detection. Initialise bounds with q, so pairs beyond q do not enlarge them. The source applies this enlarged radius only to its experimental finite-primitive law; its default searches to q.\n\n**Candidate cache (proposed).** Store pairs within S + 2m, with margin m = 2r. Reuse them while every moving vertex is within m of its build position and S has not grown. Exact distances and bounds are still recomputed from current positions at each detection. The source requests a 2r margin, but its validity test was not supplied.\n\n**Fallbacks.**\n- Invalid positions or a degenerate face: reject the step and restore the pre-step state, including the cache.\n- Moving obstacles: advance them in increments smaller than r, then refit and invalidate. This is documented as pushing the cloth, but the ball proof does not guarantee it, so run an intersection audit afterwards.\n- Candidate buffer overflow: enlarge and retry. Never use a truncated list.",
+  "cost": "All figures are estimates from stated assumptions, not measurements.\n\n**Sizes.** A regular cloth with N vertices has about 2N triangles and 3N edges. For N = 10,000 that is about 60,000 primitives in total.\n\n**BVH.** Median splits of intervals larger than 8 give leaves of at least 4 items. There are therefore fewer than about P/2 nodes for P primitives, at most roughly 30,000 here. At about 80 bytes per node this is about 2.4 MB, plus primitive boxes at 48 bytes each, about 2.9 MB.\n\n**Narrow phase.** Assume 20 nearby triangles per vertex and 45 nearby unordered edge partners per edge, counted once (15 per vertex-equivalent). That gives 200,000 vertex-triangle and 1,350,000 edge-edge exact tests per detection. If a quarter of these are retained at about 48 bytes each, contacts take about 19 MB. These figures grow sharply in folded piles or with a large S.\n\n**Per detection.** O(P) refit, plus traversal, plus O(candidates) exact tests, plus O(C log C) deduplication. Brute force would need about 2·10⁸ vertex-triangle tests, so use it only on small test meshes.\n\n**Profiling plan.** Time refit, candidate build, narrow phase, deduplication and incidence-list construction separately. Record candidate count, box rejections, rebuild frequency, clipped-vertex fraction and detections per substep. Sweep q and m on draping and stacked-layer scenes. Parallelise the narrow phase with per-thread distance arrays merged by minimum, which costs 8N bytes per thread.",
+  "risks": "- **Cloth looks stuck or crawls.** Balls are tiny because some pair is very close, or q is small. Log each vertex's limiting pair. Raise q, or check whether nearby non-incident mesh features (short altitudes) set the bound.\n- **Layers cross despite clamping.** Possible causes are a ball reset without re-detection, a pair missing from the broad phase, one of the four vertices not receiving the distance, an unclamped write (collision projection, pin, damping) or γ ≥ 0.5. Compare with the brute-force oracle and assert containment after every write.\n- **Folding between adjacent triangles.** Shared-vertex pairs are excluded by design. Handle this with bending stiffness or a separate check.\n- **Jumps or jitter in nearly parallel edges.** Check that the mollifier uses rest lengths and that the parallel cutoff is applied.\n- **NaN or infinite energy.** A distance of zero or less was accepted. Validate the start state and obstacle updates.\n- **Stronger repulsion than expected.** Several feature pairs act on the same vertex, and stiffness is per pair. Count incident contacts and check deduplication.\n- **Penetration after an obstacle move.** Obstacles are not ball-limited. Use smaller increments.\n- **Solver energy jumps after re-detection.** Terms entered the list while already inside r. Use the enlarged search radius.",
+  "fixture": "**Setup.** The fixed triangle is (0,0,0), (0.02,0,0), (0,0.02,0). One moving vertex v (M = 1) is at (0.005, 0.005, 0.002). r = 0.003, q = 0.006, γ = 0.45, k = 100000.\n\n**Detection.** The closest point is (0.005, 0.005, 0), inside the face, so d = 0.002. There is one point-face contact. The ball radius is 0.45·0.002 = 0.0009 m.\n\n**Energy.** τ = 0.0015 and d ≥ τ, so E = 50000·0.001² = **0.05 J**. The repulsive force magnitude is k(r−d) = **100 N** along +z.\n\n**Downward proposal** (0.005, 0.005, −0.004): |δ| = 0.006, scale 0.15, result **(0.005, 0.005, 0.0011)**, clipped.\n\n**Energy there.** d < τ and kτ² = 0.225 J. ln(0.0011/0.0015) = −0.310155. E = 0.1125 + 0.225·0.310155 = **0.182285 J**. The force is 0.225/0.0011 = **204.545 N**.\n\n**Re-detect there.** The new radius is **0.000495 m**.\n\n**Tangential proposal** from the original centre to (0.008, 0.009, 0.002): |δ| = 0.005, scale 0.18, result **(0.00554, 0.00572, 0.002)**.\n\n**Mollifier check.** Two 0.02 m edges have ε = 10⁻³·(4·10⁻⁴)² = 1.6·10⁻¹⁰. At sin θ = 0.01, |n|² = 1.6·10⁻¹¹ and s = 0.1, so the factor is 0.19. At d = 0.002 the energy is **0.0095 J**.",
+  "test": "These are tests to write; none have been run.\n\n**Normal.**\n- Reproduce the fixture to a relative error of 10⁻⁵.\n- Compare gradients and Hessians with central differences at d/r = 0.3, 0.7 and 1.2.\n\n**Boundaries.**\n- E(r) = 0.\n- E, E′ and E″ agree across τ within finite-difference tolerance.\n- A proposal of length exactly b is unchanged.\n- Exactly parallel edges give zero edge-edge energy.\n- γ = 0.5, q < r, and a degenerate face are rejected.\n- A fixed-only pair produces no contact.\n\n**Safety property.** Use three stacked 5×5 grids with 8 mm spacing and 3 mm gaps, the two lower layers moving. Over 1000 seeded trials, detect, propose random moves of up to 20 mm, and clamp. For every non-adjacent pair involving a moving vertex, with old distance d, require new distance ≥ (1−2γ)·min(d, q) − 10⁻¹² m. Require zero edge-triangle intersections, also at interpolation fractions 0.25, 0.5 and 0.75.\n\n**Regression.**\n- BVH and cached runs must give the same contact keys, radii and minimum distance as brute force, over 24 frames with changing q and a sudden 4 mm shift.\n- Repeat with the mesh translated by (10⁶, −2·10⁶, 3·10⁶) m, relaxing the fixture tolerances to suit that magnitude.\n- Include seam exclusions, and require both cache reuse and rebuilds to occur.\n- Results must be identical for one and two threads.",
+  "evidence": [
+    {
+      "path": "src/ogc/world.rs",
+      "start": 73,
+      "end": 92,
+      "symbol": "OgcSettings"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 94,
+      "end": 108,
+      "symbol": "refresh_fraction"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 130,
+      "end": 147,
+      "symbol": "truncate"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 161,
+      "end": 193,
+      "symbol": "truncate_step"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 17,
+      "end": 25,
+      "symbol": "MIN_INITIAL_FACE_CROSS_SQ"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 432,
+      "end": 444,
+      "symbol": "pair_radius"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 463,
+      "end": 468,
+      "symbol": "adjacent"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 568,
+      "end": 613,
+      "symbol": "segment_triangle"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 639,
+      "end": 667,
+      "symbol": "padded_radius2"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 689,
+      "end": 704,
+      "symbol": "covers"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 818,
+      "end": 823,
+      "symbol": "relaxation"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 935,
+      "end": 968,
+      "symbol": "closest_triangle"
+    },
+    {
+      "path": "src/ogc/world.rs",
+      "start": 985,
+      "end": 1044,
+      "symbol": "ee_count"
+    },
+    {
+      "path": "src/ogc/potential.rs",
+      "start": 5,
+      "end": 22,
+      "symbol": "activation"
+    },
+    {
+      "path": "src/ogc/potential.rs",
+      "start": 77,
+      "end": 112,
+      "symbol": "mollifier_epsilon"
+    },
+    {
+      "path": "src/ogc/bvh.rs",
+      "start": 95,
+      "end": 153,
+      "symbol": "build"
+    },
+    {
+      "path": "src/ogc/bvh.rs",
+      "start": 169,
+      "end": 185,
+      "symbol": "refit_dynamic"
+    },
+    {
+      "path": "src/ogc/bvh.rs",
+      "start": 262,
+      "end": 299,
+      "symbol": "visit_leaf_pairs"
+    },
+    {
+      "path": "src/gpu_vbd/contact_bvh.wgsl",
+      "start": 18,
+      "end": 21,
+      "symbol": "outside"
+    }
+  ],
+  "files": [
+    "src/ogc/world.rs#L73-L92",
+    "src/ogc/world.rs#L94-L108",
+    "src/ogc/world.rs#L130-L147",
+    "src/ogc/world.rs#L161-L193",
+    "src/ogc/world.rs#L17-L25",
+    "src/ogc/world.rs#L432-L444",
+    "src/ogc/world.rs#L463-L468",
+    "src/ogc/world.rs#L568-L613",
+    "src/ogc/world.rs#L639-L667",
+    "src/ogc/world.rs#L689-L704",
+    "src/ogc/world.rs#L818-L823",
+    "src/ogc/world.rs#L935-L968",
+    "src/ogc/world.rs#L985-L1044",
+    "src/ogc/potential.rs#L5-L22",
+    "src/ogc/potential.rs#L77-L112",
+    "src/ogc/bvh.rs#L95-L153",
+    "src/ogc/bvh.rs#L169-L185",
+    "src/ogc/bvh.rs#L262-L299",
+    "src/gpu_vbd/contact_bvh.wgsl#L18-L21"
+  ],
+  "blobs": {
+    "src/ogc/world.rs": "ce7b1ccd7fd754c8a6e0a050a01042d0cb00d6d1",
+    "src/ogc/potential.rs": "c0d4be77d58503a020a3888958954526dbf2c6f9",
+    "src/ogc/bvh.rs": "12ace5c92b62be434d046905fa0593b0b5c322f5",
+    "src/gpu_vbd/contact_filter.rs": "b797f674cc7220f741a746a080e5e0a41d2f08d8",
+    "src/gpu_vbd/contact_bvh.wgsl": "963bb11c15ceed79b4f691af7321f7e7ad6b97c0"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:07:29.223Z"
+  },
+  "brief": "In-engine close-up of a crimson cloth sheet sagging toward a taut teal sheet against a plain dark backdrop. Overlay thin white wireframe spheres on a few facing vertices: large where the sheets are far apart, shrinking sharply as they converge, opposing spheres never touching. At the closest point, one faint dashed motion arrow overshoots toward the other sheet, while a solid arrow stops exactly at its sphere's surface. Large shapes, strong contrast, generous negative space."
+}

@@ -1,0 +1,176 @@
+{
+  "id": "data-oriented-tween-batching--garume-meatmotion",
+  "technique": "data-oriented-tween-batching",
+  "variant": "paged Burst job tween pages",
+  "repo": "Garume/MeatMotion",
+  "sha": "b09dd870231fd0e3536f7211d8d3a0805fdbebc6",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Group consecutive scheduled tweens into fixed-size pages, cache what each page shares, sample values in tight loops, call setters in schedule order, and fall back to a one-at-a-time path whenever batching could change behavior.",
+  "needs": "You need contiguous arrays, stable slot indices with generation counters, double-precision time, float interpolation, an easing function, setter callbacks and optionally a SIMD-capable compiler. Unity and Burst are not required.\n\nScope correction: in the supplied world, the page kernels are Burst-compiled static methods called directly on the main thread, over managed arrays pinned as needed. The separate parallel-for job samples a caller-owned native array, and the supplied world and page files do not reference it.\n\nNot supplied: the page descriptor and channel types (including the page size), MotionData, MotionNode (including Seek), the timeline sampler, the easing code and the typed track classes. Behavior inside them is unknown here.",
+  "mechanism": "**Why it works.** Much per-tween work repeats across neighbors: eligibility checks, clock arithmetic, easing and interpolation. A page is checked once and cached. Sampling then runs as a numeric loop, and user callbacks run in a second loop.\n\n**Storage (observed).** Slot-indexed arrays hold node, data and time. A dense root array lists slots in scheduling order, with -1 marking holes. A reverse map gives each slot's root position. Root positions divided by the page size give the page.\n\n**Dispatch (observed).** A tween gets the direct or page route only if all of these hold: it has no special playback; it has a setter or is clock-only; its new time is at least 0 and below its duration; and its advance kind is not None, or it is not Timed. Every other case goes to Seek. On that route, Float, Clock and typed Page kinds go to their runners; the remaining kinds are applied directly.\n\n**Float pages.** A run shorter than 16 roots, a negative or NaN delta, or an unusable page uses the individual path. That path stops at a hole, an unsuitable advance kind, special playback, a different time kind, time out of range, or a world revision change.\n\nA page is built only after its tweens have started. Special, other-clock or non-Float roots become exceptions that split the run. An unstarted compatible tween postpones the build. Untimed pages are rejected if curve objects differ (curved tweens must also match duration), or if a curved page lacks a shared clock. Timeline pages with loop callbacks or curves are rejected.\n\n**What can be shared.** One computed value is written to every target only when all of these hold: the page is not in per-binding timeline mode; clocks match; the setter is the same object; durations and easing match (which, with the clock, gives shared progress); and From and To match bit for bit. Otherwise values are sampled per tween, possibly reusing one progress. For timed tweens, one timeline sample serves a page only if all are timed with matching timeline, easing, curve and clock, and the page has no holes at build. If that shared sample shows a new loop count and the loop kernel is available, the page uses per-binding timeline sampling for that pass. An ended sample uses the individual path.\n\n**Ends.** A shared-clock page caches its earliest duration. When the new time reaches it, the page recomputes over live tweens and processes only those before the first one ending. The staggered and timeline kernels likewise return the count preceding the first ending tween.\n\n**Reentrancy.** Each write loop commits a tween's time, then calls its setter, and stops if the revision changed. Scheduling, detaching a root, capacity growth, dropping empty pages and disposal increment the revision. Compaction does not; the shown callers run it after the tick loop or when no tick is updating.\n\n**Removal.** Retired slots are queued and reclaimed at the start of the next tick (or during reset or disposal). Detaching leaves a hole. A page that accepts holes clears that target, marks itself sparse and advances its head; other pages reset. Typed value pages are stricter: they have no exceptions, require one setter, and accept holes or unequal start times only for flexible, untimed tracks.",
+  "contract": "**Proposed minimal representation.**\n- Times and durations: seconds, double. Valid batched range is 0 ≤ t < duration, with duration > 0.\n- From, To and output: float, in whatever space the setter expects. No coordinate conversion occurs.\n- Per slot: from, to, duration, ease id, time, started flag, generation, target, setter.\n- World: roots[0..rootCount), rootOf[slot], free and retired lists, pageLive counts, page descriptors, revision.\n- Page descriptor: checked, compatible, head, end, sharedClock, sharedProgress, sharedEndpoints, sharedSetter, sparse, earliestEnd.\n- Page channels: targets, setters and curve records indexed by rootIndex − pageOrigin.\n- Scratch outputs and clocks: indexed from the run's starting root, not the page origin.\n\nThe world owns all arrays. Channels live with their page and may be reused. A handle is (slot, generation). Targets are released when a root is detached. The update is single-threaded and non-recursive.\n\nOutput: setter(value, target), once per live tween per tick, in root order, unless the tween is cancelled or fails first.",
+  "steps": [
+    "Build the reference updater: slot arrays, the ordered root list, generation-checked handles, deferred slot reuse, and one-at-a-time advance with exact endpoint handling. Keep it as both fallback and test oracle.",
+    "Add holes and maintenance. Detaching writes -1, updates pageLive and increments revision. At tick end, drop wholly empty pages, then stably compact if the threshold still holds, updating rootOf for every moved root.",
+    "Add page analysis. Scan one page once, reject unstarted or incompatible tweens (cache incompatibility, but leave an unstarted page unchecked so it retries), record the shared flags and earliest end, and copy curve records and targets. A minimal version may reject mixed pages and omit exceptions and timelines.",
+    "Add three samplers: one value for fully shared pages; per-curve sampling at a shared time; and staggered sampling using each slot's own time, returning at the first ending tween. Vectorize only after they match the reference.",
+    "Add separate write loops that commit time, call the setter, check revision, and always publish the current index, including when a setter throws.",
+    "Optionally add delays and loops as per-tween timeline records, then typed or multi-component pages."
+  ],
+  "integration": "**Proposed update order per tick.**\n1. Reject a non-finite or negative delta, and recursion.\n2. Reclaim retired slots.\n3. Snapshot count = rootCount, so tweens scheduled by callbacks start next tick.\n4. Walk i from 0 to count. Skip holes. Route ineligible tweens to the general seek. Otherwise take boundary = min(count, next page start) and try the page path.\n5. After the loop, drop empty pages and compact.\n\n**Decisions.**\n- Proposed page size P = 64. The observed minimum run is 16.\n- Batch when boundary − i ≥ 16 and the cached or newly built page is usable.\n- Shared time: T = time[roots[i]] + dt. If T ≥ earliestEnd, rescan the live tweens and shorten boundary to the first whose duration ≤ T. If that is i, use the reference path.\n- Progress: u = ease(T / duration). Value = To when u = 1, otherwise From + (To − From)·u.\n- The fallback must consume at least the current eligible tween, or the outer loop can stall.\n\n**Observed maintenance thresholds.** Compact when holes > 0 and either holes = rootCount or holes ≥ max(P, floor(rootCount/8)). Within that condition, first drop empty pages if emptyPages > 0 and 2·P·emptyPages ≥ holes, then re-test.\n\n**Invalidation.** Appending resets the destination page's cache. Proposed addition: any external change to time, speed, duration, endpoints, easing, setter or target must also reset that page and increment revision. Also increment revision in compaction if your engine could ever call it during a write loop.\n\n**Errors.** Catch around each dispatch, report, optionally cancel the failing tween, then move past it.\n\n**Connecting outputs.** Bind each setter to your transform, material or UI property. Callbacks may schedule or cancel tweens.\n\n**Observed optional timeline shortcut.** For one restart pass after an initial delay: elapsed = time − delay. It ends when elapsed ≥ length (length > 0) or elapsed > 0 (length = 0). Progress is ease(clamp(elapsed/length, 0, 1)), or ease(0) for zero length. With skip-delay, the setter is withheld while elapsed < 0.",
+  "cost": "**Derived estimate, not measured.** For N live tweens:\n- Fully shared page: one easing evaluation and one interpolation, plus up to P time writes and P callbacks.\n- Varied page: up to P easing and interpolation operations, then P writes and callbacks.\n- Page build: O(P). Frequent scheduling can force rebuilds, and mid-page resets can leave the rest of a page on the slow path.\n- Ending scan: O(P) each time the cached earliest end is reached.\n- Compaction: O(rootCount − firstHole). The one-eighth threshold bounds full-array moves to about 8 per accumulated hole.\n\n**Proposed memory.** Time, root and reverse map take about 16 bytes per slot. A curve record (double, two floats, int ease) is typically 24 bytes with alignment. Target and setter references add 16 bytes on a 64-bit system. Reusable float, double and int scratch for P = 64 is 1 KiB.\n\n**Profiling plan.** Compare the reference and paged updaters at 16, 64, 1,000 and 100,000 tweens. Cover shared, varied-endpoint, staggered and heavy-churn cases. Record sampling time, callback time, builds, fallback count, compaction moves and allocations. Use no-op setters and real setters separately.",
+  "risks": "- **A tween stays at another's value:** sharing flags are too loose. Check setter identity, clock, duration, easing and both endpoint bit patterns.\n- **Jumps after a seek or retarget:** stale page cache. Log revision and page rebuild on every mutator.\n- **Wrong target after cancel:** channel offsets were compacted without moving targets. Verify rootOf and offset = rootIndex − pageOrigin.\n- **Callbacks out of order near completion:** a batch ran past the first ending tween. Log the returned usable count.\n- **Duplicate or missed callback after reentrancy:** index was not published, or revision was not checked. Trace (tick, slot) pairs.\n- **Frame stalls:** fallback made no progress, or compaction repeats every tick. Assert the index advances and count moves.\n- **Little speedup:** setters dominate, runs are under 16, or pages keep being reset. Read the fallback and build counters.\n- **Endpoint differences across targets:** keep the u = 1 branch and compare compilers under strict floating-point settings. The observed kernels request strict mode.",
+  "fixture": "Proposed setup: P = 64; 20 linear untimed tweens, From 10, To 30, one setter. All have duration 2.0 except root 7, which has 0.8.\n\n1. Tick 0.5. Nothing has started, so the reference path runs. T = 0.5. Root 7: u = 0.625, value 22.5. Others: u = 0.25, value 15.\n2. Tick 0.25. The page builds, with a shared clock and setter, unshared progress and earliestEnd 0.8. T = 0.75 < 0.8. Root 7: u = 0.9375, value 28.75. Others: u = 0.375, value 17.5.\n3. Tick 0.25. T = 1.0 reaches 0.8, and the rescan returns root 7. Roots 0–6 are batched at 20. Root 7 goes to the general seek; the proposed result is exactly 30, then detach. Roots 8–19 form a run of 12, below 16, so they use the reference path and get 20. Call order stays 0–19.\n4. Tick 0.25. The page is sparse and the rescan finds earliest end 2.0. T = 1.25, u = 0.625. The 19 survivors get 22.5 and root 7 gets no call.",
+  "test": "These are tests to write; none were executed. Compare values within 1e-5 (endpoints exactly) and compare callback order exactly.\n\n**Normal.** Run the fixture. Also give all 20 tweens duration 2.0: after warm-up, T = 0.75 must write 17.5 to all with one easing evaluation. Then change only one setter and, separately, one duration; the single-value path must not run.\n\n**Boundary.** Test run lengths 15, 16, 64 and 65; T exactly equal to duration; dt = 0; negative and NaN delta rejection; holes at a page's first, middle and last positions; a whole empty page; hole counts just below and at the compaction threshold.\n\n**Reentrancy regression.** From a setter at root 20 of 64, separately cancel a later tween, cancel itself, schedule a new one and throw. Each surviving original tween must be called once that tick. The new tween waits until the next tick.\n\n**Differential.** Run fixed-seed random schedule, cancel, seek and tick sequences through both updaters.\n\n**Acceptance.** Matching values, times and order; no stale handle resolves after slot reuse; rootOf and pageLive agree with a full rescan after every tick; no steady-state allocation after warm-up.",
+  "evidence": [
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 447,
+      "end": 477,
+      "symbol": "SpecialPlayback"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 351,
+      "end": 379,
+      "symbol": "AdvanceIndividually"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs",
+      "start": 13,
+      "end": 25,
+      "symbol": "AdvanceIndividually"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs",
+      "start": 34,
+      "end": 84,
+      "symbol": "SharedEndpoints"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs",
+      "start": 312,
+      "end": 325,
+      "symbol": "Find"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs",
+      "start": 359,
+      "end": 402,
+      "symbol": "sharedTimeline"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs",
+      "start": 136,
+      "end": 153,
+      "symbol": "WriteValue"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 95,
+      "end": 120,
+      "symbol": "FirstEnding"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 134,
+      "end": 142,
+      "symbol": "EnsureCapacity"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 181,
+      "end": 205,
+      "symbol": "InvalidatePage"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 207,
+      "end": 244,
+      "symbol": "ReclaimRetired"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 246,
+      "end": 291,
+      "symbol": "DetachRoot"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 295,
+      "end": 342,
+      "symbol": "DropEmptyPages"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs",
+      "start": 485,
+      "end": 498,
+      "symbol": "ShouldCompact"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Curves/FloatCurveKernel.cs",
+      "start": 34,
+      "end": 76,
+      "symbol": "EvaluateTimelines"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Curves/FloatCurveKernel.cs",
+      "start": 112,
+      "end": 132,
+      "symbol": "EvaluateStaggered"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Core/ValuePages.cs",
+      "start": 90,
+      "end": 123,
+      "symbol": "flexible"
+    },
+    {
+      "path": "src/MeatMotion/Assets/MeatMotion/Runtime/Jobs/MotionUpdateJob.cs",
+      "start": 55,
+      "end": 87,
+      "symbol": "CompletedIndexList"
+    }
+  ],
+  "files": [
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L447-L477",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L351-L379",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs#L13-L25",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs#L34-L84",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs#L312-L325",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs#L359-L402",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs#L136-L153",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L95-L120",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L134-L142",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L181-L205",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L207-L244",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L246-L291",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L295-L342",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs#L485-L498",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Curves/FloatCurveKernel.cs#L34-L76",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Curves/FloatCurveKernel.cs#L112-L132",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/ValuePages.cs#L90-L123",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Jobs/MotionUpdateJob.cs#L55-L87"
+  ],
+  "blobs": {
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/MotionWorld.cs": "cb4e8f73e92293d2d6bad517d5197710f5fd970d",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/FloatPages.cs": "1892da90cfcb40fd067f21ffa0b0e42bb40553b8",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Core/ValuePages.cs": "cc4888d29626dcd03c814abffedfab7a5959d9f3",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Jobs/MotionUpdateJob.cs": "aadb662f53236c1cdf86ac62c2bcbf9c957ab05f",
+    "src/MeatMotion/Assets/MeatMotion/Runtime/Curves/FloatCurveKernel.cs": "50ec8f29170694149a5f3ebf5ede2385a920054a"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:55:27.648Z"
+  },
+  "brief": "In-engine view of identical glowing cubes in one long row, all caught mid-rise at exactly the same height, with faint motion ghosts beneath. Group them into three clearly separated blocks. Above each block, a single bright point on a thin easing curve fans fine lines down to every cube, showing one computed value shared by a whole page. Dark background, three-quarter camera, large simple forms, cyan overlay against warm cubes. No text, numbers, logos or interface."
+}

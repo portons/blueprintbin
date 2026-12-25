@@ -1,0 +1,188 @@
+{
+  "id": "procedural-bark-sculpting--koerye-foliage-mass-prototype",
+  "technique": "procedural-bark-sculpting",
+  "variant": "feature-planned ridges with baked maps",
+  "repo": "koerye/foliage-mass-prototype",
+  "sha": "b8f8d3c2c2e2c5661220911f47c0603d213f7ba2",
+  "tech": "TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Plan rib and buttress anchors once, evaluate trunk radius as a function of angle and height, and bake normals and cavity AO from that same function in a twist-aligned UV chart.",
+  "needs": "You need:\n- A trunk swept along a spine with per-ring frames.\n- A seeded random generator.\n- 3D value noise returning [0,1].\n- A tangent-space normal-map material.\n- Optionally a worker thread, a tiling height field and a base normal map.\n\nInputs are trunk height H_t (m), base radius R (m), taper, fork-height fraction, flare F, flare-lobe count, flare height H_f (m), bark scale k, bark detail d, mesh detail D (0.2..1), seed and the sculpt parameters.\n\nOut of scope: branch-collar hole welding, detached strands and vertex colouring. Bend-peak and concavity detection are inputs here; their computation is not covered by the supplied source.",
+  "mechanism": "**Why it works.** Ridge identity is fixed in a plan that does not depend on mesh resolution, so anchors stay put across LODs. Geometry and textures sample one radius function, so their features line up.\n\n**Notation.** S(a,b,x) is cubic smoothstep of clamp((x−a)/(b−a),0,1); a>b gives a falling ramp. s = arc length / H. The twist angle is 2π·τ·s, where τ is twist in turns per reference height. φ = angle − 2πτs.\n\n**Plan (observed).**\n- Primary count N = clamp(round(min(max(3, lobes or 5), max(4, flutes))), 3, 7).\n- Extra count E = clamp(round(flutes) − N, 0, 6).\n- Each r below is a fresh uniform [0,1) draw, and I is intensity, W is furrow warp.\n\nPrimary rib i:\n- Root angle: phase + 2πi/N + (r−0.5)·0.48π/N.\n- Scales: reach 0.78+0.44r, width 0.85+0.34r, height 0.82+0.36r.\n- Buttress reach max(0.18, 0.72F·reach). Buttress half-width clamp(0.76π/N·width, 0.24, 0.78) rad. Buttress height max(0.32, H_f(0.95+0.45r)) m.\n- Body half-width clamp(0.84π·width/max(3.5, N+0.45E), 0.22, 0.72). Relief (0.14+0.14I)·height, a fraction of radius.\n- Span: t from 0 to clamp(0.84+0.24r, 0.76, 1.05).\n- Meander amplitude (0.06+0.24W)(0.7+0.6r), frequency 1.1+1.1r, phase 2πr. Crevice depth 0.65+0.35r.\n\nExtra rib j:\n- Root angle: phase + 2π(j+0.5)/E + 0.42(r−0.5).\n- Start 0.06+0.24r; end clamp(start+0.42+0.46r, start+0.30, 1.02).\n- Half-width clamp(π/max(5,flutes)·(0.66+0.34r), 0.14, 0.46). Relief (0.08+0.10I)(0.75+0.45r).\n- Meander (0.08+0.26W)(0.7+0.5r), frequency 1.5+1.2r, random phase. Crevice depth 0.45+0.45r.\n\n**Limb steering.** Sockets are processed by branch id. A socket is skipped if its radius is under 0.28 of the trunk radius. Otherwise it claims the nearest unclaimed rib with start ≤ t_s−0.12 and wrapped distance under 0.85 rad from root angle + twist at the socket.\n\n**Rib centre.** θ = root + 2πτs + amp·sin(π·freq·s + phase)·S(0.02,0.22,t). For a claimed socket, pull = S(max(0.05,t_s−0.32), t_s, t)·(1−0.5·S(t_s,t_s+0.16,t)). Then add 0.72·pull·clamp(wrap(θ_s−θ), −0.68, 0.68).\n\n**Noise.** fbm uses amplitudes 0.54, halving, normalised by their sum, with frequency ×2.04 and an offset per octave. The ridged variant squares 1−|2n−1|, starts at amplitude 0.58 and uses frequency ×2.08.\n\n**Baking.** The baker inverts the UV twist per pixel and evaluates the radius. It adds fine flow noise, then removes part of the low-pass height that the mesh is assumed to carry already. It differentiates what remains into normals.",
+  "contract": "**Representation and ownership.** The plan holds rib records, sockets (branch id, t, arc, angle, child radius, trunk radius) and bend peaks (t, angle, strength). Treat it as immutable after construction and share it between mesh and baker.\n\n**Coordinates.**\n- Angles are radians in the trunk ring frame.\n- t is normalised 0..1; arc, y and radius are metres.\n- Flow UV is u = φ/2π and v = 2.1s. One turn changes u by exactly 1.\n\n**Evaluator.**\n- Input: angle, t, arc, y, base radius b, H, concavity κ (0..1), sculpt parameters, plan.\n- Output: final radius (m), cavity and crest (0..1), u, v.\n- In the evaluator, H = max(0.4, supplied reference height).\n\n**Baker reference height differs.** It uses H = max(0.5, trunk height) and passes that H to the evaluator. Trunks shorter than 0.5 m therefore use 0.5.\n\n**Outputs.**\n- Square RGBA8 normal and AO images, linear (not sRGB), side 64..2048, default 512.\n- Row 0 is the trunk top.\n- U wraps and V clamps.\n- The texture's vertical scale factor is 1/V_max (V_max is defined under integration).\n- The caller disposes both textures.",
+  "steps": [
+    "Build the seeded plan once, before any LOD decision. Sort sockets by id for claiming. Store bend peaks.",
+    "Write the rib-row function. For each rib at (t,y): body = on·off·(1.08−0.38t^1.2), where on = S(start,start+0.14,t), or 1 if start≤0.001, and off = 1−S(end−0.16,end,t), or 1 if end≥1. Skip a non-primary rib with body≤0.001. Start with half-width w and amp = relief·body. For primary ribs with y<1.35·H_b, set g = S(1.25H_b, 0, y)^1.85, lerp w toward the buttress half-width by g, and add reach·g·(0.45+0.55I) to amp. Floor w at 0.08.",
+    "Write the radius evaluator using the rules under integration. Unit-test it without any renderer.",
+    "Displace the mesh. Proposed: ring radius = evaluator output at each angle; duplicate the seam column so u can differ by 1 across it; recompute normals and average the two seam normals.",
+    "Write the baker: fill height and cavity grids, low-pass, form the residual, differentiate, encode.",
+    "Run the baker in a worker. If the worker cannot be created or errors, run the same pure function synchronously."
+  ],
+  "integration": "**Ribs.** Precompute the rib row per ring or image row. Let q = |wrap(angle−θ)|/w.\n- If q<1, rib height h = amp(1−q²)².\n- If 0.58<q<1.32 and sharpness σ>0.02, crevice = exp(−((q−0.94)/0.22)²)·depth·(0.45+0.55m)·σ·max(body, 0.85g*). Here g* is the running maximum g, and m = S(0.24,0.72, two-octave fbm(1.6cosφ+2.3·id, 1.45s, 1.6sinφ+4.1)).\n- Keep the maximum crevice C.\n- With M = max h and O = sum h − M, combined relief Q = M + 0.34O/(1+0.72O).\n\n**Trunk radius.** radius = b·(1+0.28F·e^(−max(0,y)/max(0.06,H_f)))·(1+(Q − C(0.095+0.065W)I)(1−0.28κ)).\n\nThis rib path needs a non-empty plan and I>0.001. Otherwise the source applies a periodic lobe flare: factor 1+F·e^(…)·(0.35+0.9L^1.6), with L = max(0, cos(lobes·angle + phase + 0.35·sin(2·angle+0.5·phase))).\n\n**Fissures** (I>0.001, W>0.02). n = two-octave ridged noise(2.1cosφ+7.4, 1.65s+phase, 2.1sinφ+3.2). p = S(0.55,0.14,n)·W·I·(1−0.4t). Multiply radius by 1−0.055p; fissure cavity is 0.62p.\n\n**Collar mounds.** For each socket:\n- span = max(0.055, 2.6r_s/H); dt = (t−t_s)/(1.45·span) below the socket, /(0.85·span) above.\n- da = wrapped angle difference / clamp(1.15r_s/max(0.06,R_s), 0.34, 1.05).\n- With e = dt²+da², act only if |dt|≤2.2 and e<3.6.\n- m = exp(−1.25e)(1−e/3.6)(1−0.65·S(0.86,0.99,t))·0.34·clamp(r_s/max(0.08,R_s), 0.18, 0.72).\n- Fold into M_c = max(M_c,m) + 0.02h², h = max(0.08−|M_c−m|,0)/0.08, using the old M_c inside h.\n- Multiply radius by 1+M_c.\n\nThis formula leaves about a 0.02 step at the support edge. **Proposed fix:** scale the 0.02h² term by min(1, min(M_c,m)/0.08).\n\n**Bend folds** (bend strength β>0.001, κ>0.08).\n- c = S(0.14,0.68,κ).\n- With peaks, P = max over peaks of exp(−1.2e)·strength for e<3, where e = (Δt/0.14)²+(Δangle/1.05)². Envelope = max(0.45c, Pc). Without peaks, envelope = c.\n- If envelope>0.01: f = 0.5+0.5cos(16.5s+1.1sinφ), A = envelope·β.\n- Multiply radius by 1+0.095A(f−0.5); bend cavity = 0.52A(1−f)^1.6.\n\n**Height texture** (strength δ>0.001). Sample h_tex periodically and bilinearly at (u·k_u, v·k_v^tex), where k_u = max(1, round(max(0.25,k))) and k_v^tex = 0.85·max(0.25,k). Multiply radius by 1+(2h_tex−1)·0.14δ(1−0.35t).\n\n**Finish.**\n- Clamp radius to [0.58b, (2.6+0.9F)b].\n- cavity = clamp(0.82C + 0.65·fissure + 0.65·bend + 0.45·δ·clamp(2(0.46−h_tex),0,1), 0,1).\n- crest = clamp(clamp(M/max(0.06, 0.24·max(0.25,I)),0,1)^1.3·(1−0.7·cavity) + 0.4·δ·clamp(2(h_tex−0.56),0,1), 0,1).\n\n**Baker setup.**\n- phase = (seed mod 997)/997·2π; b₀ = max(0.08,R); d = clamp(detail or 0.72, 0.1, 1.5).\n- If no plan is given, build one with arc H_t·(fork or 0.6) and empty sockets and peaks.\n- L = max(0.4, plan arc, or H·(fork or 0.65) if the plan arc is zero).\n- V_max = max(0.5, 2.1L/H).\n- The evaluator gets flare 0.45F, while the default plan is built with full F.\n- κ is 0, so bend folds never appear in the maps. Collars appear only if a supplied plan has sockets.\n\n**Per pixel.** U = (px+0.5)/n; V = 1−(py+0.5)/n; t = V; arc = y = VL; b = b₀(1−0.45t)^taper; angle = 2πU + 2πτ·arc/H.\n\nFine noise, with z = max(0.15,k), a = 2πU, j = z·V·V_max:\n- a' = a + 0.72(fbm₃(1.6z·cos a+4.1, 0.95j+1.3, 1.6z·sin a+7.2)−0.5).\n- r₁ = 1−|2·fbm₃(3.2z·cos a', 0.75j, 3.2z·sin a')−1|.\n- r₂ = 1−|2·noise(6.08z·cos a'+9.1, 1.2j+3.7, 6.08z·sin a'+2.5)−1|.\n- μ = clamp(0.74r₁²+0.26r₂², 0,1).\n\nStore height = radius − b + 0.048(μ−0.5)·b₀·d and cav = clamp(cavity+0.28(0.5−μ)d, 0,1).\n\n**Low-pass.**\n- For active sculpting, D' = clamp(D,0.2,1) and mult = 1+max(0,subdiv−1)·clamp((D'−0.3)/0.7,0,1)^1.32.\n- segs = max(12, round(26·D'·mult)); rings = max(12, round(46·D'·mult)).\n- Box radii are max(2, round(0.55n/max(8,segs))) in U and the same with rings in V, each capped at floor(n/4).\n- Blur separably, wrapping U and clamping V.\n- keep = clamp(1.15(1−D), 0.22, 0.92); residual = height − low + keep·low.\n\n**Normals.**\n- du = 1.7π·b₀/n and dv = L/n metres.\n- hu = (right−left)/(2du), wrapped. hv = (row above − row below)/(2dv), clamped.\n- gain = 1.15+0.45(1−D); N = normalize(−gain·hu, −gain·hv, 1).\n\n**Optional base normal (+Y up, image resized to n).** Sample at pixel (px·k_u, py·k_v), rounded and wrapped, with k_v = max(1, round(0.85·V_max·k)). Decode T = rgb/127.5−1 and floor T.z at 0.05. Blend by reoriented normal mapping: A = (N.x,N.y,N.z+1), B = (−T.x,−T.y,T.z), result = normalize(A·dot(A,B) − B·A.z). Then floor z at 0.05.\n\n**Encode.** channel = round(255·clamp(0.5c+0.5,0,1)). Negate green for DirectX. AO grey = round(255·clamp(1−0.82·cav·creviceAO, 0.16, 1)). Alpha is 255.\n\n**Observed preset \"stylized twist\".** I 0.82, subdiv 2.3, τ 0.46, flutes 5, σ 0.64, W 0.28, β 0.68, δ 0.18, creviceAO 0.64.\n\n**Proposed starting trunk.** H_t 3 m, R 0.25 m, taper 1, fork 0.6, F 0.6, lobes 5, H_f 0.5 m, k 1.",
+  "cost": "**Derived estimate, not measured.** There are n² pixels and at most 13 ribs.\n- Each pixel does up to 13 rib tests.\n- Noise calls per pixel are at most 26 for crevices, 2 for fissures and 7 for fine noise, so 35 calls or 280 lattice hashes.\n- At 512² that is at most about 9.2 million noise calls; at 2048², 16 times more.\n- Rib centres are computed once per row, not per pixel.\n- The blur is O(n²) regardless of radius.\n\n**Memory.** Five float grids (height, cavity, blur temporary, low, residual) plus two RGBA8 outputs total about 28 bytes per pixel if all are live. That is about 7.3 MB at 512² and 117 MB at 2048². A base normal adds 4 bytes per pixel.\n\n**Profile.** Time the sample loop, blur and encode separately at 256, 512 and 1024. Count noise calls, and measure worker transfer separately.",
+  "risks": "- **Vertical stripe at the seam:** unwrapped angle differences, non-periodic noise coordinates or a fractional U tile. Sample at angle and angle+2π and compare.\n- **Maps slide against geometry:** mesh and baker use different H, arc, flare, radius profile or plan. The source baker uses 0.45F and its own taper curve, so dump both inputs. Proposed: share one profile function.\n- **Ridges jump between LODs:** the plan consumes random numbers depending on resolution. Compare root angles across D.\n- **Thin ring steps near limbs:** the collar smooth-max bonus at its support edge. Plot M_c across e = 3.6 and apply the proposed scaling.\n- **Lighting inverted vertically:** wrong green convention or row order. Bake a single horizontal bump and view it under a light from above.\n- **Wrong base-normal detail:** the blend reads the base map as +Y up and does not decode a DirectX input. Convert it first.\n- **Soft top and bottom rows:** vertical differences and blur clamp at the edges, which is expected behaviour.",
+  "fixture": "**Rib evaluation** (hand calculation).\n\nInputs: I=1; τ, σ, W, β, δ, F, κ all 0; no sockets; one non-primary rib with root 0, start 0, end 1.05, amplitude of meander 0, half-width 0.5, relief 0.28; t=0, y=0, b=0.2 m, angle 0.25.\n\n1. body = 1.08, so amp = 0.3024.\n2. q = 0.5, so (1−q²)² = 0.5625 and h = 0.1701.\n3. O = 0, so radius = 0.2·1.1701 = **0.23402 m**.\n4. Cavity = 0. Crest = (0.1701/0.24)^1.3 ≈ **0.6392**.\n\nWith a second identical rib: O = 0.1701, Q = 0.1701 + 0.057834/1.122472 ≈ 0.221624, so radius ≈ **0.244325 m**.\n\n**Short-trunk bake constants.** H_t = 0.3, no fork value, no supplied plan, k = 1.\n- H = 0.5.\n- The default plan arc is 0.18, so L = 0.4.\n- V_max = 1.68, vertical scale ≈ **0.595238**, k_v = 1.\n\n**Encoding.** A flat normal gives **(128,128,255)**. cav 0.5 with creviceAO 0.64 gives AO **188**.",
+  "test": "These are tests to write; none were run.\n\n**Normal cases.**\n- Match the fixture radii and crest within 1e-5.\n- For a seeded plan, evaluate angle and angle+2π at many t: radius and cavity agree within 1e-6, and u differs by 1.\n- Two builds with the same seed give identical plans.\n- Plans used at D=0.2 and D=1 have identical root angles.\n\n**Boundaries.**\n- I=0 with F=0 and δ=0 returns b.\n- H_t=0.3 gives the vertical scale 0.595238. A result of 0.47619 means a 0.4 floor was wrongly used in the baker.\n- Size 10 clamps to 64 and size 5000 to 2048.\n- Radius stays within its clamp limits under extreme parameters.\n- A rib's height and slope approach 0 at a non-zero start.\n\n**Regression.**\n- A constant residual grid encodes flat normals.\n- A ramp rising toward +U gives red below 128.\n- DirectX output changes only green, equal to the OpenGL value mirrored within 1 level.\n- Worker and synchronous outputs are byte-identical.\n- Forcing a worker error still resolves.\n- With the proposed collar fix, sampling across e = 3.6 shows no jump above 1e-4.",
+  "evidence": [
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 478,
+      "end": 510,
+      "symbol": "primaryCount"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 512,
+      "end": 535,
+      "symbol": "extraRibs"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 537,
+      "end": 559,
+      "symbol": "claimedRibs"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 592,
+      "end": 614,
+      "symbol": "pullEnv"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 641,
+      "end": 670,
+      "symbol": "bodyScale"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 721,
+      "end": 731,
+      "symbol": "twistRate"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 745,
+      "end": 772,
+      "symbol": "shoulder"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 819,
+      "end": 853,
+      "symbol": "softRib"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 855,
+      "end": 882,
+      "symbol": "moundMax"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 884,
+      "end": 907,
+      "symbol": "peakEnv"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 909,
+      "end": 934,
+      "symbol": "finalRadius"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 310,
+      "end": 351,
+      "symbol": "ridgedFbm3"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 223,
+      "end": 231,
+      "symbol": "subdivMult"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 1252,
+      "end": 1283,
+      "symbol": "lowPassHeightGrid"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 1289,
+      "end": 1331,
+      "symbol": "maxTrunkUvV"
+    },
+    {
+      "path": "src/tree/wood-sculpt.ts",
+      "start": 1334,
+      "end": 1374,
+      "symbol": "macroRetention"
+    },
+    {
+      "path": "src/tree/wood-weld.ts",
+      "start": 499,
+      "end": 537,
+      "symbol": "makeLinearTexture"
+    },
+    {
+      "path": "src/tree/wood-weld.ts",
+      "start": 556,
+      "end": 559,
+      "symbol": "wrapBakedBarkMaps"
+    },
+    {
+      "path": "src/tree/wood-weld.ts",
+      "start": 621,
+      "end": 676,
+      "symbol": "bakeSculptedBarkMapsAsync"
+    }
+  ],
+  "files": [
+    "src/tree/wood-sculpt.ts#L478-L510",
+    "src/tree/wood-sculpt.ts#L512-L535",
+    "src/tree/wood-sculpt.ts#L537-L559",
+    "src/tree/wood-sculpt.ts#L592-L614",
+    "src/tree/wood-sculpt.ts#L641-L670",
+    "src/tree/wood-sculpt.ts#L721-L731",
+    "src/tree/wood-sculpt.ts#L745-L772",
+    "src/tree/wood-sculpt.ts#L819-L853",
+    "src/tree/wood-sculpt.ts#L855-L882",
+    "src/tree/wood-sculpt.ts#L884-L907",
+    "src/tree/wood-sculpt.ts#L909-L934",
+    "src/tree/wood-sculpt.ts#L310-L351",
+    "src/tree/wood-sculpt.ts#L223-L231",
+    "src/tree/wood-sculpt.ts#L1252-L1283",
+    "src/tree/wood-sculpt.ts#L1289-L1331",
+    "src/tree/wood-sculpt.ts#L1334-L1374",
+    "src/tree/wood-weld.ts#L499-L537",
+    "src/tree/wood-weld.ts#L556-L559",
+    "src/tree/wood-weld.ts#L621-L676"
+  ],
+  "blobs": {
+    "src/tree/wood-sculpt.ts": "32d0b657dd286720dcf894fd746da5f37f7123a2",
+    "src/tree/wood-weld.ts": "f794c6e1ad5ae87e6b7d7f14b3353ea7e20bae01",
+    "src/tree/bark-bake.ts": "bc9b48c4141e12553ce43e1140e809e25b8da6dd"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "Geometry and textures sample one radius function, so their features line up.",
+        "verdict": "unsupported",
+        "note": "The mesh-building code is not supplied, so the mesh's use of the evaluator with matching inputs cannot be confirmed."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:45:10.759Z"
+  },
+  "brief": "In-engine close view of one massive, gently twisted tree trunk with a single thick limb, side-lit so deep bark ridges read boldly against a plain dark background. Thin cyan curves run along the planned ridge crests, spiralling up from flared buttress roots. One amber curve visibly breaks from the parallel flow and swerves into the limb's base, showing the ridge being steered. No text, numbers, logos or interface."
+}
