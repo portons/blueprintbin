@@ -1,0 +1,172 @@
+{
+  "id": "tree-impostor-capture--samg-coder-smartimposter",
+  "technique": "tree-impostor-capture",
+  "variant": "RT intersection-shader parallax octahedral impostors",
+  "repo": "SamG-Coder/SmartImposter",
+  "sha": "a38419b6dbb6d33f1b720b510da7269cee072b4b",
+  "tech": "RINT / RGEN / RCHIT / Rust / GLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Represent each far plant as one procedural AABB, stochastically pick one baked hemi-octahedral view per ray, and march that view's depth and coverage to report a real hit distance for camera and shadow rays.",
+  "needs": "- A ray tracer with procedural AABB primitives and a custom intersection callback: a hardware RT API, or a software BVH.\n- Access to ray flags, tMin, the current closest tMax and instance transforms.\n- Full-detail source geometry that can be traced offline.\n- Per-variant 2D textures with explicit mip sampling. BC3 and BC5 are optional.\n- A deterministic per-pixel, per-frame random source.\n- Temporal accumulation. Without it, view and coverage choices appear as noise.\n\nNot supplied: the shared header (direction mapping, basis, random functions, mesh fade), the host renderer (mip generation, crop calculation, AABB setup, bake defaults) and the wind code. Replacements below are marked PROPOSED.",
+  "mechanism": "**Why it works.** Nearby directions see almost the same plant. A baked orthographic view with depth is a height field, so a ray can be intersected with it instead of with thousands of leaves. The result is a hit distance, so it competes with other geometry and serves shadow rays too.\n\n**Observed bake.**\n- Each of N×N views has direction f (plant to viewer) and basis r, u.\n- For a texel sample at uv in the uncropped square, the ray starts at c + r(2uv.x−1)R + u(2uv.y−1)R + 1.05R·f. It travels along −f for at most 2.1R.\n- Each texel uses ss² samples. Frames may be cropped to a rectangle of the square.\n- Depth is the mean over hits of 1.05 − t/R, positive toward the viewer. Coverage is hits/ss².\n- Albedo is stored as its square root, with traced AO × material AO in alpha.\n- Normals are flipped toward f, averaged and octahedrally encoded.\n- A visibility texture stores mean visibility a, the length of the averaged normal, b.y/3+0.5, and the leaf fraction. Visibility is a linear fit, V(L)=a+b·L.\n- Empty texels store depth −1 and coverage 0.\n\n**Observed compression.** Albedo+AO and visibility use BC3; normal and depth+coverage use BC5. Zero-coverage texels borrow material and depth from the strongest 3×3 neighbour inside the same view (diagonal weight 0.5), but keep coverage 0. Texels still empty are left out of the endpoint fit. Coverage endpoints are fitted over all 16 texels, which preserves zeros.\n\n**Observed ray setup.**\n- The ray goes into plant space with each axis divided by its own squared length. Direction is not normalised, so t is unchanged.\n- The box interval is clamped to the ray's tMin and current tMax.\n\n**Observed view pick.** Encode the direction to grid coordinates and find the containing triangle of three views. Raise the barycentric weights to the 4th power, normalise, and choose one view at random. Camera rays use −d; shadow rays use +d, toward the light.\n\n**Observed march.** Frame coordinates are linear in t, so the basis is applied once per ray. The first sample never reports a hit. A camera ray that starts inside the solid must leave it and re-enter before it can hit. A shadow ray that starts inside sets its next retest depth to S.z−0.12, so it can hit on a deeper retest without any free-to-solid transition.\n- Camera rays use a solid shell 0.12R thick behind the surface, so protruding clumps do not become endless extrusions.\n- Coverage is tested against one random threshold at the crossing, not at every step. The source comments say per-step testing made crowns too dense.\n- Shadow rays run from the light end back to the origin with no shell limit. After passing one layer, and only while the samples stay inside the solid, they retest every 0.12R of depth, or at the next sample beyond it, with a new threshold. After a free sample, the next solid one is a new crossing tested with the unchanged threshold.\n\n**Observed shading.** The closest-hit stage squares albedo and transforms the normal by the inverse transpose. It scales tree normals by the stored length, clamped to 0.2–1, and derives transmission and sky occlusion.\n\n**Limits.** Wind shear, roads, seasonal looks and globe thinning are also in the code but are not needed for a minimal build.",
+  "differs": "The lightweightvk, cosmo_tree_gen and ProcThreeTree entries draw cards or quads from rasterised captures. This one traces its bake and answers rays against procedural boxes, so camera and shadow rays share one representation. Onyro also marches one stochastically chosen view, but its atlas is baked at runtime under a frame budget. Here, sharpened view weights, a 0.12R solid shell, one coverage decision per crossing and layered shadow retests are visible, alongside BC-compressed disk caching and streamed full atlases. The cost is up to 47 depth lookups for a single-crossing ray, ray-tracing support and reliance on temporal accumulation. Pick it for a ray-traced renderer that needs far plants to cast dappled shadows and intersect correctly; prefer cards for raster pipelines or noise-free single frames.",
+  "contract": "**Variant record**\n- Centre c and radius R, in plant units (metres at scale 1).\n- Box bmin and bmax in plant space, and grid N.\n- Frame resolution (across, up), mip count, and half-extents ext=(ex,ey) in plant units.\n- LOD scale, cull distance (0 means unlimited), species transmission, and a class value: trees below 0.5, grass and ferns 1, rigid objects such as rocks 2.\n\n**Plant record.** Origin, three mutually orthogonal scaled axes, variant index and seed. LOD state is not in this record: it lives in a separate per-plant state buffer with the same index (bit 0 = blend with mesh, bit 1 = mesh only).\n\n**Spaces.** Frame S=(x,y,z): x and y are in [0,1] across the cropped view; z is distance along f divided by R. Because the runtime maps c to (0.5,0.5), the crop must be centred. The host code that computes ext was not supplied. PROPOSED: ext=R·size/squareResolution, where size is the cropped frame in texels and squareResolution is the side of the uncropped square that spans 2R.\n\n**Texture channels**\n- Albedo: sqrt(rgb), AO.\n- Normal: two octahedral values, encoded 0.5n+0.5.\n- Depth: 0.5z+0.5, coverage.\n- Visibility at half resolution: a, normal length, 0.5+b.y/3, leaf share.\n\n**Output.** Hit t in the original ray parameter, atlas UV and mip. Shadow hits need only t.\n\n**Boundaries.** Samples outside [0,1]² are empty. Inside, UVs are clamped by a mip-dependent pad so filtering stays in the frame.\n\n**Ownership.** Baked atlases are immutable and shared by all instances of a variant. The ray owns its random state. The streamer must keep upload memory reserved until the GPU copy finishes.",
+  "steps": [
+    "Define the view mapping once and share it between bake and runtime. PROPOSED (Y up): for cell (i,j), a=2i/(N−1)−1, b=2j/(N−1)−1, x=(a+b)/2, z=(a−b)/2, y=1−|x|−|z|, f=normalize(x,y,z). To encode v, clamp v.y to at least 0, divide by |x|+|y|+|z|, and return ((x+z)/2+0.5, (x−z)/2+0.5). Use r=normalize(Y×f), or (1,0,0) when |f.y|>0.999, and u=f×r. Test the round trip at every cell.",
+    "Bake every variant offline. Trace ss² orthographic rays per texel against the full-detail plant, average attributes over hits only, and write coverage as hits/ss². Trace AO and optional visibility rays from each hit. Use one common centred crop for all views, large enough for every projected silhouette.",
+    "Build mips. PROPOSED, because the original filter was not supplied: average coverage over all children, average depth, normal, albedo and visibility weighted by coverage, renormalise normals before encoding, and never filter across frames. Then dilate non-coverage channels one texel within each view and compress. Start with uncompressed textures to separate march errors from codec errors.",
+    "Create one AABB per far plant that encloses its transformed box. In the intersection callback, fetch the records, reject mesh-only or faded plants, transform the ray, and compute the slab interval [t0,t1]. Return if t0≥t1.",
+    "Compute the mip, random threshold and view, then project the ray to S(t)=A+Bt. Implement the height-field test and camera march with six bisections. Report t, UV and mip on a hit.",
+    "Add the shadow path: pick the view from the light direction, march from −t1 to −t0 along −d with layered retests, negate the found parameter, clamp it to [t0,t1] and report it.",
+    "Decode the material in closest-hit, connect it to normal lighting, and enable temporal accumulation. Add the mesh dissolve using the same per-pixel, per-plant random value in both representations.",
+    "Add caching and streaming last. Keep a small low-mip base atlas resident, read full atlases on a worker, and swap only after the upload completes."
+  ],
+  "integration": "**PROPOSED order** (the host renderer's frame order was not supplied). Bake or validate cache → upload base atlases → update plant LOD states and the acceleration structure → trace camera rays → shade and trace shadow rays → temporal resolve.\n\n**Observed equations**\n- Let q=o−c. A=(q·r/(2ex)+0.5, q·u/(2ey)+0.5, q·f/R). B=(d·r/(2ex), d·u/(2ey), d·f/R).\n- Steps = clamp(ceil(|B.z|(t1−t0)/0.096), 6, 40). Sample both ends, so there are steps+1 positions.\n- Surface D=2·depthTexel−1. Camera rays add 0.5/255 toward the viewer.\n- Camera solid test: D−0.12 ≤ S.z ≤ D. Shadow solid test: S.z ≤ D. In both cases coverage must exceed 0.02.\n- At a free-to-solid step, bisect 6 times and keep the solid end. Accept if coverage > threshold.\n- If a camera crossing is rejected, mark the ray inside. It must leave the solid before another hit is possible.\n- If a shadow crossing is rejected, mark the ray inside and set nextZ=S.z−0.12. While the ray has stayed inside (every sample since then was solid), at the first solid sample with S.z≤nextZ, set threshold=fract(threshold+0.6180339887) and retest. On failure, move nextZ down again. A free sample clears the inside state; the next solid sample is then a new crossing, bisected and tested with the threshold unchanged.\n\n**Observed mip choice.** texel=2·ex·worldScale/resX; footprint=distance×pixel cone factor; e=log2(max(footprint/texel,1e−6)).\n- Camera lod=clamp(e−0.75,0,mips−1); march at floor(lod).\n- Shadow lod=clamp(e−1,0,mips−1); march at the rounded value. Distance is still measured from the camera.\n- March pad is 0.5·2^marchLod/res. The material UV pad is 0.5·2^max(ceil(lod),1)/res.\n- Atlas UV=(cell+paddedUV)/N.\n\n**Observed threshold.** 0.03+0.94ξ, seeded from pixel, a global counter and plant index. For tree-class camera rays it is multiplied by 0.90 at e≤0, rising smoothly to 1.0 at e=1.5.\n\n**Observed LOD.** Mesh-only plants return immediately. In the blend state, the impostor returns when its random value is below the mesh fade at distance/lodScale. Size-limited plants dissolve over the last 20% of cull distance.\n\n**Lighting outputs.** leafiness is 0 for rigid objects, 1 for grass, otherwise max(green/red ramp from 0.85 to 1.0, baked share). skyVis=clamp(a+(2/3)·3(z−0.5),0,1). AO=bakedAO×(0.7+0.3·skyVis). Transmission=albedo×species transmission×leafiness, before seasonal changes.\n\n**PROPOSED starting values.** N=12, 64×128 texels per frame, 5 mips, ss=4, 16 AO rays, 32 visibility rays. Tune the grid against view popping and the resolution against near-switch blur. Use a complementary smoothstep dissolve over a distance band.\n\n**PROPOSED fallback.** If the full atlas is missing, use the base atlas and its own resolution and mip count. If no atlas is valid, keep the mesh. Without procedural primitives, rasterise a proxy box and run the same march in the fragment stage, writing depth.",
+  "cost": "**March (derived).** A ray makes at most 41 march samples plus 6 per refined crossing: 47 depth lookups with one crossing. Camera rays leaving the frame skip the texture read. A depth span of 2R needs ceil(2/0.096)=21 steps, so 22 samples plus refinement. Accepted camera hits then need three material lookups in closest-hit. Overlapping AABBs multiply the march cost.\n\n**Bake (derived).** Primary rays = N²·width·height·ss². Each hit adds aoRays+visRays. The proposed values give 144·8192·16=18,874,368 primary rays per variant, and up to 48 secondary rays per hit (AO directions are always traced).\n\n**Memory (derived).** BC3 and BC5 use 1 byte per texel. For N=12, 64×128 and 5 mips, level 0 has 768×1536=1,179,648 texels. Three full images plus half-resolution visibility total 3,538,944+4·391,680=5,105,664 bytes. If two levels are dropped from every image, the base atlas is 290,304+23,040=313,344 bytes. How the host applies the drop to visibility was not supplied.\n\n**Profiling plan.** Count callback invocations, hits, steps, bisections and early exits separately for camera and shadow rays. Time a fixed forest at several distances, first with an empty callback, then the march, then shading. Record AABB overlap per ray. No timings were measured for this guide.",
+  "risks": "- **Plant is mirrored or jumps between views:** bake and runtime mappings differ. Render the cell index and basis vectors as colours, and test each exact bake direction.\n- **Image is stretched or offset:** ext does not match the crop, or the crop is not centred. Project box corners into both mappings.\n- **Trunk streaks at side entry:** starting inside counts as a hit. Log the first-sample state.\n- **Holes in thin branches:** the step rule limits depth movement, not sideways movement. Compare 1×, 8× and 16× steps, and check rays nearly perpendicular to f.\n- **Crowns too dense:** coverage is being retested at every step, or mip coverage was thresholded. Compare the hit fraction with stored coverage on a flat card.\n- **Seams or neighbour silhouettes:** padding or tile-aware mip filtering is wrong. Fill neighbouring frames with solid colours.\n- **Dark halos or false depths at edges:** empty texels were averaged into attributes. Inspect mips before and after dilation.\n- **Shadow acne or self-blocking:** camera and light use different height fields. Visualise the origin-to-hit distance and tune the caller's offset; the original offset was not supplied.\n- **Persistent grain or ghosting:** frame seeds repeat or motion vectors are missing. Freeze the camera and check convergence, then test motion.\n- **Wrong depth order on scaled plants:** direction was normalised after the inverse transform, changing t. Compare world hit points.\n- **Clipped crown:** the AABB omits scale, tilt or wind movement. Draw boxes over the mesh.\n- **Corrupt atlas after streaming:** upload memory was reused early, or stale cache data was accepted. Check key, dimensions, length and GPU completion.",
+  "fixture": "**Synthetic setup.** N=12, cell (11,0), with the proposed mapping: f=(0,0,1), r=(1,0,0), u=(0,1,0). c=(0,10,0), R=10, ext=(5,10), box (−5,0,−5) to (5,20,5), identity plant transform. Every depth texel is 153/255=0.6, so D=0.2 and the surface is at z=2.\n\n**Camera ray.** o=(0,10,50), d=(0,0,−1).\n1. The slab test gives t0=45, t1=55.\n2. A=(0.5,0.5,5), B=(0,0,−0.1).\n3. Depth span is 1.0, so steps=ceil(1/0.096)=11 and dt=0.909091.\n4. Biased D=0.2+0.5/255=0.201961.\n5. Sample 3 has t=47.727273, z=0.227273: free. Sample 4 has t=48.636364, z=0.136364: solid, because it is above the shell floor of 0.081961.\n6. Six bisections give an interval of 0.0142045. The exact crossing is t=47.980392; the solid end is t=47.982955.\n7. With coverage 0.8 and final threshold 0.5: **hit at t≈47.982955, world z≈2.017045, UV=(11.5/12, 0.5/12)=(0.958333, 0.041667)**.\n8. With threshold 0.9: **miss**. The next sample has z=0.045455, past the shell, and there is no re-entry.\n\n**Shadow ray.** o=(0,10,−20), d=(0,0,1), interval [15,25], coverage 0.5, initial threshold 0.9.\n1. March parameter −25 to −15 along −d; S.z goes from 0.5 to −0.5 in 11 steps.\n2. The first crossing refines to z=0.198864 and is rejected. nextZ=0.078864.\n3. Sample 5, z=0.045455: threshold becomes 0.518034, rejected. nextZ=−0.074545.\n4. Sample 6, z=−0.045455: not deep enough to retest.\n5. Sample 7, z=−0.136364: threshold becomes 0.136068, accepted.\n6. **Reported t≈18.636364.**\n\n**View weights.** Fractions (0.2,0.3) give raw weights (0.5,0.2,0.3), and sharpened weights ≈(0.86565,0.02216,0.11219).",
+  "test": "These are proposed checks; none were executed for this guide.\n\n**Normal**\n1. Reproduce every fixture value within 1e−4 using double precision, or 1e−3 in the shader.\n2. On the flat fixture, trace 100,000 random camera thresholds at coverage 0.5 without the foliage multiplier. Expected hit rate is (0.5−0.03)/0.94=0.5; accept 0.49–0.51.\n3. Round-trip all 144 view directions. The recovered grid coordinate must be within 1e−4 of its cell.\n4. Place an opaque plane at z=3 and then z=1 in the camera fixture. The plane must win in the first case and the impostor in the second.\n\n**Boundary**\n1. Coverage 0 never hits. Coverage 1 hits for every threshold up to 0.97.\n2. A camera ray whose first sample is already in the shell must not hit until it leaves and re-enters.\n3. Axis-parallel rays, tMin inside the box, and tMax before the surface must give no NaN and no hit outside the interval. Treat zero direction components explicitly.\n4. At UV 0 and 1 on every mip, solid-coloured neighbouring frames must contribute exactly zero with uncompressed textures.\n5. With axis scales (1,0.5,1), the world hit must match a direct scaled-plane intersection within the final bisection interval.\n\n**Regression**\n1. For N=12, 64×128 and 5 mips, the BC stream must be exactly 5,105,664 bytes.\n2. A cache with a changed key, shape or truncated length must be rejected.\n3. Compare 1× and 16× step counts on fixed seeds at three view angles. Save mask and depth differences, and fail if they grow beyond the approved baseline.\n4. Render mesh and impostor over 64 frames at the switch distance. Proposed limits: mean silhouette coverage within 3 percentage points, and mean shadow transmittance within 5.",
+  "evidence": [
+    {
+      "path": "shaders/impostor.rint",
+      "start": 49,
+      "end": 72,
+      "symbol": "surfaceCoverage"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 82,
+      "end": 136,
+      "symbol": "nextLayerZ"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 137,
+      "end": 162,
+      "symbol": "nextLayerZ"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 167,
+      "end": 184,
+      "symbol": "pickFrame"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 186,
+      "end": 233,
+      "symbol": "plantState"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 246,
+      "end": 281,
+      "symbol": "boxExit"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 285,
+      "end": 309,
+      "symbol": "lodExact"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 311,
+      "end": 337,
+      "symbol": "cellS"
+    },
+    {
+      "path": "shaders/impostor.rint",
+      "start": 339,
+      "end": 371,
+      "symbol": "marchLod"
+    },
+    {
+      "path": "shaders/bake.rgen",
+      "start": 123,
+      "end": 167,
+      "symbol": "frameBasis"
+    },
+    {
+      "path": "shaders/bake.rgen",
+      "start": 169,
+      "end": 203,
+      "symbol": "vbSum"
+    },
+    {
+      "path": "shaders/bcenc.comp",
+      "start": 76,
+      "end": 120,
+      "symbol": "all16"
+    },
+    {
+      "path": "shaders/impostor.rchit",
+      "start": 19,
+      "end": 66,
+      "symbol": "leafiness"
+    },
+    {
+      "path": "shaders/impostor.rchit",
+      "start": 108,
+      "end": 128,
+      "symbol": "skyVis"
+    },
+    {
+      "path": "src/atlas.rs",
+      "start": 26,
+      "end": 73,
+      "symbol": "stream_bytes"
+    },
+    {
+      "path": "src/atlas.rs",
+      "start": 115,
+      "end": 143,
+      "symbol": "valid"
+    },
+    {
+      "path": "src/atlas.rs",
+      "start": 158,
+      "end": 202,
+      "symbol": "Loader"
+    }
+  ],
+  "files": [
+    "shaders/impostor.rint#L49-L72",
+    "shaders/impostor.rint#L82-L136",
+    "shaders/impostor.rint#L137-L162",
+    "shaders/impostor.rint#L167-L184",
+    "shaders/impostor.rint#L186-L233",
+    "shaders/impostor.rint#L246-L281",
+    "shaders/impostor.rint#L285-L309",
+    "shaders/impostor.rint#L311-L337",
+    "shaders/impostor.rint#L339-L371",
+    "shaders/bake.rgen#L123-L167",
+    "shaders/bake.rgen#L169-L203",
+    "shaders/bcenc.comp#L76-L120",
+    "shaders/impostor.rchit#L19-L66",
+    "shaders/impostor.rchit#L108-L128",
+    "src/atlas.rs#L26-L73",
+    "src/atlas.rs#L115-L143",
+    "src/atlas.rs#L158-L202"
+  ],
+  "blobs": {
+    "shaders/impostor.rint": "57a42615aeefb8918f49573e2f985e22d67bc741",
+    "shaders/bake.rgen": "a03b6a7a7a6c930e000c7edb7c31c5cc85b5c71a",
+    "shaders/impostor.rchit": "dd821332767e97fe4aae3ea7bc0358099373b715",
+    "src/atlas.rs": "e86f23dede166e5619ff65f8b09d11badb7581bc",
+    "shaders/bcenc.comp": "9911f75547021f23cd1a002aa3dda1666b456826"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:05:59.876Z"
+  },
+  "brief": "One broadleaf tree from the forest renderer, seen in-engine, large and centred against dim woodland. A thin octahedral dome of viewpoint dots surrounds it. Three neighbouring dots form a glowing triangle; one projects a translucent depth relief of the crown into the tree's bounding box. A single bright camera ray enters the box, advances in small beads and stops where it meets that relief. No text, numbers, logos or interface."
+}
