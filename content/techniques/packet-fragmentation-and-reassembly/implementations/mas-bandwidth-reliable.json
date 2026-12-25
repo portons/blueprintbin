@@ -1,0 +1,183 @@
+{
+  "id": "packet-fragmentation-and-reassembly--mas-bandwidth-reliable",
+  "technique": "packet-fragmentation-and-reassembly",
+  "variant": "Sequence-buffered fragment reassembly without resends",
+  "repo": "mas-bandwidth/reliable",
+  "sha": "3955f34ca8ea2c54b84b6dc1723ee829c9b27d16",
+  "tech": "C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Split a large packet into numbered fragments that share one 16-bit sequence, collect them in a fixed modulo-indexed table in any order, and deliver the packet once when all have arrived; a lost fragment loses the whole packet.",
+  "needs": "You need:\n- An unreliable datagram send and receive that preserves message boundaries.\n- Byte buffers, unsigned 16-bit wraparound arithmetic and an allocator or fixed pool.\n- One state object per connection, used by one thread or locked.\n- A transport that authenticates and integrity-checks datagrams if peers or the network are untrusted. The scheme below does neither.\n\nNo library from the source project is required.",
+  "mechanism": "**Why it works.** All fragments of a packet carry the same sequence, their own index and the total count. Every fragment except the last has exactly F bytes, so fragment i belongs at offset i·F whatever order it arrives in. The last fragment's length fixes the total: (n−1)·F + last.\n\n**Observed sending.** A packet of at most `fragment_above` bytes goes out whole. A larger one is split into n = ceil(bytes / F) pieces. Each fragment has a 5-byte header:\n- byte value 1\n- sequence (u16, low byte first, as a test constructs it)\n- index (u8)\n- n−1 (u8)\n\nFragment 0 also carries the normal packet header (sequence plus acknowledgement data, at most 9 bytes) before its payload. That header's first byte has its low bit clear. It stores the ack as a 1-byte distance when that distance is at most 255, and omits ack-bitfield bytes equal to 0xFF. A test shows one sequence number per packet, fragmented or not.\n\n**Observed defaults.** Sizes are in bytes: max packet 16384, threshold 1024, F 1024, max fragments 16. Windows are in sequences: 64 for reassembly, 256 for received packets. Configuration requires 1 ≤ max fragments ≤ 256, max fragments·F ≥ max packet, and window sizes of at most 16384. Window sizes are rounded up to a power of two, so modulo indexing stays continuous across 65535→0.\n\n**Observed receiving, in order.**\n1. Validate the header: at least 5 bytes, type 1, n ≤ max, index < n, payload ≤ F, and exactly F unless last. For fragment 0, the inner header must parse, match the sequence and be canonically encoded.\n2. Drop silently if the sequence was already delivered. Reject it if it is behind the received-packet window.\n3. Find the reassembly entry, or insert one. Insertion can refuse a stale sequence. Allocate room for 9 + n·F + 8 bytes and zero it. If allocation fails, remove the entry and count the fragment invalid.\n4. Reject a count that differs from the entry's. Ignore an index already marked.\n5. Copy the payload to its offset and mark the index. The inner header is right-aligned in the 9 reserved front bytes, so header and payload are contiguous.\n6. When the received count reaches n, feed the rebuilt packet to the ordinary receive path, then free the entry.\n\n**Window behaviour.** The received-packet window moves only when the application accepts a packet. That acceptance also advances the reassembly window. An unfinished fragment advances only the reassembly window. There are no timers or resends. Entries go away through completion, window movement or slot reuse, reset, or destroy. A rebuilt packet the application rejects is freed anyway.\n\n**Limits of the supplied source.** The window insert, advance and comparison bodies were omitted; only the tail of the advance and the tests are visible. The start of the send function and most of the header reader were also omitted. The window rules in this guide are reconstructed from those tests, and the comparison formula is proposed.",
+  "contract": "**Proposed minimal form.** It drops acknowledgements, so there is no inner header or front reserve. All integers are low byte first.\n\n**Wire.**\n- Whole packet: `00, seqLo, seqHi, payload`.\n- Fragment: `01, seqLo, seqHi, index, n−1, payload`.\n\n**Parameters.** F is the fragment payload size and T the threshold, both in bytes. M is the maximum packet size, K the maximum fragment count, N the reassembly slots and R the delivered-history slots. N and R are powers of two, at most 16384. Require T ≤ M, 1 ≤ K ≤ 256 and M ≤ K·F. Both peers use the same F, T, M and K.\n\n**Entry.** It holds the sequence, occupied flag, n, received count, a K-bit received map, total length and an owned buffer of n·F bytes.\n\n**Window.** Each of the two tables has a `head`, initially 0, equal to one past the newest sequence it has accepted. Slot = s mod size.\n\n**Ownership and output.** The connection owns every buffer. The callback gets (sequence, pointer, length), and the pointer is valid only during the call. The callback must not re-enter receive on the same connection. There is no ordering guarantee between packets: they are delivered as they complete. Payloads are opaque bytes, with no coordinate space involved.",
+  "steps": [
+    "Sequence windows (proposed rules): define newer(a,b) as d=(a−b) mod 65536 with 1≤d≤32768. A sequence s is stale if newer(head−size, s). To accept s: if newer(s+1, head), release every slot for sequences head through s (all slots if that span is at least size), then set head=(s+1) mod 65536. `insert(s)` rejects stale s, advances, releases any different occupant of slot s mod size, then stores s. Lookup and remove must compare the stored sequence.",
+    "Sender: reject length<1 or >M. Take seq and increment it modulo 65536 once per packet. If length≤T, send one whole datagram. Otherwise n=ceil(length/F); for i from 0 to n−1 send the header and bytes [i·F, min((i+1)·F, length)).",
+    "Parser: require datagram length≥5, type 1, 1≤n≤K, index<n and payload p=length−5≤F. Require p=F unless index=n−1. Proposed extras: require p≥1 and (n−1)·F+p≤M. Validate everything before touching any state.",
+    "Reassembly: apply the delivered-history and stale checks, find or create the entry, check that n matches, skip duplicate indexes, copy to index·F, set the bit and increment the count. If index=n−1, record total=(n−1)·F+p.",
+    "Delivery: when count=n, call the application once with the buffer and total. If it accepts, record seq in delivered history and advance the reassembly window to seq. In either case, free the entry afterwards.",
+    "Lifecycle: free all partial buffers on reset and destroy, and clear the pointers so nothing is freed twice. Reset both heads and the send sequence to 0."
+  ],
+  "integration": "**Update order.** Reassembly is driven entirely by receive calls; no tick is needed. Per frame, drain the socket into receive, run game logic, then send.\n\n**Receive dispatch.** Look at byte 0. Value 0 is a whole packet: require 4 ≤ length ≤ T+3. Value 1 is a fragment. Drop anything else. This exact-value test is proposed; the source branches on the low bit.\n\n**Decision order for a fragment (following the source):**\n1. Parse and validate.\n2. If history contains seq, drop as a duplicate.\n3. If seq is stale in history (size R), drop.\n4. Look up the reassembly entry. If absent, insert it (size N); drop if stale.\n5. Allocate and zero n·F bytes. On failure, remove the entry and drop.\n6. Check count and duplicate bit, then store.\n\n**Whole packets.** Drop if stale or already in history. Otherwise deliver. Only on acceptance, record history and advance the reassembly window.\n\n**Starting values (observed defaults).** F=T=1024, M=16384, K=16, N=64, R=256.\n\n**Tuning (proposed).** Set F+5 below your path's datagram limit after subtracting UDP/IP and encryption overhead. Keep T ≤ F, so a packet that skips fragmentation is no larger than a full fragment. At 60 packets per second, N=64 keeps a partial packet for about 1.07 s of sequence progress.\n\n**Optional hardening (proposed).** Use a fixed pool of N buffers of K·F bytes, and drop entries older than a timeout such as 1 s.\n\n**Fallback.** A failed packet is simply missing. State updates should be superseded by later ones; data that must arrive needs a reliability layer above this.",
+  "cost": "**Work (derived).** Sending copies `length` bytes once and makes n datagrams with 5n header bytes. Receiving costs O(p) per fragment plus one O(n·F) zeroing per packet. Lookups are O(1). A large window jump costs O(N).\n\n**Memory (derived, proposed form).** The worst case is N·K·F = 64 × 16 × 1024 = 1,048,576 bytes of payload buffers, plus small per-slot metadata, per connection. For 64 connections that is 64 MiB. The observed buffer size is 17 bytes larger per 16-fragment entry (16401 bytes).\n\n**Loss amplification.** With independent per-datagram loss q, delivery probability is (1−q)^n. At q=1% and n=16 it is about 85.1%. Bursty loss will behave differently.\n\n**Profiling plan.** Count packets and fragments sent, completed, evicted incomplete, duplicate, stale and invalid. Track allocation calls, peak buffered bytes and receive-path CPU time. Run 0%, 1% and 5% loss with reordering at n=1, 4 and 16. No performance has been measured here.",
+  "risks": "- **Large packets rarely arrive.** Loss compounds with n. Plot completion rate against n, shrink packets, or add redundancy or retransmission.\n- **Every multi-fragment packet fails.** Peers disagree on F, or datagrams exceed the path limit. Log the rejection reason and size.\n- **Partial packets vanish early.** N is too small for the send rate and reorder delay. Log the age and received count at eviction.\n- **Fragmented traffic stalls after one odd datagram.** A forged or corrupt far-ahead sequence moves the reassembly head forward, so genuine fragments look stale. This is inferred from the source's ordering. Authenticate datagrams, or additionally bound how far ahead of the delivered head a sequence may be.\n- **Memory spikes.** One small last fragment can reserve n·F bytes. Pool buffers and rate-limit per connection.\n- **Corrupted delivery.** Causes include retaining the callback pointer, freeing by slot without checking the sequence, or a count that is incremented for duplicates. The observed remove routine clears a slot without comparing sequences, so compare in your version.\n- **Very old duplicates accepted again.** A 16-bit sequence cannot tell apart traffic a full wrap old. Use a connection epoch in the authenticated layer.\n- **A rejected packet never returns.** There are no resends, and the entry is freed even on rejection.",
+  "fixture": "**Proposed wire form.** F=T=1000, M=4000, K=4, N=4, R=256, fresh receiver (both heads 0). The sequence is 65535 and the payload is 2500 bytes with byte i = i mod 251.\n\n**Split.** n=ceil(2500/1000)=3.\n\n| Fragment | Header (hex) | Payload bytes | Datagram length |\n|---|---|---|---|\n| 0 | 01 FF FF 00 02 | 0–999 | 1005 |\n| 1 | 01 FF FF 01 02 | 1000–1999 | 1005 |\n| 2 | 01 FF FF 02 02 | 2000–2499 | 505 |\n\n**Deliver in the order 2, 0, 0, 1.**\n- 65535 is not stale: head−size is 65280 for history and 65532 for reassembly, and neither is newer than 65535.\n- The slot is 65535 mod 4 = 3.\n- Fragment 2 is stored at offset 2000; count=1 and total=2·1000+500=2500.\n- Fragment 0 is stored at offset 0; count=2.\n- The repeated fragment 0 is ignored; count stays 2.\n- Fragment 1 is stored at offset 1000; count=3.\n\n**Expected.** Exactly one callback with sequence 65535 and length 2500. The bytes at offsets 1000, 2000 and 2499 are 247, 243 and 240. Slot 3 is then empty. Replaying fragment 2 produces no callback and no allocation.",
+  "test": "These are tests to write; none were run. Use an in-memory link that can capture, drop, duplicate, reorder and truncate datagrams.\n\n**Normal.** Run the fixture in all 6 orderings of its 3 fragments. Each must give one byte-identical delivery.\n\n**Boundaries (F=T=1000, M=4000, K=4).**\n- Length 1000 sends one whole datagram.\n- 1001 sends fragments with 1000 and 1 payload bytes.\n- 4000 sends four full fragments.\n- 4001 and 0 are rejected by send.\n- With K=256, F=64, M=16384, a 16384-byte packet round-trips.\n\n**Malformed.** Try lengths 1–4, index=n, n>K, a short non-last fragment, an oversized payload and a changed n mid-packet. None may deliver, write out of bounds or change a stored bit. Fuzz under a memory sanitizer.\n\n**Loss and eviction.** Drop fragment 1 of sequence 0 and accept newer whole packets 1 through 4 (N=4). The partial buffer must be freed. A late fragment 1 must not deliver.\n\n**Wrap regression.** Send 65536+64 fragmented packets in order. Each is delivered exactly once, with no stale rejections.\n\n**Window regression.** An unfinished fragment at sequence 512 on a fresh receiver must not stop a whole packet at sequence 0 from being delivered.\n\n**Failure and lifetime.** Make allocation fail: there is no crash, no occupied slot remains, and a retransmitted set succeeds once allocation recovers. Reset and destroy with partial packets pending must leave zero live allocations.",
+  "evidence": [
+    {
+      "path": "reliable.c",
+      "start": 197,
+      "end": 207,
+      "symbol": "rounded_num_entries"
+    },
+    {
+      "path": "reliable.c",
+      "start": 377,
+      "end": 406,
+      "symbol": "reliable_sequence_buffer_remove_with_cleanup"
+    },
+    {
+      "path": "reliable.c",
+      "start": 469,
+      "end": 492,
+      "symbol": "fragment_received"
+    },
+    {
+      "path": "reliable.c",
+      "start": 551,
+      "end": 558,
+      "symbol": "fragment_reassembly_buffer_size"
+    },
+    {
+      "path": "reliable.c",
+      "start": 632,
+      "end": 660,
+      "symbol": "max_fragments"
+    },
+    {
+      "path": "reliable.c",
+      "start": 903,
+      "end": 940,
+      "symbol": "sequence_difference"
+    },
+    {
+      "path": "reliable.c",
+      "start": 997,
+      "end": 1010,
+      "symbol": "fragment_above"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1021,
+      "end": 1066,
+      "symbol": "num_fragments"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1183,
+      "end": 1199,
+      "symbol": "fragment_bytes"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1205,
+      "end": 1254,
+      "symbol": "canonical_header"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1259,
+      "end": 1311,
+      "symbol": "reliable_store_fragment_data"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1364,
+      "end": 1396,
+      "symbol": "reliable_sequence_buffer_advance_with_cleanup"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1483,
+      "end": 1542,
+      "symbol": "reliable_sequence_buffer_insert_with_cleanup"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1545,
+      "end": 1589,
+      "symbol": "num_fragments_received"
+    },
+    {
+      "path": "reliable.c",
+      "start": 1646,
+      "end": 1660,
+      "symbol": "reliable_sequence_buffer_reset"
+    },
+    {
+      "path": "reliable.c",
+      "start": 2462,
+      "end": 2487,
+      "symbol": "TEST_SEQUENCE_WINDOW_TEST_INSERT"
+    },
+    {
+      "path": "reliable.c",
+      "start": 3542,
+      "end": 3574,
+      "symbol": "reliable_endpoint_next_packet_sequence"
+    },
+    {
+      "path": "reliable.c",
+      "start": 5549,
+      "end": 5562,
+      "symbol": "fragment_sequence"
+    },
+    {
+      "path": "reliable.h",
+      "start": 91,
+      "end": 92,
+      "symbol": "RELIABLE_FRAGMENT_HEADER_BYTES"
+    }
+  ],
+  "files": [
+    "reliable.c#L197-L207",
+    "reliable.c#L377-L406",
+    "reliable.c#L469-L492",
+    "reliable.c#L551-L558",
+    "reliable.c#L632-L660",
+    "reliable.c#L903-L940",
+    "reliable.c#L997-L1010",
+    "reliable.c#L1021-L1066",
+    "reliable.c#L1183-L1199",
+    "reliable.c#L1205-L1254",
+    "reliable.c#L1259-L1311",
+    "reliable.c#L1364-L1396",
+    "reliable.c#L1483-L1542",
+    "reliable.c#L1545-L1589",
+    "reliable.c#L1646-L1660",
+    "reliable.c#L2462-L2487",
+    "reliable.c#L3542-L3574",
+    "reliable.c#L5549-L5562",
+    "reliable.h#L91-L92"
+  ],
+  "excerpted": [
+    "reliable.c"
+  ],
+  "blobs": {
+    "reliable.c": "23f62e03431e2026426a626bb03717bd68d1faf1",
+    "reliable.h": "8cbe0aeadee1a23cd3fcc65aa30bc7d37e918ce6"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 24,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:58:08.081Z"
+  },
+  "brief": "In-engine view of a multiplayer arena: a stone golem arriving on a client's side, assembled from chunky slabs that fly in out of order along a glowing path from a distant server pylon. Each slab slots into its own fixed, evenly spaced outline; only the top piece is shorter. One gap remains, its slab still mid-flight. Thin cyan overlay lines link slabs to slots, showing position determines placement, not arrival. No text or interface."
+}

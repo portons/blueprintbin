@@ -1,0 +1,260 @@
+{
+  "id": "atmospheric-scattering--ebruneton-precomputed-atmospheric-scattering",
+  "technique": "atmospheric-scattering",
+  "variant": "Bruneton precomputed multiple scattering tables",
+  "repo": "ebruneton/precomputed_atmospheric_scattering",
+  "sha": "34f14e745cff948f4ca3157d1b62a445ffa7286f",
+  "tech": "GLSL / C++ / C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Precompute transmittance, ground irradiance and a 4D (r, μ, μs, ν) in-scattering table one bounce order at a time, then render sky, aerial perspective and light shafts with a few lookups.",
+  "needs": "Float 2D and 3D render targets or compute shaders with linear, clamp-to-edge sampling; additive accumulation; a spherical planet centred at the origin; a unit sun direction pointing towards the sun; HDR output with tonemapping.",
+  "mechanism": "**Why it works.** A spherically symmetric atmosphere reduces the radiance along a ray to four numbers: radius r, view-zenith cosine μ, sun-zenith cosine μs and view-sun cosine ν. Each bounce order is an integral over the previous order, so it is computed once and reused. Scattering is stored from a point to the nearest boundary (ground or atmosphere top), and a finite segment is recovered by subtraction.\n\n**Medium (observed).** A density layer is clamp(a·exp(b·h) + c·h + k, 0, 1), with h = r − Rb. A profile has two layers; the first applies when h is below its width. Extinction is βR·ρR + βMext·ρM + βA·ρA, and transmittance T = exp(−∫extinction).\n\n**Table mappings (observed).** Let u(x,N) = 0.5/N + x(1 − 1/N), which puts both endpoints on texel centres. Let H = √(Rt² − Rb²) and ρ = √max(r² − Rb², 0).\n- Transmittance: x_r = ρ/H. x_μ = (d − dmin)/(dmax − dmin), where d is the distance to the top, dmin = Rt − r and dmax = ρ + H.\n- Scattering, ray hits ground: u_μ = 0.5 − 0.5·u(x, Nμ/2), with x = (d_ground − (r − Rb))/(ρ − (r − Rb)), or 0 if the denominator vanishes.\n- Scattering, ray misses ground: u_μ = 0.5 + 0.5·u(x_μ, Nμ/2).\n- Sun angle: let D(μs) be the distance from radius Rb to the top, a = (D(μs) − (Rt − Rb))/(H − (Rt − Rb)), and A the same value at μs_min. Then u_μs = u(max(1 − a/A, 0)/(1 + a), Nμs).\n- ν: u_ν = (ν + 1)/2, with no half-texel inset.\n- r: u_r = u(ρ/H, Nr).\n\nA 4D sample is two 3D samples. Let c = u_ν(Nν − 1), i = floor(c) and f = c − i. Sample at ((i + u_μs)/Nν, u_μ, u_r) and ((i + 1 + u_μs)/Nν, u_μ, u_r), then blend by f.\n\n**Single scattering.** Integrate from the viewpoint to the boundary with 50 trapezoid intervals. The integrand is T(viewer→q)·Tsun(q)·density(q). Multiply by solar irradiance and the scattering coefficient, keeping Rayleigh and Mie separate and leaving out the phase functions.\n\n**Phase functions.** PR = 3(1 + ν²)/(16π). PM (Cornette–Shanks) = [3/(8π)]·[(1 − g²)/(2 + g²)]·(1 + ν²)/(1 + g² − 2gν)^1.5.\n\n**Order n ≥ 2, step 1 (scattering density J).** Set ω = (√(1 − μ²), 0, μ). The sun vector is (sx, √max(1 − sx² − μs², 0), μs), with sx = (ν − μ·μs)/ωx, or 0 if ωx = 0. Use 16 θ × 32 φ midpoint directions ωi, with dθ = dφ = π/16.\n- Incident radiance is the order n−1 table toward ωi. For order 1 this is Rayleigh·PR + Mie·PM.\n- If ωi hits ground, add T(to ground)·albedo/π·E(n−2) at radius Rb. The sun cosine there uses the normal normalize(r·ẑ + d·ωi).\n- Weight by βR·ρR·PR(ω·ωi) + βMscat·ρM·PM(ω·ωi), times sinθ·dθ·dφ, and sum.\n\n**Step 2.** ΔSn = ∫ J(ri, μi, μsi, ν)·T(0→di) dd, with 50 trapezoid intervals. Here ri = √(d² + 2rμd + r²), μi = (rμ + d)/ri and μsi = (rμs + dν)/ri.\n\n**Ground irradiance from order m.** Use 16 θ values over the upper hemisphere and 64 φ values, with step π/32. E = Σ L_m(r, ωz, μs, ν)·ωz·dω. The table coordinates are u(μs/2 + 0.5, width) and u((r − Rb)/(Rt − Rb), height).\n\n**Limits.** The supplied excerpt omits the boundary-distance and ground-test helpers, the optical-length loop, most of the two-point transmittance function, sun-disc transmittance, direct irradiance and the inverse mappings. Replacements below are marked PROPOSED.",
+  "differs": "Unlike the Bevy entry, which estimates multiple scattering with a geometric-series factor f/(1−f) from 64 directions and builds camera sky and aerial tables by ray marching, this computes each bounce explicitly into a 4D table indexed by sun and view angles. Runtime is mostly lookups, including from space, with analytic shadow-length light shafts. The price is heavy precomputation, several MiB of volumes and recomputation whenever the atmosphere changes. Pick it for fixed atmospheres needing order-resolved accuracy.",
+  "contract": "**Units.** Use one length unit everywhere (PROPOSED: km), with coefficients per that unit. RGB samples are at 680, 550 and 440 nm. Irradiance is W·m⁻²·nm⁻¹; radiance adds sr⁻¹.\n\n**Tables.**\n- T: 256×64 RGBA32F, transmittance to the atmosphere top.\n- S: 3D, width 256 (8 ν slices × 32 μs), height 128 (μ), depth 32 (r). RGB holds single Rayleigh without phase, plus Σ ΔSn/PR(ν) for n ≥ 2. In combined mode A holds single Mie red.\n- M: the same size, single Mie RGB without phase. It is omitted in combined mode.\n- E: 64×16 RGBA32F, sky irradiance on horizontal surfaces only. Direct sun is excluded.\n\n**Lifetime.** The model owns the final tables until it is destroyed. The temporaries ΔE, ΔR, ΔM and J exist only during initialisation. ΔS reuses ΔR's storage. Recompute when any atmosphere parameter changes. Camera and sun movement need no recompute within μs ≥ μs_min.\n\n**Inputs and coordinates.** Camera and points are planet-centred. View, sun and normal are unit vectors in the same frame. The camera may be in space. An aerial target must be inside the atmosphere. shadow_length is the total shadowed length along the segment.\n\n**Outputs.** In-scattered radiance plus RGB transmittance.\n\n**Boundaries.** Clamp r to [Rb, Rt] and cosines to [−1, 1] during precompute.",
+  "steps": [
+    "Geometry helpers (PROPOSED). Set disc(R) = r²(μ² − 1) + R². Distance to top is −rμ + √max(disc(Rt), 0). Distance to ground is −rμ − √max(disc(Rb), 0). The ray hits ground when μ < 0 and disc(Rb) ≥ 0. Clamp distances to be non-negative.",
+    "Transmittance. For each texel centre invert the mapping (PROPOSED inverse): x = (uv − 0.5/N)/(1 − 1/N); ρ = H·x_r; r = √(ρ² + Rb²); d = dmin + x_μ(dmax − dmin); μ = 1 if d = 0, else (H² − ρ² − d²)/(2rd), clamped. Integrate each density to the top with the trapezoid rule (PROPOSED: 500 intervals) and store the exponential.",
+    "Two-point and sun transmittance (PROPOSED). Set r_d and μ_d from the ray equations. If the ray hits ground, T = T(r_d, −μ_d)/T(r, −μ); otherwise T = T(r, μ)/T(r_d, μ_d). Guard the division and clamp to ≤ 1. Tsun = T(r, μs)·smoothstep(−s·α, s·α, μs − c), where s = Rb/r, c = −√(1 − s²) and α is the sun angular radius.",
+    "Scattering texel inverse (PROPOSED, derived from the forward mapping). For integer texel (i,j,k): νslice = floor(i/32); u_ν = νslice/7; u_μs = (i mod 32 + 0.5)/32; u_μ = (j + 0.5)/128; u_r = (k + 0.5)/32. Recover ρ = H·unit(u_r, 32).",
+    "Recover μ. If u_μ < 0.5, the ray hits ground: x = unit(1 − 2u_μ, 64); d = (r − Rb) + x(ρ − r + Rb); μ = −1 if d = 0, else −(ρ² + d²)/(2rd). Otherwise x = unit(2u_μ − 1, 64), and use the transmittance formula for d and μ. Pass the ground flag through explicitly.",
+    "Recover μs and ν. With x = unit(u_μs, 32), a = A(1 − x)/(1 + xA) and d = (Rt − Rb) + min(a, A)(H − Rt + Rb). μs = 1 if d = 0, else (H² − d²)/(2·Rb·d). Set ν = 2u_ν − 1 and clamp it to μμs ± √((1 − μ²)(1 − μs²)).",
+    "Direct irradiance (PROPOSED). ΔE = solar·T(r, μs)·q, where q = 0 for μs < −α, q = μs for μs > α, and (μs + α)²/(4α) between. Invert E's linear mapping to get r and μs per texel. Clear E to zero.",
+    "Single scattering. Write ΔR and ΔM. Copy ΔR into S.rgb and ΔM into M, or ΔM.r into S.a.",
+    "Iterate the orders as in the integration section, then add the runtime functions."
+  ],
+  "integration": "**Precompute order (observed; default N = 4).** Compute T, ΔE (direct), E = 0, then single scattering. For n = 2..N:\n1. Compute J from order n−1 and the current ΔE, which holds E(n−2).\n2. Compute ΔE = irradiance from scattering order n−1, and add it to E.\n3. Compute ΔSn from J, overwrite the ΔS storage, and add ΔSn.rgb/PR(ν) to S.rgb. S.a is unchanged.\n\nStep 2 must run before step 3 because step 3 overwrites the order n−1 data. With this loop, E contains sky light from orders 1..N−1, while S contains orders 1..N.\n\n**Sky.**\n1. Set r = |camera| and b = camera·view. The entry distance is −b − √(b² − r² + Rt²). Check the radicand (PROPOSED, to avoid NaN).\n2. If the entry distance is positive, advance the camera to the top, set r = Rt and add the distance to b. If there is no entry and r > Rt, return black with T = 1.\n3. Set μ = b/r, μs = camera·sun/r and ν = view·sun.\n4. T is 0 for ground rays, else T(r, μ).\n5. With shadow length l = 0, sample S and M at (r, μ, μs, ν). With l > 0, sample at the point distance l along the ray and multiply both by T(0→l).\n6. Output S·PR(ν) + M·PM(ν).\n\n**Aerial perspective.**\n1. Apply the same entry adjustment, with view = normalize(point − camera). Set d = |point − camera|; the returned transmittance is T(0→d).\n2. Sample X0 at the camera.\n3. Set d' = max(d − l, 0) and sample X1 at d'.\n4. X = X0 − T(0→d')·X1, for both S and M. Use one ground flag, computed from the camera ray, for both samples.\n5. Multiply M by smoothstep(0, 0.01, μs) to hide low-sun artifacts, then apply the phase functions.\n6. PROPOSED: clamp the sample cosines, and subtract the entry distance from d for space cameras. The observed code measures d from the moved camera, so that is already correct if you take the length after moving it.\n\n**Combined Mie.** M = S.rgb·(S.a/S.r)·(βR.r/βMscat.r)·(βMscat/βR), or 0 if S.r ≤ 0. For aerial views, subtract S and S.a first, then extrapolate.\n\n**Ground.**\n- Sky irradiance is E(r, μs)·(1 + n·p/r)/2.\n- Sun irradiance is solar·Tsun·max(n·sun, 0).\n- PROPOSED composite: colour = albedo/π·(sun·visibility + sky)·T + inscatter.\n\n**Starting values (PROPOSED, not from the files).**\n- Rb = 6360, Rt = 6420 km.\n- Rayleigh β = (0.0058, 0.01356, 0.0331) km⁻¹ with exp(−h/8).\n- Mie scattering 0.004 and extinction 0.00444 km⁻¹ with exp(−h/1.2); g = 0.8.\n- Solar (1.47, 1.85, 1.91); ground albedo 0.1; α = 0.004675 rad.\n- Absorption 0 at first.\n- μs_min = −0.2 (the source comment suggests a 102° maximum zenith for Earth).\n\n**Optional luminance mode (observed).** Precompute three midpoint wavelengths at a time across 360–830 nm. Project each batch through a 3×3 matrix (XYZ-to-sRGB × CIE values × Δλ), accumulate additively, then recompute T at the RGB wavelengths. Scale by 683 at runtime. Start with plain RGB.",
+  "cost": "**Derived counts, not measurements.** S has 1,048,576 texels.\n- Single scattering: ×51 samples ≈ 53.5 M integrand evaluations.\n- Each higher order: J takes ×512 directions ≈ 537 M direction evaluations, and integration takes ≈ 53.5 M samples. N = 4 therefore costs about 1.61 G for J and 160 M for integration.\n- Irradiance: 1,024 texels × 1,024 directions ≈ 1.05 M per order.\n- Transmittance: 16,384 × 501 samples × 3 profiles ≈ 25 M density evaluations.\n\n**Nominal memory.**\n- S in RGBA16F: 8 MiB. Separate M in RGB16F: 6 MiB, possibly padded to 8.\n- T: 256 KiB. E: 16 KiB.\n- Temporaries: three RGB16F volumes, 18 MiB, plus ΔE.\n\n**Runtime fetches.** An unshadowed sky pixel needs one T fetch and two 3D fetches with combined tables, or four with separate tables. Aerial perspective doubles the 3D fetches and adds two-point T fetches.\n\n**Profiling plan.** Time each pass and order separately with GPU timers. Submit one depth slice per dispatch, or smaller tiles, to avoid driver timeouts. Profile runtime with sky and geometry coverage separately.",
+  "risks": "- **Seam or band at the horizon:** the ground flag is recomputed per sample or lost in the inverse mapping. Carry one flag and inspect u_μ on both sides of 0.5.\n- **Sun halo smeared between ν slices:** only 8 ν samples. Keep phase functions out of single-scattering storage and check that ΔSn is divided by PR exactly once.\n- **Too bright after adding orders:** E receives direct sun, ΔE is stale, or blending is enabled on a delta target. Read back each order; with albedo < 1 each should contribute less than the one before.\n- **Blocky or banded transmittance:** the source notes that 16F causes artifacts. Use 32F for T.\n- **NaNs:** square roots or divisions at r = Rb or Rt, or ωx = 0. Scan every table for non-finite values.\n- **Black or speckled short aerial segments:** cancellation in the subtraction, or S.r ≈ 0 in Mie extrapolation. Clamp the result to ≥ 0 (PROPOSED).\n- **Wrong tint with combined textures:** Mie green and blue are approximations. Compare against separate textures.\n- **Imperfect light shafts:** a single total shadow_length assumes the shadowed part can be treated as one contiguous interval (at the camera for sky, at the far end for points). Test with broken occluders.\n- **Sampling a bound render target:** ΔS shares storage with ΔR, so keep the pass order and add barriers.",
+  "fixture": "Use Rb = 6360 and Rt = 6420.\n\n**Geometry.** H = √(6420² − 6360²) = √766800 ≈ 875.671.\n\n**Lookup at r = Rb, μ = μs = ν = 1.**\n- ρ = 0 and distance to top is 60, so x_μ = 0.\n- Transmittance uv = (0.5/256, 0.5/64) = (0.001953125, 0.0078125).\n- Scattering: u_ν = 1. Since a = 0, u_μs = 1 − 0.5/32 = 0.984375.\n- u_μ = 0.5 + 0.5·(0.5/64) = 0.50390625. u_r = 0.015625.\n- c = 7, f = 0, and the first 3D x coordinate is (7 + 0.984375)/8 = 0.998046875.\n\n**Transmittance integration.** With uniform density 1, total extinction 0.01 km⁻¹ and a vertical ray, optical depth is 0.6 and T = exp(−0.6) ≈ 0.548812.\n\n**Phase.** PR(0) ≈ 0.059683 and PR(1) ≈ 0.119366. PM with g = 0 equals PR.",
+  "test": "These are proposed checks; none has been run.\n\n**Normal.**\n- Reproduce the fixture to within 1e−5.\n- Round-trip every texel centre through inverse then forward mapping, before the ν feasibility clamp. Require error < 1e−3 texel in double precision, excluding degenerate endpoints where several parameters coincide.\n- With J = 1 and T = 1, the multiple-scattering integrator must return the boundary distance.\n\n**Boundary.**\n- Sweep r = Rb and Rt, μ around the horizon, μs = μs_min and 1, and ν = ±1. Require finite, non-negative tables.\n- A space camera missing the atmosphere gives radiance 0 and T = 1.\n- Aerial perspective with d → 0 gives radiance near 0 and T near 1.\n- l = d gives near-zero in-scatter.\n\n**Physics and regression.**\n- With all scattering zero, S, M and E stay 0.\n- T lies in [0, 1] and increases with altitude for μ = 1.\n- N = 1 has E = 0.\n- For N = 4, each ΔSn total is smaller than the previous one.\n- Compare a low-resolution brute-force single-scatter ray march with the table at several angles. Set a tolerance, for example 5% away from the horizon.\n- Save golden images at noon, sunset and from orbit, and compare combined with separate Mie.",
+  "evidence": [
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 263,
+      "end": 273,
+      "symbol": "GetProfileDensity"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 306,
+      "end": 320,
+      "symbol": "ComputeTransmittanceToTopAtmosphereBoundary"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 342,
+      "end": 348,
+      "symbol": "GetTextureCoordFromUnitRange"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 402,
+      "end": 421,
+      "symbol": "GetTransmittanceTextureUvFromRMu"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 650,
+      "end": 668,
+      "symbol": "ComputeSingleScatteringIntegrand"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 695,
+      "end": 730,
+      "symbol": "ComputeSingleScattering"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 739,
+      "end": 747,
+      "symbol": "MiePhaseFunction"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 773,
+      "end": 831,
+      "symbol": "GetScatteringTextureUvwzFromRMuMuSNu"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 958,
+      "end": 976,
+      "symbol": "GetScattering"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1181,
+      "end": 1240,
+      "symbol": "ground_irradiance"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1241,
+      "end": 1259,
+      "symbol": "rayleigh_mie"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1296,
+      "end": 1329,
+      "symbol": "rayleigh_mie_sum"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1487,
+      "end": 1510,
+      "symbol": "omega_s"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1524,
+      "end": 1533,
+      "symbol": "GetIrradianceTextureUvFromRMuS"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1633,
+      "end": 1644,
+      "symbol": "GetExtrapolatedSingleMieScattering"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1715,
+      "end": 1768,
+      "symbol": "shadow_transmittance"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1797,
+      "end": 1855,
+      "symbol": "scattering_p"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1857,
+      "end": 1862,
+      "symbol": "single_mie_scattering"
+    },
+    {
+      "path": "atmosphere/functions.glsl",
+      "start": 1884,
+      "end": 1895,
+      "symbol": "sky_irradiance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 204,
+      "end": 207,
+      "symbol": "RayleighPhaseFunction"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 422,
+      "end": 455,
+      "symbol": "NewTexture3d"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 892,
+      "end": 897,
+      "symbol": "delta_multiple_scattering_texture"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 918,
+      "end": 948,
+      "symbol": "luminance_from_radiance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 1097,
+      "end": 1134,
+      "symbol": "compute_single_scattering"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 1137,
+      "end": 1189,
+      "symbol": "compute_indirect_irradiance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 1194,
+      "end": 1210,
+      "symbol": "compute_multiple_scattering"
+    },
+    {
+      "path": "atmosphere/constants.h",
+      "start": 47,
+      "end": 61,
+      "symbol": "SCATTERING_TEXTURE_NU_SIZE"
+    },
+    {
+      "path": "atmosphere/model.h",
+      "start": 283,
+      "end": 285,
+      "symbol": "num_scattering_orders"
+    },
+    {
+      "path": "atmosphere/definitions.glsl",
+      "start": 250,
+      "end": 254,
+      "symbol": "mu_s_min"
+    }
+  ],
+  "files": [
+    "atmosphere/functions.glsl#L263-L273",
+    "atmosphere/functions.glsl#L306-L320",
+    "atmosphere/functions.glsl#L342-L348",
+    "atmosphere/functions.glsl#L402-L421",
+    "atmosphere/functions.glsl#L650-L668",
+    "atmosphere/functions.glsl#L695-L730",
+    "atmosphere/functions.glsl#L739-L747",
+    "atmosphere/functions.glsl#L773-L831",
+    "atmosphere/functions.glsl#L958-L976",
+    "atmosphere/functions.glsl#L1181-L1240",
+    "atmosphere/functions.glsl#L1241-L1259",
+    "atmosphere/functions.glsl#L1296-L1329",
+    "atmosphere/functions.glsl#L1487-L1510",
+    "atmosphere/functions.glsl#L1524-L1533",
+    "atmosphere/functions.glsl#L1633-L1644",
+    "atmosphere/functions.glsl#L1715-L1768",
+    "atmosphere/functions.glsl#L1797-L1855",
+    "atmosphere/functions.glsl#L1857-L1862",
+    "atmosphere/functions.glsl#L1884-L1895",
+    "atmosphere/model.cc#L204-L207",
+    "atmosphere/model.cc#L422-L455",
+    "atmosphere/model.cc#L892-L897",
+    "atmosphere/model.cc#L918-L948",
+    "atmosphere/model.cc#L1097-L1134",
+    "atmosphere/model.cc#L1137-L1189",
+    "atmosphere/model.cc#L1194-L1210",
+    "atmosphere/constants.h#L47-L61",
+    "atmosphere/model.h#L283-L285",
+    "atmosphere/definitions.glsl#L250-L254"
+  ],
+  "excerpted": [
+    "atmosphere/functions.glsl"
+  ],
+  "blobs": {
+    "atmosphere/functions.glsl": "ba8a2fc55afa0f47c31153a8481b221195ac8f90",
+    "atmosphere/model.cc": "9504cbfca20bb0a49a211f27350999d02ba9a56f",
+    "atmosphere/definitions.glsl": "26c595599f28a445dbadd9ba90ba2c809c18d87e",
+    "atmosphere/model.h": "f8c944feb81457a4550b7bd31b357de8f94e37e3",
+    "atmosphere/constants.h": "7070d526c06be2235c8d7561184b2f5b3c7c4b41"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 30,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:06:31.490Z"
+  },
+  "brief": "In-engine view from high altitude: a planet's curved horizon at sunset, its thick atmosphere glowing from orange to deep blue above dark mountains. Overlay thin white geometry: one long view ray from a small foreground point to the atmosphere's outer shell, evenly spaced sample dots along it, a fine line from each dot toward the low sun, and one kinked path showing a second bounce. No text, numbers, logos or interface."
+}

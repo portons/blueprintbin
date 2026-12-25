@@ -1,0 +1,160 @@
+{
+  "id": "spectral-sky-color-conversion--ebruneton-precomputed-atmospheric-scattering",
+  "technique": "spectral-sky-color-conversion",
+  "variant": "Batched wavelength integration into luminance",
+  "repo": "ebruneton/precomputed_atmospheric_scattering",
+  "sha": "34f14e745cff948f4ca3157d1b62a445ffa7286f",
+  "tech": "C++ / C",
+  "license": "BSD-3-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Simulate scattering three wavelengths at a time, project each batch to linear sRGB with a 3×3 color-matching matrix and add it into fixed-size tables, or simulate only three wavelengths and apply approximate luminance scale factors.",
+  "needs": "- A scattering precomputation that works on three independent wavelengths at once (transmittance, single scattering, multiple orders, ground irradiance). Its physics is not covered here.\n- Per-wavelength atmosphere data: solar irradiance in W·m⁻²·nm⁻¹, scattering and extinction coefficients in m⁻¹, and ground albedo.\n- Signed floating-point targets with additive accumulation (blending, or read-add-write in compute).\n- CIE 1931 2° color matching functions. The observed system tabulates them every 5 nm from 360 to 830 nm. If you have no table offline, a proposed substitute, recalled from Wyman, Sloan and Shirley (2013) and not taken from this source, uses g(λ; μ, a, b) = exp(−½((λ−μ)/s)²), with s=a when λ<μ and s=b otherwise:\n  x = 1.056 g(599.8,37.9,31.0) + 0.362 g(442.0,16.0,26.7) − 0.065 g(501.1,20.4,26.2)\n  y = 0.821 g(568.8,46.9,40.5) + 0.286 g(530.9,16.3,31.1)\n  z = 1.217 g(437.0,11.8,36.0) + 0.681 g(459.0,26.0,13.8)\n- XYZ to linear sRGB matrix, by rows: (3.2406, −1.5372, −0.4986), (−0.9689, 1.8758, 0.0415), (0.0557, −0.2040, 1.0570).",
+  "mechanism": "**Why batching works.** A photometric value is the integral of a spectrum times a color matching function. That is a linear weighted sum, so it can be accumulated a few samples at a time. This assumes the simulation never couples one wavelength to another. Temporary tables for every wavelength are then unnecessary.\n\n**Mode selection (observed).** Let n be the requested wavelength count. If n ≤ 3, one pass runs at 680, 550 and 440 nm with an identity matrix. If n > 3:\n- Batch count B = floor((n+2)/3), and step Δλ = 470/(3B) nm over 360–830 nm.\n- Batch i samples the midpoints 360 + (3i+k+0.5)Δλ, for k = 0, 1, 2.\n- M[c][k] = Δλ · Σⱼ T[c][j] · cmfⱼ(λₖ). T is the XYZ-to-sRGB matrix, c is the output channel and k is the wavelength.\n- The factor 683 lm/W is left out of M to keep half-float values small. It is applied at render time.\n\n**What gets converted.** Only the persistent results are multiplied by M: single Rayleigh, single Mie, indirect ground irradiance and multiple scattering. The intermediate \"delta\" tables stay spectral, because the next scattering order consumes them at the same wavelengths.\n\n**Accumulation.**\n- The first batch overwrites the persistent scattering and irradiance tables. Later batches add to them.\n- The direct-irradiance pass writes zero into the persistent irradiance table. This clears it on batch 0 and leaves it unchanged afterwards. Direct sunlight is therefore excluded from the stored sky irradiance.\n- Higher scattering orders always add.\n- Delta tables are always overwritten.\n\n**Transmittance is not integrated.** Each batch computes it at its own wavelengths. After the last batch it is recomputed at 680, 550 and 440 nm.\n\n**Lookup rules.** Color matching values are linearly interpolated between table rows and are zero for λ ≤ 360 or λ ≥ 830. Atmosphere spectra are linearly interpolated, and the end values are held outside the supplied range.\n\n**Three-wavelength approximation.** For each channel c, with λc = 680, 550 or 440 and S the solar irradiance:\n\nk_c = 683 · Σ cbar_c(λ) · S(λ)/S(λc) · (λ/λc)^p\n\nThe sum runs over λ = 360…829 in 1 nm steps, and cbar_c = Σⱼ T[c][j] · cmfⱼ. The exponent is p = −3 for sky and p = 0 for sun. Sun factors are computed in both modes. Sky factors use this formula only when n ≤ 3; otherwise all three are 683.",
+  "contract": "**Inputs.** n is a positive integer; the positivity requirement is a proposed guard. Spectra are arrays matched to a strictly increasing wavelength list in nm. Lengths and coefficients are converted to one engine length unit: distances are divided by metres-per-unit and coefficients multiplied by it.\n\n**Matrix.** Nine floats. Rows are linear sRGB R, G, B and columns are the batch's three wavelengths, so output = M · spectral. The observed upload is row-major with a transpose flag. Entries can be negative.\n\n**Persistent outputs.** They belong to the model object and live until it is destroyed.\n- Batched mode: scattering and irradiance tables hold linear sRGB photometric quantities divided by 683. Phase functions are still applied at render time.\n- Multiple scattering is divided by the Rayleigh phase function before being added to the scattering table.\n- Three-wavelength mode: the tables hold spectral values at 680, 550 and 440 nm.\n- Transmittance is unitless at 680, 550 and 440 nm in both modes.\n\n**Single Mie.** In combined layout, the alpha channel holds the red component of the converted single Mie value, and multiple scattering adds zero alpha. In separate layout, a second texture holds the full converted RGB. The reconstruction done by the renderer is outside the supplied files.\n\n**Temporaries.** Delta tables and the framebuffer are created at initialization and released when it ends.\n\n**Color space.** Outputs are linear, before exposure, tone mapping and sRGB encoding.",
+  "steps": [
+    "Build the color functions. Implement the table (or analytic) lookup with zero outside 360–830 nm, the clamped linear spectrum interpolator, and the XYZ-to-sRGB product. Unit-test them on the CPU.",
+    "Build the batch scheduler. From n, produce the mode, B, Δλ, the three wavelengths per batch and M. For n ≤ 3, produce 680/550/440 and the identity. Compute sun factors in all cases and sky factors according to mode.",
+    "Parameterize the precomputation by wavelength triplet. Resample every atmosphere spectrum at the triplet before each batch. Keep delta tables spectral, and add M only at the writes into persistent tables.",
+    "Add accumulation control. Pass accumulate = (i > 0) to the direct-irradiance and single-scattering writes, and always add for indirect irradiance and multiple scattering. Insert whatever barriers your API needs between read and write passes.",
+    "Finalize. In batched mode, recompute transmittance at 680/550/440. Release temporaries.",
+    "Connect rendering. Multiply table-derived sky values by the sky factors, and solar values by the sun factors."
+  ],
+  "integration": "**Update order (observed).** For each batch:\n1. Transmittance.\n2. Direct irradiance into delta, plus zero into persistent irradiance.\n3. Single scattering into delta Rayleigh and delta Mie, plus M-converted values into the persistent tables.\n4. For each order from 2 to N (default N = 4): scattering density, then indirect irradiance using order−1 data, then multiple scattering.\n\nThe delta multiple-scattering table shares storage with delta Rayleigh. This works because Rayleigh/Mie deltas are needed only for double scattering.\n\n**Render equations.**\n- Sky luminance = sky table evaluation (with phase functions) × K_sky.\n- Sky illuminance = sky irradiance × K_sky.\n- Direct sun illuminance = direct sun irradiance at 680/550/440 × K_sun.\n- Solar disc luminance = S / (π·α²) × K_sun, with S at the three wavelengths and α the sun's angular radius in radians.\n\n**Availability.** The observed system offers the radiance API only when n ≤ 3.\n\n**Proposed choices (not observed).**\n- Start with n = 15 and compare against a much larger count, such as 48, before fixing the value.\n- Keep negative components in the tables and handle gamut only after exposure.\n- If half floats overflow or band, switch to 32-bit floats.\n- If a batch fails, discard the whole accumulation and restart from batch 0.\n- If there is no time to precompute many wavelengths, fall back to three-wavelength mode.\n- When amortizing across frames, render from a previous complete table set, since partial sums are color-biased.",
+  "cost": "**Time (derived).** Precomputation is B times the single-pass cost, with B = ceil(n/3) for n > 3. So n = 15 costs 5 passes and n = 48 costs 16. The conversion adds 9 multiplies and 6 adds per converted RGB write. Runtime shading cost does not depend on n. The observed code also builds six programs per batch, plus one final transmittance program; proposed: compile once and pass the spectral parameters as uniforms.\n\n**Memory (derived from the observed sizes).**\n- Scattering volume: (8·32) × 128 × 32 = 1,048,576 texels. That is 8 MiB in RGBA16F or 16 MiB in RGBA32F, doubled with a separate Mie volume.\n- Transmittance: 256×64 RGBA32F = 256 KiB.\n- Irradiance: 64×16 RGBA32F = 16 KiB.\n- Temporaries: three scattering volumes (about 6 MiB each in RGB16F if not padded) plus one small irradiance table.\n\nNone of this grows with n.\n\n**Profiling plan.** Time each pass type per batch with GPU timestamps, record compile time separately, and repeat for n = 3, 15 and 48. No performance has been measured here.",
+  "risks": "- **Sky about 683 times too dark or too bright.** The efficacy factor was omitted or applied twice. Check that M excludes it and K_sky supplies it once.\n- **Strong hue errors.** M may be transposed. Feed a single-wavelength unit vector and check that one column comes out.\n- **Color reflects only the last batch.** Accumulation is off for i > 0.\n- **Brightness grows on every re-initialization.** Batch 0 is adding instead of overwriting.\n- **Higher orders are wrong.** M was applied to delta tables. Capture a delta table and compare it with a spectral-only run.\n- **Missing red or darkened colors.** Unsigned or clamping targets are removing negative contributions.\n- **Tinted transmittance.** The final recompute at 680/550/440 was skipped.\n- **Too-bright irradiance.** Direct sunlight leaked into the persistent irradiance table.\n- **Noisy color as n changes.** A small B undersamples the spectrum. Compare against a high-n reference.\n- **Invalid three-wavelength factors.** S(λc) is zero, or the approximation's λ⁻³ assumption does not fit your atmosphere. Guard the division and compare with batched mode.",
+  "fixture": "**Input.** n = 15, batch i = 2, batch spectral radiance L = (0, 0.01, 0), previous stored RGB = (1, 1, 1).\n\n**Schedule.** B = floor(17/3) = 5 and Δλ = 470/15 = 31.333333 nm. The wavelengths are 563.666667, 595 and 626.333333 nm.\n\n**Color matching at 595 nm (table node).** x = 1.0567, y = 0.6949, z = 0.0010.\n\n**sRGB weights before Δλ.**\n- R = 3.42434202 − 1.06820028 − 0.00049860 = 2.35564314\n- G = −1.02383663 + 1.30349342 + 0.00004150 = 0.27969829\n- B = 0.05885819 − 0.14175960 + 0.00105700 = −0.08184441\n\n**Middle column of M.** (73.810152, 8.763880, −2.564458).\n\n**M·L.** (0.73810152, 0.08763880, −0.02564458).\n\n**Expected stored value.** (1.73810152, 1.08763880, 0.97435542), within 1e-5.\n\n**Displayed photometric value of this batch's contribution alone, ignoring phase functions.** ×683 gives about (504.123, 59.857, −17.515).\n\nThese numbers are for the tabulated values. The analytic fit gives different ones.",
+  "test": "These are tests to run; none has been executed.\n\n**Normal.**\n- Run the fixture.\n- With fixed, non-scattering synthetic spectra, compare batched accumulation with a direct CPU sum over the same 3B midpoints. Require relative error below 1e-5 in 32-bit floats, or an absolute floor of 1e-6 near zero.\n\n**Boundaries.**\n- n = 3 gives one pass, an identity matrix and 680/550/440.\n- n = 4 gives B = 2 and Δλ = 78.333333.\n- n = 15 gives a first wavelength of 375.666667 and a last of 814.333333.\n- Color lookups at 360 and 830 return zero.\n- Spectrum lookups outside the data return the end values.\n\n**Regression.**\n- Run initialization twice; the tables must match within GPU tolerance.\n- Poison the persistent tables before initialization; the result must be unchanged.\n- With a constant solar spectrum and p = 0, the sun factors must equal a 1 nm direct conversion of a unit flat spectrum times 683, to a relative 1e-10 in doubles.\n- After batched initialization, transmittance must match a three-wavelength run.\n- Compare n = 15 with n = 48 on noon and twilight views. Record the color difference and set your acceptance threshold from visual review.",
+  "evidence": [
+    {
+      "path": "atmosphere/model.cc",
+      "start": 907,
+      "end": 949,
+      "symbol": "num_iterations"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 925,
+      "end": 943,
+      "symbol": "XYZ_TO_SRGB"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 951,
+      "end": 963,
+      "symbol": "compute_transmittance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 521,
+      "end": 552,
+      "symbol": "CieColorMatchingFunctionTableValue"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 562,
+      "end": 595,
+      "symbol": "ComputeSpectralRadianceToLuminanceFactors"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 668,
+      "end": 686,
+      "symbol": "precompute_illuminance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 142,
+      "end": 157,
+      "symbol": "luminance_from_radiance"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 176,
+      "end": 208,
+      "symbol": "RayleighPhaseFunction"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 252,
+      "end": 281,
+      "symbol": "SKY_SPECTRAL_RADIANCE_TO_LUMINANCE"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 349,
+      "end": 353,
+      "symbol": "BindMat3"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 1082,
+      "end": 1134,
+      "symbol": "glBlendFuncSeparate"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 1168,
+      "end": 1211,
+      "symbol": "compute_multiple_scattering"
+    },
+    {
+      "path": "atmosphere/model.cc",
+      "start": 892,
+      "end": 897,
+      "symbol": "delta_multiple_scattering_texture"
+    },
+    {
+      "path": "atmosphere/constants.h",
+      "start": 47,
+      "end": 64,
+      "symbol": "MAX_LUMINOUS_EFFICACY"
+    },
+    {
+      "path": "atmosphere/constants.h",
+      "start": 69,
+      "end": 128,
+      "symbol": "CIE_2_DEG_COLOR_MATCHING_FUNCTIONS"
+    },
+    {
+      "path": "atmosphere/constants.h",
+      "start": 169,
+      "end": 173,
+      "symbol": "XYZ_TO_SRGB"
+    }
+  ],
+  "files": [
+    "atmosphere/model.cc#L907-L949",
+    "atmosphere/model.cc#L925-L943",
+    "atmosphere/model.cc#L951-L963",
+    "atmosphere/model.cc#L521-L552",
+    "atmosphere/model.cc#L562-L595",
+    "atmosphere/model.cc#L668-L686",
+    "atmosphere/model.cc#L142-L157",
+    "atmosphere/model.cc#L176-L208",
+    "atmosphere/model.cc#L252-L281",
+    "atmosphere/model.cc#L349-L353",
+    "atmosphere/model.cc#L1082-L1134",
+    "atmosphere/model.cc#L1168-L1211",
+    "atmosphere/model.cc#L892-L897",
+    "atmosphere/constants.h#L47-L64",
+    "atmosphere/constants.h#L69-L128",
+    "atmosphere/constants.h#L169-L173"
+  ],
+  "blobs": {
+    "atmosphere/model.cc": "9504cbfca20bb0a49a211f27350999d02ba9a56f",
+    "atmosphere/model.h": "f8c944feb81457a4550b7bd31b357de8f94e37e3",
+    "atmosphere/constants.h": "7070d526c06be2235c8d7561184b2f5b3c7c4b41"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:05:57.987Z"
+  },
+  "brief": "In-engine wide view of a low sun over dark mountains, the sky grading from deep blue to warm orange. A thin overlay arcs a visible spectrum across the sky, divided into slender slices. One bright group of three neighbouring slices sends three fine lines converging into a single glowing node that feeds the sky. Earlier slices are filled, later ones hollow, showing colour building up batch by batch. No text, numbers, logos or interface."
+}

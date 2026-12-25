@@ -1,0 +1,192 @@
+{
+  "id": "clustered-forward-shading--themaister-granite",
+  "technique": "clustered-forward-shading",
+  "variant": "Bindless tile bitmask plus Z-binning",
+  "repo": "Themaister/Granite",
+  "sha": "bf5f1bc42f9d3d44ab3aaefe9c575a9f32574241",
+  "tech": "C++ / GLSL / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A GPU pass writes one light bitmask per screen tile and one min/max light index per depth slice, and shading evaluates the lights that survive both filters.",
+  "needs": "You need compute shaders with storage buffers, atomics and barriers. Subgroup ballot, shuffle and reduction operations are optional for a minimal version. You also need a perspective camera (view and projection matrices, position, forward axis), positional lights with finite range and attenuation that reaches zero at that range, and a lit pass that can read global buffers.",
+  "mechanism": "**Why it works.** A full X×Y×Z light list is replaced by two smaller structures, X×Y bitmasks and Z index ranges. A fragment uses the bits of its tile that also lie inside its slice's [min, max] index range. The result is conservative: the range can include indices that do not touch the slice. Ordering light indices by depth keeps ranges tight. The host gathers lights through a function named as sorted, but its sort key is not supplied. Decals are explicitly sorted front to back along the camera forward axis.\n\n**Grid and depth (observed).** X and Y are tile counts, both multiples of 8. The Z count is a multiple of 64. Slices are linear with thickness s = min(0.5, z_far / Z) world units. A fragment's depth is the dot product of (position − camera) with forward, and its slice is trunc(depth / s), clamped to 0..Z−1. A light's depth interval is divided by s. If its upper end is negative it becomes the empty pair (0xFFFFFFFF, 0). Otherwise the lower end is floored at 0, both are truncated, and only the upper end is capped at Z−1.\n\n**Point setup.** In view space with y and z negated (z is positive forward), each lateral coordinate c is projected with depth z. With d = |(c,z)| and sin θ = r/d, the interval is tan(atan2(c,z) ∓ θ). If sin θ ≥ 0.999 the interval is infinite. A limit ray whose depth is ≤ 0 becomes −∞ or +∞. Two results are kept:\n- A screen rectangle, scaled by P00 and −P11.\n- The same intervals after rotating the center's xy onto the +x axis. In that frame the projected sphere is an axis-aligned ellipse, taken as the interval midpoints and half widths. It is used only if all four limits are finite.\n\n**Point tile test.** Convert the tile's clip corners to image-plane coordinates (multiply by invP00, −invP11), rotate them, subtract the ellipse center and divide by its radii. The tile is now a parallelogram and the light a unit disk. Let D be its longer diagonal. Accept if all four corners are within 1 + D of the origin. This cannot reject a true overlap. Without an ellipse, test rectangle overlap.\n\n**Spot setup and test.** An unsupplied shader produces five clip-space vertices and a flag value. The six triangles used are a four-sided fan around vertex 0 plus two base triangles. Each is clipped at w = 1/1024, then at NDC z = 0. It is dropped if its doubled area is below 1e-6 in magnitude or has the same sign as the flag value. Survivors store three area-normalized edge functions and a bounding rectangle, with room for 8. A tile passes a triangle if the rectangles overlap and each edge function is positive at its most favorable tile corner. If the flag is 0, or more than 8 triangles result, every tile passes.\n\n**Binning.** Work is split into 32-light words. With subgroups of 32 (preferred) or 32–64, a block of 8×4 or 8×8 tiles first tests 32 lights against the whole block, one per lane. It ballots the survivors, then each lane tests only those against its own tile. The fallback uses one 32-thread group per (tile, word) and atomically ORs a shared mask. Only the fallback checks the light index against the light count in the first test.\n\n**Slice ranges.** The goal is, for each slice, the minimum and maximum index of intersecting lights. The optimized shader runs 128 lanes. Each lane builds a 128-bit slice mask for one light, the group transposes the 128×128 bit matrix (shared memory, then shuffle-XOR passes with shifts 16, 8, 4, 2, 1), and each lane scans its row with find-LSB and find-MSB. It loops over lights in blocks of 128.\n\n**Limits of the supplied code.** The z-interval helpers for points and spots, the spot vertex shader, the range-masking helper, the fallback range shader and the decal binning shader are not supplied. No light BVH appears in these files.",
+  "differs": "Unlike the Filament entry, which fills 3D cells with logarithmic depth, this stores 2D tile masks plus 1D linear-depth index ranges and bins on the GPU. Unlike the VolumeTiledForwardShading entry, the supplied files use no light BVH, cluster compaction or offset/count lists. Memory is predictable, but depth and screen are filtered separately, giving more false positives. Choose it for simple, fixed-size GPU binning with moderate depth complexity.",
+  "contract": "**Lights.** Local lights have dense indices 0..N−1, with W = ceil(N/32) words. A type bit of 1 means point and 0 means spot. Positions are world space, and range is in world units (stored as its inverse). Global lights are kept in a separate list and are not binned.\n\n**Buffers.**\n- Tile mask: word (y·X + x)·W + floor(i/32), bit i mod 32. It is allocated at X·Y·MaxLights/8 bytes.\n- Ranges: Z pairs of uint (min index, max index), inclusive. Empty is (0xFFFFFFFF, 0).\n- Cull data: 32 vec4 (512 bytes) per light.\n- Spot vertices: 6 vec4 per light.\n- Decals: their own mask and range buffers.\n\n**Spaces.** Binning uses clip xy in [−1,1], with tile (x,y) starting at 2·(x/X, y/Y) − 1. Image-plane coordinates are lateral/depth. Shading picks a tile from pixel position × inverse render size × (X,Y), clamped.\n\n**Lifetime.** Light data and both structures are rebuilt for the current camera each frame in one compute pass. Lit passes then read them as read-only storage. The clusterer owns the host arrays; the render graph owns the GPU buffers.\n\n**Output.** A superset of the lights affecting each fragment.",
+  "steps": [
+    "Define the grid and buffers. Pick X, Y, Z and a maximum light count. Gather visible local lights, sort by forward-axis depth of their centers (proposed key), and upload positions, inverse ranges, type bits and count.",
+    "Build the reference slice ranges. For each light compute its depth interval (proposed for points: d − r to d + r, with d the center's forward distance) and quantize it. For each slice take min and max over the intervals that contain it. Start with a CPU or O(Z·N) compute loop.",
+    "Write point setup: flip the axes, compute the four projected intervals, the rotation, the rotated intervals, the ellipse flag and the reciprocal radii.",
+    "Write binning as one dispatch of (W, X, Y) groups of 32 lanes. Each lane tests light 32·word + lane if it is below N, ORs its bit into shared memory, then after a barrier lane 0 stores the word.",
+    "Integrate shading. Find tile and slice, read the range, loop words from min>>5 to max>>5, mask each word to the range, and evaluate lights by lowest set bit.",
+    "Add spot lights. Proposed: apex plus four corners of a square base enclosing the cone, transformed to clip space. Set up the clipped triangles with edge functions, or start by marking spots as covering all tiles.",
+    "Optimize after results match the reference: coarse-then-fine subgroup binning, subgroup-merged shading loops, and the bit-transpose range pass."
+  ],
+  "integration": "**Observed order.** Copy light data, then barrier transfer-write to compute-read. Run spot vertex transform with ceil(N/64) groups, barrier, cull setup with ceil(N/64) groups, barrier, light binning, decal binning, light ranges, decal ranges, and then lit passes. With N = 0, light binning is skipped, but one empty range entry is still processed so the range buffer is rewritten.\n\n**Range-mask rule (proposed, since the helper is not supplied).** For word i with base b = 32i, set lo = max(min − b, 0) and hi = min(max − b, 31), using signed math. If min > max or lo > hi, the mask is 0. Otherwise AND the word with bits lo..hi.\n\n**Wave merging (observed).** The word loop spans the subgroup minimum of min to the subgroup maximum of max. Each lane masks with its own range, then all lanes OR their masks and walk the same bits. Lanes may therefore evaluate extra lights, so attenuation must return zero outside a light's volume.\n\n**Edge cases.**\n- Derived from the optimized shader's integer arithmetic, not executed: the empty pair (0xFFFFFFFF, 0) marks slice 0 as occupied. Proposed fix: emit a zero mask whenever min > max.\n- With N = 0, proposed: skip the shading loop entirely.\n- Because the lower end is not capped, a light wholly beyond Z·s gets no slice, although far fragments clamp to slice Z−1. Proposed fix: choose s ≥ far lighting distance / Z, or cap both ends if the extra cost in the last slice is acceptable.\n- The rectangle's low/high order assumes P00 > 0 and −P11 > 0. For other conventions, take min/max after scaling.\n\n**Tuned values observed.** Slice cap 0.5, sphere threshold 0.999, minimum w 1/1024, area epsilon 1e-6, 8 triangles.\n\n**Proposed starting values.** X = 128, Y = 64, Z = 1024, maximum 1024 lights.\n\n**Decals.** The depth interval is the min and max forward distance of the 8 transformed box corners. Binning uses one view-projection × model matrix per decal. Apply decals in index order.",
+  "cost": "**Memory (derived; 128×64 tiles, 4096 light capacity, 4096 slices).**\n- Tile masks: 8192 × 512 B = 4 MiB.\n- Cull data: 2 MiB.\n- Spot vertices: 384 KiB.\n- Ranges: 32 KiB.\n- Decals add their own mask and range buffers.\n\n**Binning work (assumed N = 1024, 8×4 blocks).** There are 16×16 blocks × 32 words = 8192 groups, giving 262,144 coarse tests. If on average 4 lights per word survive the coarse test, fine tests are 8192 × 4 × 32 ≈ 1.05 million. Testing every light on every tile would be 8.4 million.\n\n**Range work.** The reference loop is Z·N, about 4.2 million checks at 1024 × 4096. The bit-matrix version does ceil(Z/128) groups × ceil(N/128) iterations, here 8 × 32 = 256 group iterations.\n\n**Shading.** It costs the words spanned by the range plus one evaluation per set bit.\n\n**Profiling plan (nothing measured here).** Put GPU timestamps around setup, binning, ranges and lit passes. Record a heatmap of lights evaluated per pixel and compare it with a brute-force count of lights actually in range. Sweep N, tile size and slice count.",
+  "risks": "- **Distant lights vanish.** The slice coverage Z·s is shorter than the lit distance. Visualize the slice index and check the interval's lower end.\n- **Holes at tile edges.** Tile Y direction or the clip_scale signs are wrong. Compare the masks against a CPU sphere-versus-tile-ray test.\n- **High per-pixel light counts.** Index order is unrelated to depth, or wave merging joins distant tiles. Plot range width per slice and disable merging to compare.\n- **A spot fills the screen.** The flag value is 0 or there are more than 8 triangles. Output the triangle count.\n- **A spot disappears.** The winding sign or the NDC depth clip does not match your projection. The z = 0 clip must correspond to your intended depth plane.\n- **Garbage bits past N.** The subgroup coarse path does not bounds-check. Range masking hides them; add the check.\n- **Flicker.** A barrier between copy, setup and binning, or before shading, is missing.\n- **Stale decal masks.** Decal binning is skipped at count 0, so consumers must respect the empty range.",
+  "fixture": "**Inputs.** X = 16, Y = 8, Z = 64, z_far = 100. P00 = 1 and −P11 = 1. There is one point light on the view axis at depth 10 with radius 1.\n\n**Slices.** s = min(0.5, 100/64) = 0.5. The interval 9..11 becomes slices 18..22.\n\n**Setup.** sin θ = 0.1 and tan θ = 0.100504. All limits are ±0.100504, the rotation is identity, the ellipse center is (0,0), and the reciprocal radius is 9.94987.\n\n**Tile (8,4).** Clip x is 0..0.125 and y is 0..0.25, which normalizes to 0..1.24373 by 0..2.48747. D = 2.7811 and (1+D)² = 14.297. The largest corner squared distance is 7.734, so it passes.\n\n**Tile (9,4).** x is 1.24373..2.48747. The largest squared distance is 12.375, so it passes. This is a conservative false positive.\n\n**Tile (10,4).** The far corner gives 3.7312² + 2.4875² = 20.11, so it fails.\n\n**Expected.** Bit 0 is set exactly for x = 6..9 and y = 3..4 (8 tiles). Slices 18..22 hold (0,0) and all others are empty. A fragment at depth 10 in tile (8,4) reads slice 20 and evaluates light 0. At depth 12 it reads slice 24 and evaluates nothing.",
+  "test": "These are proposed checks and have not been run.\n\n- **Fixture.** Read back both buffers. Accept only an exact match with the 8 tiles and slices 18..22.\n- **Conservativeness.** For random cameras and lights, sample world points inside each light's volume and on screen. Every sample must find its light in both the tile mask and the slice range.\n- **Reference equality.** The optimized range pass must match the O(Z·N) loop word for word for N = 1, 127, 128, 129 and 1024.\n- **Word boundaries.** For N = 31, 32, 33 and 64, shaded output must match a brute-force all-lights render within your floating-point tolerance.\n- **Near cases.** Camera inside a light, a light behind the camera, and a light straddling the near plane must cause no holes and no NaNs.\n- **Empty regression.** With N = 0, and with a light wholly behind the camera, no slice (including slice 0) may list it once the proposed fix is in.\n- **Far regression.** Add a second light at depth 40 to the fixture. The observed quantization gives (78, 63), so no slice lists it. After raising s so that Z·s > 41, it must appear.\n- **Subgroup parity.** Fallback and subgroup binning must agree on all bits below N.",
+  "evidence": [
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 704,
+      "end": 707,
+      "symbol": "get_z_slice_extent"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 821,
+      "end": 830,
+      "symbol": "z_max_index"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1269,
+      "end": 1279,
+      "symbol": "compute_uint_range"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1293,
+      "end": 1323,
+      "symbol": "num_volumes_128"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1326,
+      "end": 1350,
+      "symbol": "volume_index_range"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1128,
+      "end": 1135,
+      "symbol": "sort_decals"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1352,
+      "end": 1373,
+      "symbol": "decal_z_range"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1499,
+      "end": 1558,
+      "symbol": "use_subgroups"
+    },
+    {
+      "path": "renderer/lights/clusterer.cpp",
+      "start": 1568,
+      "end": 1617,
+      "symbol": "build_cluster_bindless_gpu"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_setup.comp",
+      "start": 45,
+      "end": 69,
+      "symbol": "project_sphere_flat"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_setup.comp",
+      "start": 118,
+      "end": 145,
+      "symbol": "setup_triangle"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_setup.comp",
+      "start": 200,
+      "end": 250,
+      "symbol": "MIN_W"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_setup.comp",
+      "start": 262,
+      "end": 320,
+      "symbol": "transformed_ranges"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_binning.comp",
+      "start": 38,
+      "end": 85,
+      "symbol": "test_point_light"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_binning.comp",
+      "start": 87,
+      "end": 119,
+      "symbol": "test_spot_light"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_binning.comp",
+      "start": 125,
+      "end": 180,
+      "symbol": "subgroupBallot"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_binning.comp",
+      "start": 181,
+      "end": 213,
+      "symbol": "shared_mask"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_z_range_opt.comp",
+      "start": 64,
+      "end": 111,
+      "symbol": "build_intersection_bitmask"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless_z_range_opt.comp",
+      "start": 125,
+      "end": 181,
+      "symbol": "get_bitrange"
+    },
+    {
+      "path": "assets/shaders/lights/clusterer_bindless.h",
+      "start": 39,
+      "end": 57,
+      "symbol": "cluster_mask_range"
+    }
+  ],
+  "files": [
+    "renderer/lights/clusterer.cpp#L704-L707",
+    "renderer/lights/clusterer.cpp#L821-L830",
+    "renderer/lights/clusterer.cpp#L1269-L1279",
+    "renderer/lights/clusterer.cpp#L1293-L1323",
+    "renderer/lights/clusterer.cpp#L1326-L1350",
+    "renderer/lights/clusterer.cpp#L1128-L1135",
+    "renderer/lights/clusterer.cpp#L1352-L1373",
+    "renderer/lights/clusterer.cpp#L1499-L1558",
+    "renderer/lights/clusterer.cpp#L1568-L1617",
+    "assets/shaders/lights/clusterer_bindless_setup.comp#L45-L69",
+    "assets/shaders/lights/clusterer_bindless_setup.comp#L118-L145",
+    "assets/shaders/lights/clusterer_bindless_setup.comp#L200-L250",
+    "assets/shaders/lights/clusterer_bindless_setup.comp#L262-L320",
+    "assets/shaders/lights/clusterer_bindless_binning.comp#L38-L85",
+    "assets/shaders/lights/clusterer_bindless_binning.comp#L87-L119",
+    "assets/shaders/lights/clusterer_bindless_binning.comp#L125-L180",
+    "assets/shaders/lights/clusterer_bindless_binning.comp#L181-L213",
+    "assets/shaders/lights/clusterer_bindless_z_range_opt.comp#L64-L111",
+    "assets/shaders/lights/clusterer_bindless_z_range_opt.comp#L125-L181",
+    "assets/shaders/lights/clusterer_bindless.h#L39-L57"
+  ],
+  "blobs": {
+    "renderer/lights/clusterer.cpp": "2e412e6fe00c79c46f357237b0f5008a3e3819f0",
+    "assets/shaders/lights/clusterer_bindless_binning.comp": "bbb680a1ce8fa09261981f53ba81df779d60a1d1",
+    "assets/shaders/lights/clusterer_bindless_z_range_opt.comp": "98d667a76b9164f68a4ac75f3342d4561ff41a30",
+    "assets/shaders/lights/clusterer_bindless.h": "6a4c4245bb4de7c60b1c4e198eae2d6a66a0037b",
+    "assets/shaders/lights/clusterer_bindless_setup.comp": "33ffa2b37b818800d08b5087f9ebae7dea32fd4f"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:09:06.723Z"
+  },
+  "brief": "In-engine view down a dim stone corridor, lit by one large amber lantern in the midground. Thin cyan overlay: a screen-aligned tile grid, faintly filling only tiles covered by the lantern's spherical range. Two translucent rectangular depth slices cross the corridor, bracketing that sphere front and back. Surfaces inside both filled tiles and slices carry a crisp cyan outline; the far wall, sharing those tiles but beyond the slices, stays dark. Bold shapes, no text, numbers, logos or interface."
+}

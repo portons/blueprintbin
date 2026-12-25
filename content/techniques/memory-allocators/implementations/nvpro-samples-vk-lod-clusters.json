@@ -1,0 +1,171 @@
+{
+  "id": "memory-allocators--nvpro-samples-vk-lod-clusters",
+  "technique": "memory-allocators",
+  "variant": "GPU free-gap allocator for CLAS",
+  "repo": "nvpro-samples/vk_lod_clusters",
+  "sha": "5da505b45074243de8656f8f05ae63b64cec2211",
+  "tech": "GLSL",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each frame, compute passes turn a one-bit-per-unit occupancy map into free gaps, bin them by exact length, and let many lanes pop and mark allocations with atomics.",
+  "needs": "You need compute shaders with storage buffers, 32-bit atomics, barriers, and subgroup ballot, shuffle, scan and reduction operations. Addresses need 64 bits. You also need a relocatable payload (here, cluster acceleration structures built in scratch memory, sizes known, then moved), a per-allocation record of size, and CPU or GPU admission control for loads. The CPU frame setup, shared header and buffer layouts were not supplied.",
+  "mechanism": "**Representation (observed).** Memory is counted in units of 2^granularityByteShift bytes, with one usedBits bit per unit. A sector is 2^sectorSizeShift 32-bit words, or 32 << sectorSizeShift units. A second bitset, usedSectorBits, flags sectors that may be occupied. M = maxAllocationSize, in units. The minimum size L is the constant STREAMING_ALLOCATOR_MIN_SIZE. Comments indicate 32, but its definition was not supplied.\n\n**Order.** Unloads clear bits. The gap build runs, then bin-offset setup, then gap insertion, then load allocation.\n\n**Gap build.** One subgroup scans one sector, visiting sectors from the highest down. Lane i reads word i, i+S, and so on (S = subgroup size). A run of free bits is carried between words. The previous word's top bit comes from the neighbouring lane, or from the prior iteration for lane 0, and starts as \"used\" at a sector boundary. An exclusive subgroup maximum finds the latest start of a run that reaches a word's top bit. A run is emitted when it terminates, or at the sector's last word. Gaps never span sectors.\n\nThe scan inspects only the first free run in each word. This is sufficient because every used run is at least L ≥ 32 bits, so no used run can sit strictly inside a word with free bits on both sides.\n\nA run of length R becomes floor(R/M) gaps of size M, plus a remainder gap if the remainder is at least L. Smaller remainders are not listed, but their bits stay free. A sector whose usedSectorBits flag is clear is split directly, without scanning. A scanned sector with no used bits has its flag cleared. If a frame has no loads, size counts are still gathered, but positions are not written.\n\n**Binning.** For each size s, an atomic add of count[s] to a shared counter yields that bin's offset, then count[s] is zeroed. Each gap then atomically increments its bin's count and writes its position at offset + old count.\n\n**Allocation.** A group's size is the sum of its cluster byte sizes, rounded up to units and raised to at least L. It atomically decrements count[s−1]. An old value ≥ 1 means it owns entry old−1. Otherwise it tries s+1, for at most 16 attempts and never above M. A successful pop takes the whole gap.\n\n**Batch fallback.** Unserved lanes are packed, by prefix sums in lane order, into batches totalling at most M. The first lane of a batch searches from the total, stepping by 32, for at most 8 attempts. Failing that, it pops an M gap, and rounds the request up to M if request + L ≥ M. Members get consecutive subranges, and the last member absorbs any surplus. A leftover of an M gap is rediscovered by the next rebuild.\n\n**Unload.** The position is (first cluster address − base) >> shift. The stored unit size determines which bits to clear. Unload does not clear sector flags.",
+  "differs": "OffsetAllocator keeps approximate size classes, neighbor links and immediate coalescing in a structure updated per operation. trecs uses fixed power-of-two slots with generation handles and snapshots. This design instead keeps a unit bitmap, rebuilds exact-length bins on the GPU each frame, and merges free space implicitly by rescanning. Pick it for many parallel, relocatable GPU allocations with a bounded maximum size. Its costs are scan passes, a 32-unit minimum, sector boundaries and no mid-frame reuse of leftovers.",
+  "contract": "**Buffers.** usedBits and usedSectorBits persist across frames. Gap positions (32-bit), gap sizes (16-bit, so M ≤ 65535), binned positions, and M {signed count, offset} entries are transient. The per-group record holds (size in units, wasted bytes). Per-cluster records hold byte size and device address.\n\n**Coordinates.** Positions are units from the pool base. byteAddress = base + (position << shift). Clusters in a group are packed back to back by their byte sizes. Payload alignment is assumed to be guaranteed by those sizes and the granularity (not shown).\n\n**Bounds.** Each request is between L and M units. An allocation lies within one sector. The sector word count must suit lock-step lanes. The observed code reads lane 31 explicitly to carry state, so it effectively assumes 32-lane subgroups. Sector units should be a multiple of 32 by construction.\n\n**Lifetime.** A range is owned by its group from allocation until its unload pass. Unload must precede the gap build. The GPU must have finished using the memory before it is reused (the engine's responsibility).\n\n**Output.** Each new group gets addresses, source/destination move pairs, updated records and marked bits. On failure the observed code writes zero move addresses and raises an error value.",
+  "steps": [
+    "Create the persistent bitmaps and records, all zeroed. Create transient lists with capacity at least floor(totalUnits/L) plus one per sector. Fix the subgroup size at 32, or generalise every lane-31 read to lane S−1 (proposed).",
+    "Implement unload as a range bit clear. Use atomicAnd on the two end words and plain stores on interior words. Proposed: build a one-word mask as startMask AND endMask. The observed code ORs them, which is only correct because a one-word allocation must cover all 32 bits when L ≥ 32.",
+    "Implement the gap build. For each word let free = NOT used, b = lowest free bit (or none), e = last bit of that first free run (31 if the word is all free or all used), and p = previous word's top bit. A lane offers start = 32·word + b if e = 31 and (b > 0, or b = 0 and p = 1). Otherwise it offers the carried start. Take the exclusive maximum over earlier lanes, then carry the maximum of all offers to the next iteration.",
+    "Apply the emit rule. Do nothing if the word is all used and p = 1. If this is not the last word, also do nothing when the word is all free, or when b > 0, e = 31 and p = 1. Otherwise the run starts at the carried value if p = 0, else at 32·word + b. It ends at 32·word − 1 if all used, else at 32·word + e. Split it by M and L, reserve list slots atomically, and count each size.",
+    "Add the empty-sector shortcut, the statistics-only mode, offset setup and insertion, with a storage barrier between every pass.",
+    "Implement the single-group search, then the batch fallback. Remove each processed batch from the unserved mask and repeat until the mask is empty.",
+    "Write records and move pairs, set bits (atomicOr on end words, stores inside), set the sector flag with atomicOr, then run the move operation."
+  ],
+  "integration": "**Frame order.** Upload patches (unloads first) → unload → build new payloads into scratch → reset counts and the gap counter → gap build → reset the gap counter → offset setup over M sizes → insertion over gapCount records → load allocation → move → publish addresses. Put compute and indirect-argument barriers between passes.\n\nThe resets and dispatch setup are **proposed**, because the setup shader was not supplied. Save the gap total from the build before resetting the counter. Bin offsets reuse the same counter and end at the same total.\n\n**Parameters.** Observed: single search uses 16 attempts with step 1; batch search uses 8 attempts with step 32. Proposed starting values where the files give none: 128-byte units, 1024-word sectors, M sized to the largest legal group. Check that M ≤ sector units.\n\n**Admission (proposed).** Admit at most as many load groups as there are M-sized gaps in the latest counts, after allowing for readback latency and loads already in flight. Each M gap consumed serves at least one group, so this is enough for the fallback. The observed comments say such a guarantee exists, but its code was not supplied.\n\n**Fallback.** If allocation still fails, do not move or publish the group. Record the error and retry it on a later frame.\n\n**Fragmentation heuristic.** Visiting high sectors first and popping bins last-in-first-out tends to hand out low addresses first. Atomic ordering does not guarantee this. Tune attempts and steps from the measured waste and fallback counts.",
+  "cost": "**Derived budget.** For a proposed 256 MiB pool with 128-byte units there are 2,097,152 units. usedBits takes 65,536 words = 256 KiB. With 1024-word sectors there are 64 sectors and 2 words of sector flags. At L = 32 there are at most about 65,536 gaps. Position, size and binned position cost 10 bytes each, about 640 KiB before alignment. A bin table with M = 4096 and 8 bytes per entry is 32 KiB.\n\n**Work.** The build reads up to one word per 32 units in occupied sectors, plus emission. Empty sectors cost only the split. Offset setup is O(M), insertion is O(gaps), and single allocation is at most 16 atomics per group. Marking is O(allocationUnits/32) per group, plus the cluster loops.\n\n**Profiling plan.** Time each pass with GPU timestamps at 0%, 50% and 90% occupancy, with both uniform and mixed sizes. Record gap count, batch rate, M-gap stock, wasted bytes and lane divergence. No performance was measured here.",
+  "risks": "- **Overlapping or missing gaps:** L below 32, or sub-32 allocations, break the one-run-per-word assumption. Compare the output with a CPU scan.\n- **Corrupted runs on some GPUs:** the subgroup size is not 32, or lanes leave the loop unevenly. Require the size, or generalise the carry.\n- **A whole word marked or cleared:** OR-combined masks for a short one-word range. Use AND.\n- **Binning garbage:** counts or counter not reset, a missing barrier, or insertion run after a statistics-only build. Gate insertion and allocation on having loads.\n- **Allocation errors:** M-gap stock overcommitted, a group larger than M, or M larger than a sector. Assert these limits. An oversized request also leaves the batch with no valid last lane.\n- **Growing waste:** whole-gap absorption with widely varying sizes. Track record waste and reduce attempts or change the steps.\n- **Lost space:** remainders under L are unlisted until neighbouring memory frees and merges with them. This is expected.\n- **Frees that damage live data:** a stale size record or address, or a duplicate unload. Validate that the bits are all set before clearing.",
+  "fixture": "**Setup.** One sector of 32 words (1024 units), S = 32, M = 256, L = 32, 128-byte units. Units [0,39] and [100,355] are used, and the sector flag is set.\n\n**Words.** w0 is all ones. w1 = 0x000000FF, w2 = 0, w3 = 0xFFFFFFF0, w4–w10 are all ones, w11 = 0x0000000F, and w12–w31 are zero.\n\n**Scan.** w1 starts a run at 40. w3 ends it at 99, giving length 60. w11 starts a run at 356. w31 ends it at 1023, giving length 668 = 2·256 + 156.\n\n**Gaps (position, size).** (40,60), (356,256), (612,256), (868,156). Counts: 60→1, 156→1, 256→2.\n\n**Allocation.** A group has clusters of 2048, 3072 and 2176 bytes, 7296 in total, which is 57 units. Sizes 57, 58 and 59 are empty, and 60 succeeds. The result is position 40, size 60, waste 7680 − 7296 = 384 bytes. Cluster byte offsets are 5120, 7168 and 10240.\n\n**Marking.** Range [40,99] ORs 0xFFFFFF00 into w1, fills w2, and ORs 0x0000000F into w3. All three words become 0xFFFFFFFF.",
+  "test": "These checks are proposed and have not been executed.\n\n1. **Normal:** run the fixture. Require exactly the four gaps as an unordered set, then position 40, the listed offsets and the listed words. Unload it and rebuild; the original four gaps must return.\n2. **Batch:** from the fixture's original state, put three groups of 100, 120 and 90 units in lanes 0–2, with all other lanes invalid. Fix the 256 bin order as [356,612]. All single searches fail. The first batch (220) takes 612, giving positions 612 and 712. The second batch (90) takes 356. Sizes stay 100, 120 and 90.\n3. **Empty sector:** clear all bits with the flag clear. Expect four gaps of 256 and no tail. With the flag set, the scan must report the single run split the same way, then clear the flag.\n4. **Boundaries:** test remainders of 31 and 32, runs ending on bits 31 and 0 across lane 31 to the next iteration, a run reaching the sector end, an all-used sector, and an exactly one-word free of 32 units.\n5. **Regression:** run random allocate/free frames against a CPU bitmap. Require no overlap, every listed gap free and inside one sector, listed sizes within [L, M], and per-size counts matching a CPU scan. Compare sets, not order.\n6. **Statistics-only:** with no loads, counts must match the normal build.",
+  "evidence": [
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 118,
+      "end": 135,
+      "symbol": "sectorID"
+    },
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 139,
+      "end": 191,
+      "symbol": "updateHasNoLoads"
+    },
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 197,
+      "end": 224,
+      "symbol": "previousIterationLastBit"
+    },
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 258,
+      "end": 317,
+      "symbol": "globalRangeStart"
+    },
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 320,
+      "end": 360,
+      "symbol": "rangeStart"
+    },
+    {
+      "path": "shaders/stream_allocator_build_freegaps.comp.glsl",
+      "start": 369,
+      "end": 388,
+      "symbol": "usedSectorBits"
+    },
+    {
+      "path": "shaders/stream_allocator_setup_insertion.comp.glsl",
+      "start": 76,
+      "end": 93,
+      "symbol": "rangeOffset"
+    },
+    {
+      "path": "shaders/stream_allocator_freegaps_insert.comp.glsl",
+      "start": 79,
+      "end": 99,
+      "symbol": "storeOffset"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 105,
+      "end": 141,
+      "symbol": "findAllocation"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 151,
+      "end": 206,
+      "symbol": "newGroupByteSize"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 210,
+      "end": 259,
+      "symbol": "exclusiveSum"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 261,
+      "end": 320,
+      "symbol": "requestWaste"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 330,
+      "end": 376,
+      "symbol": "groupBaseAddress"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 388,
+      "end": 447,
+      "symbol": "startMask"
+    },
+    {
+      "path": "shaders/stream_allocator_load_groups.comp.glsl",
+      "start": 454,
+      "end": 458,
+      "symbol": "usedSectorBits"
+    },
+    {
+      "path": "shaders/stream_allocator_unload_groups.comp.glsl",
+      "start": 89,
+      "end": 109,
+      "symbol": "groupClasSizes"
+    },
+    {
+      "path": "shaders/stream_allocator_unload_groups.comp.glsl",
+      "start": 116,
+      "end": 174,
+      "symbol": "startMask"
+    }
+  ],
+  "files": [
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L118-L135",
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L139-L191",
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L197-L224",
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L258-L317",
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L320-L360",
+    "shaders/stream_allocator_build_freegaps.comp.glsl#L369-L388",
+    "shaders/stream_allocator_setup_insertion.comp.glsl#L76-L93",
+    "shaders/stream_allocator_freegaps_insert.comp.glsl#L79-L99",
+    "shaders/stream_allocator_load_groups.comp.glsl#L105-L141",
+    "shaders/stream_allocator_load_groups.comp.glsl#L151-L206",
+    "shaders/stream_allocator_load_groups.comp.glsl#L210-L259",
+    "shaders/stream_allocator_load_groups.comp.glsl#L261-L320",
+    "shaders/stream_allocator_load_groups.comp.glsl#L330-L376",
+    "shaders/stream_allocator_load_groups.comp.glsl#L388-L447",
+    "shaders/stream_allocator_load_groups.comp.glsl#L454-L458",
+    "shaders/stream_allocator_unload_groups.comp.glsl#L89-L109",
+    "shaders/stream_allocator_unload_groups.comp.glsl#L116-L174"
+  ],
+  "blobs": {
+    "shaders/stream_allocator_build_freegaps.comp.glsl": "364d20bad17832f8e555b22d52cb7b92564761bf",
+    "shaders/stream_allocator_load_groups.comp.glsl": "ac7e93ae363dc0cd058b02a003f64a494ea469e4",
+    "shaders/stream_allocator_unload_groups.comp.glsl": "4035320dcd76f42f407d5b9a3c112f208fbed1cf",
+    "shaders/stream_allocator_freegaps_insert.comp.glsl": "ba43df72f1c0e386ce7f98bf0e7c735ec2945987",
+    "shaders/stream_allocator_setup_insertion.comp.glsl": "edf7934ae39d55b2ddb50ee42ce5532fc83194ea"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:25:17.738Z"
+  },
+  "brief": "In-engine view of a colossal carved stone head, its near side refining into tinted geometry clusters. Below, one thin overlay bar represents GPU memory, divided into equal sectors: muted blocks are occupied, bright hollow slots are free. One amber cluster group on the face links by a fine arc to a matching amber block dropping snugly into a right-sized slot; other slots stay visibly empty. Dark background, bold shapes. No text, numbers, logos or interface."
+}

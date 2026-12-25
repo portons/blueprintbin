@@ -1,0 +1,190 @@
+{
+  "id": "ocean-waves--owenyuwono-poseidon",
+  "technique": "ocean-waves",
+  "variant": "Three-cascade JONSWAP FFT in TSL",
+  "repo": "owenyuwono/poseidon",
+  "sha": "671053b812fcbffe8ecc4668eaa6ab7ffeb63287",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Wavenumber-banded patches each build a directional spectrum, evolve it in time, and inverse-transform packed height, displacement and derivative fields, with wavelength-weighted choppiness and a downwind crest lean.",
+  "needs": "GPU compute with float storage buffers and ordered dispatches; complex arithmetic; a seeded standard-normal pair per texel; a power-of-two N with even log2 N if you follow the observed buffer parity; a renderer that samples and sums the patches.",
+  "mechanism": "**Observed.** A random sea is a sum of Fourier modes, so an inverse FFT evaluates a whole patch at once. Several patch sizes, each keeping its own wavenumber band, cover long and short waves.\n\n**Grid.** For column x and row y: k = (x−N/2, y−N/2)·Δk, with Δk = 2π/L in rad/m. κ = max(|k|, low cutoff), θ = atan2(kz, kx+1e-9).\n\n**Dispersion.** T = tanh(min(κd, 20)), ω = √(gκT), dω/dk = g(dκ/cosh²(κd) + T)/(2ω).\n\n**Energy.** σ = 0.07 below the peak ωp and 0.09 at or above it. r = exp(−(ω−ωp)²/(2σ²ωp²)). E = scale·TMA·α·g²·ω⁻⁵·exp(−1.25(ωp/ω)⁴)·γ^r·tail. With u = ω√(d/g), TMA is u²/2 below 1, 1−(2−u)²/2 from 1 to 2, and 1 from 2 up. tail = max(min(ωp/ω,1), tailFloor)^tailFalloff, which steepens the spectrum above the peak.\n\n**Sea state.** α = 0.076(gF/U²)^(−0.22); ωp = 22(UF/g²)^(−0.33).\n\n**Direction.** p = ω/ωp. s is 6.97p⁵ below the peak and 9.77p^(−2.5) at or above it, plus 16·tanh(min(p,20))·min(1/max(p,0.001),1)·swell². The last min tapers swell concentration above the peak. D mixes (2/π)cos²θ with Q(s)·|cos((θ−wind)/2)|^(2s) by spreadBlend. The first term uses θ itself, not the wind-relative angle. Q is a quartic in s; ascending coefficients are (0.163, 0.192, −0.044, 0.00776, −0.000564) for s<5 and (0.393, 0.059, −0.000953, 0.0000107, −0.000000048) otherwise.\n\n**Time.** h(k,t) = h0(k)e^(iωt) + conj(h0(−k))e^(−iωt), so height is real.\n\n**Choppiness and lean.** C = floor + (1−floor)/((κ/falloff)⁴+1) keeps long waves sharp and damps horizontal motion of ripples. With unit wind vector w and lean strength β, H = h·C·(β(k̂·w) + i). The imaginary part pulls points toward crests (for a positive displacement scale). The real part is odd in k, so the field stays real, and it shifts compression to lean crests.\n\n**Butterfly.** A self-sorting radix-2 transform. At stage s, b = N/2^(s+1). For j < N/2: q = floor(j/b), i = 2bq + (j mod b), X = qb. Inputs are i and i+b. The table stores the **forward** twiddle e^(−2πiX/N), as cosine and negative sine, at output j, and its negation at output j+N/2. The kernels conjugate the stored value. The net result is out[j] = a + e^(2πiX/N)·b_in and out[j+N/2] = a − e^(2πiX/N)·b_in, where a and b_in are the two inputs.\n\n**Limits.** The noise generator, map assembly (including displacement scale and foam) and parameter values, including N, patch sizes and the band factor, are not supplied.",
+  "differs": "The core follows the same family as gasgiant/FFT-Ocean, which the source says it was ported from, and resembles Popov72/OceanDemo. It adds a floored tail roll-off above the peak, swell concentration that tapers for short waves, quartic wavenumber-weighted choppiness, a wind-projected crest lean and weak wind coupling of swell amplitude. Pick it for art-directable crest shape and dominant swell. The cost is departing from textbook JONSWAP and linear Tessendorf displacement. Its foam and map stage are not among the supplied files.",
+  "contract": "**Units.** Metres, seconds, rad/m, rad/s. Wind direction is in degrees and converted to radians; world wind is (cos, sin) on (x, z). Fetch is used unconverted, so supply metres for dimensional consistency.\n\n**Per cascade, N² entries, index y·N+x.**\n- h0 seed: 2 floats.\n- Packed pair (h0(k), conj h0(−k)): 4 floats.\n- Wave data (kx, 1/κ, kz, ω): 4 floats.\n- Four complex fields and four scratch buffers: 2 floats each.\n\nNoise and the butterfly table (log2 N × N entries of 4 floats) are shared.\n\n**Lifetime and owners.** Each cascade owns its spectrum and field buffers. The ocean object owns noise, shared parameters, FFT tables and scratch buffers. Seeds persist until spectrum parameters are rebuilt. Fields are overwritten every frame.\n\n**Boundaries.** Band tests are inclusive at both ends. The first low cutoff is 1e-4 and the last high cutoff 9999. The mirror index is (N−x) mod N, (N−y) mod N. Row or column 0 (Nyquist) has no true negative on the grid.\n\n**Output.** Texel (x,y) is at (x, y)·L/N, periodic. The sum is unnormalized. Each field holds (real, imaginary) as:\n1. (Dx, Dz)\n2. (height, ∂Dz/∂x)\n3. (∂height/∂x, ∂height/∂z)\n4. (∂Dx/∂x, ∂Dz/∂z)",
+  "steps": [
+    "Build and test the IFFT alone. Make the table from the butterfly rule. Transform rows for log2 N stages, then columns, alternating field and scratch. Finally multiply by (−1)^(x+y) to undo the centred indexing. Run the impulse tests before any ocean code.",
+    "Create cascades. Δk_i = 2π/L_i. The boundary for i>0 is (2π/L_i)·boundaryFactor; it is the low cutoff of cascade i and the high cutoff of cascade i−1.",
+    "Seed each texel. Sum two spectrum sets, local wind sea and swell, each computing E·D·exp(−f²κ²) with its own parameters. Set h0 = noise·√(2·S_sum·|dω/dk|·Δk²/κ), where noise is a complex pair and S_sum is that sum. Zero it outside the band. Store (kx, 1/κ, kz, ω).",
+    "In a separate pass after all seeds exist, pack h0(k) with the conjugate of the mirrored seed.",
+    "Each frame, form h(k,t), then H. Build Dx = H·k̂x, height = h, Dz = H·k̂z, ∂Dx/∂x = iH·kx²/κ, ∂height/∂x = ih·kx, ∂Dz/∂x = iH·kx·kz/κ, ∂height/∂z = ih·kz, ∂Dz/∂z = iH·kz²/κ.",
+    "Pack each pair as A+iB, that is (A.re−B.im, A.im+B.re), in the output order above. Transform all four fields per cascade, then assemble the surface."
+  ],
+  "integration": "**Observed order.** A rebuild applies parameters, then runs seed and conjugate passes for each cascade. A frame sets time and dt, then runs: time evolution for all cascades; log2 N row groups; log2 N column groups; one sign group; map assembly. Each FFT stage is a separate submission. Independent fields share it.\n\n**Observed parameters.**\n- swell is clamped to [0.01, 1].\n- tailFalloff defaults to 0 and tailFloor to 1.\n- The swell set's scale is multiplied by clamp(Ulocal/10.5, 0.35, 1.7)^windCoupling. The factor is 1 if windCoupling is 0 or absent.\n- Placeholder values before parameters are applied: g 9.81, depth 500, chop falloff 0.4 rad/m, floor 0.2, β 0.5. The lean strength falls back to 0 if the parameter is absent.\n- The wind vector for lean comes from the local wind direction.\n\n**Buffer parity (observed hazard).** Both axes restart reading from the field buffer. This is correct only when log2 N is even. **Proposed:** choose source and destination from a running stage count across both axes, and copy back if the final data is in scratch.\n\n**Proposed assembly**, since the original is not supplied. Sample every cascade at world position/L_i and sum all eight channels. With displacement scale λ (start at 1):\n- position = (x+λDx, height, z+λDz)\n- J = (1+λ∂Dx/∂x)(1+λ∂Dz/∂z) − (λ∂Dz/∂x)²\n- normal from tangents (1+λ∂Dx/∂x, ∂h/∂x, λ∂Dz/∂x) and (λ∂Dz/∂x, ∂h/∂z, 1+λ∂Dz/∂z), taken as the second crossed with the first\n\nUse J below a tuned threshold as a foam source.\n\n**Proposed starting values.** N = 256, L = 250, 37 and 5 m, boundaryFactor 6, U = 10 m/s, F = 100000 m, depth 500 m, γ 3.3, spreadBlend 1, short-wave fade 0.01 m, scale 1. Tune by eye and by measured height variance. Guard cosh by clamping its argument to 20.",
+  "cost": "**Derived.** There are 4 transforms per cascade, so 12 for three. Each uses 2·log2 N butterfly stages plus one sign pass over N² texels. At an assumed N = 256, that is 12·65536·17 = 13,369,344 invocations per frame, plus 196,608 for time evolution and whatever assembly costs. Submissions: 1 + 17 + 1 = 19.\n\n**Memory.** Per texel per cascade: 8 + 16 + 16 + 32 + 32 = 104 bytes. Three cascades use 20,447,232 bytes. Add 524,288 for noise and 32,768 for the table. Output textures are excluded.\n\n**Profiling plan.** Timestamp evolution, rows, columns, sign pass and assembly separately. Compare N = 64 and 256, and one against three cascades. Also measure CPU submission overhead. No timings were measured here.",
+  "risks": "- **Garbage or stale output at N = 128 or 512:** odd log2 N breaks buffer parity. Run the impulse tests at your N.\n- **Checkerboard:** the sign pass is missing or applied twice.\n- **Mirrored motion or inverted crests:** the twiddle was conjugated twice or not at all, or λ has the wrong sign.\n- **Small imaginary leakage between packed fields:** Nyquist row and column are not Hermitian. Zero them (proposed) and compare.\n- **NaNs:** DC not floored, or cosh overflow in deep water with large k.\n- **Seams or doubled energy between bands:** check the boundaries. A mode exactly on a boundary can pass in both cascades.\n- **Height far too large or small:** the normalization depends on noise variance, which is a choice here. Do not add 1/N² scaling.\n- **Folded ripples:** reduce the chop floor, falloff or λ.\n- **Opposing-wave pattern unrelated to wind:** spreadBlend is low, exposing the x-axis-aligned cos² term. It also integrates to 2 over a full circle.",
+  "fixture": "**IFFT, N = 4, one row.** Input is 1 at index 3 (mode +1), zero elsewhere.\n- Stage 0 (b = 2, twiddle 1): [a0+a2, a1+a3, a0−a2, a1−a3] = [0, 1, 0, −1].\n- Stage 1 (b = 1): output 0 = y0+y1 = 1 and output 2 = y0−y1 = −1. The twiddle for the other pair is stored as −i and used as +i. So output 1 = y2+i·y3 = −i and output 3 = y2−i·y3 = i.\n- After signs (+,−,+,−): **[1, i, −1, −i]**.\n\n**Time-pass texel.** k = (0.4, 0), wind (1,0), falloff 0.4, floor 0.2, β 0.5, h = 1+0i.\n- C = 0.2 + 0.8/2 = 0.6.\n- H = 0.6(0.5+i) = 0.3+0.6i.\n- ∂Dx/∂x = iH·0.4 = −0.24+0.12i.\n- ∂h/∂x = 0.4i.\n\nExact packed fields: **(0.3, 0.6), (1, 0), (0, 0.4), (−0.24, 0.12)**.",
+  "test": "These checks are proposed; none were executed here.\n\n**Normal.** The source's own two tests, with tolerance 1e-3:\n- A 2D impulse at (N/2, N/2) must give (1, 0) everywhere.\n- An impulse at (N/2+1, N/2) must give (cos 2πx/N, sin 2πx/N) on every row.\n\nAlso reproduce both fixtures within 1e-6 on CPU or 1e-4 on GPU.\n\n**Boundary.**\n- Seeds at DC and outside the band are exactly zero.\n- At d = 500 m all values are finite.\n- u = 1 and u = 2 give TMA 0.5 and 1.\n- At ω = ωp the base spread exponent is 9.77.\n\n**Regression.**\n- With Nyquist zeroed, compare an N = 16 transform of random Hermitian spectra against a direct double sum.\n- Compare each derivative field with a periodic spectral derivative of its parent. Relative error should be below 1e-3.\n- With β = 0, the horizontal multiplier is purely imaginary.\n- Changing the time changes no seed buffer.",
+  "evidence": [
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 15,
+      "end": 24,
+      "symbol": "frequencyDerivative"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 26,
+      "end": 44,
+      "symbol": "normalisationFactor"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 54,
+      "end": 72,
+      "symbol": "directionSpectrum"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 89,
+      "end": 114,
+      "symbol": "jonswap"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 145,
+      "end": 155,
+      "symbol": "choppiness"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 193,
+      "end": 195,
+      "symbol": "leanWeight"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 199,
+      "end": 222,
+      "symbol": "fillSet"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 224,
+      "end": 258,
+      "symbol": "swellWindCoupling"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 263,
+      "end": 292,
+      "symbol": "buildInitialSpectrum"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 295,
+      "end": 307,
+      "symbol": "buildConjugate"
+    },
+    {
+      "path": "src/ocean/spectrum.js",
+      "start": 311,
+      "end": 352,
+      "symbol": "buildTimeDependent"
+    },
+    {
+      "path": "src/ocean/fft.js",
+      "start": 17,
+      "end": 37,
+      "symbol": "fillButterfly"
+    },
+    {
+      "path": "src/ocean/fft.js",
+      "start": 51,
+      "end": 66,
+      "symbol": "_hStep"
+    },
+    {
+      "path": "src/ocean/fft.js",
+      "start": 69,
+      "end": 84,
+      "symbol": "_vStep"
+    },
+    {
+      "path": "src/ocean/fft.js",
+      "start": 86,
+      "end": 108,
+      "symbol": "buildField"
+    },
+    {
+      "path": "src/ocean/fft.js",
+      "start": 111,
+      "end": 153,
+      "symbol": "validateFFT"
+    },
+    {
+      "path": "src/ocean/Ocean.js",
+      "start": 42,
+      "end": 57,
+      "symbol": "boundaryFactor"
+    },
+    {
+      "path": "src/ocean/Ocean.js",
+      "start": 62,
+      "end": 74,
+      "symbol": "stepGroups"
+    },
+    {
+      "path": "src/ocean/Ocean.js",
+      "start": 109,
+      "end": 137,
+      "symbol": "evolve"
+    },
+    {
+      "path": "src/ocean/OceanCascade.js",
+      "start": 9,
+      "end": 37,
+      "symbol": "OceanCascade"
+    }
+  ],
+  "files": [
+    "src/ocean/spectrum.js#L15-L24",
+    "src/ocean/spectrum.js#L26-L44",
+    "src/ocean/spectrum.js#L54-L72",
+    "src/ocean/spectrum.js#L89-L114",
+    "src/ocean/spectrum.js#L145-L155",
+    "src/ocean/spectrum.js#L193-L195",
+    "src/ocean/spectrum.js#L199-L222",
+    "src/ocean/spectrum.js#L224-L258",
+    "src/ocean/spectrum.js#L263-L292",
+    "src/ocean/spectrum.js#L295-L307",
+    "src/ocean/spectrum.js#L311-L352",
+    "src/ocean/fft.js#L17-L37",
+    "src/ocean/fft.js#L51-L66",
+    "src/ocean/fft.js#L69-L84",
+    "src/ocean/fft.js#L86-L108",
+    "src/ocean/fft.js#L111-L153",
+    "src/ocean/Ocean.js#L42-L57",
+    "src/ocean/Ocean.js#L62-L74",
+    "src/ocean/Ocean.js#L109-L137",
+    "src/ocean/OceanCascade.js#L9-L37"
+  ],
+  "blobs": {
+    "src/ocean/spectrum.js": "d400092d7c6ba6aa6ff547451f53b277ed0ac096",
+    "src/ocean/fft.js": "d5a6fd0becc8f3ad765b57e42ca4abcef2e31d03",
+    "src/ocean/Ocean.js": "7069a6778b8784fc67ead52b1be7589390c14034",
+    "src/ocean/OceanCascade.js": "8674a6695384c8742e7b265a90391baa5d56b986"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 11,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:20:16.648Z"
+  },
+  "brief": "In-engine view of a deep-blue sea under a low sun, dominated by one large, sharp-crested swell. Above its right side float three thin glowing wireframe squares, stacked in exploded view: the largest carries long rolling waves, the middle one shorter chop, the smallest fine ripples. Faint vertical guides drop from their corners onto the water, showing three wave scales adding into one surface. Bold silhouette, strong contrast, uncluttered; no text, numbers, logos or interface."
+}

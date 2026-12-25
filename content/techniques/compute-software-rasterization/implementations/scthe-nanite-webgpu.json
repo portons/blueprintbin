@@ -1,0 +1,146 @@
+{
+  "id": "compute-software-rasterization--scthe-nanite-webgpu",
+  "technique": "compute-software-rasterization",
+  "variant": "32-bit atomic depth-normal packing",
+  "repo": "Scthe/nanite-webgpu",
+  "sha": "b9cd33f65bb3cdba0464717e0fa621d330d2116f",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A compute shader rasterizes small triangles with incremental edge functions, resolves visibility with an atomic max on a word holding reversed 16-bit depth and a 2×8-bit octahedral normal, and a fullscreen pass merges the result with hardware-rasterized depth and color.",
+  "needs": "- A GPU API with compute shaders, storage buffers, 32-bit unsigned atomicMax, indirect dispatch, and a fragment shader that can write depth.\n- Vertex positions and normals, triangle indices, per-cluster (meshlet) triangle count and index offset, and instance transforms.\n- A visible list of (instance, meshlet) pairs for the software path. The observed code does not show how that list is built or how small triangles are chosen.\n- A depth convention of 0 = near and 1 = far. Reversed-Z engines must adapt the encoding.",
+  "mechanism": "**Why it works.** The depth sits in the high 16 bits, so comparing whole words compares depth first. Storing 1−z means that nearer surfaces give larger numbers, a zero-cleared buffer means \"empty\", and atomicMax does the depth test and attribute write in one indivisible step. At equal quantized depth, the larger normal code wins.\n\n**Dispatch (observed).**\n- Workgroup size is 32×1×1.\n- Invocation x is the triangle index within a meshlet. Invocation y selects list entries.\n- With M entries and a Y cap of 32768: k = ceil(M/32768). Each invocation visits entries y·k+i for i in [0,k). It skips entries ≥ M and triangle indices ≥ the meshlet's count.\n- The software list is stored backwards from the end of a shared array: entry j is at length−1−j. Each entry is (instance id, meshlet id).\n- The shader that writes the indirect arguments is not supplied.\n\n**Per triangle (observed).**\n- Indices come from indexOffset+3t, +1 and +2.\n- Each position is multiplied by the model-view-projection matrix and divided by w.\n- Pixel position is (ndc.xy·0.5+0.5)·viewport, with y pointing up.\n- Normals are moved to world space.\n- Signed doubled area is cross(v1−v0, v2−v0). The triangle is rejected only if it is negative, so CCW passes and zero area is not rejected.\n\n**Coverage (observed).**\n- The bounding box is floor(min) to ceil(max), with the lower bound clamped to 0 and the upper bound to the viewport.\n- An edge from a to b has A = b.y−a.y, B = a.x−b.x, C = a.y·b.x − a.x·b.y, and E(p) = A·px+B·py+C.\n- E0 uses the edge v2→v1, E1 uses v0→v2, E2 uses v1→v0.\n- Sampling starts at box minimum + 0.5. Stepping x adds A; stepping y adds B.\n- A pixel is covered when all three E ≥ 0. No top-left tie rule is applied.\n- Barycentrics are Ei divided by the sum E0+E1+E2, which is constant over the triangle.\n- Depth and normal are interpolated with these screen-space weights. This is correct for NDC depth but not perspective-correct for normals.\n\n**Packing (observed).**\n- d = clamp((1−z)·65535, 0, 65534), then truncated to an integer.\n- Each octahedral component is multiplied by 255 and truncated.\n- word = d·65536 + nx·256 + ny.\n- The octahedral encode and decode helpers are only called here. Their bodies are not supplied.",
+  "contract": "**Buffer.** W·H unsigned 32-bit words in row-major order, with row 0 at the top. A raster pixel (x, yUp) is stored at (H−1−yUp)·W+x. It is viewed as atomic during raster and as read-only during composite.\n\n**Lifetime and ownership.** The software pass owns the buffer. On viewport resize it destroys and recreates it and drops cached bindings. It must be zeroed every frame before raster.\n\n**Spaces.** Positions go object → clip → NDC → pixels (y up). Normals are in world space. Stored depth is reversed NDC z.\n\n**Boundaries.**\n- Writes outside the viewport are rejected.\n- Word 0 means no software sample.\n- A far-plane sample with normal code (0,0) also encodes to 0 and is therefore lost.\n- No near-plane clipping or w ≤ 0 handling appears in the rasterizer.\n\n**Output.** Where the word is nonzero, composite emits color and fragment depth 1 − d/65535. Elsewhere it discards, which keeps the hardware pixel.",
+  "steps": [
+    "**Buffers.** Create a 4·W·H-byte storage buffer with copy-destination usage, and clear it each frame. Build a work list of (instance, meshlet) pairs and indirect arguments. Proposed: X = ceil(maxTrianglesPerMeshlet/32), Y = min(M, 32768), Z = 1, and no dispatch work when M = 0. Also pass M itself to the shader.",
+    "**Addressing.** In the compute entry point, set t = global x and k = ceil(M/32768). Loop over entries global_y·k+i, skip out-of-range entries and triangles, then fetch the instance transform and the three vertices.",
+    "**Setup.** Project to pixels and reject back faces. Proposed: reject area ≤ 0 (not only < 0) to avoid 0/0 on degenerate triangles. Also reject or send to hardware any triangle with a vertex at w ≤ 0 or crossing the near plane. Fetch and transform normals after culling; the observed code does it before.",
+    "**Scan and store.** Compute the clamped bounding box and the three edge equations, then step them across pixel centers. Interpolate depth and normal, pack them, flip y and atomicMax. Proposed: skip samples with z outside [0,1], because clamping would otherwise make z < 0 win as nearest.",
+    "**Composite.** Draw a fullscreen triangle after the hardware pass. Read word index floor(fragY)·W+floor(fragX) without another flip. Discard zero; otherwise decode depth and normal, write fragment depth and shade with depth testing on."
+  ],
+  "integration": "**Frame order (proposed).**\n1. Clear the word buffer.\n2. Cull and classify clusters.\n3. Run the hardware pass into color and depth.\n4. Run the software compute pass.\n5. Composite into the same color and depth targets.\n6. Build any depth pyramid from the merged depth.\n\nUse a `less` depth compare. The observed comments say the composite has depth testing on, but its pipeline state is not supplied.\n\n**Octahedral helpers (proposed, since upstream bodies are absent).** Let sgn(0) = +1.\n- Encode: p = n.xy/(|nx|+|ny|+|nz|). If nz < 0, set p = (1−|p.yx|)·sgn(p). Store p·0.5+0.5.\n- Decode: f = 2·uv−1 and z = 1−|fx|−|fy|. If z < 0, set f = (1−|f.yx|)·sgn(f). Normalize (f, z).\n\n**Decode (observed).** d = word>>16, nx = ((word>>8)&255)/255, ny = (word&255)/255.\n\n**World position.** For pixel-center fragment coordinates (py down), proposed: ndc = (2px/W−1, 1−2py/H, depth), then multiply by the inverse view-projection and divide by w. The observed composite uses 2py/H−1 for y. Under standard y-down fragment coordinates this mirrors the reconstructed position, so do not reproduce it without checking your matrix convention.\n\n**Values.** Observed: workgroup size 32 (marked in source as not yet tuned), Y cap 32768, depth scale 65535, normal scale 255. Proposed: keep these first, then compare workgroup sizes 32, 64 and 128, recomputing X each time.\n\n**Fallbacks (proposed).** Send large, near-clipped or alpha-tested triangles to hardware. A mirrored instance (negative determinant) needs two vertices swapped. If the list can exceed 32768·65535 entries or buffer limits, cap it and report overflow.",
+  "cost": "**Memory.** 4 bytes per pixel. At 1920×1080 this is 8,294,400 bytes (about 7.91 MiB). The observed shared draw list is sized at bottom-LOD meshlet count × instance count × 8 bytes, plus small argument headers.\n\n**Work model.** T_setup = M·T·Cs, T_scan = Σ(bounding-box pixels)·Ce, T_write = covered samples·(Cp + atomic).\n\n**Assumed example.** M = 10,000 and 128 invocations per meshlet (X = 4) give 1.28 M invocations. If half survive culling with 9-pixel boxes, that is 5.76 M coverage tests. There is no post-transform vertex cache, so shared vertices are transformed repeatedly.\n\n**Profiling (proposed).**\n- Put GPU timestamps around the clear, raster and composite passes separately; the observed raster pass has a timestamp hook.\n- In a debug build, count surviving triangles, box pixels and covered samples.\n- Sweep triangle pixel size against the hardware path to choose the classification threshold.\n- Watch for long loops from large triangles and contention from heavy overdraw.\n\nNo performance has been measured here.",
+  "risks": "- **Image upside down or double-flipped:** flip only when storing. Draw an asymmetric triangle and compare with hardware.\n- **Holes or one-pixel disagreement at the HW/SW seam:** inclusive edges differ from hardware tie rules, and float error affects shared edges. Render an ID or mask difference image. Proposed: use fixed-point edges with a top-left rule if exact parity matters.\n- **Z-fighting far away:** nonlinear depth is quantized to 16 bits. Inspect d for adjacent surfaces, tighten the near plane, or move to a wider depth scheme.\n- **Speckled normals on coplanar overlap:** ties are decided by the normal bits. Visualize equal-d collisions.\n- **Stale ghosts:** the buffer was not cleared. An observed comment says clearing is unnecessary, but atomicMax needs it and a clear function exists. Verify that it is actually called.\n- **Huge garbage triangles:** a vertex has w ≤ 0. Log w and route the triangle elsewhere.\n- **Missing meshlets:** wrong backward list index, wrong X or Y arguments, or M confused with Y. Count visits per entry.\n- **Bad lighting only:** check the normal matrix, the octahedral pair and the y sign in position reconstruction.",
+  "fixture": "**Input.** W = H = 8 and identity MVP (w = 1). NDC vertices are (−0.75,−0.75,0.25), (0.25,−0.75,0.25) and (−0.75,0.25,0.25). All normals are (0,0,1). Use the proposed encoder.\n\n**Setup.**\n- Pixel vertices are (1,1), (5,1), (1,5). Doubled area is 16.\n- E0 = 24−4x−4y, E1 = 4x−4, E2 = 4y−4.\n- Box is [1,5)×[1,5). At (1.5,1.5), E = (12,2,2), which sums to 16.\n\n**Coverage.** Integer pixels with x,y ≥ 1 and x+y ≤ 5 give 10 pixels, including those where E0 = 0.\n\n**Packing.**\n- (1−0.25)·65535 = 49151.25, so d = 49151.\n- Normal uv = (0.5,0.5), and 127.5 truncates to 127.\n- word = 49151·65536 + 127·256 + 127 = 3,221,192,575 = 0xBFFF7F7F.\n\n**Expected output.** Exactly indices 25, 33, 34, 41, 42, 43, 49, 50, 51 and 52 hold 0xBFFF7F7F. The other 54 words are 0.\n\n**Decode.** Depth = 16384/65535 ≈ 0.250004. Normal ≈ (−0.00395, −0.00395, 0.99998).",
+  "test": "These are proposed tests; none were executed.\n\n**Normal.** Run the fixture and read back the buffer. Require the exact 10 indices and words. After composite, those pixels pass depth against a far-cleared target.\n\n**Visibility.** Add the same triangle at z = 0.5 (d = 32767), in both submission orders. The result must still be 0xBFFF7F7F. Against hardware depth 0.1 the software pixel must be rejected; against 0.5 it must be accepted.\n\n**Boundary.**\n- Swapping v1 and v2 writes nothing.\n- A collinear triangle writes nothing under the proposed area ≤ 0 rule.\n- A fully off-screen triangle writes nothing.\n- A partially off-screen triangle writes only in bounds.\n- t equal to the triangle count is skipped.\n- M = 0 writes nothing.\n- M = 1, 32768, 32769 and 70,000 visit each entry exactly once per triangle index. For 70,000, k = 3. Use a counter buffer to check this.\n\n**Regression.**\n- Render two frames with the triangle moved; no old pixels may remain.\n- Resize and repeat the fixture.\n- Round-trip normals on all six axes and random unit vectors, including negative z. Proposed acceptance: angular error below 1.5°.\n- Reconstruct a known asymmetric world point. It must project back to the same pixel within 1 pixel.",
+  "evidence": [
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 86,
+      "end": 129,
+      "symbol": "drawnMeshletCnt"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 138,
+      "end": 166,
+      "symbol": "triangleArea"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 167,
+      "end": 199,
+      "symbol": "boundRectMin"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 202,
+      "end": 237,
+      "symbol": "triangleArea2"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 241,
+      "end": 256,
+      "symbol": "edgeC"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 258,
+      "end": 279,
+      "symbol": "createPayload"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts",
+      "start": 292,
+      "end": 316,
+      "symbol": "atomicMax"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.ts",
+      "start": 38,
+      "end": 58,
+      "symbol": "clearFramebuffer"
+    },
+    {
+      "path": "src/passes/rasterizeSw/rasterizeSwPass.ts",
+      "start": 61,
+      "end": 80,
+      "symbol": "cmdDrawMeshletsSoftwareIndirect"
+    },
+    {
+      "path": "src/passes/rasterizeCombine/rasterizeCombine.wgsl.ts",
+      "start": 59,
+      "end": 83,
+      "symbol": "fragDepth"
+    },
+    {
+      "path": "src/passes/rasterizeCombine/rasterizeCombine.wgsl.ts",
+      "start": 86,
+      "end": 115,
+      "symbol": "decodeOctahedronNormal"
+    },
+    {
+      "path": "src/scene/naniteBuffers/drawnMeshletsBuffer.ts",
+      "start": 47,
+      "end": 54,
+      "symbol": "workgroupsY"
+    },
+    {
+      "path": "src/scene/naniteBuffers/drawnMeshletsBuffer.ts",
+      "start": 79,
+      "end": 83,
+      "symbol": "_getMeshletSoftwareDraw"
+    },
+    {
+      "path": "src/scene/naniteBuffers/drawnMeshletsBuffer.ts",
+      "start": 103,
+      "end": 117,
+      "symbol": "listSize"
+    }
+  ],
+  "files": [
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L86-L129",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L138-L166",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L167-L199",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L202-L237",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L241-L256",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L258-L279",
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts#L292-L316",
+    "src/passes/rasterizeSw/rasterizeSwPass.ts#L38-L58",
+    "src/passes/rasterizeSw/rasterizeSwPass.ts#L61-L80",
+    "src/passes/rasterizeCombine/rasterizeCombine.wgsl.ts#L59-L83",
+    "src/passes/rasterizeCombine/rasterizeCombine.wgsl.ts#L86-L115",
+    "src/scene/naniteBuffers/drawnMeshletsBuffer.ts#L47-L54",
+    "src/scene/naniteBuffers/drawnMeshletsBuffer.ts#L79-L83",
+    "src/scene/naniteBuffers/drawnMeshletsBuffer.ts#L103-L117"
+  ],
+  "blobs": {
+    "src/passes/rasterizeSw/rasterizeSwPass.wgsl.ts": "fa5827198907276c4cfb16a1169b13b064ab3503",
+    "src/passes/rasterizeSw/rasterizeSwPass.ts": "edcadda325246649b5ee7a6b1e86d84cd9c2fd1c",
+    "src/passes/rasterizeCombine/rasterizeCombine.wgsl.ts": "a88d7174a2a8a722eca341684bd50950a7de7435",
+    "src/scene/naniteBuffers/drawnMeshletsBuffer.ts": "6b41759c53d410e769883a7c72465590b61f40b9"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:05:59.913Z"
+  },
+  "brief": "In-engine close-up of a densely tessellated stone gargoyle head in normal-map colours against charcoal. A thin line leads from its brow to one large magnified pixel grid, where two tiny triangles overlap, dots marking covered pixel centres. The nearer triangle claims the shared cells. Beside them, two segmented bars, each half depth and half two-part normal; the bar with the fuller depth half glows and feeds the cell. Fine cyan linework, bold shapes, uncluttered."
+}

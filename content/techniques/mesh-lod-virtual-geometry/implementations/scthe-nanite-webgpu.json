@@ -1,0 +1,143 @@
+{
+  "id": "mesh-lod-virtual-geometry--scthe-nanite-webgpu",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "Nanite-style meshlet DAG in WebGPU",
+  "repo": "Scthe/nanite-webgpu",
+  "sha": "b9cd33f65bb3cdba0464717e0fa621d330d2116f",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build coarser meshlets by partitioning neighbours into groups of about four, simplifying each group with its border locked and re-splitting it, then draw each cluster whose own projected error passes the pixel threshold while its parent's does not.",
+  "needs": "- An indexed triangle mesh with shared vertices. Heavy vertex duplication (flat shading, many UV islands) creates false borders.\n- A meshlet builder with vertex and triangle limits.\n- A k-way graph partitioner (METIS or equivalent).\n- An edge-collapse simplifier that can lock borders and reports error, plus its error scale.\n- A way to draw a chosen list of clusters.\n- A camera with view matrix, vertical field of view and viewport height.",
+  "mechanism": "**Why it works.** A group is simplified as one surface. Edges inside it, including old cluster borders, can collapse, while the group's outer border stays fixed. So the fine and coarse versions of a group meet their neighbours along the same vertices. All members get one shared parent (error, sphere) pair, and all products get that same pair as their own, so both sides of the switch evaluate identical numbers. The next level regroups, which can free previously locked borders.\n\n**Leaves (observed).** The mesh is split into meshlets with configured limits (values are not in the supplied files). Each leaf has own error 0, no children, the whole mesh's sphere, parent error infinity and no parent sphere.\n\n**Level loop (observed).** Levels run from 1 up to a configured maximum. It stops when:\n- at most one cluster remains;\n- the current triangle count equals the previous level's;\n- after level 1, the fractional reduction 1 − current/previous is below 1 − r, where r is a configured between-levels value.\n\n**Grouping.** The partition count is ceil(n/4). If n ≤ 4, all form one group. Otherwise an adjacency graph is built from each cluster's boundary edges and passed to METIS k-way with one constraint, no vertex or edge weights and default options. Four is a target, not a guaranteed maximum. The edge and adjacency helpers are not supplied.\n\n**Per group.**\n- Member index lists are concatenated.\n- Target index count = the count divided by a configured decimation factor, rounded down to a multiple of 3.\n- meshoptimizer's position-based simplify runs with the border-lock flag and a relative error limit. A zero limit is replaced by 0.01. The limit is multiplied by a configured factor after each level.\n- If output triangles / input triangles exceeds a configured requirement, the group is rejected. Its members keep infinite parent error, so they are roots, and they leave the pool.\n- Otherwise e = max(simplifier error × mesh simplify scale, 1e-9) and E = e + max(members' own errors). E is in object-space units.\n- The group sphere S is computed from the merged geometry (the bounds routine is not supplied).\n- Members receive parent = (E, S). The simplified indices are re-split into meshlets with own = (E, S), linked to all members as children.\n- When there is only one group, the result becomes a single cluster without re-splitting.\n\nIf level 1 produces nothing, the build throws. The new clusters form the next pool. The partitioner module is released after the build.\n\n**Selection (observed).** For error r and sphere centre c, let v = M·(c,1), where M is the model-view-projection matrix, and d² = |v.xyz|². Pixels = cot(fov/2)·r / sqrt(d² − r²) · H/2. The sphere radius is unused. Infinite error (or, on CPU, a missing sphere) gives infinity. Draw iff parent pixels > t and own pixels ≤ t.\n\nThe GPU shader applies this test per meshlet. The CPU version first frustum-tests the whole object, then walks depth-first from the roots: it draws a passing cluster, and otherwise pushes its unvisited children. Root-list construction and the GPU dispatch are not supplied.",
+  "differs": "This is a compact baseline: METIS groups targeting four clusters with unweighted adjacency, position-only border-locked simplification, additive error, and an independent two-threshold test per cluster. The listed Bevy entry partitions into groups of about eight with weighted shared positions. One three-nanite entry uses greedy matching up to 16 with attribute-aware simplification and retries. Pick this to learn or prototype the DAG. Add monotonic sphere bounds and attribute handling before production use.",
+  "contract": "**Cluster record:** triangle indices into one shared, unchanging vertex buffer; own error and sphere; parent error and sphere; child list (needed only for traversal); level (leaves 0).\n\n**Units and spaces:** errors and sphere centres are object-space. The threshold t is in pixels, H is viewport height in pixels, and fov is vertical.\n\n**Lifetime:** the build owns temporary boundary edges and the partitioner. The runtime asset owns vertices, indices and records, which are immutable and shared by instances. Visibility lists and visited flags belong to one frame and one instance.\n\n**Boundaries:** roots have infinite parent error (on GPU, encode it as a large sentinel and test for it explicitly). Leaves have own error 0. Open mesh borders are locked too.\n\n**Output:** a set of cluster IDs that covers each surface region exactly once. This holds only if the error monotonicity described under integration is satisfied.",
+  "steps": [
+    "Clusterize. Weld identical vertices, split into meshlets (proposed: at most 64 vertices and 128 triangles), set own error 0 and parent error infinity.",
+    "Build adjacency. For each cluster, count undirected edges (sorted vertex-ID pairs) and keep those used once. Two clusters are neighbours if they share such an edge. Emit a symmetric CSR graph without self-loops or duplicates.",
+    "Partition. If n > 4, ask for ceil(n/4) parts and drop empty parts; otherwise use one group. Observed code does not show an empty-part guard.",
+    "Simplify each group. Concatenate indices, compute the target, lock the topological border, run the simplifier and apply the acceptance ratio.",
+    "Link. Compute E and S, write them as parent data on every member and as own data on every new cluster, and store child links. Re-split unless there is only one group.",
+    "Iterate with the three stop rules and a level cap, scaling the simplifier error limit each level. Whatever still has infinite parent error is a root.",
+    "Select. Evaluate the two-sided test for every cluster in a flat compute pass, or traverse from all roots, then draw the survivors."
+  ],
+  "integration": "**Build order:** clusterize; then per level group, simplify, link, re-split. **Frame order:** update camera; reject instances outside the frustum; select clusters; draw.\n\n**Observed decision:** draw iff P(parentE, parentS) > t ≥ P(ownE, ownS).\n\n**Proposed starting values** (the source's configured values are not supplied): decimation factor 2; reject if output/input > 0.85; require at least 5% reduction between levels (r = 0.95); relative error limit 0.05, multiplied by 1.5 per level; at most 20 levels; t = 1 px. Tune t first, then the error limit.\n\n**Proposed corrections:**\n1. Compute c in view space, not clip space. Projection scales x, y and z differently, so clip-space length is not camera distance.\n2. Multiply E and sphere radius by the instance's largest axis scale.\n3. Make pixel error monotonic. Set S to enclose the group geometry and every member's own sphere. Use d = max(|c_view| − radius, near) and P = E·cot(fov/2)·H/(2d). Parent E ≥ child E and nested spheres then give parent P ≥ child P. The observed centre-only formula with independently computed spheres does not guarantee this.\n4. Ensure parent E stays strictly larger after conversion to float32, for example E = max(E, childMax·1.000001). Adding only 1e-9 can round away.\n\n**Fallbacks (proposed):** if a group is rejected, leave its members as roots (observed). If the first level yields nothing, render the original mesh instead of failing. If a re-split is empty, reject the group before writing parent data.\n\n**Outputs:** feed the selected IDs to an indirect draw or a per-cluster draw list. Per-cluster culling is safe after selection, using a separate geometric sphere for each cluster.",
+  "cost": "Derived, assuming 1,000,000 triangles, 128 per cluster, and each level halving the triangles with full clusters:\n- Leaves ≈ 7,813; all levels ≈ 15,600 clusters.\n- Indices ≈ 2,000,000 triangles × 3 × 4 bytes = 24 MB.\n- LOD data = two vec4 per cluster = 32 bytes, about 0.5 MB.\n- A flat selection pass performs about 15,600 pairs of error evaluations per instance, so 100 instances need about 1.56 million.\n\nReal clusters are often underfilled and rejected groups weaken the halving, so treat these as estimates. Vertex data is extra.\n\n**Profiling plan:** time clusterize, adjacency, partition, simplify and re-split separately per level. Log cluster count, triangle count, mean fill and rejected groups. At runtime, time the selection pass and the draw separately on the target GPU, and record selected clusters and triangles over a fixed camera path. No performance has been measured here.",
+  "risks": "- **Cracks or overlaps during zoom:** pixel error is not monotonic, or siblings store different pairs. Assert parent P ≥ child P over many camera positions, and compare the stored bits.\n- **Holes near the camera:** d² ≤ r² gives a square root of a negative or a division by zero, and both comparisons can fail. Clamp the distance.\n- **Cracks at every level:** border lock is off, or the index buffer has split vertices. Audit boundary edges of each group before and after.\n- **Simplification stalls:** long locked borders, poor grouping or vertex duplication. Log each group's ratio and shared-edge count.\n- **Stretched textures or shading:** the observed simplifier ignores attributes. Use an attribute-aware one.\n- **Oversized top cluster:** the single-group path skips re-splitting. Check limits, and split if your draw path needs fixed limits.\n- **Build stops early or late:** rejected groups leave the pool, which inflates the measured between-level reduction. Count carried and rejected triangles separately.\n- **Duplicate draws after changing traversal order:** the observed walk marks nodes when popped. Mark them when pushed.",
+  "fixture": "**Build.** Four members of 128 triangles each have own errors 0.002, 0.002, 0.003, 0.002.\n- Merged: 512 triangles, 1,536 indices. With factor 2 the target is 768 indices.\n- Assume the simplifier returns 768 indices, relative error 0.004, scale 2.5.\n- Ratio 0.5 ≤ 0.85, so accept. e = 0.01. E = 0.01 + 0.003 = 0.013.\n\n**Selection.** cot = 1 (fov 90°), H = 1000, t = 1. All spheres are centred at the same point, with the view-space point passed directly as v. Use the observed formula. The new cluster has a parent error of 0.04.\n- Distance 10: P(0.013) ≈ 0.650 and P(0.04) ≈ 2.000. The new cluster is drawn. Each child has parent P = 0.650 ≤ 1, so no child is drawn.\n- Distance 4: P(0.013) ≈ 1.625, so the new cluster is not drawn. The child with error 0.003 has P ≈ 0.375, and those with 0.002 have P = 0.250. All four children are drawn.",
+  "test": "These are tests to run; none have been executed.\n- **Fixture:** E = 0.013 within 1e-12 in double precision; drawn sets match exactly at distances 10 and 4.\n- **Border lock:** on a subdivided grid, every outer-border edge of a group before simplification exists after it.\n- **DAG invariants:** members and products of a group store bit-identical pairs; parent E > child E in float32; roots have the infinity sentinel.\n- **Cut coverage:** for 1,000 random cameras, every leaf-to-root path has exactly one selected cluster. A watertight input produces no edge used only once.\n- **Extremes:** t = 0 selects only leaves (with positive distances and strictly positive non-leaf errors). A huge finite t below the sentinel selects only roots.\n- **Small inputs:** one leaf draws itself; a mesh with 2–4 leaves forms one group.\n- **Failure cases:** an unsimplifiable flat-shaded mesh terminates with a full-detail fallback; a camera inside a sphere produces no NaN and no hole.\n- **Regression:** with a fixed partitioner seed, per-level cluster and triangle counts repeat across runs. Flat-pass and traversal selections match.",
+  "evidence": [
+    {
+      "path": "src/meshPreprocessing/index.ts",
+      "start": 96,
+      "end": 119,
+      "symbol": "bottomMeshlets"
+    },
+    {
+      "path": "src/meshPreprocessing/index.ts",
+      "start": 121,
+      "end": 156,
+      "symbol": "GROUP_SIZE"
+    },
+    {
+      "path": "src/meshPreprocessing/index.ts",
+      "start": 167,
+      "end": 203,
+      "symbol": "totalError"
+    },
+    {
+      "path": "src/meshPreprocessing/index.ts",
+      "start": 204,
+      "end": 243,
+      "symbol": "parentBounds"
+    },
+    {
+      "path": "src/meshPreprocessing/index.ts",
+      "start": 285,
+      "end": 308,
+      "symbol": "maxSiblingsError"
+    },
+    {
+      "path": "src/meshPreprocessing/partitionGraph.ts",
+      "start": 94,
+      "end": 141,
+      "symbol": "METIS_PartGraphKway"
+    },
+    {
+      "path": "src/meshPreprocessing/partitionGraph.ts",
+      "start": 144,
+      "end": 152,
+      "symbol": "createOptions"
+    },
+    {
+      "path": "src/meshPreprocessing/simplifyMesh.ts",
+      "start": 27,
+      "end": 74,
+      "symbol": "errorScale"
+    },
+    {
+      "path": "src/meshPreprocessing/simplifyMesh.ts",
+      "start": 81,
+      "end": 109,
+      "symbol": "MESHOPT_SIMPLIFY_LOCK_BORDER"
+    },
+    {
+      "path": "src/passes/_shaderSnippets/nanite.wgsl.ts",
+      "start": 3,
+      "end": 29,
+      "symbol": "isCorrectNaniteLOD"
+    },
+    {
+      "path": "src/passes/_shaderSnippets/nanite.wgsl.ts",
+      "start": 32,
+      "end": 52,
+      "symbol": "getProjectedError"
+    },
+    {
+      "path": "src/passes/naniteCpu/calcNaniteMeshletsVisibility.ts",
+      "start": 26,
+      "end": 77,
+      "symbol": "meshletsToCheck"
+    },
+    {
+      "path": "src/passes/naniteCpu/calcNaniteMeshletsVisibility.ts",
+      "start": 188,
+      "end": 227,
+      "symbol": "projectedR"
+    }
+  ],
+  "files": [
+    "src/meshPreprocessing/index.ts#L96-L119",
+    "src/meshPreprocessing/index.ts#L121-L156",
+    "src/meshPreprocessing/index.ts#L167-L203",
+    "src/meshPreprocessing/index.ts#L204-L243",
+    "src/meshPreprocessing/index.ts#L285-L308",
+    "src/meshPreprocessing/partitionGraph.ts#L94-L141",
+    "src/meshPreprocessing/partitionGraph.ts#L144-L152",
+    "src/meshPreprocessing/simplifyMesh.ts#L27-L74",
+    "src/meshPreprocessing/simplifyMesh.ts#L81-L109",
+    "src/passes/_shaderSnippets/nanite.wgsl.ts#L3-L29",
+    "src/passes/_shaderSnippets/nanite.wgsl.ts#L32-L52",
+    "src/passes/naniteCpu/calcNaniteMeshletsVisibility.ts#L26-L77",
+    "src/passes/naniteCpu/calcNaniteMeshletsVisibility.ts#L188-L227"
+  ],
+  "blobs": {
+    "src/meshPreprocessing/index.ts": "27221a96cb75d55d0b1f131c532887518f8bd0b3",
+    "src/meshPreprocessing/partitionGraph.ts": "0c0324d3d370b21a8d13a727c8eee8127b2e2e37",
+    "src/passes/_shaderSnippets/nanite.wgsl.ts": "d1f56ec77755a6a5347918524ef4d8ba7001f3bf",
+    "src/meshPreprocessing/simplifyMesh.ts": "a31d0da78466b40c1c1dcc8ce19b7c35e4866572",
+    "src/passes/naniteCpu/calcNaniteMeshletsVisibility.ts": "50fcc76866cd75509c008432ea4a4342545b76ea"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 22,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T08:05:53.948Z"
+  },
+  "brief": "A colossal carved stone serpent winds from extreme foreground into hazy distance, rendered in-engine under warm side light. Thin cyan outlines trace meshlet patches across its skin. Patches stay similarly sized on screen, so each distant patch covers far more of the body, turning fine scales into broader facets. Coarse and fine regions interlock along shared edges without cracks. One amber outline marks the fixed outer border around a small patch group."
+}
