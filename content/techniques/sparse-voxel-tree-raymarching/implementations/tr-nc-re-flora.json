@@ -1,0 +1,165 @@
+{
+  "id": "sparse-voxel-tree-raymarching--tr-nc-re-flora",
+  "technique": "sparse-voxel-tree-raymarching",
+  "variant": "GPU-built contree traversal",
+  "repo": "tr-nc/re-flora",
+  "sha": "ec5e76d52d75724cd2d85a2b152d33fc9273f27a",
+  "tech": "SLANG / Rust",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Build a 4×4×4-branching sparse voxel tree bottom-up in compute passes, then march it by reading cell indices directly from the mantissa bits of float positions in [1,2).",
+  "needs": "You need:\n- Compute shaders with storage buffers, workgroup shared memory and barriers, atomics, and indirect dispatch.\n- IEEE-754 float32 with bit reinterpretation, plus popcount and find-highest-bit.\n- A cubic chunk of side N = 4^k with a dense uint voxel source (0 means empty).\n- A CPU implementation of the traversal for testing (proposed).\n\nNo source-repository modules are required. Helpers that were not supplied (popcount-below, slab test, buffer-update and concatenation passes) are defined below as proposals.",
+  "mechanism": "**Node (observed).** A node is three u32 values: P, maskLo and maskHi.\n- P bit 0 marks a brick (leaf-level) node, and P>>1 is the child base.\n- The 64-bit mask marks occupied children.\n- Child slot = x + 4z + 16y.\n- Children are packed in ascending slot order, so child address = base + popcount(mask bits below slot). The popcount helper itself was not supplied; this is the rule I infer from the packing loops.\n- In a brick node, the base indexes a u32 leaf (voxel) array.\n\n**Leaf write (observed).**\n- One invocation handles one entry of an active-brick list, 64 per workgroup.\n- With brick dimension d, the linear index i decodes as x = i mod d, z = (i/d) mod d, y = i/d².\n- It reads 64 voxels, builds the mask and counts children.\n- The group shares counts. Invocation 0 makes an exclusive prefix sum and atomically adds the total to the chunk's leaf counter. Barriers surround this, and each invocation gets groupBase + prefix.\n- Occupied values go to leafWriteOffset + base + n. The stored base excludes leafWriteOffset.\n- A second array stores each leaf's voxel coordinate, 10 bits per axis.\n- The brick node goes into a dense per-level grid at its spatial index.\n- The host zero-fills that brick level first, because unlisted bricks are never written.\n\n**Parent write (observed).**\n- One invocation per parent, in 4×4×4 workgroups, gathers 64 child nodes.\n- A child exists if either mask word is nonzero or its leaf bit is set.\n- The same prefix allocation appends existing children to a compact array for that child level.\n- The parent stores base<<1, where base is relative to that level's compact counter.\n- Empty parents are written as all zeros.\n- Passes repeat up to the root, with a small buffer-update pass between them.\n- A concatenation pass follows. Its shader was not supplied, so its rebasing rule is unknown.\n\n**Traversal (observed).**\n- A chunk maps to [1,2)³. A cell at exponent e has size 2^(e−23). Its 2-bit coordinate per axis is (floatBits >> e) & 3.\n- The root uses e = 21, and each level down subtracts 2.\n- Axes with d > 0 are mirrored, so the ray always moves toward decreasing coordinates. XORing the child slot with a mirror mask recovers the real slot.\n- While a slot is occupied in a non-brick node, push the node and descend. An occupied slot in a brick node is a hit.\n- Otherwise, test the aligned 2×2×2 block containing the slot. If it is empty, step at e+1, which skips a cell twice as wide.\n- After stepping, XOR the new position bits with the old cell minimum. The highest changed bit among odd mantissa positions (or bits above the mantissa) names the coarsest level whose index changed. This works because each level's low index bit sits at an odd position. If it exceeds e, ascend by reading the stack; if it exceeds 21, the ray has left the chunk.\n\n**Scene level (observed).** A DDA walks a 3D texture of unit chunks, at most 256 steps. Each texel holds (nodeOffset+1, leafOffset+1), and x = 0 means empty.",
+  "contract": "**Buffers**\n- Nodes: 12 bytes each, tightly packed.\n- Leaves: u32 each. The payload encoding is yours; 0 must mean empty in the source.\n- Per published chunk: nodeOffset and leafOffset in elements, not bytes. All child bases are relative to these.\n- The root is node 0 of the chunk (traversal reads it there).\n\n**Ownership and lifetime**\n- The builder owns scratch grids, counters and pools.\n- A chunk's ranges stay valid until a replacement is published.\n- Observed host flow: reserve worst-case node space and a capped leaf range, submit, wait, read the actual sizes, free the old allocation, publish the new one. An empty result frees the reservation.\n- Proposed: serialize builds that share scratch buffers, and free old ranges only after in-flight frames finish reading them.\n\n**Coordinates**\n- local = (world − chunkMin)/chunkSize + 1.\n- localDir = dir/chunkSize, so the ray parameter t stays in world-ray units.\n- Axis order is (x,y,z). Slot order makes x fastest, then z, then y.\n\n**Output**\n- hit flag.\n- position: the clamped point where the ray entered the voxel, in world space.\n- voxel centre, in world space.\n- global leaf address = leafOffset + base + popcountBelow.\n\n**Boundaries**\n- The chunk interval is [1, 2−2⁻²³].\n- At float32 precision, voxel size 4^−k needs e = 23−2k ≥ 1, so k ≤ 11. Test precision well before that limit.\n- A ray that starts inside a solid voxel hits immediately.",
+  "steps": [
+    "CPU reference (proposed): build the tree recursively from a dense array using the node layout and slot order above. Define popcountBelow(mask, s) as the number of set bits in slots 0..s−1, computed across both 32-bit words. Use s<32 ? lo : hi for bit tests so no shift reaches 32.",
+    "Leaf pass: for N = 4^k, make brick dimension d = N/4 and list the bricks to process. Zero the d³ brick grid. Dispatch ceil(count/64) groups. Each invocation computes its mask and count, or 0 if it is past the list end. All 64 invocations then run the barrier, prefix sum and atomic allocation. Write leaves in slot order, then the brick node with P = 1 | (base<<1). Check base + count against leaf capacity and set an overflow flag instead of writing past it.",
+    "Parent passes: for level l from k−2 down to 0 (root = level 0, bricks = level k−1), dispatch over 4^l parents per axis. Inactive invocations contribute 0 but still reach every barrier. Read the 64 children at child coordinate 4p+(x,y,z) in level l+1. Append existing ones to compact[l+1] and write the parent with P = base<<1. Put a storage write-to-read barrier between passes, including before indirect arguments are consumed.",
+    "Concatenate (proposed, since the original was not available): let c0 = 1 (root), c_l = the compact count of level l, S0 = 0 and S(l+1) = S(l) + c(l). Copy the root to output[0] and compact[l] to output[S(l)...]. For every non-brick node at level l, add S(l+1) to its base (P += S(l+1)<<1). Leave brick bases unchanged. If the root mask is zero, publish nothing.",
+    "Single-chunk traversal: implement the integration rules on the CPU first and compare against brute force. Then port to the shader with a per-invocation stack in shared memory, indexed by e>>1. Eleven entries cover exponents 21 down to 1. Workgroup size must not exceed the number of stacks (64 observed).",
+    "Scene traversal: add the chunk grid DDA, skip texels with x = 0, subtract 1 from both offsets, call the chunk marcher, and stop at the first hit. Publish offsets only after the build's GPU work completes."
+  ],
+  "integration": "**Update order.** Source voxels → brick list → zero brick grid and counters → leaf pass → buffer update (next level, dimensions, indirect args) → parent passes with updates between them → concatenate → wait → read sizes → publish → render.\n\n**Ray setup (observed unless noted)**\n1. Slab-test the local ray against [1, 1.9999999]. Miss if tmin > tmax or tmax < 0. Then o += max(tmin,0)·d.\n2. mirrorMask: add 3 if dx>0, 3<<2 if dz>0, 3<<4 if dy>0.\n3. Mirror o on those axes. If all components of o lie in [1,2), mirrored = bits(o) XOR 0x7FFFFF (equal to 3 − 2⁻²³ − o). Otherwise use 3 − o.\n4. p = clamp(mirrored o, 1, 1.9999999), and o becomes the mirrored origin. inv = 1/(−|d|).\n5. e = 21, node = root. Zero the stack.\n\n**Loop, at most 1024 iterations**\n1. s = cell(p,e) XOR mirrorMask.\n2. While bit s is set and the node is not a brick: stack[e>>1] = node index; go to base + popcountBelow(s); e −= 2; recompute s.\n3. If bit s is set and the node is a brick, stop.\n4. b = s & 0x2A. a = e. Take the mask word holding b, shift it by b mod 32, and AND with 0x00330033. If the result is zero, a = e+1.\n5. m = p with its low a bits cleared. side = (m − o)·inv. t = min(side).\n6. Choose one crossed axis: x if side.x ≤ both others, else y if side.y ≤ side.z, else z.\n7. Per axis, cap = bits(m) − 1 on the crossed axis and bits(m) + (1<<a) − 1 on the others. p = min(o − |d|·t, float(cap)).\n8. h = highest set bit of (OR over axes of bits(p) XOR bits(m)) & 0xFFAAAAAA, or −1 if zero.\n9. If h > e: set e = h. If h > 21, stop as a miss. Otherwise reload the node from stack[h>>1].\n\n**Hit decode (observed).**\n- A hit needs a brick node and e ≤ 21.\n- centre = (p with low e bits cleared) + 2^(e−24).\n- Unmirror p with the bit flip, and the centre with 3 − c, on the mirrored axes only.\n- slot = cell(unmirrored p, e); do not XOR it.\n- world = chunkMin + (local−1)·chunkSize.\n\n**Proposed changes**\n- Return a hit only when the loop stopped on a set bit. The observed final test checks only the brick flag and e. Iteration exhaustion, or the coarse mode, can therefore report an empty slot.\n- The observed coarse mode stops at any brick node after iteration 20. It is an approximation; keep it off at first.\n- Replace |d| < 1e−8 with ±1e−8 to avoid 0·∞. The observed scene level similarly floors direction magnitudes at an EPSILON whose value was not supplied. It passes an inverse direction separately, so compute yours after clamping.\n- On overflow or iteration exhaustion, keep the old chunk (build) or report a miss and count it (ray).\n\n**Outer DDA (proposed restatement).** Start just past the grid entry point. tNext = distance to the next integer plane per axis, and delta = 1/|d|. Trace the current chunk, then step the axes with minimal tNext. Stop on a hit, on leaving the grid, or after 256 steps.",
+  "cost": "**Memory for N = 256**\n- Full tree: 64³ + 16³ + 4³ + 1 = 266,305 nodes × 12 B = 3,195,660 B (about 3.05 MiB). The observed host reserves this per chunk.\n- Leaf cap: 10 MiB = 2,621,440 leaves. This is a content budget, not a worst-case bound.\n- Pool slots: chunkCount + 1, so one chunk can be rebuilt while its old data stays resident.\n- Dense uint source: 64 MiB.\n- Proposed scratch: spatial and compact node grids of about 3.05 MiB each. Leaf coordinates add up to 10 MiB if you keep them.\n\n**Work**\n- Leaf pass: 64 reads per listed brick, at most 16.8 M.\n- Parent passes: (4096+64+1) × 64 = 266,304 child reads.\n- Prefix sum: 64 serial additions per group.\n- Traversal: at most 1024 iterations per chunk and 256 chunk steps per ray. Stack shared memory is 64 × 11 × 4 = 2,816 B.\n\n**Profiling plan**\n- Take GPU timestamps around each build pass, as the observed host can.\n- Histogram traversal iterations, descents and ascents.\n- Compare 2×2×2 skipping on and off on identical rays.\n- Measure peak node and leaf counts on real content before lowering caps.\n\nNo performance figures are claimed here.",
+  "risks": "- **Hangs or garbage allocations in the leaf pass.** The observed leaf shader returns early for out-of-list invocations before later barriers, while the parent shader deliberately does not. Keep barrier control flow uniform, and test brick counts of 1, 63 and 65.\n- **Ghost geometry after an edit.** Stale brick nodes were not cleared. Dump the brick grid for unlisted bricks.\n- **Children resolve to wrong nodes.** Level-relative bases were not rebased during concatenation. Validate that every base + popcount(mask) is within the output.\n- **Nondeterministic buffer layout.** Atomic order between workgroups varies. Compare decoded voxel sets, not raw bytes.\n- **Memory corruption on dense content.** The observed leaf shader has no capacity check. Add the overflow flag.\n- **Mirrored or swapped axes.** The slot is x+4z+16y, not x+4y+16z. Test one voxel per axis in both ray directions.\n- **Holes or repeated cells.** Compiler fast-math or reduced precision can break the bit tricks. Use strict float32 and log p bits, e and s per iteration.\n- **False hits after very long rays.** The loop ran out. Return the termination reason.\n- **Flicker or out-of-range reads during rebuild.** A range was freed or published before the GPU finished. Check fences and allocation lifetimes.\n- **Self-hit on secondary rays.** position lies on or one ulp inside the entry face. Offset the new origin.",
+  "fixture": "**Input.** N = 16 (root e=21, bricks e=19, voxel size 1/16), chunk at the origin with size 1. Voxel (1,2,3) = 0xA1 and voxel (13,2,3) = 0xB2.\n\n**Build**\n- Both voxels have local slot 1 + 3·4 + 2·16 = 45, so maskLo = 0 and maskHi = 0x2000.\n- They lie in bricks 0 and 3, so the root mask is 0x9.\n- With brick list [0,3], leaves = [0xA1, 0xB2].\n- Under the proposed concatenation, nodes are:\n  - root (P=2, lo=0x9, hi=0)\n  - brick0 (P=1, 0, 0x2000)\n  - brick3 (P=3, 0, 0x2000)\n\n**Ray A: o = (−0.5, 0.15625, 0.21875), d = (1,0,0), IEEE infinities allowed**\n- Local origin is (0.5, 1.15625, 1.21875). Entry t = 0.5 gives x = 1. mirrorMask = 3, and mirrored x = 2−2⁻²³.\n- Root: raw slot 3, XOR 3 = 0. It is set, so descend to node 1.\n- Brick: raw slot 47, XOR 3 = 44. It is empty. Block 40 contains bit 45, so a = 19.\n- m.x = 1.9375 and t = 0.0625−2⁻²³. New p.x = 1.9375−2⁻²³. h = 19, so stay in this node.\n- Raw slot 46, XOR 3 = 45: hit.\n- Expected: position (0.0625, 0.15625, 0.21875), centre (0.09375, 0.15625, 0.21875), address leafOffset+0, value 0xA1.\n\n**Ray B: o = (1.5, 0.15625, 0.21875), d = (−1,0,0)**\n- Entry local x = 2−2⁻²³, with no mirroring.\n- Root slot 3: popcountBelow = 1, so go to node 2.\n- Brick slot 47 is empty. Block 42 holds no occupied voxel, so a = 20.\n- m.x = 1.875, new p.x = 1.875−2⁻²³, and h = 19.\n- Slot 45: hit.\n- Expected: position.x = 0.875−2⁻²³, centre (0.84375, 0.15625, 0.21875), address leafOffset+1, value 0xB2.",
+  "test": "These tests are proposed and have not been run.\n\n**Normal**\n- Run the fixture on CPU and GPU. Require exact slots, addresses and payloads, and positions within 2⁻²².\n- On seeded random 16³ and 64³ grids, decode the tree and require the exact input voxel set.\n- Compare 10,000 random rays with a brute-force voxel DDA. Require the same hit/miss and voxel. Exclude and separately log rays that pass within 1e−6 of an edge or corner.\n\n**Boundary**\n- Empty chunk: no publication.\n- Single voxel at each of the 8 chunk corners.\n- Fully solid 16³: 4,096 leaves and 65 nodes.\n- Listed brick counts of 1, 63, 64 and 65.\n- Zero direction components; rays on cell planes; origin inside a solid voxel.\n- Ray B with y = 8.5/16 must miss.\n- Leaf capacity of exactly the need succeeds; need − 1 raises the overflow flag with no out-of-range write.\n\n**Regression**\n- Remove the only voxel in a brick and rebuild: no ray may hit it.\n- Toggle block skipping: results must be identical.\n- Force the iteration cap to 1: a ray that needs more must report a miss with an exhaustion code, under the proposed rule.\n- Rebuild repeatedly while rendering with API validation on: no errors and no leaked pool bytes.",
+  "evidence": [
+    {
+      "path": "shader/slang/contree_marching.slang",
+      "start": 19,
+      "end": 42,
+      "symbol": "getMirroredPosition"
+    },
+    {
+      "path": "shader/slang/contree_marching.slang",
+      "start": 70,
+      "end": 97,
+      "symbol": "mirrorMask"
+    },
+    {
+      "path": "shader/slang/contree_marching.slang",
+      "start": 99,
+      "end": 153,
+      "symbol": "advanceScaleExponent"
+    },
+    {
+      "path": "shader/slang/contree_marching.slang",
+      "start": 155,
+      "end": 192,
+      "symbol": "combinedDifference"
+    },
+    {
+      "path": "shader/slang/contree_marching.slang",
+      "start": 197,
+      "end": 212,
+      "symbol": "localOrigin"
+    },
+    {
+      "path": "shader/slang/contree_leaf_write.slang",
+      "start": 71,
+      "end": 90,
+      "symbol": "registerAndGetLocalBase"
+    },
+    {
+      "path": "shader/slang/contree_leaf_write.slang",
+      "start": 97,
+      "end": 155,
+      "symbol": "activeBrickListIndex"
+    },
+    {
+      "path": "shader/slang/contree_leaf_write.slang",
+      "start": 156,
+      "end": 180,
+      "symbol": "globalLeafIndex"
+    },
+    {
+      "path": "shader/slang/contree_tree_write.slang",
+      "start": 68,
+      "end": 117,
+      "symbol": "temporaryNodes"
+    },
+    {
+      "path": "shader/slang/contree_tree_write.slang",
+      "start": 119,
+      "end": 150,
+      "symbol": "denseNodeOffset"
+    },
+    {
+      "path": "src/builder/contree/mod.rs",
+      "start": 764,
+      "end": 774,
+      "symbol": "record_clear_sparse_leaf_nodes"
+    },
+    {
+      "path": "src/builder/contree/mod.rs",
+      "start": 875,
+      "end": 886,
+      "symbol": "level_dim"
+    },
+    {
+      "path": "src/builder/contree/mod.rs",
+      "start": 1146,
+      "end": 1177,
+      "symbol": "contree_tree_write_ppl"
+    },
+    {
+      "path": "src/builder/contree/mod.rs",
+      "start": 1683,
+      "end": 1731,
+      "symbol": "confirmed_leaf_buffer_size_in_bytes"
+    },
+    {
+      "path": "shader/slang/scene_marching.slang",
+      "start": 21,
+      "end": 29,
+      "symbol": "sceneData"
+    },
+    {
+      "path": "shader/slang/scene_marching.slang",
+      "start": 83,
+      "end": 111,
+      "symbol": "MAX_DDA_ITERATIONS"
+    }
+  ],
+  "files": [
+    "shader/slang/contree_marching.slang#L19-L42",
+    "shader/slang/contree_marching.slang#L70-L97",
+    "shader/slang/contree_marching.slang#L99-L153",
+    "shader/slang/contree_marching.slang#L155-L192",
+    "shader/slang/contree_marching.slang#L197-L212",
+    "shader/slang/contree_leaf_write.slang#L71-L90",
+    "shader/slang/contree_leaf_write.slang#L97-L155",
+    "shader/slang/contree_leaf_write.slang#L156-L180",
+    "shader/slang/contree_tree_write.slang#L68-L117",
+    "shader/slang/contree_tree_write.slang#L119-L150",
+    "src/builder/contree/mod.rs#L764-L774",
+    "src/builder/contree/mod.rs#L875-L886",
+    "src/builder/contree/mod.rs#L1146-L1177",
+    "src/builder/contree/mod.rs#L1683-L1731",
+    "shader/slang/scene_marching.slang#L21-L29",
+    "shader/slang/scene_marching.slang#L83-L111"
+  ],
+  "excerpted": [
+    "src/builder/contree/mod.rs"
+  ],
+  "blobs": {
+    "shader/slang/contree_marching.slang": "77b9b6fa40bc9bc5c259280f1356482f37ccf364",
+    "shader/slang/contree_tree_write.slang": "6560947cd79edcd488691285b992b4699592bda7",
+    "shader/slang/contree_leaf_write.slang": "2f638896f6c9049a8e59f43e3d4bbfc2e6036c0c",
+    "src/builder/contree/mod.rs": "37f7a284ef79d1cc75eb5dad9e119059b0dc4c93",
+    "shader/slang/scene_marching.slang": "d119e30f386e79b7cfead965ca37fdf50614ef19"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:15:53.416Z"
+  },
+  "brief": "A voxel landscape chunk seen in-engine, one camera ray skimming toward a rocky arch. Thin luminous wireframe overlay shows the sparse 4×4×4 hierarchy: large empty cubes the ray leaps across in long strides, cells subdividing into ever-smaller cubes only near solid surfaces, and one bright voxel where the ray stops. Muted matte terrain, dark sky, a single warm accent for the ray, cool lines for cells; bold shapes readable at thumbnail size."
+}

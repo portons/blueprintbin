@@ -1,0 +1,125 @@
+{
+  "id": "mesh-lod-virtual-geometry--apekshik-three-nanite--cpu-cut-with-triangle-budget",
+  "technique": "mesh-lod-virtual-geometry",
+  "variant": "CPU cut with triangle budget",
+  "repo": "apekshik/three-nanite",
+  "sha": "b730aac13ab0ea67b75214613eea56c14151f6e5",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each frame the CPU walks a grouped cluster hierarchy per instance, either refining every group whose projected error exceeds a threshold or refining the worst group scene-wide while the triangle count is below a budget, then writes one indexed draw range per chosen cluster.",
+  "needs": "- A preprocessed cluster DAG. Each cluster has an index range, bounding sphere, level (0 finest) and source group (the group whose simplification produced it, or -1).\n- Each group has a sphere, an error in mesh units and a member list (the finer clusters it consumed). Group 0 is a virtual root.\n- Simplification with locked group boundaries, errors that never decrease toward the root, and nested spheres. The runtime relies on these; the supplied file does not build or check them.\n- A perspective camera, static instance matrices, and a way to draw many index ranges with a per-draw instance ID.",
+  "mechanism": "**Why it works.** Refining group s removes all clusters that s produced and adds all members of s. Every consumer of s uses the same group sphere and error, so neighbouring clusters switch together. With monotonic errors and nested spheres, a child never needs refinement unless its parents do. Crack freedom therefore depends on the preprocessor.\n\n**Projected error (observed).** K = H / (2·tan(fov/2)), with H the viewport height in pixels and fov the vertical angle. For group s, d = |centre − camera| − radius, in instance-local units. A group is too coarse at threshold t if d ≤ 1e-6 or e·K > t·d.\n\n**Per-instance preparation (observed).** The world sphere of each instance is computed once at construction. Each frame it is frustum tested. Visible instances get the camera and six frustum planes transformed by the inverse instance matrix. An optional previous-frame depth test can also reject instances (not covered here). A sphere is outside if any plane gives n·x + constant < −r.\n\n**Threshold mode (observed).** Visible instances are sorted near to far. Each uses a stack that starts with group 0. For each member c of a popped group, with source s:\n- If s ≥ 0 and s is too coarse, c is not drawn. The first time s is met for this instance, it is stamped, and pushed only if its group sphere passes the frustum.\n- Otherwise c is drawn if its own cluster sphere passes.\n\nThe stamp array has exactly G entries (G = group count) per batch. It is not sized by instance count: instances share it, each taking a new stamp ID.\n\n**Budget mode (observed).** Two frame-stamped arrays, \"refined\" and \"pushed\", are allocated on first use. Only these are sized instanceCount·G. One max-heap holds (projected error, batch, instance, group) across all batches. Ties go to the larger group index.\n\n\"Refine (instance, g)\" marks g, appends it to a refined list, and sums the triangles of its frustum-visible members. For each member's source s not yet pushed this frame, it marks s pushed, frustum tests its group sphere, and pushes it if err > floor. err = e·K/d, or infinity if d ≤ 1e-6.\n\nFirst, group 0 of every visible instance is refined, whatever the budget. Then, while the heap is non-empty and count < budget, the worst group is popped. The loop subtracts the triangles of its visible product clusters and adds the refined members. Because the test precedes the refinement, the final count can exceed the budget.\n\nEmission walks the refined list and draws each visible member whose source group was not refined this frame. The reported threshold is the largest error left in the heap, or the floor if the heap is empty.\n\n**Streaming fallback (observed).** A group's finest member level is compared with the asset's loaded level. If members are not resident, the coarser cluster is drawn and the finer level is requested. Budget mode still counts such refinements and skips their members at emission, so it can draw fewer triangles than counted.",
+  "differs": "This one cuts a cluster DAG on the CPU, so detail can vary within one instance, and offers a scene-wide triangle budget through a max-heap. The three.js entry picks one level per object on the GPU. The Bevy, niagara and rocks entries, as summarised, cover building or simplification rather than this runtime choice. Pick this when you lack compute-driven culling and want a direct triangle cap, accepting CPU time that grows with instances and refined groups.",
+  "contract": "**Layout.**\n- Cluster: four unsigned values (first index, index count, source group, level); the source is read from a signed-capable encoding where negative means none. Sphere: four floats.\n- Group: five floats (x, y, z, radius, error).\n- Members: offsets of length G+1 plus a flat ID list.\n- Products (derived at load): the inverse mapping from source group to clusters, stored the same way.\n\n**Spaces and units.** Cluster and group data are mesh-local. Errors, radii and distances share mesh units. Thresholds are pixels. The budget is in triangles, scene-wide. Under rotation, translation and uniform scale, e/d is unaffected by scale (derived). Non-uniform scale is not handled by any correction.\n\n**Lifetime and owners.** The asset owns the hierarchy and residency state. Each batch (one asset, many instances) owns matrices, per-instance camera and planes, stamps and draw list. The selector owns the heap and refined list and resets their counts each frame.\n\n**Output.** Per selected (instance, cluster) pair:\n- byte start = 4 × first index (32-bit indices);\n- index count;\n- two words: instance ID, and cluster ID | (level << 24).\n\nThis needs cluster IDs below 2^24 and levels below 256.\n\n**Boundaries.** The root is never error tested or group culled. Equality e·K = t·d does not refine. Invisible instances emit nothing.",
+  "steps": [
+    "Load the hierarchy. Build product lists by counting clusters per source group, prefix-summing and filling. Compute each group's minimum member level.",
+    "Create batches: store matrices and inverses, world spheres, per-instance local camera and 24 plane floats, a G-entry stamp array, and a growable draw list.",
+    "Each frame, compute the world frustum and K, frustum test instances, transform camera and planes into local space, and reset draw counts.",
+    "Implement threshold traversal with the stack and per-instance stamp ID. Cull group spheres before pushing and cluster spheres before emitting.",
+    "Implement budget mode: max-heap with the tie rule, the refine operation, root seeding, the budget loop with product subtraction, then emission from the refined list.",
+    "Submit the ranges in one multi-draw (or one draw each). The vertex stage maps draw ID to instance ID, then to the instance matrix.",
+    "Optionally add residency checks, and after selection start loads for the finest requested level."
+  ],
+  "integration": "**Order (observed).** Update the camera; prepare all batches; increment the frame number; run budget mode if budget > 0, otherwise threshold mode per batch; publish draw counts and mark the ID texture dirty; then run streaming requests and render.\n\n**Values (observed).**\n- The draw list starts with a requested capacity of 8192, rounded up to a square texture (91² = 8281), and grows by doubling then rounding up.\n- The traversal stacks hold 8192 entries.\n- errorPx serves as the threshold in one mode and the refinement floor in the other. The supplied file sets no default for errorPx or budget.\n\n**Proposed choices, not observed.**\n- Start with errorPx = 1 and budget off. Tune the budget to the measured GPU frame time.\n- Size the stacks to G instead of 8192.\n- Require a parent group to have a larger index than its children. The tie rule then orders equal errors (notably infinity, with the camera inside both spheres) correctly. The source does not show how the preprocessor numbers groups.\n- Without multi-draw, issue one instanced draw of one instance per entry and pass the instance ID as a constant.\n\n**Residency in threshold mode (observed).** When finer data is missing and no load is in flight, the source also walks further down the too-coarse, visible groups to request a deeper level in one go. A minimal build with all data resident can omit all residency logic.",
+  "cost": "Derived, not measured. Let N be instances, V visible instances, G groups, and R refined (instance, group) pairs.\n\n**Time.**\n- Preparation: N sphere tests plus 6V plane transforms.\n- Threshold mode: sorting V instances, then one step per member of each visited group. Each step is one distance test or up to six plane tests.\n- Budget mode: the same member work over R, plus heap operations O(R log H), where H is peak heap size, plus a second pass over members at emission.\n\n**Memory per batch.**\n- Stamps: 4G bytes.\n- Budget arrays: 8NG bytes. For N = 100 and G = 2000 that is 1.6 MB, against 8000 bytes of stamps.\n- Draw list: 20 bytes per entry (start, count, two ID words, one instance count), so 165,620 bytes at 8281 entries.\n- Heap: 20 bytes per slot.\n\n**Profiling plan.** Time preparation, selection and submission separately. Log visited or refined groups, entries and triangles. Sweep N and the budget, comparing both modes on the same camera path. If selection dominates, check member iterations first; if submission dominates, check entry count.",
+  "risks": "- **Cracks or overlaps:** errors or spheres are not monotonic, or boundaries moved during simplification. Assert parent error ≥ child error and sphere containment offline.\n- **Overlap only with the camera inside bounds:** infinite keys tie and a child pops before its parent. Check group numbering.\n- **Missing geometry on large assets:** more than 8192 stacked groups; out-of-range typed-array writes are dropped. Log peak stack depth.\n- **Over budget:** the roots alone exceed it, or the last refinement overshoots. Log the root total and the final delta.\n- **Under budget:** non-resident refinements were counted, or the error floor stopped refinement. Compare counted with emitted triangles.\n- **Wrong detail on stretched instances:** non-uniform scale. Restrict to uniform scale or add a correction.\n- **Moving instances culled wrongly:** world spheres and inverses are computed once. Recompute when matrices change.\n- **Geometry vanishing at screen edges:** a group sphere does not enclose its descendants, so group culling removes visible detail. Disable culling to confirm.",
+  "fixture": "**Setup.** One instance, identity transform, everything resident. H = 1000, fov = 90°, so K = 500. The camera is at (0,0,11) looking toward −z. All spheres are centred at the origin with radius 1, so d = 10 and all pass the frustum.\n\n| Cluster | First index | Index count | Triangles | Source | Level | Member of |\n|---|---|---|---|---|---|---|\n| 0 | 0 | 300 | 100 | 2 | 2 | group 0 |\n| 1 | 300 | 180 | 60 | 1 | 1 | group 2 |\n| 2 | 480 | 180 | 60 | -1 | 1 | group 2 |\n| 3 | 660 | 150 | 50 | -1 | 0 | group 1 |\n| 4 | 810 | 150 | 50 | -1 | 0 | group 1 |\n\nGroup 2 has e = 2, giving 100 px. Group 1 has e = 0.5, giving 25 px.\n\n**Threshold mode.**\n- t = 30: refine group 2 only. Draw clusters 1 and 2, 120 triangles.\n- t = 25: the same, because 250 > 250 is false.\n- t = 20: draw clusters 2, 3, 4 in that order, 160 triangles. (start bytes, count) = (1920,180), (2640,150), (3240,150). Second ID words are 16777218, 3, 4.\n\n**Budget mode, floor 1.**\n- Budget 100: draw cluster 0; 100 triangles; reported threshold 100.\n- Budget 110: count = 100 − 100 + 120 = 120; draw 1 and 2; reported threshold 25.\n- Budget 200: count = 120 − 60 + 100 = 160; draw 2, 3, 4; reported threshold 1.",
+  "test": "These are checks to run; none were executed here.\n\n- **Normal:** reproduce every fixture row, including entry order, byte starts and ID words.\n- **Boundary:** t = 25 gives 120 triangles. Camera inside the spheres with budget 200 gives 160 triangles with no duplicate or overlap. A budget below the root total draws exactly the roots. An instance outside the frustum emits nothing.\n- **Equivalence (derived expectation):** with everything resident, budget mode with a huge budget and floor t selects the same (instance, cluster) set as threshold t.\n- **Cut invariant:** for random cameras, every refined group's visible parents are refined, no refined group's product is drawn, and no pair appears twice. Run the parent check with culling off.\n- **Regression:** two instances at different distances must select independently despite the shared stamp array. Running the same frame twice must give identical output.\n- **Growth:** force more than 8281 entries and confirm earlier entries survive reallocation.\n\n**Acceptance:** exact set and count matches, zero invariant violations, and no visible cracks in a wireframe camera sweep.",
+  "evidence": [
+    {
+      "path": "src/clod.js",
+      "start": 49,
+      "end": 61,
+      "symbol": "finishHierarchy"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 188,
+      "end": 214,
+      "symbol": "stamp"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 215,
+      "end": 224,
+      "symbol": "_alloc"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 232,
+      "end": 248,
+      "symbol": "prepare"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 283,
+      "end": 301,
+      "symbol": "select"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 303,
+      "end": 361,
+      "symbol": "_selectThreshold"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 364,
+      "end": 388,
+      "symbol": "_push"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 389,
+      "end": 394,
+      "symbol": "_vis"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 396,
+      "end": 416,
+      "symbol": "_refine"
+    },
+    {
+      "path": "src/clod.js",
+      "start": 417,
+      "end": 455,
+      "symbol": "_selectBudget"
+    }
+  ],
+  "files": [
+    "src/clod.js#L49-L61",
+    "src/clod.js#L188-L214",
+    "src/clod.js#L215-L224",
+    "src/clod.js#L232-L248",
+    "src/clod.js#L283-L301",
+    "src/clod.js#L303-L361",
+    "src/clod.js#L364-L388",
+    "src/clod.js#L389-L394",
+    "src/clod.js#L396-L416",
+    "src/clod.js#L417-L455"
+  ],
+  "blobs": {
+    "src/clod.js": "137586d973941a0a27a6e24f8f0b870b3be57c32"
+  },
+  "verify": {
+    "score": 0.958,
+    "supported": 23,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "contract",
+        "claim": "Each cluster record is four unsigned values, with the source group read from a signed-capable encoding where negative means none.",
+        "verdict": "unsupported",
+        "note": "The lines show a stride of 4 and a test for non-negative source, but the array type comes from file metadata that is not supplied."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T07:11:36.936Z"
+  },
+  "brief": "A colossal stone serpent recedes from foreground into distance, shown as a lit in-engine view against plain dusk sky. A thin cyan overlay outlines its triangle clusters: fine patches on the near head, each covering progressively more of the body toward the tail, all borders meeting without cracks. One amber patch midway splits into smaller pieces, marking the next refinement. The silhouette stays smooth. No text, numbers, logos or interface."
+}
