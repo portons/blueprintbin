@@ -1,0 +1,169 @@
+{
+  "id": "water-surface-effects--directed-games-directed-ocean",
+  "technique": "water-surface-effects",
+  "variant": "Jacobian persistent foam, baked Worley",
+  "repo": "directed-games/directed-ocean",
+  "sha": "c34cef7ba029541d42de4a03532cabf1ace2ccbc",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Find where choppy displacement squeezes the water surface, keep that as an advected, exponentially decaying history per wave cascade, and break it into lace with a foam texture baked from warped Worley and value noise.",
+  "needs": "You need an ocean or height-field that gives, per grid texel, height h and horizontal displacement (Dx, Dz) in metres on a periodic N×N patch of side L metres. You also need a unit horizontal wind vector, a frame time dt in seconds, two history textures or buffers, repeat-wrapped filtered sampling, and a lit water pass. An FFT ocean is not required. N and the cascade lengths are defined outside the supplied files, so choose your own.",
+  "mechanism": "OBSERVED. Horizontal chop pulls surface points together on crests. Each displacement is differentiated by central differences: (value at +1 minus value at −1)·0.5·N/L. Dx and Dz are first multiplied by 1.35, and h is not. With a=1+∂Dx/∂x, d=1+∂Dz/∂z, b=∂Dx/∂z and c=∂Dz/∂x, the compression measure is the smaller eigenvalue of the horizontal Jacobian:\n\ns = (a+d)/2 − sqrt(max(((a−d)/2)² + b·c, 0)).\n\nIt is not the determinant. s=1 is undeformed along the tightest axis, and s≤0 means folding.\n\nTangents are Tx=(a, ∂h/∂x, c) and Tz=(b, ∂h/∂z, d). The normal is normalize(Tz×Tx). A wind gate g = smoothstep(0, 0.2, n.xz·wind) keeps only faces leaning downwind. The source is crest = clamp(1−s, 0, 1)·g. It has no threshold at this stage.\n\nHistory is updated per texel and per cascade:\n\nF = max(crest, F_prev(x − wind·1.35·dt) · exp(−dt/1.9)).\n\nSo new foam appears at once, drifts at 1.35 m/s and decays with a 1.9 s time constant. F_prev is sampled bilinearly with wrapping. In texel units the backward offset is 1.35·dt·N/L. History lives in undisplaced grid coordinates, so it rides with the displaced mesh.\n\nThe WebGPU shader uses separate input and output history buffers. Its host and buffer swapping are not supplied. The WebGL2 path stores F in the alpha of a ping-ponged half-float displacement array, and copies it to the alpha of a normal/detail array that gets mipmaps.\n\nAt shading time the cascades combine by maximum, not sum. A static texture then supplies the breakup: its macro and fine channels are sampled at different scales, rotations and drift speeds. Stronger foam lowers the pattern threshold, so dense foam fills in and weak foam stays lacy.",
+  "differs": "None of the listed entries keeps a foam history. Open-water measures area compression of refracted rays each frame for caustics; this takes the smaller eigenvalue of the displaced surface's own Jacobian and remembers it. Monsoon hides stretching with stateless, phase-reset advection; this advects stored state, giving real trails at the cost of ping-pong memory and resampling blur. Pick it for wind-drifted whitecaps with a controllable lifetime.",
+  "contract": "Coordinates: horizontal x,z in metres; wind is a unit vector. q is the undisplaced surface position. Never use the displaced world position to look up crest foam.\n\nHistory: one scalar per texel per cascade, range 0–1, periodic. It is owned by the simulation, lives across frames and starts at 0 (PROPOSED explicit clear). Read and write targets must differ.\n\nDetail output: RGBA with the unit normal in xyz and F in w. Sample cascade j at uv = q/L_j + 0.5/N, so texel centres line up.\n\nFoam texture: 256×256 RGBA8 linear data (not sRGB), repeat wrap, mipmapped. R is macro web, G fine bubbles, B mist and breakup, A=255. It is built once at startup on the CPU and never changes.\n\nOutput: a whitecap weight in 0–1. Blend the water colour toward foam colour sRGB (226,238,232) by that weight, converting colour to linear first if you shade in linear space.",
+  "steps": [
+    "Bake noise primitives. Use any seeded integer hash of (x, y, seed) returning [0,1). Value noise on a wrapped C×C lattice uses bilinear interpolation with weight f²(3−2f). Worley on a wrapped C×C grid has one point per cell, each local coordinate 0.12+0.76·hash (the second coordinate uses seed+97). Search the 3×3 neighbours and return Euclidean F1 and F2 in cell units.",
+    "Bake the texture at texel centres (u,v)=(i+0.5)/256. Warp u by 0.055·(N8−0.5)+0.02·(N16−0.5), where Nk is value noise with k cells, evaluated at the unwarped (u,v); seeds 101 and 131. Warp v the same way with seeds 173 and 199. Wrap into [0,1). Then compute fbm = 0.52·N8 + 0.30·N16 + 0.18·N32 at the warped point (seeds 211, 241, 277).",
+    "Fill channels. Worley sets are A: 7 cells, seed 11; B: 15, seed 29; C: 28, seed 53; D: 48, seed 83. Let S(e0,e1,x) be smoothstep. R = clamp(0.52·S(.24,.58,A1) + 0.32·S(.22,.56,B1) + 0.34·(1−S(.03,.22,B2−B1)) + 0.26·fbm − 0.22). G = clamp(0.48·S(.18,.54,D1) + 0.42·(1−S(.02,.18,C2−C1)) + 0.28·fbm − 0.14). B = clamp(0.65·fbm + 0.35·S(.15,.65,C1)). Round to bytes and build box-filtered mips.",
+    "Add the surface pass after displacement is final. Compute the derivatives, s, normal, gate and crest. Sample previous history at uv=(texel+0.5)/N − wind·1.35·dt/L, apply decay and max, and write F.",
+    "Swap the history targets, copy F and the normal to the detail array, and generate its mips.",
+    "In the water pass, take the maximum F over cascades at q, composite it with the foam texture using the rules under integration, and blend the foam colour."
+  ],
+  "integration": "OBSERVED WebGL2 order: spectrum evolution, inverse FFT, surface and history pass for each cascade, detail mipmap generation, buoyancy and particles, then drawing.\n\nComposite, with t in seconds:\n- drift = wind·t·0.035 (UV units)\n- R = texR(q/22 − drift)\n- rot = (0.866qx − 0.5qz, 0.5qx + 0.866qz)\n- G = texG(rot/7.5 − 1.6·drift)\n- P = clamp(0.56R + 0.56G)\n- k = smoothstep(0.11, 0.56, F)\n- crestFoam = k · smoothstep(0.15, 0.62, P + 0.48k)\n\nBecause drift is subtracted after rotation, the fine layer moves 30° off the wind direction in world space.\n\nOBSERVED shore damping: F is multiplied by mix(0.14, 1, smoothstep(0, 4.5, staticDepth)). Without a seabed, use 1.\n\nOBSERVED optional sources, combined with crest foam by maximum and then multiplied by the foam on/off value:\n- Shore, with D the local water depth: band = (1−smoothstep(0.05,1.9,D))·(0.76+0.24·sin(5.5D−2.6t+3.2R)); foam = band·smoothstep(0.16,0.62,P+0.52band).\n- Hull: bd = signed box distance to half-extents (2.38, 4.72) m, plus 0.75(R−0.5); ring = 1−smoothstep(0,1.85,max(bd,0)); foam = 0.88·ring·smoothstep(0.2,0.66,P+0.42ring).\n\nThe source writes these two falloffs with reversed smoothstep edges. The 1−smoothstep forms here are the portable equivalent.\n\nMip note: the WebGPU downsample shader averages four texels, renormalises the normal and averages F. The WebGL2 path uses hardware mip generation.\n\nPROPOSED: clamp dt to 0–0.1 s. To tune trails, change the 1.9 s constant first, then the 0.11–0.56 visibility window. With no history (first frame or teleport), clear to 0.\n\nDerived timing without new crests or resampling blur: F=1 halves in 1.32 s, stays at full k for 1.10 s and becomes invisible after 4.19 s, about 5.7 m of drift.",
+  "cost": "Derived, not measured. Per cascade per frame there are N² surface invocations. The WebGL2 form does 5 displacement fetches and 1 filtered history fetch each. The buffer form does 4 history loads for manual bilinear filtering.\n\nAssume N=256 and 3 cascades (an example, not the source's confirmed values), giving 196,608 texels. A PROPOSED dedicated R16F ping-pong history costs 4 B per texel, about 0.79 MB. An RGBA16F detail array with mips costs about 10.7 B per texel, about 2.1 MB.\n\nThe foam texture is 262,144 B, about 350 KB with mips. Baking covers 65,536 texels, each with 36 Worley point tests and 7 value-noise evaluations (28 hashes). That is about 2.36 M point tests and 1.84 M hashes, plus 3,362 precomputed feature points.\n\nProfile the surface pass, mip generation and water fragment shader separately with GPU timestamps, at your target resolution, with foam on and off. Time the CPU bake once at startup, and move it to a worker or an asset if it stalls loading.",
+  "risks": "- No foam: check the sign of horizontal displacement (crests should give s<1), the derivative scale 0.5·N/L and the wind sign.\n- Foam on troughs: displacement sign is inverted.\n- Foam on only one face: this is the intended downwind gate. Verify that the normal's y is positive.\n- Trails move upwind: the advection offset sign is wrong.\n- Trails smear or grow wide: repeated bilinear resampling diffuses history. Per axis, the variance added per step is about f(1−f) texel², where f is the fractional offset. Lower N/L or frame rate changes it. Log one impulse over time; consider an accumulated integer-texel shift if needed.\n- Flicker or garbage: history is being read and written in the same resource, or was not cleared.\n- Shimmer far away: foam or detail mips are missing.\n- Visible repetition: the 22 m and 7.5 m tiles are showing. View the channels alone.\n- Seams: a lattice index is not wrapped, or the sampler clamps.\n- Different look from the source: your hash, N, cascade lengths or wave spectrum differ.",
+  "fixture": "Take N=64, L=64 m (1 m texels), wind=(1,0), dt=0.1 s. Raw neighbour values are:\n- Dx: −0.4 at x+1 and +0.4 at x−1; +0.1 at z+1 and −0.1 at z−1.\n- Dz: +0.1 at x+1 and −0.1 at x−1; −0.1 at z+1 and +0.1 at z−1.\n- h: −0.3 at x+1 and +0.3 at x−1; equal at z±1.\n\nDerivatives give a=0.46, d=0.865, b=c=0.135, ∂h/∂x=−0.3 and ∂h/∂z=0.\n\nThen s = 0.6625 − sqrt(0.04100625+0.018225) = 0.419125. The normal is about (0.5621, 0.8224, −0.0877), so g=1 and crest=0.580875.\n\nPrevious F is 0.8 at this texel and 0.2 at x−1. The offset is 0.135 texel, so the sample is 0.719. The decay is 0.948730, giving 0.682137. The new F is max(0.580875, 0.682137) = 0.682137.\n\nComposite check, separate input: F=0.335 gives k=0.5. With R=G=0.25, P=0.28. Then smoothstep(0.15,0.62,0.52) ≈ 0.883454, so crestFoam ≈ 0.441727 (no damping, shore or hull).",
+  "test": "These are tests to run; none have been executed. Use tolerance 1e−4 in float, or 2e−3 with half-float storage.\n- Normal case: the fixture must give s=0.4191, F=0.6821 and composite 0.4417.\n- Flat surface and zero history: s=1, F=0.\n- Wind (−1,0) with the fixture: crest=0. The history sample now comes from x+1; with F_prev(x+1)=0.8, F=0.758984.\n- dt=0: history is unchanged where crest ≤ F_prev.\n- Wrap: an impulse at x=N−1 with wind +x must reach x=0.\n- Fold: a strongly negative s must clamp crest to 1.\n- Decay: with uniform F=1 and no source, after 1.9 s in any step count F must be 0.3679.\n- Texture: opposite edges show no seam in a 3×3 tiling, A is 255 everywhere, and two bakes are byte-identical.\n- Regression: save a fixed-time, fixed-seed F image and the three channels, then compare after changes.",
+  "evidence": [
+    {
+      "path": "compute.js",
+      "start": 108,
+      "end": 116,
+      "symbol": "tangentX"
+    },
+    {
+      "path": "compute.js",
+      "start": 117,
+      "end": 121,
+      "symbol": "squeeze"
+    },
+    {
+      "path": "compute.js",
+      "start": 122,
+      "end": 129,
+      "symbol": "sampleFoam"
+    },
+    {
+      "path": "compute.js",
+      "start": 101,
+      "end": 107,
+      "symbol": "foamIn"
+    },
+    {
+      "path": "compute.js",
+      "start": 62,
+      "end": 66,
+      "symbol": "waves"
+    },
+    {
+      "path": "compute.js",
+      "start": 131,
+      "end": 140,
+      "symbol": "downsample"
+    },
+    {
+      "path": "webgl.js",
+      "start": 130,
+      "end": 137,
+      "symbol": "uPrevFoam"
+    },
+    {
+      "path": "webgl.js",
+      "start": 798,
+      "end": 816,
+      "symbol": "dispArray"
+    },
+    {
+      "path": "webgl.js",
+      "start": 670,
+      "end": 680,
+      "symbol": "foamTex"
+    },
+    {
+      "path": "foam.js",
+      "start": 15,
+      "end": 24,
+      "symbol": "periodicNoise"
+    },
+    {
+      "path": "foam.js",
+      "start": 27,
+      "end": 54,
+      "symbol": "makeWorley"
+    },
+    {
+      "path": "foam.js",
+      "start": 56,
+      "end": 79,
+      "symbol": "warpX"
+    },
+    {
+      "path": "foam.js",
+      "start": 81,
+      "end": 101,
+      "symbol": "fineRims"
+    },
+    {
+      "path": "foam.js",
+      "start": 108,
+      "end": 127,
+      "symbol": "mipChain"
+    },
+    {
+      "path": "render.js",
+      "start": 46,
+      "end": 57,
+      "symbol": "surfaceDetail"
+    },
+    {
+      "path": "render.js",
+      "start": 67,
+      "end": 76,
+      "symbol": "compositeFoam"
+    },
+    {
+      "path": "render.js",
+      "start": 77,
+      "end": 90,
+      "symbol": "shoreFoam"
+    }
+  ],
+  "files": [
+    "compute.js#L108-L116",
+    "compute.js#L117-L121",
+    "compute.js#L122-L129",
+    "compute.js#L101-L107",
+    "compute.js#L62-L66",
+    "compute.js#L131-L140",
+    "webgl.js#L130-L137",
+    "webgl.js#L798-L816",
+    "webgl.js#L670-L680",
+    "foam.js#L15-L24",
+    "foam.js#L27-L54",
+    "foam.js#L56-L79",
+    "foam.js#L81-L101",
+    "foam.js#L108-L127",
+    "render.js#L46-L57",
+    "render.js#L67-L76",
+    "render.js#L77-L90"
+  ],
+  "blobs": {
+    "compute.js": "e938eb21f4d8614d7146981204ba0e05caad80e9",
+    "foam.js": "8c5c832102ea1d0934cd63c5b9d4c47fc2565aa7",
+    "render.js": "7a297354971a5972836daa999d6c0210c87ec518",
+    "webgl.js": "c6fa2219f16e022e9cec94dc565561e2c68a3fcf"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:35:49.398Z"
+  },
+  "brief": "Low, close in-engine view of one large, sharp-peaked ocean wave, wind driving it left to right. Dense white foam starts on its downwind face and trails behind the crest in lacy, fading patches over deep blue water. A thin amber grid follows the surface: evenly spaced in troughs, tightly squeezed and brightly glowing where the crest pinches and foam is born. Strong silhouette, plain sky. No text, numbers, logos or interface."
+}

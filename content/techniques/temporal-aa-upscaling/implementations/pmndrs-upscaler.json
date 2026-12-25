@@ -1,0 +1,206 @@
+{
+  "id": "temporal-aa-upscaling--pmndrs-upscaler",
+  "technique": "temporal-aa-upscaling",
+  "variant": "Fused FSR-style WebGPU accumulation",
+  "repo": "pmndrs/upscaler",
+  "sha": "eb9324936b0b36e2f69a0bf9568e45be07b1958d",
+  "tech": "TypeScript",
+  "license": null,
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "One compute pass per display pixel Lanczos-upsamples a jittered low-resolution frame, reprojects a display-resolution history, clips it against current statistics, protects thin features, and blends using a stored sample count.",
+  "needs": "- Compute shaders, filtered and unfiltered texture reads, and rgba16float storage (or equivalent).\n- A linear-HDR jittered colour image with alpha, at render size.\n- Jitter-free motion at render size, as a UV delta (current minus previous), preferably dilated.\n- A render-size disocclusion value in [0,1]. Zero is a bring-up fallback.\n- Optional reactivity (render size) and shading-change (half render size, rounded up) values in [0,1].\n- Current and previous exposure records.\n- Display-size history and lock textures, two of each.\n- The producers of motion, masks, exposure and shading change, and the final output pass, are not in the supplied files.",
+  "mechanism": "**Why it works.** Jitter moves the low-resolution sample positions every frame, so a display-resolution history collects different subpixel observations. Rectification limits stale colour.\n\n**Definitions.** R and D are render and display sizes. p is the integer display pixel. uv=(p+0.5)/D. N is maxAccumulation (default 24). S(a,b,x) is smoothstep: t=clamp((x−a)/(b−a),0,1), giving t²(3−2t). mix(a,b,t)=a+(b−a)t.\n\nColour is compressed as T(c)=c/(1+max(r,g,b,0)). Its inverse is c/(1−min(max(r,g,b,0),0.999)). YCoCg is Y=(r+2g+b)/4, Co=(r−b)/2, Cg=(−r+2g−b)/4. Inverse: r=Y+Co−Cg, g=Y+Cg, b=Y−Co−Cg.\n\n**Current upsample.** s=uv·R−0.5−jitter, with jitter in render pixels, x right and y down. b=round(s). Visit b+{−1,0,1}², clamping each coordinate to the image. The weight is L(sx−qx)·L(sy−qy), using the clamped q. L(x) is 1 when |x|<1e−4, 0 when |x|≥2, and otherwise 2·sin(πx)·sin(πx/2)/(πx)².\n\nEach colour tap is T(rgb·E), where E=max(current exposure,1e−4). Divide the weighted sum by max(sum of weights,1e−4). Then clamp it in YCoCg to the min/max of the nine taps. Alpha uses the same weights, is not tonemapped, and is clamped to the nine-tap alpha range.\n\nConfidence is k=clamp(1−|s−b|,0.25,1).\n\n**History fetch.** prevUV=uv−motion. Colour and age use a five-fetch Catmull-Rom. RGB is then clamped to the min/max of the 2×2 history texels around the sample position, which suppresses overshoot. Age is only floored at 0.\n\n**Rectification.** μ and σ² are the unweighted YCoCg mean and variance of the nine taps (σ² floored at 0). Clip history toward μ along the line joining them, against half-extents σ·(1+12·life+still). The multiplier on σ (gamma) is 1.\n\n**Stillness.** still = 8·(1−S(0.05,0.5,|motion·R|))·clamp(n/N,0,1)·(1−dis)·(1−sc)·(1−react). Here n is the history count before aging, dis is disocclusion, sc is shading change and react is reactivity. It widens the box because one jitter phase's taps may not contain the converged supersampled mean.\n\n**Locks.** A lock protects a stable thin luminance outlier from the clip and from fast blending. Its rules are under integration.\n\n**Storage.** Before each rgba16float store, values are rounded to nearest-even f16. The source notes that some backends truncate, which makes a repeatedly stored history drift low.",
+  "differs": "The listed Playdead entry cycles a 16-point Halton jitter, dilates velocity by nearest depth in a 3×3 window, then reprojects and limits history by neighbourhood. This pass upscales: it uses jitter-aware Lanczos2 reconstruction, a phase count scaling with ratio squared, an explicit sample count, thin-feature locks and reactive and shading inputs, and expects dilated motion from elsewhere. Pick it for reduced-resolution rendering, accepting more history memory, inputs and tuning.",
+  "contract": "**Coordinates.** UV and textures have a top-left origin. Render texel (i,j) samples the unjittered image at (i+0.5+jx, j+0.5+jy). Jitter lies in [−0.5,0.5] per axis. Motion, masks and reactivity are read at clamp(floor(uv·R)).\n\n**History (display size).** rgb is compressed, exposed colour. a is n/N, the accumulation count.\n\n**Lock texture (display size).** r is lock life in [0,1]. g is the locked compressed Y. b is this frame's sc, for debugging. a is resolved alpha. Colour alpha cannot live in history.a.\n\n**Exposure records (1×1).** r is conditioning exposure. b is host pre-exposure, 1 when unused. Current a>0.5 requests a reset.\n\n**Lifetime.** The upscaler owns both ping-pong pairs. Read one of each, write the other, and swap after the frame. Reallocate and reset on resize.\n\n**Reset.** A reset happens on the CPU reset flag, the exposure signal, or prevUV strictly outside [0,1]. Write history=(current,1/N) and lock=(0,0,0,current alpha), then stop.\n\n**Output.** The pass outputs compressed history, not presentable HDR. Proposed decode: inverse-T(rgb)/E, with alpha taken from lock.a.",
+  "steps": [
+    "Build resources and jitter. The phase count is max(1,round(8·ratio²)), where ratio=display/render per axis. Advance the index before rendering each frame; reset returns it to 0. If a begun frame never dispatches, undo that advance. Proposed, because the generator was not supplied: Halton bases 2 and 3 at indices 1..count, minus 0.5. Apply the offset to the projection with the sign given in the contract, and keep motion unjittered.",
+    "Implement the current upsample: nine loads, exposure and compression, Lanczos2 weights, moments, colour and alpha bounds, deringing and confidence. Add the reset writes and verify a single-frame image.",
+    "Implement history reprojection. Let x=prevUV·D, c=floor(x−0.5)+0.5 and f=x−c. Per axis: w0=f(−0.5+f(1−0.5f)), w1=1+f²(−2.5+1.5f), w2=f(0.5+f(2−1.5f)), w3=f²(−0.5+0.5f), w12=w1+w2, m=c+w2/w12. Fetch bilinearly at (c−1,m), (m,c−1), (m,m), (c+2,m), (m,c+2), each as (x,y) divided by D. Weight them w0x·w12y, w12x·w0y, w12x·w12y, w3x·w12y, w12x·w3y, then divide by the weight sum. Apply the 2×2 clamp using texel c−0.5 and its right and lower neighbours, all edge-clamped.",
+    "Add exposure correction and clipping. For the clip, let d=history−μ and t=min(1, min over axes of (extent+1e−6)/max(|d|,1e−6)). The result is μ+d·t. The epsilon on both sides stops zero-chroma axes from snapping luma history.",
+    "Add aging, locks, stillness, the colour and alpha blends, rounded stores and the buffer swap. Then add the output decode."
+  ],
+  "integration": "**Order.** Produce motion and disocclusion, then optional reactivity, then exposure, then shading change, then accumulate, then output or sharpen. Then swap.\n\n**Exposure correction (observed).** Start with ratio h=1. If both host values exceed 1e−4, set h=b_now/b_prev. If auto exposure is off or exposure is external, and r_prev>1e−4, multiply h by E/r_prev. If |h−1|>1e−3, replace history rgb with T(inverse-T(rgb)·h). Auto exposure skips the second factor.\n\n**Optional signals.** A disabled reactive or shading input is 0. Shading is read at renderCoord/2, clamped. Clamp both to [0,1].\n\n**Locks (observed).** Bilinearly read the old lock at prevUV. Y is the current upsample's luma and C is the nine-tap luma range.\n- peak=|Y−μY|/max(σY,1e−3).\n- strength=S(0.6,2,peak)·S(0.02,0.12,C).\n- lockedY is Y if old life<0.05, else the old g.\n- If strength>0.1, life=old+0.5·strength; else life=old−0.08.\n- Let q=max(C,1e−3) and break=S(q,2q,|Y−lockedY|).\n- life=clamp(life·(1−dis)·(1−break),0,1), then multiply by (1−react).\n- With locks disabled, life=0 and lockedY=Y.\n\n**Aging and blend (observed).**\n- n=history.a·N. Compute still from this n.\n- Then n*=(1−dis); n*=1−0.75·sc·(1−life); n*=1−0.9·react.\n- newN=min(n+1,N).\n- α=clamp(k/newN,1/N,1).\n- α=max(α·(1−0.7·life),1/(2N)).\n- α=mix(α,1,0.9·react).\n- colour=mix(clipped history,current,α). Store age newN/N.\n\nFull disocclusion leaves α near k, before any lock term (the lock is zero then). So clipped history can still contribute up to 0.75. It is not wholly discarded.\n\n**Alpha (observed).** A=mix(clamp(oldA,alphaMin,alphaMax),oldA,still/8). Store clamp(mix(A,currentAlpha,α),0,1).\n\n**Defaults.** N=24, fixed exposure value 1, auto exposure on, locks on, shading detection on. The other constants above are fixed in the shader.\n\n**Proposed bring-up fallback.** Use auto exposure off, E=1, both host values 1, and zero masks. Add locks after the base loop converges. Also reset if history is non-finite; the source shows no such guard.",
+  "cost": "**Per display pixel.**\n- Up to 19 unfiltered loads: motion, disocclusion, two exposure records, reactive, shading, nine colour and four history.\n- Six filtered samples: five history and one lock.\n- Two stores.\n- 18 Lanczos evaluations as written. Proposed optimisation: six one-dimensional weights. With edge clamping, compute each from its clamped coordinate.\n\n**Memory.** Two history and two lock textures in rgba16float cost 4·8=32 bytes per display pixel. At 1920×1080 that is 66,355,200 bytes, about 63.3 MiB. This excludes inputs, masks and output.\n\n**Dispatch.** With 8×8 groups, 1920×1080 needs 240×135 groups.\n\n**Profiling plan.** Time the pass with GPU timestamps at fixed display size and at several ratios. Toggle locks, reactivity and shading. Compare still and moving cameras. No performance was measured here.",
+  "risks": "- **Static image swims or blurs:** jitter sign or axis is wrong. Freeze one phase and check where the sample lands.\n- **Trails or doubling under motion:** motion sign, scale or jitter contamination. Display prevUV−uv for a known pan.\n- **Grey content never accumulates:** the clip epsilon is missing from the extents.\n- **Still fine lines churn:** stillness widening is inactive, often from nonzero motion noise. View motion length and age.\n- **Ghosting on a still surface whose lighting changed:** widening admits old colour when the shading signal is missing. Test the detector or lower the constant 8.\n- **Very bright speckles:** Catmull-Rom overshoot decodes near the 0.999 cap. Check the 2×2 clamp.\n- **Slow darkening:** f16 store truncation. Compare stored values with rounded ones.\n- **Brightness pop after an exposure step:** the previous exposure record is stale or the ratio is inverted.\n- **Alpha halos or stale coverage:** alpha was stored in history.a, or the relax is not gated by stillness.\n- **Fireflies or persistent black blocks:** NaN input entered history. Add finite checks.",
+  "fixture": "**Setup.** R=4×4, D=8×8, p=(2,2), jitter=(0,0), N=24, E=1, ratio h=1, dis=sc=react=0, locks off, alpha 1 everywhere including old lock.a.\n\nInput columns x=0,1,2 are grey 0.25, 1 and 4, giving compressed values 0.2, 0.5 and 0.8. History is uniformly grey 0.9 compressed with a=0.5. Motion is (0.25,0), which is one render texel.\n\n**Current.**\n- uv=0.3125, s=(0.75,0.75), b=(1,1).\n- x weights are L(.75)=0.235346, L(.25)=0.877353, L(1.25)=−0.084725, summing to 1.027974. y weights cancel.\n- current=0.406592.\n\n**Statistics.** μY=0.5, σY=sqrt(0.06)=0.244949, and chroma is 0.\n\n**History.** prevUV=(0.0625,0.3125), which is on screen. The sample is 0.9. still=0, so it clips to 0.744949.\n\n**Blend.** k=1−0.353553=0.646447. n=12 and newN=13. α=0.049727.\n\n**Expected.** rgb≈0.72812 each, age=13/24≈0.541667, resolved alpha=1.\n\n**Still variant.** With motion 0, still=4, the extent is 1.224745, history is not clipped, and rgb≈0.87546.",
+  "test": "These are proposed checks; none were executed.\n\n**Normal.**\n- Run both fixture variants, with tolerance 1e−3 for f16.\n- Render a static, subpixel-detailed scene over several jitter cycles. Image differences should fall and ages reach 1.\n\n**Boundary.**\n- prevUV exactly 0 or 1 must not reset. Just outside must write (current,1/24).\n- Corner pixels must stay finite.\n- Grey input must accumulate without chroma.\n- Opaque alpha must stay 1.\n- A flat neighbourhood must clip differing history to the current value.\n- With react=1 and history count at N, α must be at least 0.9.\n\n**Regression.**\n- Step fixed exposure from 1 to 2 on a static scene. The decoded brightness should not pop beyond tolerance.\n- Place one very bright texel beside dark ones. History RGB must stay within its 2×2 source range.\n- Pan across a one-pixel wire with locks on and off. Locks must not leave trails after disocclusion.\n- Change host pre-exposure and confirm the ratio correction.\n\nAcceptance thresholds for image metrics should be set from a baseline captured in the target engine.",
+  "evidence": [
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 212,
+      "end": 233,
+      "symbol": "srcPos"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 117,
+      "end": 124,
+      "symbol": "lanczos2"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 235,
+      "end": 257,
+      "symbol": "boxMin"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 259,
+      "end": 274,
+      "symbol": "confidence"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 128,
+      "end": 152,
+      "symbol": "sampleHistoryCatmullRom"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 166,
+      "end": 174,
+      "symbol": "texelLo"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 185,
+      "end": 190,
+      "symbol": "clipToAABB"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 291,
+      "end": 308,
+      "symbol": "historyRatio"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 312,
+      "end": 352,
+      "symbol": "featureStrength"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 359,
+      "end": 368,
+      "symbol": "stillRelax"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 379,
+      "end": 394,
+      "symbol": "newCount"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 412,
+      "end": 418,
+      "symbol": "resultAlpha"
+    },
+    {
+      "path": "packages/core/src/shaders/accumulate.ts",
+      "start": 73,
+      "end": 108,
+      "symbol": "LOCK_CLAMP_RELAX"
+    },
+    {
+      "path": "packages/core/src/shaders/common.ts",
+      "start": 121,
+      "end": 128,
+      "symbol": "tonemapInvertible"
+    },
+    {
+      "path": "packages/core/src/shaders/common.ts",
+      "start": 96,
+      "end": 110,
+      "symbol": "rgbToYCoCg"
+    },
+    {
+      "path": "packages/core/src/shaders/common.ts",
+      "start": 66,
+      "end": 87,
+      "symbol": "rn16"
+    },
+    {
+      "path": "packages/core/src/math/jitter.ts",
+      "start": 15,
+      "end": 17,
+      "symbol": "getJitterPhaseCount"
+    },
+    {
+      "path": "packages/core/src/math/jitter.ts",
+      "start": 59,
+      "end": 75,
+      "symbol": "retreat"
+    },
+    {
+      "path": "packages/core/src/UpscalerCore.ts",
+      "start": 430,
+      "end": 439,
+      "symbol": "maxAccumulation"
+    },
+    {
+      "path": "packages/core/src/UpscalerCore.ts",
+      "start": 759,
+      "end": 767,
+      "symbol": "renderWidth"
+    },
+    {
+      "path": "packages/core/src/UpscalerCore.ts",
+      "start": 919,
+      "end": 924,
+      "symbol": "beginFrame"
+    },
+    {
+      "path": "packages/core/src/UpscalerCore.ts",
+      "start": 1372,
+      "end": 1379,
+      "symbol": "historyOut"
+    }
+  ],
+  "files": [
+    "packages/core/src/shaders/accumulate.ts#L212-L233",
+    "packages/core/src/shaders/accumulate.ts#L117-L124",
+    "packages/core/src/shaders/accumulate.ts#L235-L257",
+    "packages/core/src/shaders/accumulate.ts#L259-L274",
+    "packages/core/src/shaders/accumulate.ts#L128-L152",
+    "packages/core/src/shaders/accumulate.ts#L166-L174",
+    "packages/core/src/shaders/accumulate.ts#L185-L190",
+    "packages/core/src/shaders/accumulate.ts#L291-L308",
+    "packages/core/src/shaders/accumulate.ts#L312-L352",
+    "packages/core/src/shaders/accumulate.ts#L359-L368",
+    "packages/core/src/shaders/accumulate.ts#L379-L394",
+    "packages/core/src/shaders/accumulate.ts#L412-L418",
+    "packages/core/src/shaders/accumulate.ts#L73-L108",
+    "packages/core/src/shaders/common.ts#L121-L128",
+    "packages/core/src/shaders/common.ts#L96-L110",
+    "packages/core/src/shaders/common.ts#L66-L87",
+    "packages/core/src/math/jitter.ts#L15-L17",
+    "packages/core/src/math/jitter.ts#L59-L75",
+    "packages/core/src/UpscalerCore.ts#L430-L439",
+    "packages/core/src/UpscalerCore.ts#L759-L767",
+    "packages/core/src/UpscalerCore.ts#L919-L924",
+    "packages/core/src/UpscalerCore.ts#L1372-L1379"
+  ],
+  "excerpted": [
+    "packages/core/src/UpscalerCore.ts"
+  ],
+  "blobs": {
+    "packages/core/src/shaders/accumulate.ts": "776c1cafe4559ce46de61a8326220b9d79eaff17",
+    "packages/core/src/UpscalerCore.ts": "ca02d7d020ed1e9498e094ce51b77fba98408168",
+    "packages/core/src/math/jitter.ts": "df3743d0441234327f6b939f95b24221a009ff0b",
+    "packages/core/src/shaders/common.ts": "f156b56f49bc4dc95ec36c73ea624f0391170f58"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:39:50.814Z"
+  },
+  "brief": "In-engine close-up of a bicycle wheel against a plain dusk wall, its thin spokes filling the frame. Left of a diagonal split, spokes render blocky and broken; right, they resolve smooth and continuous. Overlay in fine cyan lines: at the split, one enlarged coarse pixel holds several offset sample dots, fading from old to new. Thin paths carry each dot into its matching cell on a finer grid, showing jittered frames accumulating into sharper detail."
+}

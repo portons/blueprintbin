@@ -1,0 +1,150 @@
+{
+  "id": "rollback-netcode--heatxd-gekkonet",
+  "technique": "rollback-netcode",
+  "variant": "event-queue rollback with runahead",
+  "repo": "HeatXD/GekkoNet",
+  "sha": "daee0288953fb6e55d101b68ce53d3b8c0d8e42e",
+  "tech": "C++ / C",
+  "license": "BSD-2-Clause",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A session predicts missing remote inputs, finds the earliest wrong frame, and returns an ordered list of load, advance and save commands for the host to run, optionally followed by speculative runahead frames.",
+  "needs": "You need:\n- A deterministic step function.\n- Byte-serializable game state.\n- Fixed-size inputs compared byte for byte.\n- A fixed tick.\n- Transport that delivers each remote player's inputs tagged with frame numbers.\n- A state store indexed by frame, plus one separate runahead slot.\n\nHandshake, acknowledgements, spectators, replay, desync checks and disconnect agreement are outside this guide.",
+  "mechanism": "**Observed: frames.** The simulation starts at frame 0 (the null sentinel plus one). A state labelled F is the state after advancing frame F. On the first update, the session requests a save labelled current−1, which is the initial state.\n\n**Observed: input storage.** Each player has a ring of actual and predicted inputs. Insertion accepts only frame = lastReceived+1. A read beyond lastReceived may predict. A new prediction copies the previous frame's slot, or is all zeros if that slot is empty. Each player keeps one contiguous predicted range [first,last]. It may start if window > 0 and grow while last−first+1 < window. Reads inside the range return the stored slot.\n\n**Observed: verification.** When an actual arrives for frame = first:\n- If it matches, first advances, or the range resets if first = last.\n- If it differs, that frame joins an incorrect-frame list. If more predictions remain, every slot from first to last is rewritten with the new actual, then first advances. Otherwise the actual is stored and the range resets.\n\nLater arrivals are compared with the rewritten values and may add further frames. The front of the list is the earliest. The global rollback point is the minimum front over all players.\n\n**Observed: rollback.** Lockstep (configured maximum window 0) and purely local sessions (locals, no remotes) never roll back. Otherwise the load frame is min−1, or the last saved frame with limited saving. The session emits a load, then re-advances every frame up to current−1. Full saving saves each one. Limited saving saves only min(current−1, min, confirmed), if that frame is reached. Confirmed is the lowest lastReceived across players, further capped by a disconnect hold. Marks up to current are then cleared. It works because restoring the state before the first wrong input and replaying deterministically with corrected slots removes every effect of the wrong guess.\n\n**Observed: sparse saving.** With limited saving in a non-lockstep, non-local session, a refresh is due when current−(lastSaved+1) > configured maximum window. It loads the last save, replays to current, and saves at min(current−1, confirmed).\n\n**Observed: runahead (N frames).** After the real advance attempt, even a stalled one, the session saves to the runahead slot, emits up to N advances, and resets its frame counter. Lockstep with remote players, or N = 0, skips this. In runahead reads, existing predictions and actuals are used. Beyond them, the slot at the last predicted frame (else last received) is repeated, without changing prediction state. The next update loads the runahead slot first, unless a rollback or sparse-save refresh will load anyway.\n\n**Observed: flags.** The real advance is flagged running_ahead whenever N > 0, whether or not runahead frames follow. In lockstep with remote players, none follow, yet the real frame is still flagged. When the runahead loop runs to completion, all its frames but the last are flagged and the last is not. If an input read fails, the loop stops early and the unflagged final frame is never emitted.\n\n**Limits.** State storage layout, the ring's default size, the sentinel's numeric value and event field declarations are not in the supplied files. Rollback advances omit the running-ahead argument, and its declared default is not supplied.",
+  "differs": "Unlike the callback-driven GGPO flow and netfox's per-object replay, this returns an ordered command list for the host. Where the GGRS and GGPO summaries latch one first mismatch and hold the speculative payload, this rewrites the remaining predicted slots with the newly arrived input and keeps a sorted list of wrong frames. It also offers runahead and sparse saving, trading extra simulation for lower perceived latency or fewer saves. Pick it when the host should control execution.",
+  "contract": "**Data.** Frames are signed integers in simulation ticks. An input is a fixed byte block per player. An advance carries all players' blocks concatenated in handle order, the frame, rolling_back and running_ahead. A save carries the frame and writable state, length and checksum locations. A load carries the frame, state bytes and length. No spatial coordinates are involved.\n\n**Ownership.** The session owns input rings, state buffers and event objects. The host executes every event, in order, before the next update, filling save buffers and reading load buffers. Proposed: event pointers are valid only until the next update call.\n\n**Boundaries.** The configured window is clamped to half the input ring. A runtime window is clamped to that maximum and ignored in lockstep. Only remote players get a nonzero window. If any player lacks an input and cannot predict, no real advance or save is emitted and the frame does not increment; this is a stall. A disconnect hold also stalls when current−hold exceeds the runtime window.\n\n**Output.** One ordered command list per update:\n1. Optional runahead load.\n2. Optional rollback group.\n3. Optional sparse-refresh group.\n4. Real advance, plus a save in full mode.\n5. Optional runahead save and advances.",
+  "steps": [
+    "Build the per-player ring. Proposed: 128 slots, each holding a frame tag (-1 means empty) and input bytes; keep lastReceived=-1, predictedFirst=predictedLast=-1 and a sorted incorrect list. Treat the slot before frame 0 as empty explicitly rather than relying on unsigned wraparound.",
+    "Implement sequential insertion and verification. Ignore any frame other than lastReceived+1, apply the match and mismatch transitions from the mechanism, then increment lastReceived.",
+    "Implement reads with a runahead flag. Return the actual if present; else an existing prediction; else, outside runahead, extend the range if the window allows; in runahead, repeat the reference slot without mutation; else report missing. Gather all players, failing the advance if any is missing.",
+    "Build the state store and command list. A save command points to the slot for its frame; a load command points to a previously filled slot. Proposed: resolve the state length when the host executes the load, not when the command is queued.",
+    "Implement the update: initial save, rollback, sparse refresh, real advance, then counter increment.",
+    "Add runahead: save to the dedicated slot, emit N non-predicting advances, restore the counter, and load that slot at the start of the next update when no other load will occur.",
+    "Write a host loop that executes commands strictly in order and presents only the intended frame."
+  ],
+  "integration": "**Update order (observed).**\n1. Receive remote inputs and verify them; the host has already submitted local input.\n2. Clear the command list.\n3. Perform the runahead rewind if needed.\n4. If nothing has ever been saved, save at current−1.\n5. Roll back if any incorrect frame exists. With m = the earliest and c = current: L = m−1 (full) or lastSaved (limited). Advance f = L+1 … c−1; the replay count is c−L−1.\n6. Refresh the sparse save if c−lastSaved−1 > Wmax.\n7. Try the real advance. On success, save (full mode) and increment. On failure, count a stall.\n8. Run ahead.\n\n**Local delay.** A local input submitted at frame c is stored at c+delay. The first submission fills frames 0 … delay−1 with zeros. Raising delay repeats the last input; lowering it drops submissions until the frame numbers catch up.\n\n**Tuning.** The source initializes runahead to 0; the window and saving mode come from configuration. Proposed starting values: Wmax=8, delay=0 to 2, N=0, full saving. Raise N only after measuring the step cost.\n\n**Proposed changes to flags.** Set the real frame's running_ahead only when runahead will actually follow: N>0 and not (lockstep with remotes). This avoids a host that hides flagged frames showing nothing. Define running_ahead=false for rollback advances. If a runahead read fails, present the last emitted speculative frame, or the real one.\n\n**Host connection.** Run simulation for every advance. Suppress audio and one-shot effects while rolling_back. Render only the chosen unflagged, non-rollback advance.",
+  "cost": "**Derived, not measured.** Let P = players, I = input bytes, S = state bytes, W = maximum window, B = ring slots.\n\n**Input memory.** About P·B·I plus per-slot bookkeeping.\n\n**State memory (proposed layout).**\n- Full mode: a frame-modulo ring of W+2 slots plus one runahead slot, (W+3)·S. A player can have at most W predicted frames, so the oldest load is current−W−1.\n- Limited mode: one persistent slot plus the runahead slot, 2·S. In a single batch the load must execute before the save that overwrites it.\n\n**Time per update, full mode.** At most D+1+N advances with D ≤ W, D+2 saves (rollback, real, runahead, with the last only when N>0) and one load.\n\n**Time per update, limited mode.** Rollback depth can reach W+1. A periodic refresh also replays up to about W+1 frames even without a misprediction.\n\n**Profiling plan.** Time step, save and load separately. Inject controlled latency and input changes. Record replay depth, stalls and p99 frame time for N=0, 1 and 2, in both saving modes.",
+  "risks": "- **Desync after rollback.** Likely nondeterminism or state missing from the save. Replay the same frames twice and compare hashes.\n- **Frequent stalls.** The window is too small for the latency. Log current−lastReceived per player.\n- **Blank screen with runahead.** The host hides running_ahead frames in lockstep, or the runahead loop broke early. Log the flags per batch.\n- **Off-by-one corruption.** Loading m instead of m−1. Check that a state label means \"after that frame\".\n- **Stale load.** Runahead state was not restored before the real advance. Assert that the next batch begins with a load.\n- **Persistent rejection of inputs.** A gap in sequence. Retransmit from lastReceived+1.\n- **Sparse refresh asserts or loads garbage.** The last save is not older than confirmed, or its slot was overwritten. Log lastSaved and confirmed.\n- **Edge case.** A stalled frame may already hold a prediction for one player, so m can equal current. The rollback then loads current−1 and replays nothing.",
+  "fixture": "**Setup.** Player 0 is local, player 1 remote; delay 0, W=8, full saving, N=0. The step is S_f = S_(f−1) + a + 10·b, with S_(−1)=0 and local a=1 every frame.\n\n**Updates 1 to 3, no remote data.** b is predicted as 0.\n- Update 1 emits Save(−1), Adv(0), Save(0).\n- Updates 2 and 3 emit Adv and Save for frames 1 and 2.\n- The states are S0=1, S1=2, S2=3. The predicted range is [0,2].\n\n**Before update 4, remote frames 0, 1, 2 arrive as b = 0, 5, 5.**\n- Frame 0 matches, so first becomes 1.\n- Frame 1 differs: mark 1, rewrite slots 1 and 2 to 5, and set first to 2.\n- Frame 2 matches, so the range resets. The incorrect list is [1].\n\n**Update 4** (local frame 3 already submitted). Here c=3, m=1, L=0.\n\nExpected commands:\n1. Load(0)\n2. Adv(1, rolling back)\n3. Save(1)\n4. Adv(2, rolling back)\n5. Save(2)\n6. Adv(3)\n7. Save(3)\n\nS1 = 1+1+50 = 52, S2 = 103, S3 = 154 (b=5 predicted for frame 3). The replay count is 2 and the incorrect list ends empty.",
+  "test": "These are proposed tests; none have been run.\n- **Normal.** Run the fixture and require the exact command order, states and replay count.\n- **Window boundary.** With W=2 and no remote data, frames 0 and 1 advance. Later updates stall at current=2 with no real advance or save.\n- **Lockstep.** With W=0 and remote players, advance only when all actuals exist, with no rollback or runahead commands. With N=2, the observed behavior flags the real advance running_ahead; under the proposed fix it is unflagged.\n- **Runahead.** With N=2 and no rollback, require Adv(c, flagged), Save(c) in full mode, runahead Save(c), Adv(c+1, flagged), Adv(c+2, unflagged). The next batch starts with Load(c). The counter and prediction range must be unaffected by the speculative reads.\n- **Sparse saving.** Feed matching inputs for many frames. Require a refresh whenever c−lastSaved−1 > W, and the same final state as full saving.\n- **Regression.** Apply random delays and input changes to two peers. Once confirmed, their per-frame hashes must equal an offline run with all inputs known.\n- **Sequencing.** Duplicate and skipped frame numbers must leave the ring unchanged.",
+  "evidence": [
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 216,
+      "end": 259,
+      "symbol": "RewindRunahead"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 795,
+      "end": 842,
+      "symbol": "HandleRollback"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 459,
+      "end": 489,
+      "symbol": "HandleSavingConfirmedFrame"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 976,
+      "end": 1017,
+      "symbol": "ConfirmedSaveDue"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 1019,
+      "end": 1056,
+      "symbol": "HandleRunahead"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 26,
+      "end": 65,
+      "symbol": "max_input_prediction_window"
+    },
+    {
+      "path": "GekkoLib/src/game_session.cpp",
+      "start": 72,
+      "end": 83,
+      "symbol": "SetInputPredictionWindow"
+    },
+    {
+      "path": "GekkoLib/src/input.cpp",
+      "start": 50,
+      "end": 105,
+      "symbol": "_first_predicted_input"
+    },
+    {
+      "path": "GekkoLib/src/input.cpp",
+      "start": 212,
+      "end": 250,
+      "symbol": "HandleInputPrediction"
+    },
+    {
+      "path": "GekkoLib/src/input.cpp",
+      "start": 262,
+      "end": 296,
+      "symbol": "_running_ahead"
+    },
+    {
+      "path": "GekkoLib/src/sync.cpp",
+      "start": 86,
+      "end": 101,
+      "symbol": "GetCurrentInputs"
+    },
+    {
+      "path": "GekkoLib/src/sync.cpp",
+      "start": 138,
+      "end": 159,
+      "symbol": "GetMinIncorrectFrame"
+    },
+    {
+      "path": "GekkoLib/src/event.cpp",
+      "start": 192,
+      "end": 214,
+      "symbol": "AddAdvanceEvent"
+    },
+    {
+      "path": "GekkoLib/src/event.cpp",
+      "start": 241,
+      "end": 264,
+      "symbol": "AddStateSaveEvent"
+    }
+  ],
+  "files": [
+    "GekkoLib/src/game_session.cpp#L216-L259",
+    "GekkoLib/src/game_session.cpp#L795-L842",
+    "GekkoLib/src/game_session.cpp#L459-L489",
+    "GekkoLib/src/game_session.cpp#L976-L1017",
+    "GekkoLib/src/game_session.cpp#L1019-L1056",
+    "GekkoLib/src/game_session.cpp#L26-L65",
+    "GekkoLib/src/game_session.cpp#L72-L83",
+    "GekkoLib/src/input.cpp#L50-L105",
+    "GekkoLib/src/input.cpp#L212-L250",
+    "GekkoLib/src/input.cpp#L262-L296",
+    "GekkoLib/src/sync.cpp#L86-L101",
+    "GekkoLib/src/sync.cpp#L138-L159",
+    "GekkoLib/src/event.cpp#L192-L214",
+    "GekkoLib/src/event.cpp#L241-L264"
+  ],
+  "blobs": {
+    "GekkoLib/src/game_session.cpp": "85d6a382b8150e7cf360439c77c781f632b3c88b",
+    "GekkoLib/src/input.cpp": "746283df5bce6d1106078c5b4d837f5262f9b1b1",
+    "GekkoLib/src/sync.cpp": "086ab699f055c1c80843052ca9632afb2970ea34",
+    "GekkoLib/src/event.cpp": "9a81fff66447156938f2a4b657ae945da27ff990",
+    "GekkoLib/include/private/session/game_session.h": "3718f9cd5b2b3b6eda6b800ce2fb3d10b34acad2"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 29,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:38:40.371Z"
+  },
+  "brief": "Side view of one armoured fighter mid-leap across a dim, uncluttered arena, large and brightly lit. A branch of faded red ghost poses veers from its path, ending in a broken outline. A bold-headed, thin white arrow loops backward from that dead end to a ringed pose at the fork. From there, evenly spaced cyan ghosts replay the corrected arc forward into the solid fighter. Keep silhouettes widely separated; no text or interface."
+}
