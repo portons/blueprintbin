@@ -1,0 +1,181 @@
+{
+  "id": "memory-allocators--trecs-trecs",
+  "technique": "memory-allocators",
+  "variant": "snapshot-safe paged slab handles",
+  "repo": "trecs/trecs",
+  "sha": "581e2c7e91ebc1cb7ac429f7ea11e675a357f7f7",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Power-of-two slab pages plus a chunked, never-moving side table give 32-bit stale-detecting handles that survive save and load, because handles name table slots rather than addresses.",
+  "needs": "A language with raw memory, aligned allocation and free (alignment up to 64 KiB), a memory fence, and byte-stream I/O. A job system is optional. You need one owner thread for all mutation and a way to finish or block reader jobs. No other code from the source repository is required.",
+  "mechanism": "A handle packs a side-table index (low 24 bits) and a generation (high 8 bits). Index 0 is reserved as null and generation 0 means never allocated. The side table holds address, type hash, generation and in-use flag (16 bytes without safety instrumentation). It is split into chunks of 1024 entries behind a fixed directory of 16384 pointers. Chunks are zeroed, fenced, then published, and never move, so readers stay valid while the table grows. Resolving succeeds only if the chunk exists, in-use is 1 and the generations match.\n\nSize classes are 16, 32, …, 65536 bytes (13 classes). The requirement is n = max(size, alignment). If n ≤ 65536, the first class ≥ n is chosen by linear scan. A class page is max(4096, 64·slot) bytes, aligned to the slot size, with pageBytes/slot slots. Each class keeps a LIFO stack of (page, slot) pairs. A new page pushes slots in reverse, so they pop in ascending order. If n > 65536, a dedicated one-slot page of n bytes with the requested alignment is used. The whole slot is cleared on allocation.\n\nAllocation takes the side slot from a LIFO free stack, else the next fresh index. The new generation is the previous one plus 1 in a byte, skipping 0. Free clears in-use and address but keeps the generation. It returns a class slot to its stack, or releases a dedicated page at once and pushes its page id for reuse. Empty class pages stay until an explicit reclaim, which also removes their free pairs while keeping the order of the rest.\n\nA separate dense list holds main-thread metadata for live allocations: type hash, generation, in-use, owns-page, padding, page id, slot index. A parallel list holds side indices, and a sparse array maps side index to dense position (−1 if none). Removal swaps in the last element.\n\nSnapshots work because no saved identity depends on an address. Pages are written with their bytes, then live metadata, then every free stack in its exact order, plus the generations of free side slots. Loading allocates new pages and recomputes each address as page base + slot·slotSize. Future allocations therefore yield the same handles as in the saved world.\n\nSource comments say freeing while jobs hold a handle is rejected only when Unity collection safety checks are enabled. Several validity tests in Free are debug assertions whose release behavior is not shown.",
+  "differs": "OffsetAllocator, as described, hands out offset ranges from finely spaced classes (three mantissa bits), tracks occupancy with bitmasks and merges physical neighbors on free. This design uses coarse power-of-two slabs that never split or merge, owns real memory, and adds generation-checked handles, job-side resolution and ordered state snapshots. Choose it for pointer-stable engine objects needing rollback; choose OffsetAllocator-style ranges for tight packing inside an existing buffer.",
+  "contract": "Handle: u32 = (generation << 24) | index, with index 1..0xFFFFFF and generation 1..255. Sizes and alignments are bytes; size > 0 and alignment is a positive power of two. Resolve returns an address and type hash, or failure for null, unmaterialized, freed or mismatched handles. An address is valid until that allocation is freed, the store is loaded or disposed. No coordinate spaces apply.\n\nThe store owns all pages. The source can also adopt an external allocation as a one-slot page, given its exact size and alignment; ownership then transfers, and its bytes are not cleared.\n\nAlloc and Free are owner-thread only and may overlap jobs that resolve unrelated allocations. Reclaim, save, load and dispose require no running jobs. Stored payloads must not contain raw pointers: nested references must be handles.\n\nSnapshot (source version 4, packed headers, host byte order implied by raw copies):\n1. Header, 20 bytes: five i32 = version, live count, table length, next fresh index, page count including empty ids.\n2. Per page id, 21 bytes: u8 kind (0 empty, 1 class, 2 single), then i32 slot size, slot count, free count, alignment, class index (−1 for single). Non-empty pages are followed by their full bytes.\n3. i32 live count, side indices (i32 each), metadata records (16 bytes each).\n4. i32 free-side count, indices (i32), generations (u8).\n5. i32 free-page-id count, ids.\n6. For each of 13 classes: i32 count, page ids, slot indices.\n\nAll stacks are written top to bottom and pushed in reverse on load. The source also has a per-allocation diff-oriented output mode, which is not this loadable format.",
+  "steps": [
+    "Build handle encode and decode, the 16384-entry chunk directory, and lazy zeroed 1024-entry chunks. Fence before publishing a chunk pointer. Make resolve non-throwing, with a throwing wrapper.",
+    "Build the 13 classes, page records, LIFO free stacks, page-id recycling and dedicated pages. Clear the full slot on every allocation.",
+    "Add allocate and free with side-slot recycling, generation increment with zero skip, and the dense list, parallel index list and sparse map with swap removal.",
+    "Add reclaim: for each page whose free count equals its slot count, remove its pairs from the class stack in order, release it, mark the id empty and push the id.",
+    "Add save: clear every slot listed in the class free stacks, then write the sections in contract order, keeping stack order.",
+    "Add load: reset the store, materialize the saved table length, rebuild pages and class page lists, read live records, rebuild entries and sparse map (parallelizable, as side indices are distinct), then restore free side generations and all stacks."
+  ],
+  "integration": "Observed update order for Free: validate index, in-use and generation; check job dependencies; swap-remove metadata; clear in-use and address; return the storage; push the side index. Allocate: obtain storage, clear it, obtain the side slot, write the entry, record metadata, then return the handle. Schedule jobs afterward so scheduling publishes the writes.\n\nObserved load reset: release safety tokens, free all pages, empty all stacks and lists. Zero table entries only in [savedNextFresh, currentNextFresh) if non-empty. Set table length and next fresh to 1, then restore. Entries for saved free side slots are overwritten completely with zeros plus the saved generation. Entries beyond the current high-water mark are already zero.\n\nConsequence: a handle issued after the save becomes invalid at load, but replay can reissue the identical value. This suits deterministic rollback. Discard externally cached handles from the abandoned timeline.\n\nInitial values (observed): class sizes and page rule above, next fresh index 1, table length 1, all stacks empty.\n\nProposed choices, not observed: make double free, stale free and index exhaustion runtime errors in all builds. Validate magic, version, counts, kinds, class index and ranges before destroying current state. Load into a temporary store and swap on success. Write fields explicitly little-endian. Without a job-safety system, defer Free and Reclaim to a frame boundary after jobs complete. Keep 64 slots per page initially; reduce it for large classes only if profiling shows excess reserved memory.\n\nConnect outputs by storing handles in components and saved state, and resolving inside each job. Call save before serializing systems that rely on those handles, and load before restoring them.",
+  "cost": "Derived, not measured. Allocation and free are O(1) apart from the 13-step class scan, container growth, clearing n or slot bytes, and occasional page creation (O(slots)). Resolve is a directory load, an entry load and a comparison.\n\nMemory: directory 16384·8 = 128 KiB; each table chunk 1024·16 = 16 KiB; 4 bytes of sparse map per table slot; 20 bytes of metadata per live allocation; at least 8 bytes per free class slot; plus container overhead. Internal waste is below half a slot when n > slot/2. Page reserve can dominate: one 65536-byte allocation reserves 4 MiB.\n\nWith N page ids, L live, F free side slots, P free page ids, B free class slots and D total page bytes, snapshot bytes = 20 + 21N + D + 4 + 20L + 4 + 5F + 4 + 4P + 52 + 8B, assuming the writer adds no framing. Reclaim rebuilds a class stack once per empty page, so it can approach O(empty pages · free slots).\n\nProfile: record requested versus reserved bytes per class, allocate/free time separately for hits and new pages, resolve time in jobs, and save and load time split by page copy, table rebuild and stacks.",
+  "risks": "A stale handle resolves: the 8-bit generation wraps after 255 reuses of one index, and LIFO reuse concentrates churn. Log reuse counts; widen the handle or quarantine slots.\n\nLoaded handles diverge: a stack was restored upside down or a free generation was lost. Compare handle sequences after save and load.\n\nSnapshot bytes differ between equal states: free slots not cleared, struct padding written, or payload padding or uninitialized adopted memory. Diff by section.\n\nCrash after load: payload contains a raw pointer, or a job cached an address. Search payload types and resolve again.\n\nIntermittent job failures on weakly ordered CPUs: missing fence or job-scheduling barrier. Stress allocation while unrelated jobs resolve.\n\nMemory stays high after a spike: empty class pages are never reclaimed. Call reclaim at a safe boundary.\n\nFreed memory read by a job: no dependency check in that build. Complete jobs before Free.",
+  "fixture": "Start empty.\n1. A = alloc(20, 4): n = 20, class 32, page 0 has 4096/32 = 128 slots, slot 0; index 1, generation 1; handle 0x01000001.\n2. B = alloc(100, 8): class 128, page 1 is 64·128 = 8192 bytes, slot 0; handle 0x01000002.\n3. Free A.\n4. C = alloc(70000, 16): dedicated page 2; index 1 is reused with generation 2; handle 0x02000001. A fails to resolve.\n5. Free C: page id 2 becomes empty and reusable.\n6. Save: N = 3, D = 4096 + 8192 = 12288, L = 1, F = 1, P = 1, B = 128 + 63 = 191. Size = 20 + 63 + 12288 + 4 + 20 + 4 + 5 + 4 + 4 + 52 + 1528 = 13992 bytes.\n7. Load into a fresh store. B resolves with its bytes intact; A and C fail.\n8. alloc(70000, 16) returns 0x03000001 on page id 2. Then alloc(20, 4) returns 0x01000003 at page 0, slot 0.",
+  "test": "These are proposed tests; none were run.\nNormal: run the fixture. Require the exact handles, page and slot positions, and 13992 bytes.\nBoundaries: sizes 1, 16, 17, 65536 and 65537 select classes 16, 16, 32, 65536 and dedicated. size 8 with alignment 64 selects 64. Allocate 1025 entries and confirm the first chunk's address is unchanged. Reuse one index 255 times after its first allocation and confirm generation goes 255 → 1.\nMisuse: null, never-materialized index, freed handle and double free are rejected.\nSnapshot: save, load, save must be byte-identical. Run the same random operation sequence on the original and the loaded copy; handles and saved bytes must match.\nRegression: save, allocate more, load the older snapshot; the newer handles must fail until replay reissues them. Also free a slot after saving, then load, and confirm it is live again. Reclaim with a mix of empty and partial pages, and confirm no free pair names an empty page.\nConcurrency: resolve a stable set in jobs while the owner thread allocates and frees others; require no mismatches.",
+  "evidence": [
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 74,
+      "end": 96,
+      "symbol": "MaxBucketSlotSize"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 143,
+      "end": 168,
+      "symbol": "TargetSlotsPerPage"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 413,
+      "end": 445,
+      "symbol": "neededSlotSize"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 452,
+      "end": 485,
+      "symbol": "OwnsWholePage"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 556,
+      "end": 595,
+      "symbol": "lastDense"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 642,
+      "end": 661,
+      "symbol": "RemovePageFromFreeSlots"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 800,
+      "end": 855,
+      "symbol": "SerializedPageHeader"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 870,
+      "end": 882,
+      "symbol": "ZeroFreeSlots"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1012,
+      "end": 1045,
+      "symbol": "pageBytes"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1224,
+      "end": 1278,
+      "symbol": "oldNextFreshSlot"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1343,
+      "end": 1401,
+      "symbol": "totalBucketFreeSlots"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1433,
+      "end": 1473,
+      "symbol": "ReadSideTableFreeSlots"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1523,
+      "end": 1567,
+      "symbol": "AllocateNewPageForBucket"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1722,
+      "end": 1757,
+      "symbol": "ReturnSlot"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1832,
+      "end": 1855,
+      "symbol": "MemoryBarrier"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs",
+      "start": 1972,
+      "end": 1995,
+      "symbol": "SparseToDense"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs",
+      "start": 86,
+      "end": 102,
+      "symbol": "ChunkSizeBits"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs",
+      "start": 168,
+      "end": 197,
+      "symbol": "TryResolveEntry"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs",
+      "start": 279,
+      "end": 301,
+      "symbol": "EncodeHandleValue"
+    }
+  ],
+  "files": [
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L74-L96",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L143-L168",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L413-L445",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L452-L485",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L556-L595",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L642-L661",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L800-L855",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L870-L882",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1012-L1045",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1224-L1278",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1343-L1401",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1433-L1473",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1523-L1567",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1722-L1757",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1832-L1855",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs#L1972-L1995",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs#L86-L102",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs#L168-L197",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs#L279-L301"
+  ],
+  "blobs": {
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeap.cs": "df9d4eefc926069862ecc5dd342d5aa14ab19a49",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Heap/NativeHeapResolver.cs": "f5b4cb3ebd0da9d2e7b6e26d334977d1279dc166"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:33:55.462Z"
+  },
+  "brief": "In-engine, low three-quarter view of one glowing scout drone above a dark test floor. Thin overlay beneath it: two small slot grids, a faded dashed one (before saving) and a solid, shifted one (after loading). A cyan tether with a round plug runs from the drone into the identical row and column of the new grid. An amber tether with a square plug stops short of that round socket: a stale handle, rejected. No text, numbers, logos or interface."
+}

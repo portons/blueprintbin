@@ -1,0 +1,154 @@
+{
+  "id": "seeded-scenario-replay--trecs-trecs",
+  "technique": "seeded-scenario-replay",
+  "variant": "input bundles with checksum anchors",
+  "repo": "trecs/trecs",
+  "sha": "581e2c7e91ebc1cb7ac429f7ea11e675a357f7f7",
+  "tech": "C#",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Record one initial world snapshot and a frame-keyed input log, add sparse full snapshots with checksums, then replay by restoring, injecting the logged inputs with live input producers disabled, and flagging the first mismatching checkpoint.",
+  "needs": "You need a fixed-step simulation with an integer tick counter; stable entity IDs; deterministic update order and arithmetic; complete save/load of simulation state, including RNG and held inputs; a canonical 64-bit state hash (xxHash64 is one choice); and a single path through which all external influence enters the simulation. Snapshots and hashing are prerequisites: the supplied files call them but do not implement them.",
+  "mechanism": "**Why it works.** A deterministic step is S[F] = step(S[F-1], I[F]). Restoring S[F0] and supplying the same I[F] reproduces the run. Comparing hashes at selected ticks exposes divergence.\n\n**Observed recording.**\n- Start notes the current fixed tick F0, captures a snapshot and its checksum, and stores that checksum under F0.\n- It registers a history lock with limit F0-1, deletes inputs at or before F0-1, and subscribes to fixed-update completion.\n- After each update it takes a full \"anchor\" snapshot when (F - lastAnchor) × fixedDt ≥ anchor interval (seconds). The interval's value is not supplied.\n- Every anchor or labelled bookmark also stores its checksum under F. In the supplied recorder, these and the start are the only checksum writes. Ordinary ticks get none, although some comments say \"per-frame\".\n- A manual anchor resets the cadence, and replaces the latest anchor if it is on the same tick.\n- Stop unsubscribes, releases the lock, serializes the input queue, and returns header, snapshot, inputs, checksums, anchors and bookmarks.\n\n**Observed input queue.** Values are keyed by (tick, entity), per component type. On each tick:\n1. Input components declared \"reset when missing\" are cleared (presumably to defaults; the buffer code is not supplied).\n2. This tick's entries are applied. A value bit-equal to the current one is deleted as redundant. An entry whose entity lacks the component is discarded. A nonexistent entity is warned about and skipped.\n3. Entries at or before min(F-1, every lock limit) are pruned.\n\nOther components keep their last value, so the snapshot must contain it.\n\n**Observed replay.** States are Idle, Playing and Desynced.\n- Start requires Idle and a non-empty snapshot, and checks the input payload's envelope before touching the world.\n- It loads the snapshot and verifies the F0 checksum, skipping if it is absent or zero.\n- It then replaces the whole queue with the recorded one, adds a lock with limit -1 (effective while playing, so non-negative ticks are never pruned), and disables input-phase systems through a separate playback enable channel.\n- Each caller-driven Tick compares only if a checksum exists for the current tick. The first mismatch records the tick and enters Desynced; later Ticks do nothing.\n- Stop releases the lock, deletes inputs at or after the current tick, and re-enables input systems.\n\nPlayback does not stop itself at the end tick, compare the delta time, or restore an anchor after a desync.",
+  "differs": "The listed hollowcore implementation is a debug stepping primitive: it starts a run from depth and seed, injects one input override across n manual ticks, and leaves trace storage to the caller. This one stores a self-contained session bundle, restores a full snapshot instead of relying on a seed, replays a frame-keyed input log and detects divergence by checksum. Pick it for reproducing recorded sessions; it costs complete state serialization and much more memory.",
+  "contract": "**Observed header:** format-version byte (mismatch rejects the load), user schema version (int), start and end ticks (int), fixed delta (float seconds), and a set of referenced blob IDs. Only the IDs appear in the header; the bundle type shown has no blob bytes.\n\n**Bundle body:** initial snapshot bytes (required), input bytes (may be empty), map tick → uint64 checksum, and frame-ordered anchor and bookmark lists of {tick, kind, label, bytes}.\n\n**Proposed for your engine:**\n- The recorder owns its buffers until stop, then transfers them to an immutable bundle. The player borrows the bundle.\n- Run on the simulation thread.\n- Tick F means the state after F completed updates. The update producing F consumes inputs keyed F.\n- Input values are fixed-size, with padding zeroed, in the engine's own units. Positions use simulation world coordinates, never screen coordinates: convert before logging.\n- Serialize maps in sorted (type ID, tick, entity ID) order.\n- Output of a playback tick is one of NotChecked, Match(expected, actual) or Mismatch(tick, expected, actual).",
+  "steps": [
+    "Make state reproducible. Implement canonical save, load and hash over all state that affects the future: tick counter, entities, ID allocator, RNG and held inputs. Assert save → load → hash is unchanged.",
+    "Build the input log, map[tick][type, entity] = value, with set, apply(tick), prune-before and clear-from operations. Declare each input type as Hold or Reset. Route device and network producers only into this log.",
+    "Build the recorder. On start, snapshot and hash at F0, discard older inputs and block pruning from F0. After each tick, apply the anchor cadence. On stop, deep-copy the logged inputs and checkpoints into the bundle.",
+    "Build the player. Validate version, schema, delta time and input bytes; load; verify the F0 hash; install the log; disable live producers; then compare at checkpoint ticks.",
+    "Add cleanup and failure paths. Stop or dispose releases locks, removes unconsumed replay inputs and restores producers. A failed start leaves the player Idle and marks the world as needing reload."
+  ],
+  "integration": "**Update order (proposed):**\n1. Live producers write inputs for tick F+1. This is skipped during playback.\n2. F ← F+1.\n3. Set every Reset input to its default.\n4. Apply entries for F in sorted order. Delete an entry equal to the current value.\n5. Simulate.\n6. Prune entries with tick ≤ min(F-1, all lock limits).\n7. Run the recorder cadence or the player comparison.\n\n**Decision rules:**\n- Anchor when (F - A) × dt ≥ P, then set A = F. Initially A = F0.\n- Recorder lock is F0-1. Playback lock is -1.\n- Compare only where checksum[F] exists. Mismatch means expected ≠ actual.\n\n**Proposed values:** P = 10 s, adjusted by profiling. For exact cadence, precompute an integer interval ceil(P/dt) with a tolerance for floating-point error.\n\n**Proposed changes from the observed behaviour:**\n- Reject a different delta time.\n- Stop or pause at the header's end tick.\n- Treat a missing F0 hash as an error instead of using zero or absence as a skip.\n- Reject inputs aimed at missing entities as a desync.\n- If denser detection is wanted, hash every K ticks without saving a snapshot.\n\n**Fallback:** on mismatch, report the tick and pause. An optional recovery is to load the latest anchor before it, reinstall or keep the full input log, reset the Desynced state and resume. Label that run as recovered, since resynchronizing hides the original bug. The supplied player only exposes anchors.\n\nConnect the Mismatch result to a log or debugger, together with both hashes and the last matching tick.",
+  "cost": "**Variables:** N ticks, P_t ticks per anchor, S snapshot bytes, B bookmarks, E retained input entries, V input value bytes.\n\n**Memory:** about S × (1 + floor(N/P_t) + B) + E × (12 + V) + checksums, assuming a 4-byte tick, an 8-byte entity ID and no container overhead.\n\n**Example:** 10 minutes at 60 Hz gives N = 36,000. With P_t = 600, S = 200 kB and B = 0, there are 61 snapshots, or 12.2 MB. One 16-byte input every tick adds 36,000 × 28 = 1.0 MB.\n\n**Time:** each checkpoint costs O(S). Sparse checkpoints therefore average O(S/P_t) per tick but cause spikes.\n\n**Pruning hazard:** the observed prune walks every retained tick entry per input type. Because locks retain all history, a naive equivalent performs about N²/2 ≈ 6.5 × 10⁸ visits per type in the example. Proposed fix: keep ticks ordered and stop at the first tick above the limit.\n\n**Profiling plan:** time save, hash, prune and apply separately. Record bytes per minute and worst tick time at several N, S and P_t. These figures are derived estimates, not measurements.",
+  "risks": "- **F0 hash mismatch:** the save/load round trip is lossy or order-dependent. Diff the two serializations field by field. Do not report this as a simulation desync.\n- **Mismatch long after the bug:** checkpoints are sparse. Replay while hashing every tick in both runs, or bisect from anchors.\n- **Desync after inputs look correct:** unlogged randomness, wall-clock time, unordered iteration, floating-point differences or a producer still enabled. Audit writes into simulation state.\n- **Held value wrong during replay:** it is missing from the snapshot, or Hold and Reset were confused.\n- **Missing early inputs:** the lock was installed late or pruning ignored it.\n- **Missing log entries:** redundant values are intentionally deleted. Compare resulting state, not the number of submitted inputs.\n- **Replayed inputs disappear after a seek backwards:** redundancy deletion modified the only copy. Keep the bundle immutable and reinstall a copy.\n- **Load fails partway:** the world is already changed. Reload a known state.\n- **Stale assets or blobs:** storing only IDs requires the referenced content to be available. Validate it before loading.",
+  "fixture": "**Setup:** dt = 0.25 s and P = 1.0 s. State is x, held input v and Reset input j. Each tick does x ← x + v + 10j. The fixture-only hash is K = 1 + 1000x + 10v + j. It is not a production hash.\n\n**Start:** F0 = 100, x = v = j = 0, so K[100] = 1.\n\n**Submitted inputs:** v=2 at 101, v=2 at 102, j=1 at 103, v=-1 at 106.\n\n**Ticks (F: x):**\n- 101: 2\n- 102: 4 (the repeated v=2 is deleted)\n- 103: 4+2+10 = 16\n- 104: 18 (j reset to 0)\n- 105: 20\n- 106: 19\n- 107: 18\n- 108: 17\n- 109: 16\n\nStop at 109.\n\n**Expected bundle:**\n- End tick 109.\n- Three input entries, at 101, 103 and 106.\n- Anchors at 104 and 108, since 4 × 0.25 = 1.0.\n- Checksums {100: 1, 104: 18021, 108: 16991}.\n\n**Expected replay:** matches at 104 and 108, and final x = 16, v = -1.\n\n**Tampered replay:** remove j at 103. x is then 6 at 103 and 8 at 104. The first report is at tick 104, expected 18021 and actual 8021, not at tick 103.",
+  "test": "These are tests to run; none has been executed here.\n\n- **Normal:** run the fixture in a fresh process. All hashes and the final state must match exactly.\n- **Tamper:** remove the jump. Exactly one Mismatch at 104 is reported, and later checks are suppressed.\n- **Boundaries:**\n  - Stop immediately: end = F0, no anchors, one checksum.\n  - An empty input log replays.\n  - A missing snapshot or bad version is rejected with the world hash unchanged.\n  - A corrupted input envelope is rejected before load.\n  - A wrong F0 hash fails start and leaves the player Idle.\n  - A manual anchor at 104 leaves one anchor for that tick.\n  - A manual anchor at 102 moves the next automatic one to 106.\n- **Regression:**\n  - Keep producers emitting junk during playback; results must not change.\n  - After Stop, live input works again and no replay entries at or after the current tick remain.\n  - Replay the same bundle twice; its bytes and results must be identical.\n  - Record over 36,000 ticks and confirm per-tick pruning time stays roughly flat.",
+  "evidence": [
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs",
+      "start": 84,
+      "end": 94,
+      "symbol": "MaxClearFrame"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs",
+      "start": 102,
+      "end": 147,
+      "symbol": "CaptureInitialState"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs",
+      "start": 157,
+      "end": 198,
+      "symbol": "SerializeEntityInputQueue"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs",
+      "start": 234,
+      "end": 253,
+      "symbol": "CaptureAnchorAtCurrentFrame"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs",
+      "start": 310,
+      "end": 368,
+      "symbol": "AnchorIntervalSeconds"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs",
+      "start": 89,
+      "end": 97,
+      "symbol": "IsPlaying"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs",
+      "start": 143,
+      "end": 197,
+      "symbol": "LoadSnapshot"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs",
+      "start": 231,
+      "end": 266,
+      "symbol": "ComputeChecksum"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs",
+      "start": 273,
+      "end": 287,
+      "symbol": "ClearFutureInputsAfterOrAt"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs",
+      "start": 309,
+      "end": 349,
+      "symbol": "VerifyPostDeserializationChecksum"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/RecordingBundle.cs",
+      "start": 19,
+      "end": 60,
+      "symbol": "InitialSnapshot"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/RecordingBundle.cs",
+      "start": 119,
+      "end": 156,
+      "symbol": "BundleFormatVersion"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Input/EntityInputQueue.cs",
+      "start": 281,
+      "end": 317,
+      "symbol": "ClearInputsBeforeOrAt"
+    },
+    {
+      "path": "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Input/EntityInputQueue.cs",
+      "start": 523,
+      "end": 582,
+      "symbol": "CalculateMaxClearFrame"
+    }
+  ],
+  "files": [
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs#L84-L94",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs#L102-L147",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs#L157-L198",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs#L234-L253",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs#L310-L368",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs#L89-L97",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs#L143-L197",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs#L231-L266",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs#L273-L287",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs#L309-L349",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/RecordingBundle.cs#L19-L60",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/RecordingBundle.cs#L119-L156",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Input/EntityInputQueue.cs#L281-L317",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Input/EntityInputQueue.cs#L523-L582"
+  ],
+  "blobs": {
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleRecorder.cs": "4d72fa59d2571d6c960b8af37f85077233128f30",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/BundleReplayer.cs": "4499aba985304fac5f61280a532c5174cc5b45e8",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Serialization/Recording/RecordingBundle.cs": "bc78760f521941f07f7c17580e0ad63016df947e",
+    "UnityProject/Trecs/Assets/com.trecs.core/Scripts/Input/EntityInputQueue.cs": "f1fb9a2dda08732095e49c32267384b1b41aa901"
+  },
+  "verify": {
+    "score": 0.958,
+    "supported": 23,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The hollowcore implementation is a debug stepping primitive that starts from depth and seed, injects one input override across n manual ticks, and leaves trace storage to the caller.",
+        "verdict": "unsupported",
+        "note": "No hollowcore source is among the supplied files."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:33:46.446Z"
+  },
+  "brief": "In-engine view of one buggy driving a curved dirt track. Its translucent cyan replay ghost overlaps it from a glowing wireframe start pose onward. Thin overlay: a ribbon of tiny input pips beneath the path, feeding the ghost, and sparse diamond-shaped checkpoints. At earlier diamonds, ghost and recorded outlines lock perfectly in green; at the final one, they visibly split and the diamond breaks red. No text, numbers, logos or interface."
+}
