@@ -1,0 +1,189 @@
+{
+  "id": "deterministic-lockstep--braedonsaunders-voidstrike",
+  "technique": "deterministic-lockstep",
+  "variant": "quantized math with checksums",
+  "repo": "braedonsaunders/voidstrike",
+  "sha": "b55824e7b8eadcefc9bdbdce0921ff11aa1492b8",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each peer runs the whole simulation, publishes one command turn per tick ahead by an input delay, advances only when all required turns are present, and compares hashes of quantized state.",
+  "needs": "You need: a fixed-tick simulation (the task states 20 Hz in a worker, so 50 ms per tick; no worker or loop code was supplied); a reliable message transport; a fixed, agreed player ID list; identical initial state, data and seeds; stable numeric entity IDs; IEEE-754 doubles; and command handlers that are deterministic. Transport, host relay, reconnect handshake, loop scheduling and hash cadence are outside the supplied implementation and must be designed by you.",
+  "mechanism": "Why it works: identical starting state plus identical ordered commands on each tick gives identical results, provided the math is deterministic. A turn gates its own tick, so a command cannot arrive late. It can only stall the simulation.\n\nObserved session state: the sorted player ID list, currentTick (starts 0), nextLocalTurn (starts 1), pending commands, a pending checksum, stored local turns, local hashes by tick, and per remote player a turn map, contiguousTick (0) and leftAtTick (infinity).\n\nPublishing: while nextLocalTurn ≤ currentTick + delay, emit one turn (possibly empty), stamp its commands with that tick, and send it. All pending commands go into the first turn emitted. Startup publishes turns 1..delay. A raised delay emits several turns at once. A lowered delay emits none until currentTick catches up. Delay is rounded and clamped to 2..20.\n\nAdvancing: tick t = currentTick+1 is ready when every remote with t < leftAtTick has a turn for t. Commands are concatenated in sorted player order. A player whose leftAtTick equals t contributes one synthetic SURRENDER with no entity IDs, and nothing afterwards. New turns are then published.\n\nReceiving: drop the packet if the sender is unknown or local, the tick is not an integer, commands is not an array, tick ≤ currentTick, or tick > currentTick+200. Such a drop also discards its checksum. The first turn stored for a tick wins. Accepted commands have playerId and tick overwritten from the packet. contiguousTick is raised to at least currentTick, then extended over consecutive stored ticks.\n\nRecovery primitives: a peer can return its stored local turns from a requested tick onward, export the remote turns it holds from max(1, currentTick−200), and list departures. The departure tick is max(contiguousTick, currentTick)+1. Removal happens once and deletes that player's turns at or after it. A source comment assigns this decision to a relaying host. Sent turns are retained about 1200 ticks (60 s at 20 Hz) and local hashes 600.\n\nQuantization: q(v,p) = round(v·p) wrapped to signed 32 bits, with halves rounding toward +infinity. Position and cooldown scales are 1000, damage and health 100. Distance quantizes both endpoints, takes floor(sqrt(dx²+dy²)) in integers, then divides by 1000. Normalization divides the quantized components by the floored integer magnitude, so the length can slightly exceed 1. sqrt is relied on as correctly rounded. Sine and cosine avoid the platform library: k = round(a·2/π), subtract k times a two-part π/2 (high 6746518852/2^32, low 6.077100506506192e-11), evaluate an odd or even polynomial (fdlibm coefficients, up to degree 13 or 14), and pick sign and kernel from k mod 4. atan2 uses a polynomial with range reduction split at 0.4375, 0.6875, 1.1875 and 2.4375. Power rounds the exponent to sixteenths, using repeated squaring for the whole part and successive square roots for the fraction; negative exponents take the reciprocal.\n\nHash: start h = 0x811C9DC5. For each signed 32-bit word w, h = low 32 bits of ((h XOR w)·0x01000193), unsigned. Strings contribute one word per UTF-16 code unit. This is not byte-wise FNV over serialized integers.",
+  "differs": "Unlike OpenFront's described server-committed turns with a modal-hash vote, each player here publishes a turn per tick and each peer compares hashes pairwise against its own, with no majority decision. Like OpenRA it gates on every sender's turn, but it advances in single ticks, lets each player choose a 2–20 tick delay, and includes resend and departure primitives. It also supplies deterministic math and a quantized, categorized state hash. Pick it for small matches needing simple recovery; mismatch arbitration is left to you.",
+  "contract": "Turn: {playerId, tick, commands[], optional checksum {tick, value}}. Command: tick, playerId, type, entityIds, plus optional targets and type-specific fields. Positions are world units. The session owns its queues and mutates the command objects it is given or receives, so do not reuse them.\n\nTicks: turns start at 1; tick 0 is the initial state. The session does no I/O and has no timers.\n\nHash categories, each starting at the offset value, entities in ascending ID order:\n- Units (with transform and health): ID, q(x), q(y), q(health,100), state string, target ID or −1, q(targetX or −1), q(targetY or −1), q(lastAttackTime), carriedMinerals·1000+carriedPlasma.\n- Buildings (with transform and health): ID, q(x), q(y), q(health,100), state string, q(buildProgress,1000), production queue length.\n- Resources: ID, amount truncated to 32 bits without scaling.\n- Projectiles (with transform): ID, q(x), q(y), target ID or −1.\n- Players in sorted ID order: ID string, q(minerals,100), q(plasma,100).\n\nThe total hashes the five category hashes in that order; category values are also returned for diagnosis. Anything not listed is not covered. A mismatch reports tick, remote player, local value and remote value. The supplied code only reports it.",
+  "steps": [
+    "Write the math layer: quantize, snap (round(v·s)/s), integer square root, quantized distance and normalize, and your own sine, cosine, atan2 and power. Ban platform transcendentals and unordered iteration from simulation code. Proposed for native builds: disable fast-math and fused multiply-add.",
+    "Write the turn session with injected send: constructor, begin, queueCommand, canAdvance, advance, receive and waitingFor, using the rules in mechanism. Proposed additions: stamp local commands with the local playerId, and validate command payloads.",
+    "Write the hash over your own gameplay schema with fixed category and field order. Store it by currentTick and attach it to the next published turn. Hold remote hashes for future ticks in an unverified list.",
+    "Add delay selection, resend from a tick, known-turn export, departure tick and player removal.",
+    "Wrap the session in a 20 Hz worker loop, connect transport and command dispatch, and add the reconnect and failure policies below."
+  ],
+  "integration": "Observed delay formula: delay = clamp(ceil((rtt/2 + 2·jitter)/tickMs)+1, 2, 20). Each player may pick a different delay.\n\nProposed loop order per 50 ms: (1) receive all messages; (2) if canAdvance, take the commands from advance, dispatch them in order, and step the simulation once; (3) on hash ticks, compute and record the hash; (4) then call verifyPending. Otherwise do not step, and show waitingFor.\n\nThis order matters. A remote hash for a tick at or before currentTick with no stored local hash is silently dropped. Because advance publishes before you simulate, a recorded hash leaves with a turn published by a later advance. Only the latest pending hash is sent. Pending verification processes all due entries but stops comparing after the first mismatch.\n\nProposed: hash every 20 ticks on the same ticks for all peers; on a mismatch, pause and log both totals and your category hashes. The wire carries only the total, so request the peer's categories separately.\n\nProposed reconnect: the stalled client requests turns from currentTick+1. The relay supplies every player's turns, its own via resend and others via known-turn export, plus departures. Apply departures and then turns through the normal receive path. If the needed history is gone, abort or transfer a snapshot (not provided by the source). Send turns in tick order so none exceed the 200-tick window.\n\nProposed departure: after a timeout such as 10 s, only the host picks the departure tick and broadcasts it, and everyone removes the player at exactly that tick. Reject a departure tick ≤ currentTick, which would never emit the surrender. Host migration and a lost host need a separate agreement rule.",
+  "cost": "Derived: with P players, each tick needs P(P−1) turn deliveries, whether peer to peer or through a host relay. For P=4 at 20 Hz that is 240 per second; at an assumed 100 bytes per empty turn, about 24 kB/s across all links. History holds about 1200·P turns plus command payloads.\n\nA hash costs O(N log N) for sorting N entities plus one multiply per word. A unit contributes 9 + L words, where L is the state name length; 1000 units with L=6 is about 15,000 mixes per hash.\n\nProfiling plan (not run here): time the simulation step and the hash separately in the worker at 100, 1000 and your maximum entity count; record p50 and p99 against the 50 ms budget; log stall duration and bytes per link under added latency and jitter.",
+  "risks": "- Permanent stall: a turn was lost or history expired. Log waitingFor and the missing tick, and compare with the sender's stored range. Resend skips missing ticks silently.\n- Early desync: unordered iteration, unseeded randomness, platform math, or different data. Compare category hashes, then dump fields at the first differing tick.\n- No alarm despite divergence: the field is not hashed (for example velocity or queue contents), hash ticks do not match, or the hash was dropped by the ordering rule. Count comparisons actually performed.\n- Late detection: quantization hides differences below one grid step until they grow. Snap simulation state to the grid if you need hash precision to equal state precision.\n- 32-bit limits: collisions are possible, and large scaled values wrap. At scale 1000 the limit is about ±2.1 million units.\n- Ambiguity: the hash has no lengths or separators between fields. Proposed: add entity counts and string lengths.\n- Trust: overwriting identity on receive is only as good as the transport's binding of packet sender to player. Entity ownership still needs checking in command handlers.\n- Input feels slow: delay is too high; check the RTT and jitter estimates.",
+  "fixture": "Delay: rtt=120 ms, jitter=15 ms, tick=50 ms gives (60+30)/50=1.8, ceil=2, plus 1 = 3.\n\nSession: players a (local) and b, delay 3. begin sends empty turns 1, 2, 3 and sets nextLocalTurn=4. Receive b's turn 1 holding STOP falsely labelled playerId a, tick 99; it is stored as b, tick 1. contiguousTick = 1. Queue MOVE. advance moves to tick 1 and returns [STOP by b, tick 1]. It then publishes turn 4 (since 4 ≤ 1+3) containing MOVE with tick 4. canAdvance is false and waitingFor is [b]. The departure tick is max(1,1)+1=2. After removePlayer(b,2), advance returns [SURRENDER by b, tick 2] and publishes turn 5.\n\nMath: q(12.3456,1000)=12346; q(−2.5,1)=−2. Distance (0,0) to (1,1): dx=dy=1000, sum 2,000,000, floor(sqrt)=1414, result 1.414.\n\nHash: hashing string \"a\" from the offset gives 0xE40C292C; \"foobar\" gives 0xBF9CF968 (standard FNV-1a values, which match for ASCII under this word rule).",
+  "test": "None of these has been executed here.\n\nNormal: run the fixture and require exact command order, ticks and hash values. Run two or more sessions with shuffled delivery and different delays for 10,000 ticks; require identical command streams and hashes, with every expected comparison counted.\n\nBoundary: delay 1→2 and 99→20; accept tick currentTick+200 and reject +201 and ≤currentTick; a duplicate turn keeps the first payload; change delay up and down and require one turn per tick with no gaps; q(−2.5,1) must give −2 in your language.\n\nRegression: deliver a future-tick hash that differs, then advance, record and verify, and require one mismatch at that tick. Disconnect a peer for 10 s, resend, and require the same hashes as an uninterrupted run. Remove a player and require exactly one SURRENDER on every peer at one tick. Change one hashed field by one grid step and require a different category hash. Run the math vectors on every target platform and compare raw bits.",
+  "evidence": [
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 55,
+      "end": 68,
+      "symbol": "MAX_TURN_LEAD"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 92,
+      "end": 106,
+      "symbol": "playerOrder"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 136,
+      "end": 175,
+      "symbol": "canAdvance"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 177,
+      "end": 192,
+      "symbol": "publishTurns"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 198,
+      "end": 217,
+      "symbol": "contiguousTick"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 219,
+      "end": 246,
+      "symbol": "getTurnsFrom"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 251,
+      "end": 282,
+      "symbol": "verifyPendingChecksums"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 286,
+      "end": 308,
+      "symbol": "getDepartureTick"
+    },
+    {
+      "path": "src/engine/network/LockstepSession.ts",
+      "start": 318,
+      "end": 330,
+      "symbol": "calculateInputDelay"
+    },
+    {
+      "path": "src/engine/network/stateChecksum.ts",
+      "start": 37,
+      "end": 47,
+      "symbol": "mixString"
+    },
+    {
+      "path": "src/engine/network/stateChecksum.ts",
+      "start": 53,
+      "end": 69,
+      "symbol": "lastAttackTime"
+    },
+    {
+      "path": "src/engine/network/stateChecksum.ts",
+      "start": 71,
+      "end": 112,
+      "symbol": "playerHash"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 12,
+      "end": 22,
+      "symbol": "quantize"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 64,
+      "end": 76,
+      "symbol": "integerSqrt"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 120,
+      "end": 149,
+      "symbol": "deterministicSin"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 157,
+      "end": 199,
+      "symbol": "deterministicPow"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 210,
+      "end": 225,
+      "symbol": "deterministicDistance"
+    },
+    {
+      "path": "src/utils/DeterministicMath.ts",
+      "start": 269,
+      "end": 283,
+      "symbol": "deterministicNormalize"
+    },
+    {
+      "path": "src/engine/core/GameCommand.ts",
+      "start": 63,
+      "end": 83,
+      "symbol": "GameCommand"
+    },
+    {
+      "path": "src/engine/core/GameCommand.ts",
+      "start": 185,
+      "end": 199,
+      "symbol": "dispatchCommand"
+    }
+  ],
+  "files": [
+    "src/engine/network/LockstepSession.ts#L55-L68",
+    "src/engine/network/LockstepSession.ts#L92-L106",
+    "src/engine/network/LockstepSession.ts#L136-L175",
+    "src/engine/network/LockstepSession.ts#L177-L192",
+    "src/engine/network/LockstepSession.ts#L198-L217",
+    "src/engine/network/LockstepSession.ts#L219-L246",
+    "src/engine/network/LockstepSession.ts#L251-L282",
+    "src/engine/network/LockstepSession.ts#L286-L308",
+    "src/engine/network/LockstepSession.ts#L318-L330",
+    "src/engine/network/stateChecksum.ts#L37-L47",
+    "src/engine/network/stateChecksum.ts#L53-L69",
+    "src/engine/network/stateChecksum.ts#L71-L112",
+    "src/utils/DeterministicMath.ts#L12-L22",
+    "src/utils/DeterministicMath.ts#L64-L76",
+    "src/utils/DeterministicMath.ts#L120-L149",
+    "src/utils/DeterministicMath.ts#L157-L199",
+    "src/utils/DeterministicMath.ts#L210-L225",
+    "src/utils/DeterministicMath.ts#L269-L283",
+    "src/engine/core/GameCommand.ts#L63-L83",
+    "src/engine/core/GameCommand.ts#L185-L199"
+  ],
+  "blobs": {
+    "src/engine/network/LockstepSession.ts": "9d982c329263b03df1d45e0694955372688186ec",
+    "src/engine/network/stateChecksum.ts": "9d9f921e3b003667d162f47ab3d368a2033d8e4c",
+    "src/utils/DeterministicMath.ts": "5271abc45082e28f59d7b455afdfd9226b5cde6f",
+    "src/engine/core/GameCommand.ts": "59a6704a64715355a7ad662cc9964236d48e97d7"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 25,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:58:15.622Z"
+  },
+  "brief": "Two identical floating battlefields, side by side, rendered in-engine: the same three chunky knights frozen mid-charge, matching down to each dust puff. Thin overlay: only two tiny amber command diamonds cross the gap, one each way; a fine grid pins every knight’s feet to the same intersections; beneath each battlefield sits an identical geometric fingerprint rosette, joined by one unbroken line. High contrast, large shapes, plain dark background. No text, numbers, logos or interface."
+}

@@ -1,0 +1,133 @@
+{
+  "id": "polygonal-area-lights--software-mansion-typegpu-kit",
+  "technique": "polygonal-area-lights",
+  "variant": "LTC shading with smoothed shadows",
+  "repo": "software-mansion/typegpu-kit",
+  "sha": "9b93630bb871d5a82ae16047c3bafc47757b8185",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Shade rectangles analytically with linearly transformed cosines (LTC), then dim each light by a visibility share found by marching rays through per-part depth maps and filtering over neighbouring pixels and frames.",
+  "needs": "You need:\n- HDR linear shading with per-pixel position, normal, view, albedo, roughness and metallic.\n- Sampled depth and normal prepasses, and current and previous cameras.\n- Depth texture arrays with linear comparison sampling.\n- Three full-screen passes.\n\nNot in the supplied files:\n- The LTC table data. You must fit your own (step 2).\n- The shadow slot manager and map renderer, camera helpers, normal decoder and its \"unwritten\" sentinel. Write your own equivalents.",
+  "mechanism": "All items here are observed unless marked otherwise.\n\n**Polygon integral.** Normalise the polygon corners around the shaded point, in a frame with Z = surface normal. For each edge a→b, the vector contribution is cross(a,b)·θ/(2π·sinθ), where θ is the angle between a and b. The Z of the sum is the cosine-weighted share of the hemisphere (1 = full). The observed code approximates the factor with x = |a·b| and r = (0.8543985+(0.4965155+0.0145206x)x)/(3.417594+(4.1616724+x)x). It uses r if a·b > 0, else 0.5/max(|a×b|,1e-7) − r. These constants are credited to selfshadow/ltc_code, so check its licence. The exact atan2(|a×b|, a·b)/(2π|a×b|), guarded at zero, is a proposed substitute.\n\n**Horizon clipping.** Keep edges with both ends at z>0. Where an edge leaves or enters the hemisphere, cut it at z=0 using the positive combination of its endpoints, and remember the exit and entry directions. Finally add the edge exit→entry along the horizon. A convex polygon crosses at most once each way.\n\n**GGX by LTC.** A 2×2 map on (x,z), with y unchanged, turns the specular lobe into a clamped cosine: v' = (m.x·vx + m.z·vz, vy, m.y·vx + m.w·vz). The frame's X is the view direction projected on the tangent plane. The specular polygon is first clipped to the real surface horizon (up to 5 edges), then transformed and clipped again to z'=0. If all corners already have z≥0, the first clip is skipped.\n\n**Shadows.** Each panel splits into 4 parts, each with a perspective depth map viewed from behind the part's centre. A ray toward a point on one part is marched through that map. The part is chosen in proportion to its light at the receiver, so the fraction of unblocked rays estimates the unshadowed share. Noise is removed spatially and temporally. The share multiplies the light's whole diffuse and specular radiance, so this is not a per-reflection-direction shadow.",
+  "contract": "**Light record (world units).**\n- Centre P.\n- Half-width vector R and perpendicular half-height vector U.\n- Range, linear colour, intensity, two-sided flag, live flag.\n- The front normal is cross(R,U).\n- The CPU owns the table. The renderer owns the textures and destroys them.\n\n**Aiming helper.** front = normalize(direction). top = +Y if |front.y|<0.9999, else −Z. R = normalize(top×front)·width/2. U = front×normalize(top×front)·height/2.\n\n**Surface frame.** Rows are T, N×T and N. T is the normalised view minus its normal component. If that length is ≤1e-3, use normalize(off×N), with off = +Y if |N.z|>0.9, else +Z.\n\n**Tables.** Both are 64×64, bilinear and level 0.\n- Transform: RGBA16F holding (m.x, m.y, m.z, m.w).\n- Reflectance: RG16F holding (E, W): total lobe energy and Fresnel-weighted energy.\n- Coordinates: p = (clamp(roughness, √0.002, 1), √(1−saturate(N·V))), uv = (63p+0.5)/64.\n\n**Shadow data.** Up to 4 shadow slots, one output channel each. Each slot has a world-to-panel matrix (X = R̂, Y = Û, Z = front), part half-size, grid, back, far, range, table slot and face count. Maps are 1024² 32-bit depth, standard (0 near, 1 far), 4 layers per slot, or 8 with back shadows.\n\n**Outputs.** Reflected linear radiance, and per-pixel shares in 0..1. A light with no shadow has share 1.",
+  "steps": [
+    "Diffuse rectangle: implement the edge integral and horizon clipping. Corners in order are a=c−x−y, b=c+x−y, c′=c+x+y, e=c−x+y, where c, x, y are the light centre relative to the point, R and U in the surface frame. Let h = dot(cross(R,U), P−p). The front side has h<0. Skip the light if h≥0 and it is one-sided. Diffuse form factor = max(F.z·sign(h), 0). Verify it against the fixture.",
+    "Fit the tables offline (PROPOSED; the original data was not inspected). For texel (i,j) set roughness = max(i/63, √0.002), α = roughness², cosV = 1−(j/63)², V = (sinV, 0, cosV). The target f(L) is GGX D·G2/(4·cosV) without Fresnel. Importance-sample it to get E = ∫f dω and W = ∫f·(1−V·H)⁵ dω. Let v = (m.x·Lx+m.z·Lz, Ly, m.y·Lx+m.w·Lz). The model density is |m.x·m.w−m.y·m.z|·max(v.z,0)/(π·|v|⁴). Minimise the squared error between E·model and f over samples drawn from both distributions (Nelder–Mead, starting at identity (1,0,0,1) or the neighbouring texel's fit). Store half floats and plot the residuals.",
+    "Add specular and the light loop (equations in integration). Ship this without shadows first.",
+    "Build shadow maps. Skip lights with non-positive half sizes or range, or infinite range. The grid is 4×1 if |R|>2|U|, 1×4 if |U|>2|R|, else 2×2. Part half-size h_p = (|R|/gx, |U|/gy). Part centres are ((2col+1−gx)·h_p.x, (2row+1−gy)·h_p.y), with part = row·gx+col. Field of view is 2.4 rad, square. back = max(h_p)/tan(1.2), and near = back. far = back+range+hypot(|R|,|U|). Each camera sits `back` behind its part centre and looks along front. Its right axis is −X and up is +Y. For the back face, rotate 180° about Y.",
+    "Add the ray pass: choose a part, choose a point on it, march, and write visibility.",
+    "Add the 4×4 average pass, then the wide and temporal pass with ping-pong history. Add the four-pixel lookup used by shading.",
+    "Order each frame: assign slots, draw shadow layers (only changed ones if you cache), depth and normal prepass, ray pass, average, temporal, swap history, shade. The shadow layers must exist before the ray pass."
+  ],
+  "integration": "**Light loop (observed).**\n- Find the nearest rectangle point: c − R·clamp(c·R/|R|²,−1,1) − U·clamp(c·U/|U|²,−1,1), with c = P−p. Its squared length is s.\n- Skip if s ≥ range², or the slot is dead.\n- fade = saturate(1−(s/range²)²). radiance = color·intensity·fade²·share.\n- diffuse += radiance·D, where D is the form factor from step 1.\n\n**Specular (observed).**\n- S = specular polygon sum·sign(h).\n- over = 0.5+0.5·m.x/√(m.x²+m.y²).\n- Mean middle direction: M = (m.w·S.x−m.z·S.z, (m.x·m.w−m.y·m.z)·S.y, m.x·S.z−m.y·S.x).\n- miss = 1−√saturate(0.5+0.5·dot(V, normalize(M))), with V local and |M| floored at 1e-10.\n- g = mix(miss⁵, W/E, saturate(S.z/over)).\n- F = f0+(1−f0)g, with f0 = mix(0.04, albedo, metallic).\n- spec += radiance·F·max(S.z,0).\n- Output = albedo·(1−metallic)·diffuse + spec·E. With specular off, output = albedo·diffuse.\n\n**Ray setup (panel space).** Return 1 for an empty slot, a point out of range, or a back point without back maps. For back points with maps, negate X and Z of p and n and use the back layers. Return 0 if dot(|n.xy|, h_full) ≤ p·n.\n\n**Part weight.** For each part, q = p − centre (negate centre x on the back), a = −q·n, t = dot(|n.xy|, h_p). If a≥t the numerator is a, else max(a+t,0)²/max(4t,1e-6). Divide by |q|⁴.\n\n**Sampling.**\n- index = pixel rank + frame·3·F0, F0 = 323·64². The rank interleaves the low 6 bits of (x XOR y) and y, with the XOR bit lower in each pair. Extra rays add F0, 2·F0. Use u32 wrapping; frame wraps at 65536.\n- u,v = frac(index·0.7548776662), frac(index·0.5698402910), computed in 32-bit fixed point.\n- Split weights hierarchically: pair {0,1} against {2,3}, then within the pair. Stretch each used random number back to 0..1 and reuse it as the position on the part. 2×2 splits v then u. 4×1 splits u twice. 1×4 splits v, then the stretched value again.\n- spot = (2uv−1)·h_p. If it is under the receiver horizon, negate it. If still under, use sign(n.xy)·h_p.\n\n**March.**\n- Shift to the part's centre. eye = p.z+back. A point at fraction s toward the spot has X(s) = mix(p.xy, spot, s) and eye distance d = eye−p.z·s.\n- Texel = size/2 − X·toMap/d, with toMap = size/(2 tan1.2).\n- s starts at (1/512)·1.5^frac(index·0.8191725134) and multiplies by 1.5 while s<1. Skip samples off the map.\n- The interval runs from s/√1.5 to min(1, s·√1.5·1.45), in inverse distance q = 1/d.\n- Receiver guard: B = −(n.z·back+p·n)·toMap, and Q = (n.x·u+n.y·v−(n.x+n.y)·size/2−n.z·toMap+1+|n.x|+|n.y|)/B, with u,v in texels. If B>0, raise both interval q values to at least Q. Else clamp the panel-side q to between the receiver-side q and Q.\n- Depth reference = (1/back−q)/(1/back−1/far).\n- Compare as reference>stored. The hit fraction is the receiver-side result minus the panel-side result. If it exceeds frac(index·0.8566748838), return 0. Surviving all steps returns 1.\n\n**Ray pass.** Far-depth pixels output 1. With standard depth, subtract 4e-7 before reconstructing; with reversed depth, do not. Flip the normal toward the eye. If the prepass wrote no normal, cross the screen-axis position differences, picking on each axis the neighbour closest in depth. Sample the previous shares at the reprojected pixel and at offsets (±10,±10). If their min<0.98 and max>0.02, average 3 rays, else use 1.\n\n**Filter.**\n- z0 is the centre depth and slope is the depth change per pixel on the tangent plane.\n- slack is the depth change from moving 6 pixel-widths along camera forward.\n- off = |z−z0−slope·Δ|/slack. τ = sum of absolute encoded-normal differences.\n- Weight = tent·saturate(2−off)·saturate(2−6τ). Seed the sum with the centre value at weight 0.001.\n- Pass 1: 4×4, stride 1, start offset 2−(frame&1), tent 1.\n- Pass 2 (on pass 1's output): side n=4, or 6 if render height>1000; stride 4; start offset 2n−2. Per axis, tent = 1−|2k+1−n|/n.\n\n**Temporal.** If the previous clip w>0 and history is valid: e = √(max(now(1−now),0)/450)+0.01. out = mix(clamp(history, now−e, now+e), now, 0.05). Invalidate on resize, region change or a resting frame. Also store view-axis distance.\n\n**Shading lookup.** Return 1 if no slot casts, the point is behind the camera, or it is more than 1 pixel outside the region. Otherwise take 4 nearest pixels. off = |Δdistance|/(4·pixel width) + 4·(1−|n·n'|); omit the normal term if unwritten. weight = bilinear·saturate(2−off)+1e-4/(1+off²). Normalise.",
+  "cost": "These are derived upper bounds, not measurements.\n\n**Shading.** Per lit pixel: 2 table reads in total. Per in-range light: 5 edge evaluations for diffuse (4 sides plus closure) and at most 6 for specular. At 1920×1080 with 4 lights covering the screen, that is about 91 million edge evaluations per frame. The loop visits every table slot up to the highest live one.\n\n**Rays.** 15–16 steps, 2 comparisons each, so at most 32 per ray. A penumbra pixel with 3 rays costs at most 96 per shadowed light.\n\n**Filters.** 16 taps, then 16 or 36. Each tap reads depth, normal and value.\n\n**Memory.**\n- Tables: 49,152 bytes.\n- Maps: 16 MiB per shadowed light, 32 MiB with back maps.\n- Screen textures (two r8-class, two half-float history, one R32F distance): 10, 16 or 28 bytes per pixel for 1, 2 or 3–4 lights. That is about 21, 33 or 58 MB at 1080p.\n\n**Redraws.** 4 depth passes per redrawn light face.\n\n**Profiling plan.** Time shadow layers, rays, average, temporal and shading separately. Vary light count, screen coverage, penumbra area and resolution.",
+  "risks": "- **All front lights black:** corner order or sign(h) is wrong. Run the fixture.\n- **Bright seam as a panel crosses the horizon:** the closing horizon edge is missing, or acos-like precision is failing near 180°.\n- **Wrong or lopsided highlights:** table axes, matrix component order or view-aligned tangent disagree with the fit. Try identity tables first.\n- **Self-shadow acne:** check the receiver-plane guard, standard or reversed depth, and map Y orientation. Visualise a single ray.\n- **Light leaking through thick objects, or false shadow behind thin ones:** single-layer maps have no thickness. Tune the 0.45 extension.\n- **Missing shadows at grazing sides:** the ray samples fall outside the map and are skipped. Visualise the skipped fraction.\n- **Nothing shadows behind a two-sided light:** back layers are off.\n- **Blotches or grid:** inspect raw rays, then each filter. Keep the filter stride a divisor of 4.\n- **Ghosting:** check previous-camera reprojection and history invalidation.\n- **Halos at edges or on glass:** inspect the distance and normal weights. Points absent from depth borrow the nearest similar surface.",
+  "fixture": "**Setup.** Receiver at the origin, N = V = +Z. White light with intensity 1 and range 10, centre (0,0,1), R = (1,0,0), U = (0,−1,0), so the front is −Z. Albedo 0.8, metallic 0, share 1.\n\n**Diffuse.**\n- h = −1, so it is the front side.\n- Unit corners are (±1,±1,1)/√3. Adjacent cosine is 1/3, θ = 1.230959, sinθ = 0.942809.\n- The factor θ/(2π sinθ) = 0.207798, and each |cross z| = 2/3.\n- Four edges give D = 0.554128.\n- The nearest distance is 1, so fade = 0.9999 and radiance = 0.999800.\n- Diffuse output = 0.8·0.554128·0.999800 = **0.443214**.\n\n**Specular with test tables** m = (1,0,0,1), E = 1, W = 0. S.z = 0.554128, M points along +Z, so miss = 0 and F = 0.04. Specular = 0.022161, and the total is **0.465375**.\n\n**Clipped case.** Visible quad from a vertical 2×2 panel at x=1, centred at z=0, facing −X: corners (1,±1,0) and (1,±1,1). The horizon edge contributes magnitude 0.25, the top edge opposes it with 0.138532, and the sides have zero Z. The form factor is **0.111468**.\n\n**Temporal.** now = 0.5 and history = 1 give e = 0.033570, a clamped value of 0.533570 and an output of **0.531892**.",
+  "test": "These are proposed tests and have not been executed.\n\n**Normal.**\n- Both fixture form factors and totals within 2e-4.\n- Compare the analytic diffuse result with Monte Carlo area sampling over random rectangles (within 1% once converged).\n\n**Boundary.**\n- A one-sided light seen from behind gives exactly 0. Two-sided gives the front value.\n- Nearest distance ≥ range gives 0.\n- A panel wholly below the surface gives 0 diffuse and specular.\n- A huge close panel approaches form factor 1.\n- V parallel to N produces no NaN.\n- Roughness 0 matches roughness √0.002.\n- A light without a shadow keeps share 1.\n\n**Shadow.**\n- With no casters, flat and tilted receivers give share ≥0.99.\n- A blocker covering the whole panel gives ≤0.01, within its modelled thickness.\n- A half blocker on a symmetric setup converges near 0.5. Compare against brute-force ray casting and record the bias rather than assume it is zero.\n- Moving the blocker toward the receiver sharpens the edge.\n\n**Regression.**\n- Sweep a panel through the horizon and check for jumps.\n- Resize, cut the camera and toggle shadows; the first frame must not use stale history.\n- Capture fixed-frame-index images for a square panel and both 4:1 strips.",
+  "evidence": [
+    {
+      "path": "packages/typegpu-kit/src/render/areaLights.ts",
+      "start": 144,
+      "end": 177,
+      "symbol": "addSide"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaLights.ts",
+      "start": 209,
+      "end": 229,
+      "symbol": "covered"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaLights.ts",
+      "start": 236,
+      "end": 287,
+      "symbol": "mirroredShare"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaLights.ts",
+      "start": 293,
+      "end": 330,
+      "symbol": "texelOf"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaLights.ts",
+      "start": 354,
+      "end": 410,
+      "symbol": "areaLightSum"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaShadow.ts",
+      "start": 187,
+      "end": 226,
+      "symbol": "place"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaShadow.ts",
+      "start": 269,
+      "end": 315,
+      "symbol": "walk"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaShadow.ts",
+      "start": 322,
+      "end": 378,
+      "symbol": "probe"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaSmooth.ts",
+      "start": 282,
+      "end": 335,
+      "symbol": "averaged"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaSmooth.ts",
+      "start": 338,
+      "end": 360,
+      "symbol": "BLEND"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaSmooth.ts",
+      "start": 394,
+      "end": 446,
+      "symbol": "advance"
+    },
+    {
+      "path": "packages/typegpu-kit/src/render/areaSmooth.ts",
+      "start": 480,
+      "end": 498,
+      "symbol": "history"
+    }
+  ],
+  "files": [
+    "packages/typegpu-kit/src/render/areaLights.ts#L144-L177",
+    "packages/typegpu-kit/src/render/areaLights.ts#L209-L229",
+    "packages/typegpu-kit/src/render/areaLights.ts#L236-L287",
+    "packages/typegpu-kit/src/render/areaLights.ts#L293-L330",
+    "packages/typegpu-kit/src/render/areaLights.ts#L354-L410",
+    "packages/typegpu-kit/src/render/areaShadow.ts#L187-L226",
+    "packages/typegpu-kit/src/render/areaShadow.ts#L269-L315",
+    "packages/typegpu-kit/src/render/areaShadow.ts#L322-L378",
+    "packages/typegpu-kit/src/render/areaSmooth.ts#L282-L335",
+    "packages/typegpu-kit/src/render/areaSmooth.ts#L338-L360",
+    "packages/typegpu-kit/src/render/areaSmooth.ts#L394-L446",
+    "packages/typegpu-kit/src/render/areaSmooth.ts#L480-L498"
+  ],
+  "blobs": {
+    "packages/typegpu-kit/src/render/areaLights.ts": "97aa3efcace9989cdb7c53e9cb39c9e6dd11a53c",
+    "packages/typegpu-kit/src/render/areaShadow.ts": "d282bd1bd6474c590f6918957ee4fb963da5f8ea",
+    "packages/typegpu-kit/src/render/areaSmooth.ts": "49d1369e1adb873289580a408c3af61321bb9930"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 26,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 12,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:58:46.194Z"
+  },
+  "brief": "In-engine view of a dark studio: one large glowing rectangular panel hangs tilted above a glossy floor, stretching a long reflection toward the camera, while a single matte sphere casts a soft shadow. Thin cyan overlay: a wireframe hemisphere centred on one floor point, four lines rising to the panel's corners, and the panel's shape projected onto the dome as a curved, filled patch. No text, numbers, logos or interface."
+}

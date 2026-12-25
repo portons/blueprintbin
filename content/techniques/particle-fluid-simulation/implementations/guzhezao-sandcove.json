@@ -1,0 +1,146 @@
+{
+  "id": "particle-fluid-simulation--guzhezao-sandcove",
+  "technique": "particle-fluid-simulation",
+  "variant": "Heightfield virtual-pipe shallow water",
+  "repo": "guzhezao/sandcove",
+  "sha": "17dc2910dc895ceeb7a39a0bbc88c33da928d1a5",
+  "tech": "TypeScript",
+  "license": "GPL-3.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "A GPU solver keeps a depth per cell and a signed flow rate per face, relaxes each rate toward a water-level difference, scales outflows so donors cannot overdraw, then moves volume between neighbours, with an optional driven sea strip.",
+  "needs": "You need a regular 2D grid, a terrain height field, and compute shaders or CPU arrays. Two state buffers and one persistent face buffer are required. A fixed timestep is assumed. The configuration values (flow rates, mobility depth, response time, damping, drying rate, wet reference, maximum depth, pour rate, step, substeps, grid size, domain size) are not in the supplied files. Values given below for them are proposals.",
+  "mechanism": "**Observed layout.** State per cell is (depth h in m, vx, vy in m/s, wetness in 0..1). The face record per cell is (qx toward +x, qy toward +y, donor scale s, unused). A rate q is depth per second (m/s), because q·dt is added directly to depth.\n\n**Geometry.** Cell centre = (cell + 0.5)·dx − L/2 on both axes. Terrain b is a bilinear, edge-clamped sample of a separate, possibly finer bed grid. Surface η = b + max(h,0). Sea cells instead take η from the tide function. The row count scales with the bed's aspect ratio, so a square grid is not guaranteed.\n\n**Face rate**, for faces toward +x and +y:\n- Donor depth is the depth of the cell with the higher η (ties go to the lower-index cell).\n- Target T = R·(η_a − η_b)·sqrt(clamp(h_donor/h_m, 0, 1)). R has units 1/s and switches to a second, tide-mode value when a sea is active.\n- β = 1 − exp(−dt/τ), and q = q_old + β(T − q_old).\n- Then q is zeroed if q>0 and η_a ≤ b_b, or if q<0 and η_b ≤ b_a.\n\nThe relaxed, stored rate acts as momentum: flow can continue briefly against the level difference. The block test stops it crossing terrain above the donor's water.\n\n**Bore forcing (+y faces only).** With surge speed U: carried = min(h_a, max(0, η_a − b_up)). Head H = sea(up) + 0.004 + U²/19.62, in metres. drive = clamp((H − max(η_a, η_up))/0.008, 0, 1). U·carried·drive/dx is added to T before relaxation. The drive fades as water piles up, so a wall is not pumped indefinitely.\n\n**Limiter.** For each cell, O is the sum of the magnitudes of outgoing rates over its four faces. If O > 1e-12, s = min(1, h/max(O·dt, 1e-12)); otherwise s = 1. Sea cells have s = 1.\n\n**Transfer.** Each face is scaled by its donor's s, and both neighbours use that same value. Interior exchange therefore conserves volume and stays non-negative. Then h' = max(h + (in − out)·dt, 0), pour·dt is added, and h' is capped at the maximum depth. The cap discards volume.\n\n**Velocity output.** On each axis, D is the plain sum of the signed transfers on the cell's two faces. Then u = D·dx/max(h', 2e-4) and v' = (v + 0.45(u − v))·exp(−damping·dt). In uniform flow, u is twice the face-average velocity because the sum is not halved. The rate and depth passes never read v, so it is an output only.\n\n**Wetness.** w' = max(smoothstep(0, w_ref, h'), max(w,0) − dry·dt).\n\n**Sea.** It applies when tide is on and y < shore. With phase φ = 1.496·t − 36.96·(y − shore) + 0.18·sin(19x):\n\nsea = level + A·(1.5·(0.5 + 0.5 sin φ)³ − 0.35).\n\nThe crest travels toward +y, with a period of about 4.20 s and a wavelength of about 0.170 m. A sea cell is overwritten with h = max(0, sea − b) and vx = 0. vy = drift + 3.5·A·sin(φ without the x wobble) + U. It uses the same wetness rule. The sea is an unlimited source and sink.\n\n**Pouring.** For each water contact, d = distance/max(radius, 1e-7), and the contribution is max(0, 1 − d²)²·pressure. The sum times the pour rate is a depth rate. Only the contact's start point is used.",
+  "differs": "Unlike WateryJS, which advances staggered face velocities with advection, gravity and drag, this solver has no velocity momentum equation. It relaxes a stored face flow rate toward a level-difference target, and cell velocity is only a derived output. It is much simpler than the listed particle and 3D grid methods, and cannot represent overturning water. Pick it for interactive sand-and-water scenes that need wet/dry fronts, barriers and a driven shoreline more than accurate wave dynamics.",
+  "contract": "**Owners.** The water solver owns two state buffers (16 bytes per cell, ping-ponged), one face buffer (16 bytes per cell) and a parameter block. The terrain owner supplies the current bed buffer, which the water only reads. All buffers persist across frames. Face rates must never be cleared between steps.\n\n**Coordinates and units.** The horizontal plane is (x, y), with +y shoreward. Heights, depths and positions are in metres.\n\n**Boundaries.** Faces leaving the grid carry zero rate, so the outer edges are closed walls. Neighbour and bed lookups clamp to the edge.\n\n**Output.** The newest state buffer, a flag saying which one it is, and a revision counter. Reset zeroes both state buffers and the face buffer.",
+  "steps": [
+    "Allocate state A, state B and the face buffer, all zeroed. Write the bilinear bed sampler and the cell-centre mapping. Add η(cell), with the sea override.",
+    "Rates pass: from the current state and old face record, compute the donor, target, relaxation and blocking for the +x and +y faces. Write qx and qy and keep s. Set rates on outer faces to zero.",
+    "Limiter pass, run only after all rates are written: sum each cell's outgoing magnitudes, including the negative rates stored by its left and lower neighbours. Write only s.",
+    "Update pass: apply donor-scaled transfers on all four faces. Then clamp, pour, cap, and compute velocity and wetness. Write the other state buffer and swap.",
+    "Add sea forcing: the tide function, sea-cell overwrite, s = 1 in sea cells and the optional bore term.",
+    "Add substepping, reset and debug totals for volume, minimum depth and maximum rate."
+  ],
+  "integration": "**Observed update order.** For each substep: rates, then limiter, then update, then swap state. All run in one compute pass against one selected bed buffer. Each dispatch must see the previous one's writes. In a CPU or other API port, insert barriers.\n\n**Timestep.** Without a tide there is one substep. With a tide there are several, and dt = step/substeps. Parameters are uploaded before encoding. Shader workgroups are 8×8, with out-of-range invocations returning early.\n\n**Proposed initial values** (not observed): 256×256, L = 1 m, step 1/60 s, 2 tide substeps, R = 8 /s (12 with tide), τ = 0.05 s, h_m = 0.004 m, damping 1 /s, w_ref = 0.002 m, dry rate 0.1 /s, maximum depth 0.2 m, pour rate 0.05 m/s.\n\n**Derived stability guide.** This is a linearised analysis of a flat, fully mobile, unlimited grid, not a source rule. The worst checkerboard mode is stable when dt·R < (4 − 2β)/(8β). Tune R below this bound. If pools oscillate, lower dt or R.\n\n**Connecting outputs.** Render the surface as b + h. Hide or fade water at tiny h. Use wetness to darken the bed, and velocity for foam or particle drift. If you want physical velocity, halve D; that is a proposed change.\n\n**Fallback** (proposed): if any value is non-finite, reset all three buffers. Without a sea, set A, U and the tide flag to zero.",
+  "cost": "**Memory, derived.** Water buffers use 48 bytes per cell. At the proposed 65,536 cells that is 3 MiB, excluding the bed and parameters.\n\n**Work per substep.** Three dispatches over N cells; at 256×256 each is 1,024 workgroups. The rates pass samples the bed bilinearly several times per cell, and each sample makes four reads. It is likely the heaviest pass. The update pass also loops over pour contacts.\n\n**Profiling plan.** Time the three passes separately with GPU timestamps. Compare tide on and off, 128² and 256², and zero and maximum contacts. If bed sampling dominates, cache b once per water cell whenever the bed changes. That cache is a proposal. No timing was measured.",
+  "risks": "- **Checkerboard ripples:** dt·R is too large for the relaxation. Log alternating-sign depth differences, then reduce R or dt.\n- **Volume drifts:** check for the sea, pouring and the depth cap first. Otherwise check that both sides of a face use the donor's s.\n- **Water climbs or leaks through walls:** check the block test, and that b is sampled at the water cell centre. Walls thinner than dx can be missed.\n- **Stale momentum surges:** the limiter never writes the reduced transfer back into q. Plot q against q·s. Writing it back would be a proposed change.\n- **Velocity spikes in thin films:** the denominator floor is only 2e-4 m. Fade velocity effects by depth.\n- **Flow speed depends on grid size:** the target rate has no dx factor. Retune R after changing resolution.\n- **Sea rows misplaced on non-square grids:** y uses the same −L/2 offset as x. Check the shore value against cell-centre coordinates.",
+  "fixture": "**Setup.** Two cells along x, flat bed b = 0, no tide, no pouring. dx = 0.01, dt = 0.01, R = 10, h_m = 0.01, τ = dt/ln 2 (so β = 0.5), damping 0. Cell A has h = 0.02, cell B has h = 0, and all rates and velocities are zero.\n\n**Step 1.** T = 10·0.02·1 = 0.2, so q = 0.1. It is not blocked. For A, O·dt = 0.001 < h, so s = 1. Result: h_A = 0.019 and h_B = 0.001. u_A = 0.1·0.01/0.019 = 0.052632 and u_B = 1.0, so vx_A = 0.023684 and vx_B = 0.45.\n\n**Step 2.** T = 10·0.018·1 = 0.18, so q = 0.14 and s = 1. Result: h_A = 0.0176, h_B = 0.0024 and vx_A ≈ 0.048822. Total depth stays 0.02.\n\n**Limiter case.** h_A = 0.0005, h_B = 0, old q = 0.2. T = 10·0.0005·sqrt(0.05) = 0.001118, so q = 0.100559. s = 0.0005/0.00100559 = 0.497221, and the transfer is q·s = 0.05. Result: h_A = 0 and h_B = 0.0005.",
+  "test": "These are proposed checks; none has been run.\n- **Fixture:** match all values within 1e-6 in float32.\n- **Lake at rest:** uneven submerged bed, equal η, zero rates. After 1,000 steps depths change by less than 1e-6 m.\n- **Dry wall:** water level below an adjacent dry crest. The crest cell stays at zero and that face rate stays zero.\n- **Conservation:** closed basin, random bed and depths, no sea, pour or cap hits. Relative volume error stays below 1e-4 over 1,000 steps and depth is never negative.\n- **Donor with four outlets:** total removed never exceeds its content, within rounding.\n- **Mirror:** swap the initial condition left to right with the bore off. Depths mirror within 1e-6.\n- **Sea:** at sampled times, sea depth equals max(0, sea − b). One period later, with drift and U fixed, it repeats.\n- **Stability regression:** seed a 1e-4 m checkerboard at the chosen dt and R. Its amplitude must decay.",
+  "evidence": [
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 38,
+      "end": 57,
+      "symbol": "bedHeightAt"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 58,
+      "end": 70,
+      "symbol": "seaLevel"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 71,
+      "end": 83,
+      "symbol": "pipeRate"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 84,
+      "end": 93,
+      "symbol": "blockedRate"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 94,
+      "end": 110,
+      "symbol": "pourAt"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 112,
+      "end": 153,
+      "symbol": "boreHead"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 155,
+      "end": 178,
+      "symbol": "outflow"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 187,
+      "end": 243,
+      "symbol": "inflow"
+    },
+    {
+      "path": "src/simulation/water-shaders.ts",
+      "start": 245,
+      "end": 273,
+      "symbol": "nextDepth"
+    },
+    {
+      "path": "src/simulation/water-solver.ts",
+      "start": 45,
+      "end": 57,
+      "symbol": "byteLength"
+    },
+    {
+      "path": "src/simulation/water-solver.ts",
+      "start": 91,
+      "end": 112,
+      "symbol": "writeParams"
+    },
+    {
+      "path": "src/simulation/water-solver.ts",
+      "start": 121,
+      "end": 133,
+      "symbol": "encodeClear"
+    },
+    {
+      "path": "src/simulation/water-solver.ts",
+      "start": 140,
+      "end": 157,
+      "symbol": "substeps"
+    }
+  ],
+  "files": [
+    "src/simulation/water-shaders.ts#L38-L57",
+    "src/simulation/water-shaders.ts#L58-L70",
+    "src/simulation/water-shaders.ts#L71-L83",
+    "src/simulation/water-shaders.ts#L84-L93",
+    "src/simulation/water-shaders.ts#L94-L110",
+    "src/simulation/water-shaders.ts#L112-L153",
+    "src/simulation/water-shaders.ts#L155-L178",
+    "src/simulation/water-shaders.ts#L187-L243",
+    "src/simulation/water-shaders.ts#L245-L273",
+    "src/simulation/water-solver.ts#L45-L57",
+    "src/simulation/water-solver.ts#L91-L112",
+    "src/simulation/water-solver.ts#L121-L133",
+    "src/simulation/water-solver.ts#L140-L157"
+  ],
+  "blobs": {
+    "src/simulation/water-shaders.ts": "b3248e4401533b3d6f6f44618c61dcd77c7f8e8a",
+    "src/simulation/water-solver.ts": "876c5a333179203fbd17911a7f1649f5eaa99211"
+  },
+  "verify": {
+    "score": 0.963,
+    "supported": 26,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "integration",
+        "claim": "With a tide there are several substeps.",
+        "verdict": "unsupported",
+        "note": "The count is taken from WATER.tideSubsteps, whose value is not in the supplied lines."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:56:24.620Z"
+  },
+  "brief": "In-engine three-quarter view: a bright turquoise surge spills from a raised pool down a sandy gully and splits around one dark boulder, leaving wet sand behind. Slice the foreground open to reveal water as square columns of differing heights on the uneven bed. Thin white overlay: the cell grid, plus short arrows across shared column faces, pointing from higher surface to lower, longer for bigger drops. None cross ground standing above the water. No text or interface."
+}

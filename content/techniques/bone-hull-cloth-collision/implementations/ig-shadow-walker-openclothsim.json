@@ -1,0 +1,146 @@
+{
+  "id": "bone-hull-cloth-collision--ig-shadow-walker-openclothsim",
+  "technique": "bone-hull-cloth-collision",
+  "variant": "Entry-face pushout from skin hulls",
+  "repo": "ig-shadow-walker/openClothSim",
+  "sha": "543e9c44d290912153a986ee0f9b77e4f91f7b5a",
+  "tech": "TypeScript",
+  "license": "Apache-2.0",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each bone carries a 64-plane convex hull of its skin, and cloth handles and triangle centroids found inside are pushed out through the face their path entered by, falling back to the nearest face.",
+  "needs": "You need:\n- A position-based cloth solver with point masses (handles), current and previous positions, and held (kinematic) points.\n- A triangle list over the handles.\n- A skinned mesh with up to four bone weights per vertex and inverse bind matrices.\n- Per-bone world matrices: column-major 4×4, translation in elements 12–14, rotation times uniform scale s.\n\nThe upstream scale-extraction and triangle-building helpers were not supplied. As a proposal, take s as the length of the first matrix column and use your cloth mesh triangles.",
+  "mechanism": "**Why it works.** A convex solid is an intersection of half-spaces n_f·p ≤ r_f. Containment is one maximum: v(p) = max_f(n_f·p − r_f), negative inside. The arg-max face is the nearest way out. After deep motion, however, the nearest way out can be the far side. Clipping the path from the old position to the new one against the planes recovers the face crossed going in. Both endpoints are expressed in the hull's own space, each with the matrix of its own time, so bone motion counts as relative motion.\n\n**Hull build (observed).**\n- There are 64 directions on a golden-angle spiral: y_i = 1 − 2(i+0.5)/64, ρ = √(1−y²), angle i·π(3−√5), n = (cos·ρ, y, sin·ρ).\n- Points are drawn toward their mean by 0.99. Then r_f is the maximum of n_f·p.\n- A bounding sphere uses the same mean as centre and the farthest drawn-in point as radius.\n- A vertex belongs to its highest-weight bone. Among each vertex's 6 nearest vertices, those belonging to other bones are lent to its bone's hull, which closes joint gaps.\n- Bones with fewer than 24 own points are skipped. So are bones whose own-plus-lent bind-space bounding-box diagonal is under 0.072 m.\n- At most 80 hulls are kept, those with the most points.\n- Head-hierarchy vertices well below the shoulders are excluded as hair (details in body.ts). Worn underlayers can enlarge hulls.\n\n**Allowed depth.** At garment creation, v is recorded per hull for each handle and each triangle centroid (m; +∞ if never fitted). The target is least = min(c, m − c), where c = 0.012 m converted to hull units. Geometry authored inside is therefore not ejected.\n\n**Entry face.** For each plane, va = n·a − r − least and vb = n·b − r − least.\n- If va ≥ 0 and vb ≥ 0, there is no hit.\n- If va ≥ 0 only, t = va/(va−vb) is an entry. Keep the largest t and its face.\n- If vb ≥ 0 only, the same t is an exit. Keep the smallest and its face.\n- Reject if there is no entry (the start was inside) or if enter > leave.\n- If the end point is already outside (v(b) ≥ least), accept only a true pass-through: an exit face exists and n_in·n_out < 0. This ignores clipped corners.\n\n**Handle pass.** Candidates are handles inside the world sphere (radius + c)·s. A handle outside it is still tested if this step's segment from previous to current position crosses the sphere. With no entry face, a handle with v < least uses the arg-max face. The push is least − (n·b − r) along n, applied if positive. Solids are processed one after another on the updated positions.\n\n**Between handles.** Only triangle centroids are tested, and only those currently inside the sphere.\n- The face that last reported the centroid outside is tried first as a cheap rejection.\n- For an inside centroid, take its arg-max face F. Each corner's arg-max normal must satisfy n_corner·n_F > 0.3. Otherwise the triangle is a fold wrapped around the hull and is left alone.\n- An entry face from the previous centroid, if found, replaces F (no pass-through requirement).\n- The same full push vector is added to every non-held corner.\n\n**Ground.** The pushout routine ends by raising every non-held handle to at least ground + 0.012 m, whether or not the centroid pass is enabled.",
+  "contract": "**Hull.** 64 shared unit normals, 64 reaches, and a sphere centre and radius, all in bone space. It is built once and owned by the body.\n\n**World transform.**\n- local = (sR)ᵀ(world − T)/s².\n- A local push vector returns to world as (sR)·w.\n- Lengths in hull space are world lengths divided by s, so c = 0.012·metre/s, where metre is scene units per metre.\n\n**Solver-owned state.**\n- Positions `at` and `prev`.\n- Made depths, sized solids × handles and solids × triangles, initialised to +∞.\n- Cached side index per solid and triangle.\n- Touched flags and interpolated solid matrices.\n\n**Input.** Current matrices, the matrices of the previous substep, and an optional ground height (world Y up).\n\n**Output.** Corrected `at` and touched flags.\n\n**Boundaries.**\n- Held handles never move.\n- Solids with s ≤ 1e-12 are skipped.\n- Without history (reset), only the nearest face is used.\n- Triangles with all three corners held are dropped.\n- The upstream arm-specific exclusions are optional and omitted here.",
+  "steps": [
+    "Build the 64 normals. For each bone, gather own and lent vertices, transform them by the inverse bind matrix, shrink by 0.99 about their mean, and compute reaches and the sphere. Apply the size, count and cap filters.",
+    "Implement v(p), returning the value and arg-max face, and the segment entry-face clip with its `through` flag. Unit-test both on a 6-plane box.",
+    "Implement the handle pass: sphere and swept-sphere rejection, local endpoints using old and new matrices, allowed depth, entry face, nearest-face fallback and push.",
+    "Append the ground clamp at the end of the routine, outside any centroid-pass condition.",
+    "Add the optional centroid pass: recompute all centroids at entry, refresh the adjacent ones whenever a handle moves, and apply the 0.3 corner filter.",
+    "Add fit (record made depths from bone-space rest placements), matrix interpolation across substeps, and friction on touched handles."
+  ],
+  "integration": "**Frame timing (observed).**\n- span = min(dt, 0.1 s).\n- steps = clamp(ceil(span/(1/240) − 1e-6), 1, 8), and h = span/steps.\n- Body targets and hull matrices are linearly interpolated, element by element, over the substeps.\n- A target jumping more than 0.75 m in a frame resets the cloth.\n- A reset places cloth on the targets and runs the full pushout with no history.\n\n**Substep order (observed).**\n1. Set prev = at. Held handles snap to their targets. Free handles integrate with body velocity b: v = (b + (v−b)·e^(−drag·h))·e^(−0.15h). Then subtract g·gravity·metre·h from v_y and set at += v·h.\n2. Run pushout with the centroid pass off. This does handle collision and the ground clamp.\n3. Run one pass of stretch constraints, then bend constraints.\n4. Apply tether and anchor limits.\n5. Clear the touched flags.\n6. Run pushout with the centroid pass on. This does handle collision, centroids and the ground clamp. Upstream arm probes run just before and after it.\n7. Set v = (at − prev)/h. For touched handles, v = b + (v−b)·(1 − 0.6·friction), with friction clamped to 0–1.\n\nBecause of step 5, contacts seen only in step 2 cause no friction. In both collision calls the path starts at the substep's start and uses the previous substep's matrices.\n\n**Damping.** drag = 0.6 + 8.4·damping, per second.\n\n**Proposed, not observed.**\n- Keep clearance 12 mm, the 0.3 alignment threshold and 240 Hz as starting values.\n- Tune clearance upward only if the rendered mesh pokes through.\n- Skip a solid with non-finite matrices.\n- Connect the output by skinning the render mesh to the handles. Upstream's handle-rotation fit is not needed for collision.",
+  "cost": "**Assumptions.** N = 500 handles, T = 900 triangles, C = 20 solids, 4 substeps (a 60 Hz frame).\n\n**Broad phase per frame.**\n- Handle tests: 4 substeps × 2 calls × 20 × 500 = 80,000.\n- Centroid tests: 4 × 20 × 900 = 72,000.\n\n**Narrow phase.** Assume 10% of each are candidates.\n- Handles: 8,000 candidates × at most (64 + 2×64) = 192 plane dot products, about 1.5 million.\n- Centroids: a cached hit costs one dot product. The worst case is 1 + 64 + 192 (corners) + 128 (entry) = 385, so 7,200 candidates give about 2.8 million.\n\n**Memory.**\n- Handle made depths (float32): 40 KB.\n- Triangle made depths: 72 KB.\n- Cached sides (bytes): 18 KB.\n- Each hull's reaches: 256 B. Shared normals: 768 B.\n\nThese are operation counts, not timings.\n\n**Profiling plan.** Count candidates, cache hits, entry-face successes and fallbacks per frame. Time the two calls separately. If the cost is too high, reduce the solid count before reducing planes.",
+  "risks": "- **Cloth emerges behind a limb.** The entry test is failing: previous positions transformed with the current matrix, or a start already inside. Log fallback counts and visualise both local endpoints.\n- **Cloth snaps across a limb on a graze.** The pass-through opposing-normal check is missing.\n- **Fabric cuts between handles.** Centroids are the only interior samples, edges are not tested, and the centroid broad phase is not swept. Use a finer net or add samples.\n- **A fold is yanked to one side.** The corner alignment filter is missing.\n- **Jitter at rest.** Made depths were not fitted, or the hulls jump once per frame instead of interpolating.\n- **Gap or float over hollows.** A convex hull is fuller than concave skin. Split the bone or accept it.\n- **Sinking at joints.** Lent vertices are missing.\n- **Errors with scaled bones.** The inverse formula assumes uniform scale without shear. Element-wise matrix interpolation also slightly shrinks fast rotations.\n- **A push from one solid lands in another.** Passes are sequential with no joint solve. Draw overlapping hulls.",
+  "fixture": "**Setup.** A test box stands in for the 64 planes: normals ±x, ±y, ±z with reaches x = 0.1, y = 0.5, z = 0.1. Identity matrices, metre = 1, unfitted, so least = 0.012. The sphere is centred at the origin with radius √0.27 ≈ 0.520. Previous position (0.02, 0, 0.2), current (0.02, 0, −0.05).\n\n**Intermediates.**\n- v(current): −z gives 0.05 − 0.1 = −0.05, the maximum. Nearest-face exit would therefore be the back.\n- +z plane: va = 0.2 − 0.112 = 0.088 and vb = −0.05 − 0.112 = −0.162, so entry t = 0.352.\n- No other plane has an endpoint at or above zero, so the entry face is +z.\n- push = 0.012 − (−0.05 − 0.1) = 0.162.\n\n**Expected.** (0.02, 0, 0.112), touched. With no history the result would instead be (0.02, 0, −0.112).\n\n**Pass-through.** With current z = −0.2: v = 0.1, entry t = 0.22 (+z), exit t = 0.78 (−z), normal dot = −1. push = 0.312, giving z = 0.112.",
+  "test": "These values are hand-derived and have not been executed. Use a tolerance of 1e-6 in doubles.\n\n**Normal.** Both fixture cases give z = 0.112.\n\n**Moving hull.** Hold the point at (0.02, 0, 0) and move the box translation from (0, 0, −0.2) to (0, 0, 0.05). Expect z = 0.162.\n\n**Graze.** Go from (0.05, 0, 0.15) to (0.15, 0, 0.05). Entry t = 0.38 (+z), exit t = 0.62 (+x), normal dot = 0, so no entry face is returned. The end is outside, so the point is unchanged.\n\n**Made inside.** m = 0.005 gives least = −0.007. A history-free point at (0, 0, 0.08) has v = −0.02 and moves to z = 0.093.\n\n**Centroid in isolation.** Three free corners at z = 0.05, near x = y = 0, with no history. Each moves by 0.062 to z = 0.112. With one corner held, only the other two move.\n\n**Ground regression.** With the centroid pass off, ground = 0 and a free handle at y = −0.1 far from all solids, expect y = 0.012 and touched. A held handle stays put.\n\n**Hull.** Every shrunk input point satisfies v ≤ 1e-6 for its hull.\n\n**Acceptance.** All exact cases pass. In a repeated leg-lift animation, no handle that began a substep outside a single isolated hull ends the collision call deeper than its allowed depth.",
+  "evidence": [
+    {
+      "path": "threejs/src/core/solids.ts",
+      "start": 20,
+      "end": 34,
+      "symbol": "sphereDirections"
+    },
+    {
+      "path": "threejs/src/core/solids.ts",
+      "start": 36,
+      "end": 64,
+      "symbol": "solidFromPoints"
+    },
+    {
+      "path": "threejs/src/core/body.ts",
+      "start": 79,
+      "end": 110,
+      "symbol": "lent"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 230,
+      "end": 243,
+      "symbol": "outsideOf"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 250,
+      "end": 285,
+      "symbol": "entryFace"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 304,
+      "end": 360,
+      "symbol": "pushOutOfSolids"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 361,
+      "end": 393,
+      "symbol": "invBefore"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 394,
+      "end": 443,
+      "symbol": "middleSide"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 444,
+      "end": 482,
+      "symbol": "findMiddlesRound"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 483,
+      "end": 492,
+      "symbol": "floor"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 558,
+      "end": 599,
+      "symbol": "pushOutOfSolids"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 620,
+      "end": 638,
+      "symbol": "touched"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 757,
+      "end": 782,
+      "symbol": "solidsStep"
+    },
+    {
+      "path": "threejs/src/core/solver.ts",
+      "start": 786,
+      "end": 804,
+      "symbol": "madeOutside"
+    }
+  ],
+  "files": [
+    "threejs/src/core/solids.ts#L20-L34",
+    "threejs/src/core/solids.ts#L36-L64",
+    "threejs/src/core/body.ts#L79-L110",
+    "threejs/src/core/solver.ts#L230-L243",
+    "threejs/src/core/solver.ts#L250-L285",
+    "threejs/src/core/solver.ts#L304-L360",
+    "threejs/src/core/solver.ts#L361-L393",
+    "threejs/src/core/solver.ts#L394-L443",
+    "threejs/src/core/solver.ts#L444-L482",
+    "threejs/src/core/solver.ts#L483-L492",
+    "threejs/src/core/solver.ts#L558-L599",
+    "threejs/src/core/solver.ts#L620-L638",
+    "threejs/src/core/solver.ts#L757-L782",
+    "threejs/src/core/solver.ts#L786-L804"
+  ],
+  "blobs": {
+    "threejs/src/core/solver.ts": "698d0d326d13836b55c66ceb89709d1453ee20bf",
+    "threejs/src/core/solids.ts": "d82b9665f89f13e451abd2fc6aa58cce660edb7f",
+    "threejs/src/core/body.ts": "daa9090cbbeac9405061099e35c2c972eb235fda"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 28,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:51:27.876Z"
+  },
+  "brief": "Close in-engine view of a game character mid-kick, thigh lifting a heavy crimson skirt that drapes cleanly over it. Around the thigh, a thin cyan faceted hull. One highlighted cloth point trails a dashed path that enters through a glowing front facet and ends deep near the back. A bold amber arrow carries it back out through that same facet. A faint broken grey arrow toward the closer rear face marks the rejected shortcut. Plain dark background."
+}

@@ -1,0 +1,207 @@
+{
+  "id": "caustic-photon-mapping--lampmaker-shadytracer",
+  "technique": "caustic-photon-mapping",
+  "variant": "Guided photon emission with SPPM",
+  "repo": "lampmaker/ShadyTracer",
+  "sha": "3cca824be81626aec642fc2b46fd1afdd9926d91",
+  "tech": "JavaScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Trace a sample's photons first, from a learned emission density, connect directly seen caustics to the camera, and store the rest in a hashed photon map with a shrinking radius for surfaces seen through glass or in mirrors.",
+  "needs": "You need:\n- A path tracer with ray intersection, a BSDF that can be both sampled and evaluated, and delta (mirror or clear-glass) flags.\n- A pinhole camera and a shadow query.\n- Atomic add and exchange on shared memory, or any single-threaded equivalent.\n- A distant sun, or emissive geometry.\n\nThe upstream is a WebGPU wavefront renderer. None of its buffers or kernels are required.",
+  "mechanism": "**Why two consumers.** Call a diffuse or glossy surface D and a mirror or clear-glass event S.\n- A directly seen caustic (light, S+, D, camera) is easy from the light: connect the photon at D to the camera.\n- The same D seen through glass (light, S+, D, S+, camera) cannot be connected by a straight ray. Store the photon at D. A camera path that has seen only S events gathers nearby photons there.\n\n**Ownership.** Each path class is counted by one side only.\n- A photon keeps a 2-bit state: 0 while every event is delta, 3 (out) after anything else. It also has a flag for at least one delta event.\n- A camera path at its first surface gets state 1 for a delta, else 0. State 1 stays through deltas and becomes 2 at an evaluable bounce. A delta from 2 or 3 gives 3. Anything else gives 0.\n- Camera paths gather at state 1.\n- The source comments say the camera side then drops light the map's photons deliver. Emitter hits check a `lensOwned` predicate whose body was not supplied. Reading it as state 3 is an inference.\n- A camera path of the directly-seen-caustic class also omits the sun disc on escape, within the area the photons cover.\n\n**Exception.** A collimated or faceless light, which camera paths cannot hit, has its photons stored at every suitable surface after any history. Each such record is flagged.\n\n**Gather.** L = Σ w · f(l, v) · Φ / (π r²). Here f is the BSDF without cosine, Φ is photon power, and w is the subsampling weight. Each sample is biased by the blur. The radius schedule r_k² = r_1² · Π_{i<k} (i+α)/(i+1), with α = 2/3, makes the average consistent without per-pixel statistics.\n\n**Guided sun emission.** A square of half-size R, perpendicular to the sun axis s, is divided into G×G cells. A row is drawn from a marginal CDF, then a column from that row's CDF, then a uniform point in the cell. Direction ω is drawn in the solar cone. Flux is L_sun(ω) · cosθ · Ω / (N · p_area), where p_area = P_cell / cellSize² and cosθ = max(ω·s, 1e-4). Dividing by the density actually used keeps the estimate unbiased for any density that is positive wherever light matters.\n\n**Learning.** Each emitted photon increments `emitted[cell]`. In the supplied code, a queued camera connection increments `hit[cell]`. No credit from photon-map gathers was seen. Source comments say the rebuild uses hits/emitted, halves both counts, and mixes in a uniform floor. The rebuild body, grid size and floor value were not supplied.\n\n**Glowing surfaces.** Emitters are discovered as boxes when camera paths hit them. A box is chosen with probability P proportional to brightness × radius². A direction is uniform on the sphere and a point is uniform on the perpendicular disc of the bounding sphere (radius ρ). A probe starts at the far end of that chord and travels back. The line density weight is 1/(4π²ρ²). The code that turns a probe hit into a photon was not supplied.",
+  "contract": "**Units.** Positions and radii are in metres. Directions are unit vectors in world space. Photon power is RGB flux = path radiance field × throughput × transmittance of the last leg. Gather output is radiance.\n\n**Record (observed, 11 words = 44 bytes).**\n- Position, 3 floats.\n- Power, 3 floats.\n- Incoming direction (the negated ray direction), octahedral 2×16-bit snorm.\n- Surface normal turned toward the photon, same encoding.\n- Next index in the cell list.\n- Flags word: bits 0–15 hold b = surfaces so far including this one; bits 16 and up hold the sub-list number; bit 31 means \"use all lobes\"; bit 30 marks a volume record. Volumes are omitted here.\n- Next index in the sub-list.\n\nList links are index+1, and 0 means empty.\n\n**Grid.** Cell size is 2r. The hash XORs the 32-bit wrapping products i·73856093, j·19349663 and k·83492791, then masks to 2^20 entries. The sub-list hash also XORs (s+1)·0x9E3779B1 before masking. There are three tables (cell heads, cell counts, sub-list heads) after a 4-word header.\n\n**Lifetime.** Heads, counts and records are valid for one sample. The stored keep probability and demand survive the clear. The emission CDF is read-only during a sample and rebuilt only between samples.\n\n**Capacity (observed).** 2,000,000 records × max(1, pixels/(1920·1080)).\n\n**Outputs.** Camera connections go to a splat image, added once per sample. Gathers add throughput × transmittance × L to the camera path, whose pixel is averaged over camera paths.",
+  "steps": [
+    "**Emitter and guide.** Proposed: G = 64 and floor λ = 0.1. Start with a uniform CDF. Sample as described under mechanism. Start the ray at q + ω·(Rscene − q·s)/(ω·s), where q = x·b1 + y·b2 is relative to the scene centre, and send it along −ω. Set the last entry of every CDF exactly to 1.",
+    "**Proposed glowing-surface photons.** At a probe's first hit x with emission Le toward ω, emit a photon from x along ω with flux Le·4π²ρ²/(P·N_probes). Accept it only if x lies in the chosen box's own voxel, so overlapping bounding spheres cannot count a point twice. The listed boxes must enclose all emitters you want to sample. Emitters not listed must stay with camera paths.",
+    "**Photon walk and direct connection.** Follow Fresnel and Snell or your BSDF. At the first evaluable surface after S+, project the point to the pixel and shadow-test it. Splat Φ·f·G/A_px, where G = |n·v|·dist/z³ and A_px = 4·fx·fy/(width·height). Here z is view-axis depth and fx, fy are the half-extents of the image plane at distance 1. Credit the cell. Do not connect on a pass whose shadow ray would never be traced.",
+    "**Store.** Apply the gates in integration. Draw two uniforms. Reject if keep < 1 and u1 ≥ keep. Divide power by keep. Atomically take an index and drop the record if it is at or past capacity. Choose sub-list min(31, floor(32·u2)). Increment the cell count. Atomically exchange index+1 into both list heads and save the old heads as next links.",
+    "**Gather.** Set g = pos/cell and c0 = floor(g). On each axis the neighbour is +1 if frac(g) ≥ 0.5, else −1. Visit those 8 cells. Let share = max(1, floor(budget/8)) and n = the cell's count. If n ≤ share, walk the cell list with m = 32 and w = 1. Otherwise m = max(1, floor(32·share/n)) and w = 32/m; walk m consecutive sub-lists (mod 32) from a random start. Accept a record only if it really lies in the visited cell, belongs to the walked sub-list (when subsampling), and passes the tests below. Stop at 8·budget visits and count that event.",
+    "**Sample loop and rebuild.** Plan keep, clear the grid, run all photon work, then all camera work, then resolve. Rebuild the CDF between samples."
+  ],
+  "integration": "**Order (observed).** Every photon batch of a sample lands before any camera batch. When splitting N items into K batches, batch k gets floor(N(k+1)/K) − floor(Nk/K). Divide photon power by the whole sample's count, not the batch's.\n\n**Store gates for ordinary photons in the full renderer.**\n- It is a photon and not a probe.\n- It has at least one delta event and state 0.\n- `bounces + 2 <= maxbounce`. With b = bounces+1 this is b+1 ≤ maxbounce, that is, b < maxbounce. `bounces` excludes the current surface.\n- If a diffuse-bounce cap is set, diffuse+1 ≤ cap.\n- The hit is not leaving a solid, the material is not emissive, and power luminance is positive (weights 0.2126, 0.7152, 0.0722).\n\nFaceless or collimated lights skip the history test.\n\n**Surface evaluability (observed).** A surface passes if (1−metallic)·(1−refractShare) > 0, or if roughness² ≥ a floor. The floor depends on who asks:\n- Ordinary photons use `LT_MIN_ALPHA`.\n- Camera rays and faceless-light photons use `ALPHA_MIN`.\n\nA source comment describes the glossy connection floor as alpha 0.05. Neither constant's definition was supplied. Proposed values: LT_MIN_ALPHA = 0.05 and ALPHA_MIN = 1e-3.\n\nDuring the gather, glossy lobes are evaluated from LT_MIN_ALPHA for ordinary records. Flagged records pass a floor of 0, and delta lobes are still excluded.\n\n**Record tests.**\n- distance² ≤ r².\n- record normal · gather normal ≥ 0.9.\n- bc + b ≤ maxbounce + 1, with bc = camera bounces + 1.\n\nThe camera ray must be at state 1 and not a probe or emitter-seeking ray.\n\n**Index of refraction.** The source divides L by n², where n is the index of the camera ray's medium, because its refraction weights omit n². Skip this if your camera throughput already includes that factor.\n\n**Keep planning (observed).** Do this before clearing the counter. demand = previous raw store count / previous keep, or a guess for a fresh map. keep = min(1, 0.85·capacity/demand), and 1 if either is not positive. Use budget 512.\n\n**Radius.** A source comment says the radius is set in pixels at the focus distance; the host formula was not supplied. Proposed: r_1 = 2 · (2·d_focus·fy/rows). Restart k at 1 whenever the image resets.\n\n**Proposed CDF rebuild.** Set q = hit/max(emitted,1). Then p = (1−λ)·q/Σq + λ/G², or uniform if Σq = 0. Build the row marginals and conditionals from p, then halve both counters. Rebuild every 4 samples.\n\n**Proposed learning extension.** Connections alone ignore caustics seen only through glass. Keep each record's emission cell in an extra word. On the first accepted gather of a record, set a used flag atomically and increment `hit[cell]`.\n\n**Proposed fallback.** When the map is off, disable its camera-side exclusion too, so ordinary path tracing counts that light. If no camera ray gathered in a sample, you may turn the map off and probe again every 16 samples; the source comments describe that interval. When the sun is absent, skip sun emission. With no listed emitters, skip probes.",
+  "cost": "**Memory.** Records are 44·C bytes: 88 MB at C = 2·10^6. Heads are (4 + 3·2^20)·4 = 12,582,928 bytes. Add 4 plan words, the emission CDF and two G² counters.\n\n**Store.** Each kept store does two atomic adds, two exchanges and 11 word writes.\n\n**Gather.** Each gather reads 8 cell counts and walks records. Ignoring hash collisions, the expected walk per cell is at most about share (64) while n ≤ 32·share = 2048. Above that, only one sub-list is walked, and its expected length n/32 grows with n. The hard limit is 4096 visits per gather.\n\nTotal work is about photons × bounces + gathers × (8 + visited records) + learning rebuild O(G²).\n\n**Profiling plan.** Measure the photon pass, camera pass and rebuild separately. Log demand, keep, overflow drops, hard-cap hits and mean visits. Compare guided and uniform emission at equal time. No performance was measured for this guide.",
+  "risks": "- **Dark patches where photons are dense.** Records are overflowing or the gather is hitting the hard cap. Check both counters, then raise capacity or budget. Subsampling and roulette are unbiased in linear space, but noise can still look darker after tone mapping.\n- **Image too bright through glass.** Both the camera path and the map count the class. Render each alone and check the states.\n- **Missing light through glass.** The camera excludes paths while photons did not run or could not reach them. Tie exclusion to the same per-source flags, bounce caps and coverage area.\n- **Light leaking across edges.** Check the normal test and radius. Coplanar thin walls can still leak.\n- **Energy changes with guiding.** The CDF changed during a sample, or the pdf does not match the sampled CDF. Freeze it and compare with uniform emission.\n- **Rare bright speckles.** The floor λ is too low or counts are too few.\n- **Records on mirrors contributing nothing.** The delta test compares roughness instead of roughness² with the floor.",
+  "fixture": "**Gather.** Use r = 0.1, cell 0.2, x = (0.31, 0.05, 0.02), normal +z, camera bounces = 2 (bc = 3), maxbounce = 6, and a plain Lambertian with albedo 0.5, so f = 0.5/π.\n\nThen g = (1.55, 0.25, 0.10), c0 = (1,0,0), and the neighbour offsets are (+1, −1, −1).\n\nRecords, all with normal +z unless stated:\n- A at (0.35,0.05,0.02), Φ=2, b=2: distance 0.04, 3+2 ≤ 7, accept.\n- B at (0.42,0.05,0.02), Φ=8, b=2: distance 0.11, reject.\n- C at (0.27,0.08,0.02), Φ=1, b=4: distance 0.05, 3+4 = 7, accept.\n- D at x, Φ=8, b=2, normal +y: reject.\n- E at (0.30,0.05,0.02), Φ=4, b=5: 8 > 7, reject.\n\nResult: L = (0.5/π)·3/(π·0.01) = 150/π² ≈ 15.198.\n\n**Keep.** Capacity 1000, previous count 4000 at keep 0.5. Demand = 8000, keep = 850/8000 = 0.10625. A surviving photon of power 2 is stored as about 18.824.\n\n**Subsampling.** share = 64 and n = 200 give m = floor(10.24) = 10 and w = 3.2.\n\n**Radius.** r_2² = 0.01·5/6, so r_2 ≈ 0.09129.\n\n**Emission.** L=1000, cosθ=1, Ω=0.01, N=100, cell size 1, P_cell=0.4 give flux 0.25.",
+  "test": "These are proposed tests; none were run.\n\n**Normal.**\n- The fixture matches to a relative 1e-5, using one record per list and no subsampling.\n- A grid gather with unlimited budget equals a brute-force gather over all records.\n- Guided and uniform emission onto a flat receiver agree within three standard errors over many seeds.\n\n**Boundaries.**\n- With maxbounce 6, a photon with bounces 4 is stored and one with bounces 5 is not.\n- Distance exactly r is accepted (use exactly representable values).\n- Frac exactly 0.5 picks +1.\n- n = share walks the whole list.\n- Demand 0 gives keep 1.\n- A mirror of roughness 0.02 is not evaluable.\n- A surface with roughness 0.1 (alpha 0.01), no diffuse share: ordinary photons do not store, while camera rays may gather.\n\n**Statistics.** Over at least 10,000 seeds, the mean of the subsampled and keep-thinned sums lies within three standard errors of the full sum.\n\n**Regression.** Render a lamp, a glass slab, and a floor seen through it. Compare the mean linear luminance in that region with a long brute-force path trace of a large lamp, with no firefly clamp. Accept if the difference is within 2% plus the noise, and it shrinks with more samples. Also check that directly seen caustics are not doubled when the map is toggled.",
+  "evidence": [
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 458,
+      "end": 473,
+      "symbol": "sppmStores"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 440,
+      "end": 452,
+      "symbol": "sppmEvaluable"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 1193,
+      "end": 1210,
+      "symbol": "sppmUnmet"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 306,
+      "end": 346,
+      "symbol": "sppmSubHash"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 397,
+      "end": 422,
+      "symbol": "sppmPut"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 428,
+      "end": 439,
+      "symbol": "sppmPlan"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 475,
+      "end": 494,
+      "symbol": "sppmGather"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 176,
+      "end": 181,
+      "symbol": "sppmRadius"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 78,
+      "end": 102,
+      "symbol": "SPPM_SUBS"
+    },
+    {
+      "path": "lib/pathtracer/core/sppm.js",
+      "start": 152,
+      "end": 174,
+      "symbol": "sppmCapacityFor"
+    },
+    {
+      "path": "lib/pathtracer/core/photons.js",
+      "start": 38,
+      "end": 76,
+      "symbol": "planInOrder"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 589,
+      "end": 621,
+      "symbol": "pdfArea"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 552,
+      "end": 588,
+      "symbol": "emitPick"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 628,
+      "end": 648,
+      "symbol": "ltCDF"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 789,
+      "end": 810,
+      "symbol": "EL_SNAP"
+    },
+    {
+      "path": "lib/pathtracer/core/wavefront.js",
+      "start": 1297,
+      "end": 1308,
+      "symbol": "ltOwned"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 582,
+      "end": 593,
+      "symbol": "A_px"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 836,
+      "end": 837,
+      "symbol": "LT_CELLS"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 840,
+      "end": 863,
+      "symbol": "lensStep"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 296,
+      "end": 317,
+      "symbol": "lobesEval"
+    },
+    {
+      "path": "lib/pathtracer/core/materials_pbr.js",
+      "start": 1027,
+      "end": 1058,
+      "symbol": "emitCovers"
+    }
+  ],
+  "files": [
+    "lib/pathtracer/core/sppm.js#L458-L473",
+    "lib/pathtracer/core/sppm.js#L440-L452",
+    "lib/pathtracer/core/wavefront.js#L1193-L1210",
+    "lib/pathtracer/core/sppm.js#L306-L346",
+    "lib/pathtracer/core/sppm.js#L397-L422",
+    "lib/pathtracer/core/sppm.js#L428-L439",
+    "lib/pathtracer/core/sppm.js#L475-L494",
+    "lib/pathtracer/core/sppm.js#L176-L181",
+    "lib/pathtracer/core/sppm.js#L78-L102",
+    "lib/pathtracer/core/sppm.js#L152-L174",
+    "lib/pathtracer/core/photons.js#L38-L76",
+    "lib/pathtracer/core/wavefront.js#L589-L621",
+    "lib/pathtracer/core/wavefront.js#L552-L588",
+    "lib/pathtracer/core/wavefront.js#L628-L648",
+    "lib/pathtracer/core/wavefront.js#L789-L810",
+    "lib/pathtracer/core/wavefront.js#L1297-L1308",
+    "lib/pathtracer/core/materials_pbr.js#L582-L593",
+    "lib/pathtracer/core/materials_pbr.js#L836-L837",
+    "lib/pathtracer/core/materials_pbr.js#L840-L863",
+    "lib/pathtracer/core/materials_pbr.js#L296-L317",
+    "lib/pathtracer/core/materials_pbr.js#L1027-L1058"
+  ],
+  "excerpted": [
+    "lib/pathtracer/core/wavefront.js",
+    "lib/pathtracer/core/materials_pbr.js"
+  ],
+  "blobs": {
+    "lib/pathtracer/core/sppm.js": "80ec866c59b196d927dc9dc3d298756eeb90786b",
+    "lib/pathtracer/core/photons.js": "615f54f5a9765da8f2f47e6ad2874e99042f802a",
+    "lib/pathtracer/core/wavefront.js": "38eef35db5f59606ea327c215b82b3421c7e084f",
+    "lib/pathtracer/core/materials_pbr.js": "944d2b8db96b4361b6d8461aef6efabb2f15ab79"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "mechanism",
+        "claim": "A camera path in the directly-seen-caustic class omits the sun disc on escape, within the area the photons cover.",
+        "verdict": "unsupported",
+        "note": "Auditor gave no valid line range. The disc is dropped for paths that are candidate-and-specular or lens-owned, when light tracing is on and the line is covered."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:54:37.246Z"
+  },
+  "brief": "In-engine close view: a clear glass sphere on a matte stone floor in low sunlight, focusing a brilliant caustic within its shadow. Dark, uncluttered background. Thin cyan overlay: a tilted square grid facing the sun, cells aligned with the sphere glowing strongly, others faint. Fine photon paths stream mostly from bright cells, bend through the glass and land as dots in the caustic, where one small circle gathers them."
+}
