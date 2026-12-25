@@ -1,0 +1,289 @@
+{
+  "id": "noise-generation--auburn-fastnoise2--simd-fused-node-graph-simplex",
+  "technique": "noise-generation",
+  "variant": "SIMD-fused node graph simplex",
+  "repo": "Auburn/FastNoise2",
+  "sha": "c35d6041ce7efc05bc84e26d762f6a38d2dcc71e",
+  "tech": "INL / C",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Evaluate a noise graph one register batch at a time, passing coordinate registers through node calls, with branch-free simplex kernels as leaves and shared grid, position-array and torus drivers.",
+  "needs": "You need fixed-width float32, int32 and mask vectors with floor, select, min/max, wrapping 32-bit multiply, XOR and shifts, unaligned load/store, and sin/cos for tiling. You also need indirect calls that accept vector arguments, or a scalar N-lane stand-in. N is the lane count.\n\nNot supplied upstream: Simplex.h, the ScalePositions and ScaleOutput bodies, the node setters, any combiner node, and the SIMD library. Replacements for these are marked PROPOSED.",
+  "mechanism": "OBSERVED: graph. Every node exposes Gen(seed, coordinate registers) and returns one float register. A batch driver builds N coordinates, calls the root once and stores N results. A parent calls its sources with registers, so the generic drivers need no per-node sample arrays. Dispatch costs one indirect call per node visit per batch, not per sample. N = max(4, 2 × native float lanes). A required source must be connected. A hybrid source calls its node if connected and otherwise broadcasts its constant. The base 4D Gen falls back to 3D and discards w; both simplex classes override it.\n\nOBSERVED: lattice. For dimension D, let S be the coordinate sum.\n- Skew: s = p + F·S, with F = 1/(√3+1), 1/3, 1/(√5+1) for D = 2, 3, 4.\n- Cell b = floor(s), fraction f = s − b.\n- Displacement: d0 = f + U·sum(f), with U = −1/(√3+3), −1/2, −1/(√5+5).\n- For integer vertex offset v: d(v) = d0 − (v + U·sum(v)).\n\nDerived: the ordinary 3D inverse is −1/6. Using −1/2 is a reflection that preserves length, so gradients act in a reflected frame.\n\nOBSERVED: Simplex uses D+1 vertices: zero, then unit steps along axes in descending fraction order, ending at all ones. 2D and 3D use comparison masks. 4D counts six pairwise wins into ranks 0–3 and includes an axis at step k when rank > 3−k. Value = Σ max(0, R²−|d|²)^4 · (g·d), with R² = 0.5, 0.6, 0.6.\n\nOBSERVED: SuperSimplex.\n- 2D, R² = 2/3: always use (0,0) and (1,1). Let q = (fx+fy > 1), and t = −1 if q, else 0. A = (−2fx+fy < t); B = (−2fy+fx < t). The third offset is ((A?2:0)−(q?0:1), q?1:0). The fourth is (q?1:0, (B?2:0)−(q?0:1)). These follow the arithmetic; the upstream comments on both of these vertices list different coordinates when q is true, where the arithmetic gives (0,1) or (2,1) for the third and (1,0) or (1,2) for the fourth.\n- 3D, R² = 3/4: move the base to the nearest cube corner, then evaluate the centre plus one sign from each of seven opposite pairs: 8 vertices.\n- 4D, R² = 4/5: the same approach with fifteen pairs: 16 vertices.\n\nWhy nearest-corner scoring works (derived): squared length in skewed coordinates is |s|² − sum(s)²/(D+1). With normal n = f − sum(f)/(D+1), the closest corner maximises v·n − L(k)/2, where k is the number of ones and L(k) = k − k²/(D+1). This gives upstream's distances: 3/4 and 1 in 3D, 4/5 and 6/5 in 4D. For each pair, the sign of v·n selects the nearer member.\n\nOBSERVED: hash. Multiply lattice integers by per-axis primes, XOR them with the seed, multiply by A, then XOR with itself shifted right 15.\n\nOBSERVED: gradients.\n- 2D uses three low bits: bit 0 negates x, bit 1 negates y, bit 2 swaps which axis has weight 1+√2; the other has weight 1.\n- 3D uses four bits h. Pairs are h0–3 (x,y), h4–7 (x,z), h8–11 (y,z), h12 and h14 (y,x), h13 and h15 (y,z). Bit 0 negates the first, bit 1 the second.\n- 4D uses bits 3–4 to choose axes: 0 yzw, 1 xzw, 2 xyw, 3 xyz. Bits 0–2 negate them in order.",
+  "differs": "The FastNoiseLite gradient entry describes scalar 2D/3D kernels, with two offset grids for 3D OpenSimplex2. This one evaluates register batches, adds 4D and torus tiling, and selects 3D vertices by masks or nearest-corner scoring. Its 2D/3D squared radii match those listed there, but hashes, gradient sets and output scales differ, so patterns are not interchangeable. The FastNoise2 and FastNoiseLite warp entries produce displacement vectors; this produces a scalar field that a graph can consume. Pick it for bulk terrain, textures or volumes with several combined nodes, where avoiding intermediate buffers matters. Prefer the scalar version for occasional single samples, small codebases or platforms without useful SIMD. The price is dispatch machinery, matching feature sets and careful tail handling.",
+  "contract": "Inputs are world-space float32 positions, an int32 seed, and per-axis offsets and steps in world units per sample. The node's seed offset is added to the incoming seed. Hash arithmetic wraps modulo 2³².\n\nOutput is a caller-owned float32 array, X innermost: ((w·zCount+z)·yCount+y)·xCount+x. Batch calls return min/max when that compile-time option is enabled; otherwise the returned struct stays at +∞/−∞.\n\nParents hold smart references to child nodes plus a non-owning SIMD pointer. Parent and child must share a feature set. Generation is const and documented as thread-safe. PROPOSED: freeze graph edits before generating, reject cycles, and give each worker a disjoint output range.\n\nBoundaries: floor, not truncation, handles negatives. Lattice points evaluate to zero up to rounding. PROPOSED: require every count ≥ 1, a product that fits the index type, and finite positions.",
+  "steps": [
+    "Define N-lane float, int and mask types. Implement floor-to-int, select, wrapping multiply, and load/store. Add a scalar-loop backend with identical semantics as the reference.",
+    "Implement the hash and the three gradient rules. Verify the integer hashes in the fixture before adding any lattice code.",
+    "Build a scalar reference kernel from the general formula d(v) = d0 − (v + U·sum(v)), looping over the vertex list. Implement Simplex 2D, 3D and 4D first.",
+    "Add SuperSimplex. Use the q/A/B rules in 2D. In 3D and 4D, score all 8 or 16 corners with v·n − L(k)/2, move the base (add v to b, subtract v from f), recompute n and d0, then visit the centre and one signed member of each opposite pair.",
+    "Vectorise by replacing branches with masks. Clamp each radial term at zero before squaring it twice. Precompute primed base coordinates and add or subtract primes per vertex.",
+    "Define the node interface, required sources and hybrid sources. Resolve child SIMD pointers when connecting, and reject feature-set mismatches there.",
+    "Write the uniform-grid, position-array and torus drivers with correct tails. Compare every lane to the scalar reference before optimising."
+  ],
+  "integration": "Order per batch: build positions → call root → each node adds its seed offset and scales positions → evaluate children or kernel → scale output → store → update min/max.\n\nOBSERVED constants:\n- Primes X, Y, Z, W: 0xF797C5C7, 0x6C060C89, 0x465FD04F, 0xF7A62279. Multiplier A: 0xB7E0A5F5.\n- Simplex output bounds B: 0.02612080798, 0.03058639914, 0.03673004359 (2D, 3D, 4D).\n- SuperSimplex B: 0.14084912837, 0.00690911198, 0.01131001394.\n- The 3D and 4D SuperSimplex kernels use the weight (0.5·(R²−|d|²))^4. With unhalved weights, multiply those two bounds by 16.\n\nPROPOSED: scaling: p' = p × frequency, initial frequency 1. Output = lo + (value+B)·(hi−lo)/(2B), default [−1, 1]. Tune frequency to feature size: 0.01 means one noise unit per 100 world units.\n\nPROPOSED: combiners. Add returns a+b. A fractal starts with amplitude 1 and sums octave values, using seed+1, frequency×2 and amplitude×0.5 per octave. Keep intermediates as registers. If a required source is missing, refuse to generate; upstream only asserts. If an optional one is missing, broadcast its constant.\n\nOBSERVED uniform grid. Position = offset + index·step. Initialise x lanes to 0…N−1. After each batch add N to x, then carry: where x > xCount−1, subtract xCount and increment y. Repeat for ceil(N/xCount) passes. Carry y into z using stride xCount·yCount, and so on. The initial reset runs one fewer pass because its loop starts at the stride. Loop while index < total−N, then evaluate one final batch and copy only the remaining values.\n\nOBSERVED position arrays. Add the offset to loaded positions. If count > N, the final batch reloads the last N entries; it overwrites some earlier outputs only when count is not a multiple of N. If count ≤ N, it does a partial copy. PROPOSED: zero the unused lanes, which upstream leaves uninitialised.\n\nOBSERVED tiling. Rx = xSize·xStep/(2π), Ry = ySize·yStep/(2π), a = 2π·i/xSize, b = 2π·j/ySize. Evaluate 4D at (Rx·cos a, Ry·cos b, Rx·sin a, Ry·sin b). Arc length between neighbours equals the step.\n\nConnect the output array to a heightmap, texture or density field. For chunks, prefer global sample indices so that shared edges receive identical positions.",
+  "cost": "Derived vertex evaluations per sample: Simplex 3, 4, 5; SuperSimplex 4, 8, 16 for 2D, 3D, 4D. Masks do not skip vertices, so cost is independent of position.\n\nFor 1024×1024 2D Simplex: 1,048,576 samples and 3,145,728 vertex evaluations. With N=16 there are 65,536 batches, hence 65,536 indirect calls per node visited once. Output is 4 MiB. The drivers allocate no per-node arrays; a design storing K intermediate nodes would need K×4 MiB. Shared children are re-evaluated for each incoming edge, because no caching appears in the supplied files.\n\nProfiling plan: time (1) a constant node, (2) one leaf, (3) the full graph, and (4) position arrays versus grids, at 1K, 64K and 1M samples. Record ns/sample, register spills and indirect-call share. Subtract (1) to isolate driver cost. Compare N at one and two native registers. Nothing here was measured.",
+  "risks": "- Creases at negative coordinates: truncation was used instead of floor. Test p = −0.1.\n- Different patterns per backend: gradient table order or hash overflow differs. Dump hashes, then gradient dots, then weights.\n- 3D/4D SuperSimplex 16 times too weak or strong: halved and unhalved weights were mixed with the wrong B.\n- Tiny steps in 3D/4D Simplex: derived height² from a vertex to its opposite face is 1/2, but R² is 0.6, so a vertex can leave the set with weight 0.1⁴. That bounds its normalised jump near 0.33%. If derivatives show it, use R² = 0.5 and remeasure B.\n- Hang when a uniform-grid axis count other than the outermost is zero (xCount in 2D; xCount or yCount in 3D; xCount, yCount or zCount in 4D): a carry loop stride becomes zero. The outermost count is never part of a stride, so a zero there alone does not cause this hang. Validate counts.\n- Bad memory access on empty input: the partial min/max loop reads one value before testing its limit. Return early.\n- Tile mirrored along Y: a node inherited the 4D-to-3D fallback and dropped w. Audit all nodes in the graph for 4D support.\n- Slow slices: xCount = 1 forces N carry passes per batch. Make another axis the unit one.\n- Blocky noise far from the origin: float32 fractions have lost precision. Log s and f, then rebase positions.\n- Null child call: mismatched feature sets or a missing required source. Fail when connecting.",
+  "fixture": "Leaf fixture: Simplex 2D, p = (0.1, 0), seed 0, seed offset 0, frequency 1, PROPOSED output range [−1, 1].\n1. F = 0.3660254, so s = (0.1366025, 0.0366025), b = (0,0), and f = s.\n2. U = −0.2113249 and sum(f) = 0.1732051, so d0 = (0.1, 0).\n3. fx ≥ fy, so the vertices are (0,0), (1,0), (1,1).\n4. Vertex (1,0): d = (−0.6886751, 0.2113249), |d|² = 0.5189316 > 0.5, weight 0.\n5. Vertex (1,1): |d|² = 0.5611966, weight 0.\n6. Vertex (0,0): weight = 0.49⁴ = 0.05764801. Hash is 0, gradient is (2.4142136, 1), dot is 0.24142136.\n7. Raw value 0.01391746; divided by B, output ≈ 0.532811.\n\nWith seed 1, the origin hash is 0x481FCA34. Its low three bits are 4, so the gradient is (1, 2.4142136), the dot is 0.1, raw is 0.005764801 and output ≈ 0.220698.\n\nGraph fixture: PROPOSED Add(leaf seed 0, constant 0.25) gives ≈ 0.782811.\n\nDriver fixture: N = 4, xCount = 3, yCount = 2, total 6. First batch (x,y): (0,0), (1,0), (2,0), (0,1). After advancing: (1,1), (2,1), (0,2), (1,2). Store only the first two lanes of the second batch. Six outputs are written; the out-of-domain lanes are discarded.",
+  "test": "These checks are specified, not executed.\n- Normal: both leaf fixtures match within 1e−5, and both hashes match exactly (0 and 0x481FCA34). For 100,000 fixed pseudo-random positions in [−100, 100], vector and scalar backends agree within 1e−4 after normalisation, excluding positions within 1e−5 of a selection boundary.\n- Boundary: test N−1, N, N+1 and 2N samples with guard values on both sides of the output. Every sample must be written and every guard unchanged. Check the 3×2, N=4 index trace. At p = 0, all six kernels must have absolute output below 1e−5.\n- Selection: for 3D and 4D SuperSimplex, compare the chosen corner with brute-force minimum distance. Allow either corner when distances differ by less than 1e−6.\n- Tiling: evaluate the torus mapping at i and i+xSize, and at j and j+ySize; values agree within 1e−3 for a 256×256 tile with step 0.02. Also confirm that rows j and ySize−j are not all identical.\n- Regression: store hashes, gradient indices and 64 outputs per kernel. Integers must match exactly and floats within 1e−5 on the same backend. Position arrays holding the exact grid positions must match grid output within 1e−5. Returned min/max must equal a scan of the stored output when tracking is enabled.",
+  "evidence": [
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 11,
+      "end": 22,
+      "symbol": "kRegisterSize"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 36,
+      "end": 68,
+      "symbol": "GetSourceValue"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 80,
+      "end": 127,
+      "symbol": "GenUniformGrid2D"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 205,
+      "end": 252,
+      "symbol": "AxisReset"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 254,
+      "end": 281,
+      "symbol": "GenPositionArray2D"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 367,
+      "end": 424,
+      "symbol": "pi2Recip"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 427,
+      "end": 450,
+      "symbol": "LoadRemaining"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.inl",
+      "start": 452,
+      "end": 490,
+      "symbol": "StoreRemaining"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.h",
+      "start": 85,
+      "end": 105,
+      "symbol": "OutputMinMax"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.h",
+      "start": 113,
+      "end": 148,
+      "symbol": "HybridSourceT"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.h",
+      "start": 150,
+      "end": 178,
+      "symbol": "Generator"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.h",
+      "start": 243,
+      "end": 275,
+      "symbol": "GenUniformGrid4D"
+    },
+    {
+      "path": "include/FastNoise/Generators/Generator.h",
+      "start": 427,
+      "end": 436,
+      "symbol": "SetSourceMemberVariable"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 7,
+      "end": 63,
+      "symbol": "kUnskew2"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 67,
+      "end": 120,
+      "symbol": "kReflectUnskew3"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 122,
+      "end": 142,
+      "symbol": "kBounding"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 149,
+      "end": 207,
+      "symbol": "kUnskew4"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 209,
+      "end": 259,
+      "symbol": "maskX1"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 261,
+      "end": 286,
+      "symbol": "kBounding"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 298,
+      "end": 346,
+      "symbol": "boundaryXY"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 348,
+      "end": 377,
+      "symbol": "forwardY"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 384,
+      "end": 441,
+      "symbol": "considerVertex"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 447,
+      "end": 500,
+      "symbol": "falloffBaseStemA"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 502,
+      "end": 558,
+      "symbol": "signMask"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 560,
+      "end": 576,
+      "symbol": "kBounding"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 583,
+      "end": 634,
+      "symbol": "kTwiceUnskew4"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 635,
+      "end": 690,
+      "symbol": "moveMaskBits"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 692,
+      "end": 741,
+      "symbol": "xyzwNormal"
+    },
+    {
+      "path": "include/FastNoise/Generators/Simplex.inl",
+      "start": 918,
+      "end": 936,
+      "symbol": "kBounding"
+    },
+    {
+      "path": "include/FastNoise/Generators/Utils.inl",
+      "start": 6,
+      "end": 19,
+      "symbol": "HashMultiplier"
+    },
+    {
+      "path": "include/FastNoise/Generators/Utils.inl",
+      "start": 121,
+      "end": 159,
+      "symbol": "GetGradientDotCommon"
+    },
+    {
+      "path": "include/FastNoise/Generators/Utils.inl",
+      "start": 161,
+      "end": 191,
+      "symbol": "GetGradientDotPerlin"
+    },
+    {
+      "path": "include/FastNoise/Generators/Utils.inl",
+      "start": 193,
+      "end": 219,
+      "symbol": "GetGradientDotPerlin"
+    },
+    {
+      "path": "include/FastNoise/Generators/Utils.inl",
+      "start": 221,
+      "end": 230,
+      "symbol": "HashPrimes"
+    }
+  ],
+  "files": [
+    "include/FastNoise/Generators/Generator.inl#L11-L22",
+    "include/FastNoise/Generators/Generator.inl#L36-L68",
+    "include/FastNoise/Generators/Generator.inl#L80-L127",
+    "include/FastNoise/Generators/Generator.inl#L205-L252",
+    "include/FastNoise/Generators/Generator.inl#L254-L281",
+    "include/FastNoise/Generators/Generator.inl#L367-L424",
+    "include/FastNoise/Generators/Generator.inl#L427-L450",
+    "include/FastNoise/Generators/Generator.inl#L452-L490",
+    "include/FastNoise/Generators/Generator.h#L85-L105",
+    "include/FastNoise/Generators/Generator.h#L113-L148",
+    "include/FastNoise/Generators/Generator.h#L150-L178",
+    "include/FastNoise/Generators/Generator.h#L243-L275",
+    "include/FastNoise/Generators/Generator.h#L427-L436",
+    "include/FastNoise/Generators/Simplex.inl#L7-L63",
+    "include/FastNoise/Generators/Simplex.inl#L67-L120",
+    "include/FastNoise/Generators/Simplex.inl#L122-L142",
+    "include/FastNoise/Generators/Simplex.inl#L149-L207",
+    "include/FastNoise/Generators/Simplex.inl#L209-L259",
+    "include/FastNoise/Generators/Simplex.inl#L261-L286",
+    "include/FastNoise/Generators/Simplex.inl#L298-L346",
+    "include/FastNoise/Generators/Simplex.inl#L348-L377",
+    "include/FastNoise/Generators/Simplex.inl#L384-L441",
+    "include/FastNoise/Generators/Simplex.inl#L447-L500",
+    "include/FastNoise/Generators/Simplex.inl#L502-L558",
+    "include/FastNoise/Generators/Simplex.inl#L560-L576",
+    "include/FastNoise/Generators/Simplex.inl#L583-L634",
+    "include/FastNoise/Generators/Simplex.inl#L635-L690",
+    "include/FastNoise/Generators/Simplex.inl#L692-L741",
+    "include/FastNoise/Generators/Simplex.inl#L918-L936",
+    "include/FastNoise/Generators/Utils.inl#L6-L19",
+    "include/FastNoise/Generators/Utils.inl#L121-L159",
+    "include/FastNoise/Generators/Utils.inl#L161-L191",
+    "include/FastNoise/Generators/Utils.inl#L193-L219",
+    "include/FastNoise/Generators/Utils.inl#L221-L230"
+  ],
+  "blobs": {
+    "include/FastNoise/Generators/Simplex.inl": "2a639381652c51d56935818d2bb2776072bda396",
+    "include/FastNoise/Generators/Utils.inl": "fbb5db84c15b53a73b61d5c1d72ef5669812cec9",
+    "include/FastNoise/Generators/Generator.inl": "caaeaea4d451a478ed6c2503176215008fbf9267",
+    "include/FastNoise/Generators/Generator.h": "844afb47617efde69d7368a1c4b4ec4e2e8cafd5"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:06:36.746Z"
+  },
+  "brief": "In-engine three-quarter view of one rugged island terrain block, shaped by simplex noise, filling the frame against plain dark sky. Drape a thin cyan lattice of equilateral triangles over it. Highlight one large triangle: each corner has a short gradient arrow and a faint circular falloff ring, all three overlapping at one bright sample point. A tight row of eight matching dots beside it suggests batched sampling. High contrast; no text, numbers, logos or interface."
+}

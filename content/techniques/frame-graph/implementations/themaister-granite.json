@@ -1,0 +1,326 @@
+{
+  "id": "frame-graph--themaister-granite",
+  "technique": "frame-graph",
+  "variant": "Vulkan subpass merging and aliasing",
+  "repo": "Themaister/Granite",
+  "sha": "bf5f1bc42f9d3d44ab3aaefe9c575a9f32574241",
+  "tech": "C++",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake named passes and resources into an ordered list of physical passes by walking back from the backbuffer, reordering for overlap, merging tile-local neighbours into subpasses, aliasing disjoint images, and resolving barriers or semaphores from per-resource state.",
+  "needs": "Requires:\n- Vulkan-style render passes with subpasses, input attachments, image layouts, and stage/access barriers.\n- Semaphores, if you use a second queue.\n- An image allocator, optionally with transient (lazily allocated) attachments.\n- Command recording callbacks per pass.\n- Working knowledge of load/store operations and of read-after-write and write-after-read hazards.\n\nScope limits. The supplied renderer/render_graph.cpp is partial. Not visible: the end of the merge predicate and the grouping loop, some lifetime-range helpers, most of the alias-chain transfer loop, and the flush half of per-pass barrier construction. Replacements for these are marked **Proposed**.",
+  "mechanism": "**Why it works.** Declarations give producer/consumer edges, so order, lifetimes, load operations and hazards can be computed once. A small amount of state per resource then selects the actual synchronization each frame.\n\n**1. Cull and order (observed).** Start with the writers of the backbuffer source. Recursively push the writers of every input, reverse the list, and keep each pass's first occurrence. Unreached passes disappear. A required input without a writer, a self-dependency, or a recursion depth above the pass count is an error. Storage-buffer inputs may lack writers (feedback), and they also depend on the resource's other readers, which prevents write-after-read errors. Depth inputs, input attachments and same-size color inputs also create *merge dependencies*.\n\n**2. Reorder.** If pass P has merge dependency M, P's other dependencies are copied onto M unless that would form a cycle. This moves unrelated prerequisites ahead of M so P can directly follow it. Scheduling is then greedy. A candidate's score is the number of already scheduled passes, counted from the newest, before reaching one it transitively depends on. A merge dependency on the newest pass scores the maximum unsigned value. A candidate must not depend on an earlier unscheduled entry. Only a strictly larger score wins, so ties keep the original order. Lists of two or fewer passes are left alone.\n\n**3. Rename.** Read-modify-write pairs (color, depth, storage) share one physical index. A color input whose dimensions differ from its output becomes a sampled, scaled input instead.\n\n**4. Merge.** Both passes must be on the graphics queue and merging must be enabled. Merging is rejected if:\n- the previous color output needs mip generation;\n- the next pass samples the previous pass's color, resolve, storage or depth output;\n- a storage result from the previous pass is consumed;\n- the depth attachments differ.\n\nAfter those checks, a reason to merge is needed: the next pass loads the previous color/resolve output, shares depth, or reads an input attachment produced there. The remaining predicate lines are not supplied.\n\n**5. Transients.** An image touched by only one physical pass is transient. Buffers, storage images, proxies and history images are excluded. A device setting can disable transient depth. The corresponding color branch *sets* the transient bit when transient color is disabled; do not reproduce that without checking your intent.\n\n**6. Load operations.** On a color output's first use within a physical pass, a same-size color input sets its LOAD bit. A scaled color input does not set the LOAD bit; it queues a scaled readback draw into that target instead. With neither kind of input, a clear request sets the CLEAR bit, and without a clear request neither bit is set. Color store is always enabled. Depth that is only read is preserved only if a later physical pass reads it.\n\n**7. Barriers.** Each physical pass exposes one *invalidate* (first use) and one *flush* (last use) per non-transient, non-swapchain resource. A read-only use flushes zero access bits but keeps its stages, protecting a later write. A write without a prior read marks a discard. The first such discard of a resource is applied at frame start; later ones apply at their pass.\n\n**8. Alias.** Image i may reuse image j<i only if dimensions and flags match, both use the same single queue, neither has history, and i's lifetime is disjoint from every member of j's chain. Conditional writers and storage writers block aliasing. Ownership transfer copies the old event to the new alias, clears its visibility masks, and sets its layout to UNDEFINED.\n\n**9. Queues.** Ordinary compute counts as graphics-queue work. If more than one physical queue remains, the resource uses semaphores, two per submission: a graphics pass waits on the first, and any non-graphics pass, ordinary compute as well as async compute, waits on the second.",
+  "differs": "Magpie executes a fixed, numbered compute sequence. Filament culls by peeling zero-reference nodes and keeps declaration order. This graph instead reaches backward from the backbuffer and actively reorders survivors for overlap and merge adjacency. smaaDemo folds passes with identical color targets into one pass and concatenates callbacks; Granite builds real subpasses, including input-attachment reads and shared depth, and marks tile-local images transient. It also derives synchronization from persistent per-resource events, aliases disjoint images, and uses per-queue semaphores for async compute. The price is a longer bake, more state, and harder debugging. Choose it for deferred or mobile tile-based rendering, memory pressure, or mixed graphics/async workloads. Prefer the simpler approaches for fixed effect chains or when declaration order is already sufficient.",
+  "contract": "**Logical resource:** name, type (texture, buffer, proxy), reader and writer pass sets, usage bits, queue bits, and a physical index with an all-ones unused sentinel. Queue bits: graphics 1, compute 2, async compute 4.\n\n**Sizes:** texels for images, bytes for buffers. Image size may be absolute, swapchain-relative or relative to another image. Relative width and height are `max(ceil(scale * reference), 1)`. Defaults are swapchain-relative scale 1, one sample, one level, one layer, persistent; an undefined format takes the swapchain format. levels=0 requests a full mip chain.\n\n**Physical pass:** ordered logical passes, unique color attachment indices, at most one depth attachment, invalidate/flush/discard lists, alias transfers, and its last physical dependency (-1 if none).\n\n**Event per physical resource:** layout, pending write access, barrier source stages, 64 per-stage visible-access masks, and two semaphore handles. Events persist across frames. History images swap with current images during attachment setup; the first frame's history can be null.\n\n**Ownership:** the graph owns passes, resources, images and events. The swapchain view is external. Pass callbacks record commands; the pass interface also has callbacks for dependency declaration, clear values, whether the pass must run, device setup and per-frame preparation.\n\n**Coordinate spaces:** attachments use framebuffer pixels; the graph does not transform scene coordinates.\n\n**Output:** ordered command submissions that write the swapchain directly, or an extra scaling pass when direct aliasing is impossible.\n\n**Boundaries:** input attachments are graphics-only. A compute physical pass contains exactly one logical pass. RMW storage sizes and paired depth dimensions must match.",
+  "steps": [
+    "Declaration: create passes and resources by name with integer indices. Texture and buffer input or output calls add usage and queue bits and record the pass index as a reader or writer; the exception is a history input, which adds usage and queue bits but does not record the pass index. Store generic inputs with stage, access and layout. Validate paired array lengths, RMW dimensions and resolve count.",
+    "Order: walk recursively from the backbuffer writers, collecting dependencies and merge dependencies. Reverse and deduplicate. Copy soft prerequisites onto merge producers, then run the greedy overlap scheduler. Proposed: give each logical version one writer and iterate ordered sets for deterministic output.",
+    "Physical resources: scan the final order and assign indices, sharing the input's index with its RMW output. Accumulate usage and queue masks. Reject an output already bound to a different index.",
+    "Merge: scan adjacent passes. Proposed grouping for the unseen loop: append a pass only if it passes the merge test against every pass already in the group for rejection rules, and against the immediately previous pass for a positive reason. Store the resulting physical-pass index on every logical pass.",
+    "Attachments: mark single-physical-pass images transient. Build each subpass's color, resolve and depth references, then resolve input attachments in a second loop so depth references are known. Derive load, clear and preserve flags.",
+    "Barriers: build invalidate and flush lists per logical pass. Collapse each merged group to its external first-use and last-use state, skipping transients and the swapchain. Record discards.",
+    "Aliases: compute inclusive first and last physical-pass use for each image, build chains by ascending physical index, union their usage flags before allocation, and add ownership transfers after each lifetime ends.",
+    "Frame execution: bind attachments, apply early discards, resolve all pass synchronization serially on the CPU, record commands (parallel recording is possible), and submit in physical-pass order. Finish with the optional swapchain scaling pass and flush."
+  ],
+  "integration": "**Bake order (observed):** setup dependencies → validate → traverse → reverse/deduplicate → reorder → physical resources → merge → transients → render-pass info → logical barriers → swapchain decision → physical barriers → aliases → physical dependency index → pass setup.\n\n**Swapchain rule:** alias the backbuffer directly only if no compute queue uses it, it is confined to one physical pass, and its dimensions/format match. Otherwise add sampled usage and draw a linear-clamp scaling pass.\n\n**Synchronization decision.** Let E be the event and B the incoming barrier.\n- `missing = any stage s in B.stages where (B.access & ~E.visible[s]) != 0`\n- `sync = layoutChange || E.pendingWrite != 0 || missing`; buffers omit layoutChange.\n- If sync and E.srcStages is nonzero: emit a barrier from E.srcStages/E.pendingWrite to B.stages/B.access.\n- Else, if a semaphore exists for this queue: wait at B.stages. For an image layout change, also emit a barrier with source access 0 and source stage equal to the destination stage.\n- Else for images: this is the first use, and the old layout must be UNDEFINED; use source stage NONE and access 0.\n\nIf there was a pending write or layout change, clear all visible masks. Clear pendingWrite. After a barrier, OR B.access into each destination stage's mask. After a semaphore without a layout change, mark all access visible in those stages.\n\n**After the pass:** set layout and pendingWrite from the flush. For a single-queue resource, set srcStages from the flush. For a multi-queue resource, set srcStages=0 and store the submission's two semaphores. Then transfer alias ownership. A skipped physical pass still transfers ownership; it is skipped only if none of its logical passes need to run.\n\n**Hoisting:** when pass p already emits barriers, invalidations of a later pass f on the same command queue type may join that batch if `f.lastDependency < p` and they were not handled earlier.\n\n**Proposed safeguards:** set f.lastDependency to at least the previous alias owner's last physical pass. The visible propagation uses only logical dependencies, so no alias edge can be confirmed there. Clear early-discard and physical-resource lists before every rebake. Use 64-bit iteration for all stage masks.\n\n**Initial and fallback values:** event masks 0, layout UNDEFINED, dependency -1. No numeric tuning is exposed beyond the infinite merge preference. The default compute choice is the graphics-queue compute type, not async. **Proposed fallbacks:** disable merging, then aliasing, then async independently; if subpasses are unavailable, execute groups as separate passes and make shared attachments non-transient.\n\n**Connecting outputs:** pass callbacks look up views by the resource's physical index. The final producer must write the named backbuffer resource.",
+  "cost": "These are derived figures, not measurements.\n\n**Bake.** Overlap scheduling examines O(N²) candidates and may make O(N) reachability queries for each, so about O(N³) queries. The observed reachability recursion has no memoization and may revisit shared producers many times. **Proposed:** a transitive-closure bitset costs N²/8 bytes; at N=128 that is 2,048 bytes. Update it when soft edges are added. Pairwise alias search is O(R²), plus chain checks. Per-physical-pass state collapse visits O(P·R) entries.\n\n**Runtime.** Work grows with exposed barriers and hoisting scans, worst case O(P²) pass pairs plus barriers. The visible-access array alone is 64×8=512 bytes per event. With 100 resources and separate current/history arrays, those masks take 102,400 bytes.\n\n**Profiling plan.** Time each bake stage; log physical passes, barriers and forced submissions; compare allocated bytes with aliasing on/off; bracket physical passes with GPU timestamps. On tile-based GPUs, also compare external bandwidth with merging on/off. Test async separately, since each multi-queue resource flush forces semaphore-bearing submission.",
+  "risks": "- **Corruption only with aliasing:** lifetimes overlap, a conditional producer was admitted, or a barrier was hoisted before ownership transfer. Log each chain's inclusive ranges and transfer pass; disable aliasing and hoisting separately.\n- **Expected subpasses stay separate:** a texture sample of the previous output, different depth, mip generation, or an intervening pass blocks merging. Print the first rejecting rule and the final order.\n- **Black tile-local input:** the first-use load flag or attachment reference is wrong. Capture attachment indices; assign input attachments after depth and color.\n- **Depth lost after a read-only pass:** later readers were not included in the preserve test. Compare reader physical-pass indices, including aliases that refer to the same content.\n- **First-use layout exception:** a non-UNDEFINED layout has neither source stages nor a semaphore. Inspect event resets and discards.\n- **Async deadlock or missed wait:** one semaphore was reused for two queues, or the submission carrying its signal was skipped. Trace the producing submission and both handles.\n- **Write-after-read validation error:** a read-only use did not retain its stages. Check that it records a zero-access flush.\n- **Bake time spikes on dense graphs:** repeated traversal is likely. Count reachability calls and use the bitset.\n- **Different order between runs:** multiple writers were iterated from unordered sets. Use one writer per logical version.",
+  "fixture": "Assume a 1920×1080 BGRA8 swapchain, one graphics queue, merging and transient attachments enabled. The backbuffer matches the swapchain.\n\nDeclare, by index:\n- 0 GBuffer: writes A (RGB10A2) and depth D (D32), full size.\n- 1 Shadow: writes S (D32, 1024×1024).\n- 2 Lighting: uses A as input attachment, D as read-only depth, samples S, writes L (RGBA16F, full size).\n- 3 Bloom1: samples L, writes X.\n- 4 Bloom2: samples X, writes Y.\n- 5 Bloom3: samples Y, writes Z.\n- 6 Tone: samples L, then Z; writes backbuffer O.\n\nX, Y and Z are RGBA16F at 960×540.\n\n**Order.** The reversed, deduplicated walk is `[1,0,2,3,4,5,6]`. Lighting has merge dependency GBuffer, so Shadow becomes a soft prerequisite of GBuffer. After Shadow, all scores are 0 and the fallback selects GBuffer. Lighting then gets the merge score. The final order is unchanged.\n\n**Groups.** P0={Shadow}, P1={GBuffer,Lighting}, P2={Bloom1}, P3={Bloom2}, P4={Bloom3}, P5={Tone}. Shadow and GBuffer cannot merge because their depth attachments differ. Later passes sample their predecessor.\n\n**Lifetimes.** A=[1,1], D=[1,1], L=[1,5], X=[2,3], Y=[3,4], Z=[4,5]. X/Y share P3 and Y/Z share P4. X/Z are disjoint because 3<4, so Z aliases X. A and D are transient; O aliases the swapchain.\n\n**Bytes, ignoring alignment.**\n- S = 1024²×4 = 4,194,304\n- L = 1920×1080×8 = 16,588,800\n- X = Y = Z = 960×540×8 = 4,147,200\n- Persistent images without aliasing: 33,224,704\n- With Z sharing X: 29,077,504, saving exactly 4,147,200\n\nA and D would add 16,588,800 bytes if transient memory were physically backed.\n\n**Alias barrier.** P3 samples X, leaving source stage fragment and pending access 0. Transfer that event to Z with layout UNDEFINED. The source side of P4's barrier is therefore old layout UNDEFINED, stage fragment, access 0. The source lines that set a color output's access, stages and layout are not supplied, so the destination side is **Proposed**: attachment layout, color-output stage, color read/write access.\n\n**Queue checks.** Masks graphics|compute=3 normalize to 1: no semaphore. graphics|async=5 stays 5: semaphore. compute|async=6 normalizes to 5: semaphore.",
+  "test": "These checks are proposed and have not been executed.\n\n**Normal**\n1. Bake the fixture 100 times. Accept only the stated order, six physical passes, one alias pair (X,Z), and exact byte totals.\n2. Record synthetic barriers. The P4 alias barrier must match all six stated fields: old/new layout, source/destination stage, source/destination access.\n3. Repeat a read at the same stage, layout and access after its first invalidation. No additional image barrier is allowed.\n\n**Boundary**\n1. Add an unused pass: it must not appear. Remove S's writer: baking must fail with a missing-writer error. Add a dependency cycle: baking must fail.\n2. Make Lighting sample A instead of using it as an input attachment: P1 must split, and A must become non-transient.\n3. Mark Bloom3 conditional: Z must not alias X.\n4. Give X a history consumer: X and Z must not alias, and a null first-frame history must be handled.\n5. Exercise queue masks 1, 2, 3, 4, 5, 6 and 7: semaphores are required only for 5, 6 and 7.\n\n**Regression**\n1. Render a deterministic scene with aliasing on/off and merging on/off. Require zero synchronization-validation errors. Images must match exactly when the shader path is deterministic; otherwise set and record a format-specific tolerance first.\n2. Construct a later pass that reuses an alias but has no logical dependency on the old owner. Its barrier must still follow the old owner's final use.\n3. Run three consecutive frames, checking that the last alias owner transfers state back to the chain's first resource.\n4. Rebake after resizing: no index may exceed the new resource count.",
+  "evidence": [
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 97,
+      "end": 105,
+      "symbol": "add_history_input"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 368,
+      "end": 388,
+      "symbol": "get_queue_type"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 562,
+      "end": 620,
+      "symbol": "validate_passes"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 677,
+      "end": 702,
+      "symbol": "set_physical_index"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 954,
+      "end": 1001,
+      "symbol": "build_transients"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1066,
+      "end": 1092,
+      "symbol": "load_attachments"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1147,
+      "end": 1190,
+      "symbol": "check_preserve"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1246,
+      "end": 1299,
+      "symbol": "should_merge"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1301,
+      "end": 1352,
+      "symbol": "same_attachment"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1604,
+      "end": 1614,
+      "symbol": "disjoint_lifetime"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1664,
+      "end": 1677,
+      "symbol": "may_not_need_render_pass"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1685,
+      "end": 1734,
+      "symbol": "valid_aliasing"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1762,
+      "end": 1792,
+      "symbol": "physical_pass_transfer_ownership"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1896,
+      "end": 1922,
+      "symbol": "wait_compute_semaphore"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 1987,
+      "end": 2033,
+      "symbol": "layout_change"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2035,
+      "end": 2068,
+      "symbol": "invalidated_in_stage"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2070,
+      "end": 2120,
+      "symbol": "physical_pass_handle_flush_barrier"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2316,
+      "end": 2363,
+      "symbol": "handled_invalidation"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2409,
+      "end": 2425,
+      "symbol": "physical_pass_requires_work"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2528,
+      "end": 2587,
+      "symbol": "enqueue_render_passes"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2698,
+      "end": 2749,
+      "symbol": "setup_attachments"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2779,
+      "end": 2836,
+      "symbol": "traverse_dependencies"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2851,
+      "end": 2882,
+      "symbol": "depend_passes_recursive"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2884,
+      "end": 2924,
+      "symbol": "reorder_passes"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2945,
+      "end": 2992,
+      "symbol": "best_overlap_factor"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 2995,
+      "end": 3007,
+      "symbol": "depends_on_pass"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3009,
+      "end": 3066,
+      "symbol": "bake"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3070,
+      "end": 3122,
+      "symbol": "can_alias_backbuffer"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3124,
+      "end": 3142,
+      "symbol": "register_physical_pass_dependency"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3155,
+      "end": 3207,
+      "symbol": "get_resource_dimensions"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3276,
+      "end": 3335,
+      "symbol": "invalidated_types"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3337,
+      "end": 3386,
+      "symbol": "early_discards"
+    },
+    {
+      "path": "renderer/render_graph.cpp",
+      "start": 3390,
+      "end": 3424,
+      "symbol": "flushed_types"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 48,
+      "end": 73,
+      "symbol": "RenderPassInterface"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 133,
+      "end": 169,
+      "symbol": "AttachmentInfo"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 205,
+      "end": 245,
+      "symbol": "uses_semaphore"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 886,
+      "end": 895,
+      "symbol": "get_default_compute_queue"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 958,
+      "end": 985,
+      "symbol": "last_physical_pass_dependency"
+    },
+    {
+      "path": "renderer/render_graph.hpp",
+      "start": 1003,
+      "end": 1021,
+      "symbol": "PipelineEvent"
+    }
+  ],
+  "files": [
+    "renderer/render_graph.cpp#L97-L105",
+    "renderer/render_graph.cpp#L368-L388",
+    "renderer/render_graph.cpp#L562-L620",
+    "renderer/render_graph.cpp#L677-L702",
+    "renderer/render_graph.cpp#L954-L1001",
+    "renderer/render_graph.cpp#L1066-L1092",
+    "renderer/render_graph.cpp#L1147-L1190",
+    "renderer/render_graph.cpp#L1246-L1299",
+    "renderer/render_graph.cpp#L1301-L1352",
+    "renderer/render_graph.cpp#L1604-L1614",
+    "renderer/render_graph.cpp#L1664-L1677",
+    "renderer/render_graph.cpp#L1685-L1734",
+    "renderer/render_graph.cpp#L1762-L1792",
+    "renderer/render_graph.cpp#L1896-L1922",
+    "renderer/render_graph.cpp#L1987-L2033",
+    "renderer/render_graph.cpp#L2035-L2068",
+    "renderer/render_graph.cpp#L2070-L2120",
+    "renderer/render_graph.cpp#L2316-L2363",
+    "renderer/render_graph.cpp#L2409-L2425",
+    "renderer/render_graph.cpp#L2528-L2587",
+    "renderer/render_graph.cpp#L2698-L2749",
+    "renderer/render_graph.cpp#L2779-L2836",
+    "renderer/render_graph.cpp#L2851-L2882",
+    "renderer/render_graph.cpp#L2884-L2924",
+    "renderer/render_graph.cpp#L2945-L2992",
+    "renderer/render_graph.cpp#L2995-L3007",
+    "renderer/render_graph.cpp#L3009-L3066",
+    "renderer/render_graph.cpp#L3070-L3122",
+    "renderer/render_graph.cpp#L3124-L3142",
+    "renderer/render_graph.cpp#L3155-L3207",
+    "renderer/render_graph.cpp#L3276-L3335",
+    "renderer/render_graph.cpp#L3337-L3386",
+    "renderer/render_graph.cpp#L3390-L3424",
+    "renderer/render_graph.hpp#L48-L73",
+    "renderer/render_graph.hpp#L133-L169",
+    "renderer/render_graph.hpp#L205-L245",
+    "renderer/render_graph.hpp#L886-L895",
+    "renderer/render_graph.hpp#L958-L985",
+    "renderer/render_graph.hpp#L1003-L1021"
+  ],
+  "excerpted": [
+    "renderer/render_graph.cpp"
+  ],
+  "blobs": {
+    "renderer/render_graph.cpp": "d8a742b898f9475fb7491f15b5e2495e39422980",
+    "renderer/render_graph.hpp": "96212c817f6e72255b5cf9ff07f98dd31bfa5949"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:14:03.928Z"
+  },
+  "brief": "A brass lantern on wet cobblestones, rendered in-engine at dusk, fills the right half. Fanning leftward, translucent slices of that view show how it was built. A thin cyan bracket clamps the depth, normal and colour slices into one tight stack: merged subpasses. Further along, two soft glow slices, clearly separated in sequence, drop fine lines into the same single outlined slot: aliased memory. Large shapes, dark background, no text, numbers, logos or interface."
+}

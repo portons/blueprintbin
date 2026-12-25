@@ -1,0 +1,284 @@
+{
+  "id": "instanced-sprite-batching--debuffjp-spryte",
+  "technique": "instanced-sprite-batching",
+  "variant": "Immediate-mode multi-texture WebGL2 instancing",
+  "repo": "debuffjp/spryte",
+  "sha": "13ebc069a79931484aa6600b117bf932772f1aa2",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Each sprite call writes one 56-byte record into a CPU array. A flush uploads the used prefix and issues one instanced draw, in which the vertex stage builds the quad and the fragment stage picks one of eight bound textures.",
+  "needs": "You need a GPU API with instanced drawing, per-instance vertex attributes, flat integer varyings, and at least 8 fragment texture units with separate sampler state (WebGL2, GLES3 or equivalent). You also need a host language that can view one memory block as both 32-bit floats and 32-bit unsigned integers, plus 2D affine matrix and premultiplied-alpha basics.\n\nThree upstream helpers were not in the supplied files: colour parsing, the matrix placement helper and the shader's linear-light conversion. This guide replaces them with packed integer colours, the placement formula given under integration, and no colour conversion (ordinary sRGB-byte blending).",
+  "mechanism": "OBSERVED\n\n**Why it works.** Draw order is preserved inside one instanced draw, so sprites can share a call as long as they share GPU state. Three things would normally split a batch: texture, filtering and transform.\n- **Texture:** each record carries a unit number from 0 to 7, and the fragment stage switches on it.\n- **Filtering:** it lives in sampler objects, so a (texture, smooth) pair owns a unit. The same image drawn both ways uses two units but is uploaded once.\n- **Transform:** the first sprite in a batch fixes a batch transform, sent as uniforms. A sprite under another transform is resolved on the CPU into a finished quad and joins the same batch.\n\n**Record types.** Bit value 16 in the flags marks a sprite. Without it, the record is a finished quad with its own matrix and UVs. Bit value 32 marks a sprite whose translation is already resolved and rounded. Bit value 64 is used only by recorded layers, which are outside this minimal build. The low three bits hold the unit.\n\n**GPU work.** For sprites, the vertex stage computes sine and cosine, applies scale and origin, multiplies by the batch transform and derives UVs from the pixel frame. This removes that trigonometry and matrix product from the CPU sprite path.\n\n**State.**\n- `count`: records pending.\n- `unitCount` plus per-unit texture, filter, source and size information.\n- `sprites`: the batch transform has been captured.\n- `armed` with a transform version: the next sprite may use the fast path.\n- `lastSrc`: a one-entry texture lookup cache.\n\n**Fast path.** If the batch is armed, the version matches, there is room, and the image/filter pair already owns a unit, the record is written immediately. Otherwise the full path resolves the texture, unit and transform. It then re-arms only if the caller's matrix equals the batch matrix and no vector shapes are pending. Every push/pop-style change bumps the version, so an unchanged transform costs one integer comparison.\n\n**Flush triggers.** The supplied lines show these:\n- a full buffer (16,384 records) or a ninth texture/filter pair;\n- a blend, clip or shader change, or a uniform change on the active custom shader;\n- invalidating a cached texture, or lending a different texture or size for a key that already has one;\n- foreign or external GPU work;\n- bulk copies drawn from a single image, and replaying a recorded layer;\n- a vector shape or mesh arriving while sprites are queued;\n- frame end.\n\nSome upstream lines were omitted, so this list may not be exhaustive. Changing the transform is not a trigger.\n\n**Pixel snapping.** With nearest filtering, zero sprite rotation and no off-diagonal terms in the transform, the CPU rounds the translated corner with floor(v + 0.5). Rounding happens in the renderer's logical units, which equal device pixels only at a backing scale of 1.",
+  "contract": "**Transform representation (observed layout, described here with new names).** A matrix is six numbers grouped as three 2D vectors, in storage order:\n- U is the displacement produced by one local unit to the right.\n- V is the displacement produced by one local unit down.\n- T is where the local origin lands.\n\nTo map a local point, start at T, move along U by the point's horizontal value, then along V by its vertical value. Identity has U = (1,0), V = (0,1), T = (0,0).\n\n**Spaces.** Logical space has its origin at top left with Y down, sized viewW × viewH. Frames are in source-image pixels from the top left. Unit-square corners run from (0,0) to (1,1). Rotation is in radians; origin is a fraction of frame size, default 0.5 on each axis.\n\n**Record: 14 words of 4 bytes (observed).**\n\n| Word | Sprite | Finished quad |\n|---|---|---|\n| 0–1 | position, or rounded corner when flag 32 is set | U.x, V.x |\n| 2 | rotation | T.x |\n| 3 | horizontal scale, sign = flip | U.y |\n| 4 | vertical scale, sign = flip | V.y |\n| 5 | origin X | T.y |\n| 6 | origin Y | left texture coordinate |\n| 7 | flash | top texture coordinate |\n| 8–9 | frame left, top | right, bottom texture coordinates |\n| 10 | frame width | flash |\n| 11 | frame height | unused |\n| 12 | flags, as a float | unit only |\n| 13 | colour bytes R,G,B,A | same |\n\nAttributes are three float4s at byte offsets 0, 16 and 32, one float at 48, and four normalised bytes at 52. All advance once per instance.\n\n**Colour.** API colours are 0xRRGGBBAA with straight alpha. On a little-endian host, reverse the byte order before storing. Image uploads turn on premultiplication, except for sources that `isStraight` reports as straight, where it is turned off. Output is premultiplied.\n\n**Ownership and lifetime.** The backend owns the CPU block, instance buffer, textures and samplers. Records live until the next flush. Textures live until invalidated, disposed or lost with the context. Callers keep their images and option objects; sprite values are copied during the call.\n\n**Boundaries.** An image that reports zero size draws with a 1×1 white texture and is not remembered as loaded. Drawing a target into itself is an error. While the context is lost, draws are skipped.\n\n**Output.** Blended pixels in call order, plus a draw-call counter that includes any pending batch.",
+  "steps": [
+    "Allocate storage. Create one block of 16,384 × 56 bytes with float and unsigned-integer views. Create a static four-corner strip in the order (0,0), (1,0), (0,1), (1,1), and an instance buffer with the attribute layout from the contract, each with an instance divisor of 1. Create nearest and linear samplers with edge clamping, and a 1×1 opaque white texture.",
+    "Build the texture cache. Map each source to a GPU handle, reciprocal width, reciprocal height and the V coordinate of its top row. For uploaded images the top row is 0. For framebuffer textures stored bottom row first, use 1 and make the reciprocal height negative. Upload with premultiplied alpha. Return white without caching while a source has zero size.",
+    "Write the vertex stage. Decode the unit and sprite bit from the rounded flags. For a finished quad, apply its matrix to the corner and interpolate its UV rectangle. For a sprite, evaluate the equations in the integration section. Convert to clip space with a Y flip, premultiply the tint, and pass the unit as a flat integer.",
+    "Write the fragment stage. Use a switch with one constant-index sample per unit. Multiply the sample by the premultiplied tint, then mix RGB toward the resulting alpha by the flash amount. Leave alpha unchanged.",
+    "Implement unit assignment. Search the active units for a matching texture and filter. If none matches and eight are in use, flush first. Then append the pair and record its texture, filter, source and size information. Optionally check the previously used unit first.",
+    "Implement the full sprite path. If a batch transform exists and differs from the current one, compute a finished matrix on the CPU, apply the rounding rule, and append a quad. Otherwise resolve the texture, flush if the buffer is full, assign a unit, capture the transform if this is the batch's first sprite, and append a sprite record.",
+    "Implement flush. Return early when empty, after resetting the batch state. Otherwise bind every used texture and sampler, upload the view size if it changed, upload the batch transform and per-unit size information if any sprites exist, replace the instance buffer with only the used prefix, draw a four-vertex strip with count instances, increment the draw counter, and clear count, units, the sprite marker and the armed marker.",
+    "Add the fast path last. Keep a transform version that increments on every mutation, including pop and frame reset. Arm only after a full-path write whose matrix equals the batch matrix. Compare output with the fast path disabled before relying on it."
+  ],
+  "integration": "**Frame order (observed).** Begin the frame: discard any batch left by an aborted frame, bind the output, set the viewport and logical size, clear, and zero the counter. Then accept draws. End the frame: flush and disable clipping. Flush before any blend, clip, shader or foreign GPU work takes effect.\n\n**Sprite equations (observed behaviour, new notation).** Let P be position, S the signed scale, θ the rotation, O the origin fraction and F the frame size. Let L(v) apply only U and V of the batch transform, and let q be the corner.\n- Local axes: A = S.x·(cos θ, sin θ) and B = S.y·(−sin θ, cos θ).\n- Anchor: E = T + L(P − O.x·F.x·A − O.y·F.y·B).\n- If flag 32 is set, E is simply words 0–1.\n- Vertex: E + q.x·F.x·L(A) + q.y·F.y·L(B).\n- Texture U = (frame.left + q.x·F.x) × reciprocal width.\n- Texture V = topV + (frame.top + q.y·F.y) × signed reciprocal height.\n- Clip X = 2·x/viewW − 1. Clip Y = 1 − 2·y/viewH.\n\n**CPU fallback quad.** PROPOSED formula: the upstream placement helper's body was not supplied, so derive the finished matrix from the sprite equations above, evaluated under the current transform instead of the batch transform. Set its U to F.x·L(A), its V to F.y·L(B), and its T to E. If filtering is nearest and U.y and V.x are both exactly zero, round both parts of T with floor(v + 0.5). A solid rectangle is a finished quad using the white texture.\n\n**Sprite rounding.** When filtering is nearest, θ is 0 and the transform's U.y and V.x are 0:\n- corner X = floor(U.x·(P.x − S.x·O.x·F.x) + T.x + 0.5)\n- corner Y uses V.y, S.y, O.y, F.y and T.y in the same way\n- set flag 32\n\n**Alpha.** Multiply tint alpha by sprite alpha and global alpha, round, and clamp to 0–255.\n\n**Blending (observed, premultiplied source).** Normal uses source factor one and destination factor one-minus-source-alpha. Additive uses one for both.\n\n**Observed constants.** 8 units, 16,384 records, 56-byte stride, scale 1, rotation 0, flash 0, white tint, origin 0.5.\n\n**PROPOSED choices for a minimal build**\n- Support only normal and additive blending at first.\n- Omit layers, custom shaders, vector shapes, mipmaps and linear-light output.\n- Reject non-finite inputs in debug builds.\n- Keep 16,384 records initially, and lower it only if memory matters.\n- If the target cannot expose 8 units, reduce the unit count. The flag encoding still works.\n- On context loss, drop all GPU handles and pending records, rebuild the pipeline on restore, and re-upload textures on first use.\n\n**Connecting outputs.** Render to the swapchain or to a texture. When later drawing that texture, use the negative-height convention if row zero is at the bottom. Restore program, vertex layout, blend, texture-unit and scissor state after other engine code uses the context. Keep face culling and depth testing off, since flips reverse winding.",
+  "cost": "**Derived memory.** The CPU block is 16,384 × 56 = 917,504 bytes (896 KiB). A GPU instance buffer of the same maximum size doubles that, before any extra copies the driver keeps for in-flight frames.\n\n**Derived upload.** 10,000 sprites use 560,000 bytes per frame, or 33.6 MB/s at 60 frames per second. Each sprite costs 14 word writes, one 4-invocation vertex strip and at most 8 unit comparisons on the fast path.\n\n**Draw calls.** With only texture and capacity pressure, N sprites using at most 8 texture/filter pairs need ceil(N / 16,384) draws. Cycling through 9 pairs in strict rotation fills all eight units every eight sprites, giving about N/8 draws, so atlasing matters.\n\n**Upload strategy.** The source allocates fresh buffer storage per flush. Its comment reports 253 ms per frame when overwriting the buffer start versus 16.8 ms with fresh storage, for 200 batch breaks on one Mali-G715 phone. That is an upstream report, not verified here.\n\n**Profiling plan.** Record CPU submission time, GPU time, draws and uploaded bytes for 1k, 10k and 50k sprites. Run each with 1, 8 and 9 texture pairs, and with one transform versus a transform per sprite. Warm up, then report median and 95th percentile over at least 300 frames. Test a mobile tile-based GPU separately. No performance result is claimed for a port.",
+  "risks": "- **Red and blue swapped, or wrong opacity:** colour bytes were stored in the wrong order. Store 0xFF8040FF and check that memory reads FF, 80, 40, FF.\n- **Dark or bright fringes:** straight and premultiplied alpha were mixed. Draw a 50% white texel over black and white backgrounds, and inspect the upload and blend settings.\n- **Sprites show the wrong image after a new texture loads:** the upload rebound unit 0. Bind all batch units during flush, after all uploads.\n- **Sprites jump when the camera changes:** the transform version was not incremented, or a sprite record was written under a different batch transform. Disable the fast path and compare record flags.\n- **Pixel art shimmers:** rounding is skipped, or logical units do not match device pixels. Log the rounded corner and the backing scale. At fractional scale, choose device-space rounding deliberately.\n- **Flipped sprites vanish:** face culling is on. Disable it.\n- **Render targets appear upside down:** the top-row V or height sign is wrong. Draw a target with differently coloured corners.\n- **A loading image stays white:** the placeholder was cached against the source. Check that zero-size sources never enter the persistent cache.\n- **Unexpected draw count:** log the reason for each flush. Common causes are alternating blend modes, more than eight pairs, and mixing smooth and nearest draws of many images.\n- **Old sprites appear after an exception:** the pending batch was not discarded at frame begin.",
+  "fixture": "**Setup.** View 200 × 100, starting with the identity transform. Image A is 64 × 32. Image B is 10 × 20. Global alpha is 1. Issue four draws in this order.\n\n**Draw 1.** A, frame left 16, top 0, size 16 × 16; position (50.3, 20); default origin and scale; nearest; tint 0xFF8040FF.\n- Unrounded corner: (50.3 − 8, 20 − 8) = (42.3, 12). Rounded: (42, 12).\n- Unit 0, flags 0 + 16 + 32 = 48. Stored colour integer on little-endian: 0xFF4080FF.\n- Rectangle (42,12) to (58,28). UV (0.25, 0) to (0.5, 0.5).\n- Top-left clip (−0.58, 0.76). Bottom-right clip (−0.42, 0.44).\n\n**Draw 2.** B, whole image; position (100, 50); origin (0,0); scale (2,1); rotation π/2; smooth.\n- A-axis = (0, 2), B-axis = (−1, 0).\n- Corner (1,0) → (100, 70). Corner (0,1) → (80, 50). Corner (1,1) → (80, 70), clip (−0.2, −0.4).\n- Unit 1, flags 17.\n\n**Draw 3.** Same as draw 1 but smooth.\n- Different filter, so unit 2 and flags 18. No rounding: the left edge is at 42.3.\n\n**Draw 4.** Translate by (10, 0), then repeat draw 1.\n- The transform differs from the batch, so this becomes a finished quad. Its corner is 52.3, rounded to 52.\n- U = (16,0), V = (0,16), T = (52,12). Words 0–5 are 16, 0, 52, 0, 16, 12. Words 6–10 are 0.25, 0, 0.5, 0.5, 0. Word 12 is 0, because unit 0 is reused.\n\n**Expected at frame end.** One instanced draw with 4 instances, 3 units bound, 4 × 56 = 224 bytes uploaded, counter 1, and pending count 0 afterwards. Compare floating-point values with a tolerance of 0.0001; compare integers, flags and rounded corners exactly.",
+  "test": "These are proposed checks; none were run for this guide.\n\n**Normal**\n1. Run the fixture with a mock GPU recorder. Accept only the exact flags, colours, byte count and draw count listed.\n2. Read back pixels for a solid, opaque 16 × 16 nearest sprite at scale 1. Exactly 256 pixels must change, at the rounded rectangle.\n3. Draw 500 seeded random sprites through both the GPU sprite path and the CPU finished-quad path, without rounding. Matching vertices must agree within 0.01 logical units for coordinates below 4,096.\n\n**Boundary**\n1. Submit 16,384 sprites with one texture: one draw. Submit 16,385: two draws, with 16,384 and 1 instances.\n2. Use 8 different texture/filter pairs: one draw. Add a ninth: two draws, with 8 and 1 instances.\n3. Check rounding: 2.5 gives 3, −2.5 gives −2, and −0.5 gives 0.\n4. Draw an image while its size is zero, then load it and draw in the next frame. The first frame samples white and the second samples the image.\n5. End an empty frame: zero draws.\n\n**Regression**\n1. Overlap opaque red, green, red from two textures. The top pixel must be red, with one draw.\n2. Change the blend mode between two sprites. There must be two draws, each using its own mode.\n3. Push, translate, draw, pop, draw. Positions must match a build with the fast path disabled, and both sprites must share one draw.\n4. Upload a new texture in the middle of a batch. Earlier sprites must still sample their own images.\n5. Throw after queuing a sprite, then begin a new empty frame. No old sprite may appear.\n6. Set flash to 1 on a texel with alpha 0.5. Premultiplied output must be (0.5, 0.5, 0.5, 0.5) within 1/255.",
+  "evidence": [
+    {
+      "path": "src/webgl2.ts",
+      "start": 34,
+      "end": 83,
+      "symbol": "u_texinfo"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 363,
+      "end": 411,
+      "symbol": "FRAG_BASE"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 481,
+      "end": 483,
+      "symbol": "STRIDE"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 510,
+      "end": 518,
+      "symbol": "capacity"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 570,
+      "end": 599,
+      "symbol": "onRestored"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 609,
+      "end": 638,
+      "symbol": "remember"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 682,
+      "end": 725,
+      "symbol": "vertexAttribDivisor"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 727,
+      "end": 747,
+      "symbol": "begin"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 836,
+      "end": 889,
+      "symbol": "quad"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 891,
+      "end": 925,
+      "symbol": "unitSrc"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 940,
+      "end": 956,
+      "symbol": "replay"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1074,
+      "end": 1120,
+      "symbol": "placeAt"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1122,
+      "end": 1165,
+      "symbol": "PLACED"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1167,
+      "end": 1192,
+      "symbol": "unitFor"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1194,
+      "end": 1244,
+      "symbol": "quads"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1246,
+      "end": 1299,
+      "symbol": "foreign"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1301,
+      "end": 1316,
+      "symbol": "external"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1318,
+      "end": 1336,
+      "symbol": "copies"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1452,
+      "end": 1485,
+      "symbol": "setBlend"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1491,
+      "end": 1502,
+      "symbol": "lend"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1520,
+      "end": 1532,
+      "symbol": "invalidate"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1575,
+      "end": 1599,
+      "symbol": "onChange"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1654,
+      "end": 1699,
+      "symbol": "targetStore"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1785,
+      "end": 1829,
+      "symbol": "mesh"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 1889,
+      "end": 1948,
+      "symbol": "flush"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 2030,
+      "end": 2066,
+      "symbol": "isStraight"
+    },
+    {
+      "path": "src/webgl2.ts",
+      "start": 2132,
+      "end": 2163,
+      "symbol": "applyBlend"
+    },
+    {
+      "path": "src/draw.ts",
+      "start": 208,
+      "end": 230,
+      "symbol": "mver"
+    },
+    {
+      "path": "src/draw.ts",
+      "start": 338,
+      "end": 342,
+      "symbol": "rect"
+    },
+    {
+      "path": "src/draw.ts",
+      "start": 438,
+      "end": 448,
+      "symbol": "spriteColor"
+    },
+    {
+      "path": "src/draw.ts",
+      "start": 631,
+      "end": 662,
+      "symbol": "placeAt"
+    },
+    {
+      "path": "src/draw.ts",
+      "start": 992,
+      "end": 995,
+      "symbol": "withAlpha"
+    },
+    {
+      "path": "src/backend.ts",
+      "start": 1,
+      "end": 10,
+      "symbol": "pixel"
+    }
+  ],
+  "files": [
+    "src/webgl2.ts#L34-L83",
+    "src/webgl2.ts#L363-L411",
+    "src/webgl2.ts#L481-L483",
+    "src/webgl2.ts#L510-L518",
+    "src/webgl2.ts#L570-L599",
+    "src/webgl2.ts#L609-L638",
+    "src/webgl2.ts#L682-L725",
+    "src/webgl2.ts#L727-L747",
+    "src/webgl2.ts#L836-L889",
+    "src/webgl2.ts#L891-L925",
+    "src/webgl2.ts#L940-L956",
+    "src/webgl2.ts#L1074-L1120",
+    "src/webgl2.ts#L1122-L1165",
+    "src/webgl2.ts#L1167-L1192",
+    "src/webgl2.ts#L1194-L1244",
+    "src/webgl2.ts#L1246-L1299",
+    "src/webgl2.ts#L1301-L1316",
+    "src/webgl2.ts#L1318-L1336",
+    "src/webgl2.ts#L1452-L1485",
+    "src/webgl2.ts#L1491-L1502",
+    "src/webgl2.ts#L1520-L1532",
+    "src/webgl2.ts#L1575-L1599",
+    "src/webgl2.ts#L1654-L1699",
+    "src/webgl2.ts#L1785-L1829",
+    "src/webgl2.ts#L1889-L1948",
+    "src/webgl2.ts#L2030-L2066",
+    "src/webgl2.ts#L2132-L2163",
+    "src/draw.ts#L208-L230",
+    "src/draw.ts#L338-L342",
+    "src/draw.ts#L438-L448",
+    "src/draw.ts#L631-L662",
+    "src/draw.ts#L992-L995",
+    "src/backend.ts#L1-L10"
+  ],
+  "excerpted": [
+    "src/webgl2.ts"
+  ],
+  "blobs": {
+    "src/webgl2.ts": "d9891236d2978d9267255449f5813bb4f95714c6",
+    "src/draw.ts": "6d386b32168189250198b98e25779061f9fa5e13",
+    "src/backend.ts": "d75302e734a788abd0fd9b4da82642ec67b62f07"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:12:01.726Z"
+  },
+  "brief": "In-engine view of a bright 2D arcade scene: one large spiral swarm of overlapping fish, jellyfish and bubbles, rotated and scaled, on deep navy. Overlay thin white quads around the sprites, joined back-to-front by one unbroken glowing thread: a single draw call. Quad corners carry small colour ticks matching three source sprite sheets, fanned at one edge, showing mixed textures sharing that thread. Keep sprites chunky, overlay sparse. No text, numbers, logos or interface. Muted, matte colours on a dark slate ground, hand-painted game sprites, not glossy or candy-coloured."
+}

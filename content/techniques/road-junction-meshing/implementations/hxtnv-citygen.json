@@ -1,0 +1,243 @@
+{
+  "id": "road-junction-meshing--hxtnv-citygen",
+  "technique": "road-junction-meshing",
+  "variant": "Trimmed arms with filleted polygons",
+  "repo": "hxtnv/citygen",
+  "sha": "4a3391de7ff913b75f506447eef221a54e24ac49",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Cut every road ribbon back from its shared node, fill the hole with one flat polygon whose kerb corners are quadratic curves, then sweep sidewalks along those curves and clip loose verge out from under paving.",
+  "needs": "Inputs you must supply:\n- Nodes: id, x, z, y, optional corner override.\n- Roads: from and to node ids, and control points whose ends sit on those nodes.\n- Per road: asphalt half-width, left and right sidewalk depth (0 = none), corner size. In the source these come from a cross-section module that was not supplied, so treat them as plain numbers.\n\nYou also need 2D vector maths, a polyline resampler and a triangle-mesh sink. All lengths are metres and angles are radians. No terrain system is needed for the minimal version; use the node heights.\n\nOut of scope: segment tapers, closed-loop seams, cul-de-sac bulbs, parking bays, driveways, bridges and paint.",
+  "mechanism": "OBSERVED\n\n1. Arms. Each road end at a node becomes an arm with unit direction d pointing outward. The direction is measured from the line's end to the point min(16, length/3) along it, so a curved approach is judged by its real heading. Arms are sorted by atan2(dz, dx).\n\n2. Edge intersection. Define left L(d) = (-dz, dx) and right R(d) = (dz, -dx). For consecutive arms a and b, the gap is angle_b - angle_a, plus 2π if it is not positive. If gap < π - 0.02, intersect a's left asphalt edge with b's right edge:\n- p = node + L(a)·half_a, q = node + R(b)·half_b, r = q - p\n- det = az·bx - ax·bz\n- t = (rz·bx - rx·bz)/det, u = (ax·rz - az·rx)/det\n\nt and u are distances out along each arm. Reject the hit if |det| < 1e-6 or either distance is below -0.01.\n\n3. Trim. Each arm's trim is the maximum requirement from both its neighbours:\n- Asphalt: t + C (or u + C). C is the node override, or else the mean of the two arms' corner values. C is 0.5 when π - gap < 0.35 (nearly straight on).\n- Sidewalks: if either arm has one, repeat the intersection with half + walk (the wider side's walk) and require that distance + 1.\n- Then trim = min(max(trim, 0.6 × widest other arm's half + walk), 0.45 × road length, 22).\n\nThe 0.45 factor leaves at least 10% of a road between two junctions. The 22 m cap limits long wedges at shallow angles.\n\n4. Outline. At the trim distance, take the interpolated centre point and the preceding sample's direction, then offset by ±half. The ribbon's end uses the same interpolation and direction rule, so the two share an edge even on curves. Each filleted corner is a quadratic Bezier from a's left mouth point to b's right mouth point, with the edge intersection as control point, in 8 segments (7 interior points). Its end tangents follow the road edges. C is therefore a setback, not a true circular radius.\n\nFor the outside of a bend (gap between π + 0.3 and 2π - 0.3), one mitre point behind the node is used, provided |t| and |u| are at most 3 half-widths. Otherwise the corner is a straight segment.\n\n5. Surface. The polygon is drawn as a triangle fan from the node. Ribbons have five vertices across, at -1, -0.5, 0, 0.5 and 1 times half. The three interior positions are inserted on every mouth edge, which avoids T-junction cracks. Asphalt sits 0.02 above road height, and asphalt UVs are world x/5 and z/5, so the texture continues across the seam.\n\n6. Heights. Each road is pinned to node.y for trim + 2 + 0.5 m. The 2 m is the sample spacing, so the sample straddling the mouth is level too.\n\n7. Sidewalks. A corner sidewalk exists only if the two facing sides both have one. It carries a start and end width. Road sidewalks stand 0.14 above the road. One that is not carried round a corner ramps down to 0.015 over its last 3 m.\n\n8. Clipping. After all roads, junctions and blocks are drawn, the gravel-fringe mesh has everything under or over asphalt, lots, dirt or sidewalk removed. Each fringe triangle is split against each convex cover: for every cover edge, keep the outside piece and continue with the inside remainder. Covers steeper than about 45° are ignored, except in level-lit sources.\n\nLIMITS OF THE EVIDENCE\nThe supplied excerpt shows the corner-sidewalk routine only up to its curve subdivision. Its offset strip, and any clipping of sidewalks against each other, are not visible. Only fringe-versus-paving clipping is confirmed. The sidewalk strip below is a proposal.",
+  "contract": "SPACE: right-handed world, Y up, plan coordinates (x, z). \"Counter-clockwise\" means positive sum of x1·z2 - x2·z1. Because X × Z = -Y, a fan triangle (node, current, next) of such an outline faces down; emit (node, next, current) if your engine needs upward counter-clockwise faces.\n\nDATA\n- Sample: x, z, unit dx and dz, distance s, height y.\n- Arm: road index, end (0 start, 1 end), d, angle, half, two walks stored by the road's direction of travel (left of travel, then right) and converted to the side seen looking out of the node on lookup, corner, trim.\n- Corner: polyline, start width, end width.\n- Junction: node, sorted arms, outline (not repeating its first point), corners.\n- Laid road: samples, trimStart, trimEnd, and four flags saying whether each sidewalk end continues round a corner.\n\nSIDES: a road's stored sides follow its travel direction. Looking out from its start they match; looking out from its end, left and right swap.\n\nOWNERSHIP AND LIFETIME: control points and nodes are the persistent source. The layout is derived and owned by the network builder; rebuild it after any edit. Mesh buffers are derived from the layout and never edited back.\n\nBOUNDARIES\n- A plain dead end has trim 0 and no polygon.\n- Fewer than two samples means no arm.\n- A trimmed ribbon shorter than 0.2 m is not drawn.\n\nOUTPUT: triangle lists for asphalt, sidewalk and fringe, with position, UV and normal.",
+  "steps": [
+    "Resample each centre line every 2 m; on an open road, append the exact final point only if it is more than a quarter step (0.5 m) past the last sample. Set directions by central difference and store cumulative distance. Build a node-to-road-end adjacency list.",
+    "At each node create arms, map travel-side sidewalks to outward left and right, sort by angle, and compute the gap for every consecutive pair including the wrap-around.",
+    "Intersect facing asphalt edges, accumulate the asphalt and sidewalk trim requirements, and apply the minimum and caps only after all pairs are processed. Save each trim by road and end.",
+    "Compute mouth points with one shared cutAt(line, distance) function. Walk the pairs: push the first arm's right point once, then each arm's left point, the curve's interior points and the next arm's right point, skipping the final duplicate.",
+    "Pin road heights over trim + 2.5 m at each end and ease or slope between them. Cut the ribbon with the same cutAt function and build five-column rows.",
+    "Tag each mouth edge while building the outline, insert the three interior column positions, and emit the fan from the node.",
+    "For each corner with two facing sidewalks, sweep the kerb face, top and outer skirt along its curve. Mark both road sidewalk ends as continuing; ramp down the others.",
+    "Build the verge or fringe last, outside non-mouth edges. Bucket flat paving triangles in a grid, subtract them from the fringe triangles, then upload the buffers."
+  ],
+  "integration": "UPDATE ORDER: edited control points → samples → all junction trims → outlines and corners → heights → ribbons and junction fans → sidewalks → fringe → clipping → upload. Trims for every node must be finished before any ribbon is cut, because each road needs both ends.\n\nOBSERVED CURVE RULE, for k = 1..7, t = k/8:\nP(t) = (1-t)²·from + 2t(1-t)·hit + t²·to\nUse it only when a hit exists and it is more than 0.05 from the start point.\n\nOBSERVED VALUES: sample step 2; direction reach 16; straight-on threshold 0.35 rad with setback 0.5; sidewalk clearance 1; minimum factor 0.6; length factor 0.45; cap 22; kerb 0.14; asphalt lift 0.02; clip grid cell 4. The fringe clip ignores paving more than 4 above or 1 below.\n\nPROPOSED STARTING INPUTS: half 5, walk 3, corner 6. These are example numbers, not source defaults, except that 3 is the source's fallback sidewalk depth.\n\nPROPOSED SIDEWALK STRIP: let s be distance along the corner curve and S its total length.\n- width(s) = startWidth + (endWidth - startWidth)·s/S\n- Interior normal = normalised sum of adjacent segment normals pointing away from the asphalt.\n- At the two ends, use the mouth line's outward direction, so the strip lands on the road sidewalk's outer corner.\n- outer = curve + normal·width. Top height = node.y + 0.02 + 0.14.\n\nFor a right-angle corner with equal setback D, the tightest curve radius is D/√2. Offsetting further than the local radius folds the strip. Proposed remedy: raise the setback if the road has room, otherwise reduce the width there and report it.\n\nPROPOSED OVERLAP RULE: give paving a fixed priority (asphalt, then corner sidewalk, then road sidewalk, then fringe) and subtract higher-priority convex triangles from lower ones, only between surfaces at similar height. This extends the observed fringe clipping.\n\nPROPOSED VALIDATION: every fan triangle must have positive plan area. If the cap leaves trim below hit distance, the ribbons still overlap and a straight corner will not fix it. Lift the 22 m cap if length allows; otherwise reject the join as too shallow.\n\nCONNECTING OUTPUTS: feed trims to ribbon, paint and prop placement, the outline to collision and ground flattening, and corner curves to pedestrian paths.\n\nOPTIONAL ZEBRA (observed rule): on junctions with at least three arms, let k be the largest neighbouring half/sin(angle between arms) and w the smallest neighbouring walk, ignoring neighbours nearly in line (|dot| ≥ 0.9). Then:\n- c0 = k + min(0.5, 0.2w)\n- c1 = min(k + max(min(0.5, 0.2w) + 1.5, w - 0.3), max(c0 + 1.5, trim))",
+  "cost": "DERIVED, NOT MEASURED\n- An n-arm junction needs one sort and at most two line intersections per pair, so O(n log n).\n- If all corners are filleted, the outline has 9n points. Mouth subdivision adds 3n, giving 12n fan triangles. A crossroads is 48 triangles.\n- Unindexed, with 32 bytes per vertex (position 3, UV 2, normal 3 floats), that is 48 × 3 × 32 = 4,608 bytes.\n- A ribbon emits 8 triangles per sample interval, about 4 per metre at 2 m spacing.\n- The source finds roads by scanning the whole list per node, O(nodes × roads). The proposed adjacency list makes this O(nodes + road ends).\n- Clipping one triangle by one triangular cover gives at most 3 convex pieces. Many overlapping covers can multiply fragments, so it is the likeliest hotspot.\n\nPROFILING PLAN: time sampling, layout, meshing and clipping separately at 100, 1,000 and 10,000 roads. Record triangles before and after clipping, maximum covers per fringe triangle and peak buffer size. Compare full rebuilds with rebuilding only the edited node, its roads and their far-end nodes.",
+  "risks": "- Hairline crack at a mouth: the ribbon and polygon used different cut directions, or the mouth lacks the ribbon's column points. Compare the five positions bitwise. The source's ribbon also clamps offsets on tight bends while the polygon mouth does not, so log any mouth sample where a clamp is active.\n- Ribbon meets the junction with a small step: the level hold ends before the sample straddling the mouth. Print sample heights out to trim + 2.5.\n- Spikes or flipped triangles: the cap cut a shallow join short of its edge intersection, or the outline is not visible from the node. Draw the hit points and check signed fan areas.\n- Fillet bulges the wrong way: left/right or arm order is swapped. Draw labelled edges for a T-junction.\n- Sidewalk on the wrong side at one end only: the swap for a road's far end was missed. Test a road with one sidewalk in both travel directions.\n- Corner sidewalk crosses itself: its width exceeds the curve's local radius. Plot radius against width.\n- Fringe disappears beneath an overpass: the vertical window is missing. Log the height difference for each accepted cover.\n- Fringe flickers through paving: a cover was skipped by the slope filter or has reversed winding. Render the accepted covers alone.\n- Road vanishes between close junctions: under 0.2 m remains after trimming. Report the length and both trims.",
+  "fixture": "INPUT: T-junction at node (0, 0), y = 10. Three straight 100 m roads leave it: A east (1,0), B along +z (0,1), C west (-1,0). All have half 5, walk 3 on both sides, corner 6.\n\nTRIMS\n- Sorted angles: A 0, B π/2, C π. Gaps: π/2, π/2, π.\n- Pair A-B: p = (0,5), q = (5,0), r = (5,-5), det = -1, so t = u = 5 and hit = (5,5).\n- Asphalt requirement: 5 + 6 = 11. Sidewalk requirement: 8 + 1 = 9. Minimum: 0.6 × 8 = 4.8. Caps: 45 and 22.\n- Pair B-C mirrors this with hit (-5,5). Pair C-A has no hit. All trims are 11.\n\nOUTLINE\n(11,-5), (11,5), seven curve points, (5,11), (-5,11), seven curve points, (-11,5), (-11,-5): 20 points.\n\nFirst curve: x = 5 + 6(1-t)², z = 5 + 6t².\n- t = 1/8 gives (9.59375, 5.09375).\n- t = 1/2 gives (6.5, 6.5).\n\nAREA\n- East-west body: 22 × 10 = 220. B stem: 10 × 6 = 60.\n- Each fillet: control triangle 18, minus the 8-chord segment area 12 × (1 - 1/64) = 11.8125, leaving 6.1875.\n- Total: 220 + 60 + 2 × 6.1875 = 292.375 m².\n\nMESH: 3 mouths add 9 points, so 29 points and 29 fan triangles, all at y = 10.02.\n\nSIDEWALKS: two corners, A-B and B-C. With the proposed strip, the A-B outer edge starts at (11,8), passes (8.6213, 8.6213) at mid-curve and ends at (8,11), with top y = 10.16. The minimum curve radius is 6/√2 = 4.243, greater than 3, so it does not fold. The straight C-A side also satisfies the both-sidewalks rule, so it produces a third, two-point strip from (-11,-5) to (11,-5) with outer edge z = -8. Total corner records: 3.\n\nHEIGHTS: each road stays at y = 10 for its first 13.5 m.",
+  "test": "These are specified checks; none has been run here. Use tolerance 1e-6 in double precision unless stated.\n\nNORMAL\n1. Run the T fixture. Require trims of 11, 20 outline points, area 292.375, 29 positive-area fan triangles and 3 corner records.\n2. For each mouth, require the five ribbon-end positions to equal the five polygon positions exactly when both use the shared cut function.\n3. Rotate the fixture by 37° and translate it by (120, -40). Trims and area must be unchanged; curve points must match the transformed originals.\n\nBOUNDARY\n4. Two opposite 100 m arms, half 5, no sidewalks: both trims 3, 4 outline points, area 60. With walks of 3: trims 4.8, area 96.\n5. Right-angle bend using only fixture arms A and B: trims 11, mitre point (-5,-5), 12 outline points, area 226.1875.\n6. Two arms 20° apart, half 5, 100 m long, corner 6, no walks: hit distance is 5/tan(10°) = 28.356 and the observed cap gives 22. The proposed validator must flag it or lift the cap; it must not silently emit a negative-area fan triangle.\n7. A 10 m road between two T-junctions: each trim is at most 4.5, and the remaining ribbon is at least 1 m.\n8. Remove the sidewalk on B's side facing A. No A-B corner strip may exist, and A's facing sidewalk must be 0.015 above the road at the mouth and full height 3 m farther out.\n\nREGRESSION\n9. Reverse each road's stored travel direction and swap its side data. The union of plan geometry must be unchanged.\n10. Subtract the triangle (1,0), (3,0), (2,1) from the rectangle [0,4] × [0,2]. Remaining area must be 7, and no output centroid may lie inside the cut. Repeat with a cover that only touches an edge: area stays 8 and the piece is not split.\n11. For 1,000 seeded random junctions with 3 to 5 arms, gaps of at least 40° and roads of at least 100 m, assert finite coordinates, trims no greater than 22 and matching mouths. Save any seed that produces a non-positive fan triangle as a permanent case.",
+  "evidence": [
+    {
+      "path": "src/core/network.ts",
+      "start": 76,
+      "end": 81,
+      "symbol": "STRAIGHT_ON"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 107,
+      "end": 133,
+      "symbol": "walks"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 322,
+      "end": 345,
+      "symbol": "armDirection"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 379,
+      "end": 392,
+      "symbol": "walkSide"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 394,
+      "end": 429,
+      "symbol": "roadsAt"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 497,
+      "end": 533,
+      "symbol": "radiusOf"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 535,
+      "end": 580,
+      "symbol": "cornerOfArm"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 585,
+      "end": 603,
+      "symbol": "holdStart"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 720,
+      "end": 779,
+      "symbol": "crossingBand"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 781,
+      "end": 786,
+      "symbol": "cornerKerbLine"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 845,
+      "end": 866,
+      "symbol": "meet"
+    },
+    {
+      "path": "src/core/network.ts",
+      "start": 868,
+      "end": 909,
+      "symbol": "trimmedSamples"
+    },
+    {
+      "path": "src/core/roads.ts",
+      "start": 150,
+      "end": 151,
+      "symbol": "ROAD_STEP"
+    },
+    {
+      "path": "src/core/roads.ts",
+      "start": 225,
+      "end": 232,
+      "symbol": "acrossRoad"
+    },
+    {
+      "path": "src/core/roads.ts",
+      "start": 440,
+      "end": 476,
+      "symbol": "ROAD_STEP"
+    },
+    {
+      "path": "src/core/roads.ts",
+      "start": 608,
+      "end": 622,
+      "symbol": "pinStart"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 89,
+      "end": 94,
+      "symbol": "ACROSS"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 300,
+      "end": 314,
+      "symbol": "uncover"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 425,
+      "end": 436,
+      "symbol": "COVER_CELL"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 459,
+      "end": 516,
+      "symbol": "source"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 660,
+      "end": 666,
+      "symbol": "FRINGE_COVERS"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 679,
+      "end": 702,
+      "symbol": "buildArrays"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 1057,
+      "end": 1107,
+      "symbol": "drawJunction"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 1259,
+      "end": 1298,
+      "symbol": "surfaceY"
+    },
+    {
+      "path": "src/mesh/roads-geometry.ts",
+      "start": 1855,
+      "end": 1879,
+      "symbol": "cornerWalk"
+    },
+    {
+      "path": "src/mesh/clip.ts",
+      "start": 23,
+      "end": 50,
+      "symbol": "outsideConvex"
+    }
+  ],
+  "files": [
+    "src/core/network.ts#L76-L81",
+    "src/core/network.ts#L107-L133",
+    "src/core/network.ts#L322-L345",
+    "src/core/network.ts#L379-L392",
+    "src/core/network.ts#L394-L429",
+    "src/core/network.ts#L497-L533",
+    "src/core/network.ts#L535-L580",
+    "src/core/network.ts#L585-L603",
+    "src/core/network.ts#L720-L779",
+    "src/core/network.ts#L781-L786",
+    "src/core/network.ts#L845-L866",
+    "src/core/network.ts#L868-L909",
+    "src/core/roads.ts#L150-L151",
+    "src/core/roads.ts#L225-L232",
+    "src/core/roads.ts#L440-L476",
+    "src/core/roads.ts#L608-L622",
+    "src/mesh/roads-geometry.ts#L89-L94",
+    "src/mesh/roads-geometry.ts#L300-L314",
+    "src/mesh/roads-geometry.ts#L425-L436",
+    "src/mesh/roads-geometry.ts#L459-L516",
+    "src/mesh/roads-geometry.ts#L660-L666",
+    "src/mesh/roads-geometry.ts#L679-L702",
+    "src/mesh/roads-geometry.ts#L1057-L1107",
+    "src/mesh/roads-geometry.ts#L1259-L1298",
+    "src/mesh/roads-geometry.ts#L1855-L1879",
+    "src/mesh/clip.ts#L23-L50"
+  ],
+  "excerpted": [
+    "src/mesh/roads-geometry.ts"
+  ],
+  "blobs": {
+    "src/core/network.ts": "81896d5a26c693855da8d54814fceea2b28fec2b",
+    "src/mesh/roads-geometry.ts": "0701dc2f30c82099eb2bb8fb8afb536c54389595",
+    "src/core/roads.ts": "ea803922331e423db6ca610d58da13d920005e61",
+    "src/mesh/clip.ts": "724c6fef2ddf5e2a435d3cec6b3b11781581de5e"
+  },
+  "verify": {
+    "score": 0.966,
+    "supported": 28,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "Each fixture road stays at y = 10 for its first 13.5 m.",
+        "verdict": "unsupported",
+        "note": "The source pins only samples with s up to 13.5 (the last at 12 m), so the stretch to 13.5 depends on the unpinned 14 m sample, which the fixture inputs do not fix."
+      }
+    ],
+    "overlap": 9,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T10:21:12.092Z"
+  },
+  "brief": "Three-quarter aerial in-engine view of one procedurally generated town junction: three roads meeting at uneven angles, asphalt, raised sidewalks curving round filleted corners, lane markings, simple buildings behind. A thin glowing overlay traces the junction polygon: dashed road-edge lines extending to their intersection points, which act as curve control points for each rounded corner; short cut lines across each trimmed arm; faint triangle fan radiating from the centre node. No text."
+}
