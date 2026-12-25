@@ -1,0 +1,141 @@
+{
+  "id": "vertex-animation-textures--braedonsaunders-voidstrike",
+  "technique": "vertex-animation-textures",
+  "variant": "baked pose textures in TSL",
+  "repo": "braedonsaunders/voidstrike",
+  "sha": "b55824e7b8eadcefc9bdbdce0921ff11aa1492b8",
+  "tech": "TypeScript",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-25",
+  "summary": "Bake every clip's skinning matrices into a float texture once, then let the vertex shader fetch, interpolate, crossfade and skin from two row numbers carried per instance.",
+  "needs": "- A skinned mesh with a bind matrix, inverse bind matrices, and up to four bone indices and weights per vertex.\n- A CPU evaluator that can pose the skeleton at any clip time.\n- A GPU path with unfiltered integer texel loads from an RGBA 32-bit float texture, plus instanced vertex attributes.\n- Optional: a velocity pass for temporal anti-aliasing.\n\nDespite the common name \"vertex animation texture\", what is stored here is bone matrices, not vertex positions.",
+  "mechanism": "**Why it works.** Linear blend skinning needs only each bone's final matrix at the current time. Those matrices depend on the clip and frame, not on the instance, so they can be precomputed. Instances then differ only in a few numbers, and one mesh with one material can be instanced.\n\n**Bake (observed).**\n- Sampling rate is 24 frames per second.\n- Each clip has L = max(1, round(duration × 24)) intervals and L+1 rows, including both endpoints. Clips are stacked vertically.\n- Frame f is sampled at time (f/L) × duration. The clip is played once and clamped, so the last row is the end pose rather than a wrap to the start.\n- For each bone, M = boneWorld × inverseBind × bindMatrix. The first three rows of M go into three consecutive RGBA texels, translation in each alpha.\n- Texture width is 3 × boneCount and height is the total row count.\n\n**CPU clip state (observed).**\n- The player keeps the clip, its time in seconds, a frozen previous row and a fade from 1 down to 0.\n- Time advances by dt × speed. Fade drops by dt / fadeSeconds, unaffected by speed.\n- The current row is start + min(frac(time/duration) × L, L − 0.001).\n- On a switch, the old row is floored and frozen. The old clip does not keep playing.\n\n**GPU (observed).** For each of four influences and each of three matrix rows:\n1. Load the current row and the next one, and interpolate by the fraction.\n2. Load the frozen row.\n3. Mix toward the frozen row by the smoothstepped fade.\n4. Accumulate with the bone weight.\n\nThe result transforms the position (w = 1) and the normal (w = 0). The instance's 3×4 matrix is applied next, and the normal is normalized. No tangent posing appears.\n\n**Previous frame.** When motion output is needed, the same steps run with last frame's instance matrix and play values.\n\n**Batching.** There is a main mesh and a separate shadow mesh per batch, sharing one instance buffer. So it is one draw per model batch per pass, not one for a mixed army. The shadow mesh may use simpler geometry.\n\n**Limits of the supplied files.** The motion-needed test, the fade duration, clip-speed selection and visibility culling are implemented or chosen elsewhere. Skeletonless gait and machine deformation exist beside this path and are not covered here.",
+  "differs": "The listed Godot plugin samples baked position offsets and normals and leaves the baker to the user. This one stores three texels per bone and skins in the vertex shader, so texture size does not grow with vertex count, at the price of 36 loads per pose. It bakes at load time, computes rows on the CPU instead of from a shared GPU clock, crossfades from a frozen frame and supplies previous-frame positions. Pick it for skinned models with many vertices or clips.",
+  "contract": "**Texture.**\n- RGBA float32, read by integer texel coordinate (x = bone × 3 + matrixRow, y = frame row), with no filtering or mipmaps.\n- The observed reason for full floats is that compact assets store positions in very fine units, which half floats cannot hold precisely enough.\n- It is owned by the baked-animation object, immutable after upload, shared by all instances of that model, and disposed by its owner.\n\n**Clip table.** Name → {start row, L, duration in seconds}. Names must be unique, since a map keyed by name would overwrite duplicates.\n\n**Spaces.** Vertex in mesh bind-input space → M → animation-root world space → instance matrix → world. Bake with the root at identity (proposed), or its transform is baked into every pose. Units are the asset's after these matrices.\n\n**Instance record.** 40 floats (ten vec4):\n\n| Floats | Content |\n|---|---|\n| 0–11 | three matrix rows |\n| 12–15 | current row, previous row, old-clip weight, 0 |\n| 16–31 | the same 16 values for the previous frame |\n| 32–35 | state: build height, hologram flag, damage or hologram base, flash or scaffold flag |\n| 36–39 | team RGB and amount |\n\nState and team are look features; a minimal build may drop them.\n\n**Boundaries.**\n- Weights are assumed to sum to 1; the shader does not renormalize.\n- Current row + 1 must stay inside the same clip, hence the 0.001 guard.\n- Time must be non-negative and duration positive.\n- Normals assume rigid or uniformly scaled transforms.\n\n**Output.** Object position and normal in instance world space, plus optional previous position.",
+  "steps": [
+    "Baker: compute L and start per clip, allocate 3B × R × 4 floats (B bones, R total rows), and check both dimensions against the device texture limit (the check is proposed). For every frame, pose the skeleton, update world matrices, and write the three rows of boneWorld × inverseBind × bindMatrix. Convert from column-major storage if your matrices use it.",
+    "CPU verifier: apply a stored row to a point with three 4-component dot products. Compare skinned vertices or bone origins against your normal animator at sampled frames. A bone origin in mesh input space is inverse(bindMatrix) × translation of inverse(inverseBind).",
+    "Clip player: implement play, update, row computation and a write of [row, previousRow, smoothedFade, 0]. play accepts a list of fallback names, picks the first that exists, and does nothing if it is already playing unless a restart is requested. Offset each instance's time by a fraction of duration so groups do not move in step.",
+    "Vertex shader: implement the fetch, interpolate, crossfade and weight loop. Then transform by the instance rows and normalize the normal. Use the same deformation in the shadow pass.",
+    "Instance batch: keep one interleaved buffer with a 40-float stride. Start at 32 instances and double when full, copying old data. Refill each frame and upload only count × 40 floats. Set instance count, and hide empty batches. Disable whole-mesh frustum culling and submit only visible instances.",
+    "Motion history: map entity id to current and previous 16-float records plus the last frame seen."
+  ],
+  "integration": "**Update order per frame (observed batch behaviour; player-before-add is the natural order).**\n1. Update each clip player.\n2. Begin batches: reset count and increment the frame number.\n3. Add each visible instance.\n4. End batches and upload.\n\n**History rules (observed).**\n- If the entity was added in the immediately previous frame, copy now to before, then write now.\n- Otherwise write now and copy it to before, so reappearing objects have no false velocity.\n- A second add in the same frame reuses the record.\n- Objects without an id get zero motion.\n- Stale records are purged when the map size exceeds 2 × count + 32.\n\n**Equations.**\n- fade = max(0, fade − dt/T)\n- w = fade² × (3 − 2 × fade)\n- for matrix row k: A = lerp(tex[floor(r)], tex[floor(r)+1], frac(r))\n- blended = lerp(A, tex[previousRow], w)\n- poseRow[k] = Σ weightᵢ × blendedᵢ\n\n**Initial values.** Before the first play, clip is empty, time and fade are 0 and row is 0. The first play starts with no fade. An unknown name leaves the state unchanged.\n\n**Shader hookup (observed).** The main pass overrides the material's position setup and replaces the default skinning. A position node runs the same function so the separate shadow material inherits it.\n\n**Proposed choices, not observed.**\n- T = 0.2 s as a starting fade, tuned by eye.\n- A per-clip one-shot flag using min(time/duration, 1), because the observed player always loops.\n- Wrap negative time with a positive modulo.\n- Reject zero-duration clips or give them duration 1/24.\n- If a visible pop appears when switching mid-fade (the oldest pose is discarded), delay the switch or add a third pose slot.",
+  "cost": "These are derived figures, not measurements.\n\n**Texture memory.** 3B × R × 16 = 48·B·R bytes. With B = 40 and R = 300, that is 576,000 bytes.\n\n**Instance data.** 160 bytes per instance, so 1,000 instances upload 160 kB per frame per batch set.\n\n**Texel loads.** 4 influences × 3 rows × 3 loads = 36 per vertex per pose, as written, even when the fade is zero. With previous-frame motion it is 72. For 1,000 instances of 800 vertices, the main pass with motion issues about 57.6 million loads. The shadow pass adds 36 × shadow-vertex count × instances, assuming no motion there.\n\n**CPU.** Per frame it is linear in visible instances. Bake time is proportional to R × B and happens once.\n\n**Profiling plan.** Time the vertex-heavy passes on target hardware while varying instance count, vertex count, motion on or off, and shadow geometry. Time batch fill and buffer upload separately. If vertex cost dominates, try in this order: lower-detail meshes, fewer influences, skipping the old-pose load when w = 0.",
+  "risks": "- **Exploded or sheared mesh.** Likely a row/column transpose or a wrong matrix order. Bake the bind pose and check that it reproduces the undeformed mesh under your engine's skinning.\n- **Jitter or small wobble.** Half-float storage or filtered sampling. Confirm the format and use integer loads.\n- **Flash of another clip at loop end.** Missing end guard, so row + 1 crosses into the next clip. Log the row.\n- **Hitch at loop wrap.** The source clip's end pose differs from its start. Compare rows start and start + L.\n- **Death animation repeats.** The player only loops; add one-shot handling.\n- **Smearing under temporal anti-aliasing.** History is keyed by buffer position instead of entity id, or old time and pose are missing. Visualize velocity.\n- **Shadows stay in bind pose.** The shadow material did not receive the deformation.\n- **Instances vanish together.** A whole-mesh bounding volume is culling them.\n- **Pop on rapid switching.** Only one frozen pose is retained.\n- **Wrong scale or offset.** The root transform was baked in and then applied again by the instance matrix.",
+  "fixture": "**Setup.** B = 2. Clip \"walk\" lasts 0.5 s, so L = 12 and it uses rows 0–12. Clip \"run\" lasts 0.25 s, so L = 6 and it uses rows 13–19. R = 20, width = 6, size = 1,920 bytes.\n\nAll rotations are identity. Translations at local frame f:\n\n| Clip | Bone 0 | Bone 1 |\n|---|---|---|\n| walk | (0.1f, 0, 0) | (0.1f, 2, 0) |\n| run | (0, 0, f) | (0, 0, f+2) |\n\n**Playback.**\n1. Play walk and advance 0.1875 s. The row is 4.5.\n2. Play run. previousRow = 4, fade = 1, time = 0.\n3. Update with dt = 0.05, speed = 1, T = 0.2. Time = 0.05 and fade = 0.75.\n4. The row is 13 + 0.2 × 6 = 14.2.\n5. w = 0.5625 × 1.5 = 0.84375.\n\n**Skinning.** Vertex (1,1,0), normal (1,0,0), bones 0 and 1 with weights 0.25 and 0.75.\n- Run translations at row 14.2: (0,0,1.2) and (0,0,3.2).\n- Walk translations at row 4: (0.4,0,0) and (0.4,2,0).\n- Blended: (0.3375, 0, 0.1875) and (0.3375, 1.6875, 0.5).\n- Posed vertex: (1.3375, 2.265625, 0.421875).\n\n**Instance rows.** (0,0,1,10), (0,1,0,0), (−1,0,0,−5).\n\n**Expected.** World position (10.421875, 2.265625, −6.3375) and normal (0, 0, −1), within 1e−4.",
+  "test": "These are tests to run; none has been executed here.\n\n**Normal.**\n- The fixture passes on both the CPU reference and a GPU readback.\n- For a real asset, every baked frame matches the reference animator within 1e−4 of model size.\n\n**Boundary.**\n- Walk at time 0.5 gives row 0.\n- Walk at time 0.49999 gives row 11.999.\n- A clip shorter than 1/48 s gets L = 1 and two rows.\n- fade never goes below 0.\n- Unknown clip names change nothing.\n- Replaying the current clip changes nothing unless a restart is requested.\n\n**Batch regression.**\n- Add 33 instances. Capacity becomes 64 and the first 32 records are intact.\n- An entity present in consecutive frames has before equal to the prior now.\n- After skipping one frame, before equals now.\n- Reordering adds between frames does not change any entity's velocity.\n\n**Visual regression.** Capture a mid-crossfade frame and a loop wrap, with shadows. Accept if the silhouette matches the reference pose and no bind-pose shadow appears.",
+  "evidence": [
+    {
+      "path": "src/rendering/models/BakedAnimation.ts",
+      "start": 30,
+      "end": 43,
+      "symbol": "FRAMES_PER_SECOND"
+    },
+    {
+      "path": "src/rendering/models/BakedAnimation.ts",
+      "start": 47,
+      "end": 80,
+      "symbol": "boneInverses"
+    },
+    {
+      "path": "src/rendering/models/BakedAnimation.ts",
+      "start": 83,
+      "end": 99,
+      "symbol": "findBone"
+    },
+    {
+      "path": "src/rendering/models/BakedAnimation.ts",
+      "start": 121,
+      "end": 133,
+      "symbol": "previousRow"
+    },
+    {
+      "path": "src/rendering/models/BakedAnimation.ts",
+      "start": 135,
+      "end": 154,
+      "symbol": "getRow"
+    },
+    {
+      "path": "src/rendering/models/ModelMaterial.ts",
+      "start": 412,
+      "end": 428,
+      "symbol": "getPose"
+    },
+    {
+      "path": "src/rendering/models/ModelMaterial.ts",
+      "start": 360,
+      "end": 389,
+      "symbol": "placeInstance"
+    },
+    {
+      "path": "src/rendering/models/ModelMaterial.ts",
+      "start": 160,
+      "end": 166,
+      "symbol": "positionNode"
+    },
+    {
+      "path": "src/rendering/models/ModelMaterial.ts",
+      "start": 307,
+      "end": 311,
+      "symbol": "setupPosition"
+    },
+    {
+      "path": "src/rendering/models/ModelBatch.ts",
+      "start": 81,
+      "end": 117,
+      "symbol": "INSTANCE_SLOTS"
+    },
+    {
+      "path": "src/rendering/models/ModelBatch.ts",
+      "start": 124,
+      "end": 151,
+      "symbol": "builtUpTo"
+    },
+    {
+      "path": "src/rendering/models/ModelBatch.ts",
+      "start": 153,
+      "end": 173,
+      "symbol": "wasHere"
+    },
+    {
+      "path": "src/rendering/models/ModelBatch.ts",
+      "start": 175,
+      "end": 191,
+      "symbol": "forgetAbsent"
+    }
+  ],
+  "files": [
+    "src/rendering/models/BakedAnimation.ts#L30-L43",
+    "src/rendering/models/BakedAnimation.ts#L47-L80",
+    "src/rendering/models/BakedAnimation.ts#L83-L99",
+    "src/rendering/models/BakedAnimation.ts#L121-L133",
+    "src/rendering/models/BakedAnimation.ts#L135-L154",
+    "src/rendering/models/ModelMaterial.ts#L412-L428",
+    "src/rendering/models/ModelMaterial.ts#L360-L389",
+    "src/rendering/models/ModelMaterial.ts#L160-L166",
+    "src/rendering/models/ModelMaterial.ts#L307-L311",
+    "src/rendering/models/ModelBatch.ts#L81-L117",
+    "src/rendering/models/ModelBatch.ts#L124-L151",
+    "src/rendering/models/ModelBatch.ts#L153-L173",
+    "src/rendering/models/ModelBatch.ts#L175-L191"
+  ],
+  "blobs": {
+    "src/rendering/models/BakedAnimation.ts": "4e201a22803b8d70cba45d7b67bc38249cad77c4",
+    "src/rendering/models/ModelBatch.ts": "b3e531e7c63083dc5d3c07a7caaf3a1f97d8b96e",
+    "src/rendering/models/ModelMaterial.ts": "e1e73bceabb336e24549791fb906184a873fe762",
+    "src/rendering/models/gait.ts": "786734c22f0236dcbaf3359f0edca25496bea889"
+  },
+  "verify": {
+    "score": 1,
+    "supported": 27,
+    "unsupported": 0,
+    "contradicted": 0,
+    "flagged": [],
+    "overlap": 0,
+    "auditor": "claude:claude-sonnet-5-6",
+    "at": "2026-12-25T06:58:03.417Z"
+  },
+  "brief": "In-engine view of a dense crowd of identical low-poly soldiers on a plain field, seen at a low three-quarter angle, each frozen at a different stride phase. One foreground soldier is large and highlighted. A thin glowing thread runs from its body to a floating upright texture of horizontal colour bands, where one bright row is picked out, showing that the pose is read from baked pixels. Fainter threads link neighbours to other rows. No text or interface."
+}
