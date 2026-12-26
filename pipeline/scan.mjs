@@ -88,7 +88,7 @@ export function unwritten(text) {
   if (text.includes('\u0000') || text.includes('\ufffd')) return 'binary'
   const lines = text.split('\n')
   if (
-    /@generated\b|\bauto-?generated\b|\bautomatically generated\b|\bgenerated (?:by|from|with|file)\b|\bdo not (?:edit|modify)\b|\bthis file (?:is|was) generated\b/i.test(
+    /@generated\b|\bauto-?generated\b|\bautomatically generated\b|(?:^|\n)\W*(?:[\w.-]+ ){0,2}generated (?:by|from|with|file)\b|\b(?:code|file|header|source|module|bindings?) (?:(?:is|was|has been|were) )?generated (?:by|from|with)\b|\bdo not (?:edit|modify)\b|\bthis file (?:is|was) generated\b/i.test(
       lines.slice(0, 40).join('\n').slice(0, 6000),
     )
   )
