@@ -3,29 +3,29 @@
   "technique": "particle-fluid-simulation",
   "variant": "GPU Eulerian smoke and fire",
   "repo": "opencodepers/openember",
-  "sha": "12dd07b3130dc6aed47b3548d89aecf0dc250def",
+  "sha": "1ab38529bf2e080b6db71d209c766ea3cae2dcbe",
   "tech": "WGSL / Rust",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-25",
-  "summary": "A compute-pass grid solver that advects velocity and scalars with a clamped, MacCormack-style correction, adds buoyancy, swirl and noise forces, projects with a pressure solve, then burns fuel and dissipates.",
-  "needs": "3D compute shaders (or a CPU triple loop), float arrays with separate read and write copies, an atomic max or reduction, and trilinear interpolation written by hand. No library is required. The upstream emitter, multigrid, noise-generation and collider shaders were not supplied. This guide proposes replacements where they are needed.",
-  "mechanism": "**Layout (observed).** All fields sit at the same cell index i = x + nx(y + ny·z), with y up. A flag named \"mac\" enables a MacCormack-style correction. It does not make the grid staggered. Velocity is in m/s. Advection converts it to cells with a factor k. The code that sets k was not supplied; k = substep/h fits how it is used.\n\n**Advection.** For each cell, b = i − v_old(i)·k. Each axis is clamped to [0, n−1], and a non-finite coordinate becomes 0. Sampling is trilinear.\n- With the correction on: a = q_old(b), r = b + v_old(b)·k, c = q_old(r). The result is a + ½(q_old(i) − c), clamped to the min and max of the eight corners around b.\n- With it off, the result is a.\n\nThe second sample reads the **old** field, not the advected one. So the correction only measures how far the round trip misses cell i. In a uniform velocity field r = i (away from clamps), the correction is zero, and the result is ordinary semi-Lagrangian. This follows from the formulas. Do not expect textbook MacCormack sharpening.\n\nDensity, temperature, fuel and velocity are corrected. Age is not: it is 0 where density ≤ 1e-4, else max(sample(b), 0) + dt. All passes use the old velocity, because new velocity is committed last.\n\n**Forces.** With ΔT = T − T_amb:\n- v += (gravity + wind)·dt, applied in every cell.\n- vy += B·dt·(ΔT + 0.18(r − 0.5)·min(max(ΔT, 0), 4)).\n\nHere r in [0,1] is a seeded hash of each 2×2×2 block.\n\n**Swirl.** ω = curl v, using central differences over 2h, or one-sided over h at walls. N = ∇|ω|/|∇|ω||. The cell is skipped if |∇|ω|| < 1e-6 or is non-finite. Then v += ε·h·dt·(N×ω). Two strengths, \"vorticity\" and \"confinement\", add this same term, so ε is effectively their sum.\n\n**Projection.** Divergence is d = k·Σ_axes w(v⁺ − v⁻). The weight w is ½ inside and 1 at a wall, where the missing neighbour is the cell itself. d is clamped to ±1e4, and non-finite values become 0. The supplied Jacobi stencil is p' = (Σ six neighbours − d)/6. A missing neighbour equals the cell (closed wall), except above the top, where p = 0 (open). It supports under-relaxation and clamps p to ±1e6. The velocity update is v' = v − Gp/k, with G using the same weights and the same zero above the top.\n\nThe pipeline actually smooths through a separate multigrid shader that was not supplied, so I cannot confirm it matches this stencil.\n\n**Multigrid schedule.** Fine pressure is zeroed every substep. A V-cycle smooths, restricts, zeroes the coarse pressure, recurses, prolongs and smooths again. If every axis is ≥256 and more than one level exists, it instead restricts first, V-cycles from level 1, prolongs, and runs two fine sweeps.\n\n**Turbulence.** Two optional sources exist.\n- Sub-grid: with p = cell + 0.5 and f = 2π/max(scale, 1), a = strength·dt·(sin p_z f + cos p_y f, sin p_x f + cos p_z f, sin p_y f + cos p_x f), capped at length 1.5.\n- External noise n: H = (y+0.5)/ny, θ = 1.65H·sin(0.55t + 4.2H + 0.04x + 0.04z), χ = 0.72H·sin(0.34t + 0.11y). Then v += gain·dt·(n_x cosθ − n_z sinθ + χn_y, n_y + 0.25H sinθ n_x, n_x sinθ + n_z cosθ − χn_y).\n\n**Localized forces (separate pass; call site not supplied).** Positions are in metres from the grid centre: (cell + 0.5 − N/2)·h. The pass multiplies box and region weights and caps each velocity gain at 1.5 m/s. The \"vorticle\" type uses up to 32 seeded axes. For each, it takes the radial offset from the axis line and adds normalize(axis×radial)·falloff(|radial|/size)·spin. The sum is scaled by strength·weight/√count. These vortices have no axial extent limit beyond the box. Falloff with u = clamp(1−t, 0, 1) is:\n- mode 0: u\n- mode 2: u²/(u² + t²/4 + 1e-6)\n- otherwise: u²\n\nThe same pass offers implicit drag, v /= 1 + max(s,0)·dt·w. It also blends density and temperature toward a sample of the field texture at cell − (v+a)·dt/h, with weight min(length, 1). For masked channels v already includes a, so a is counted twice there.",
+  "verified_at": "2026-12-28",
+  "summary": "A compute-pass grid solver that advects velocity and scalars with an optional clamped, MacCormack-style correction, adds buoyancy, swirl and noise forces, projects with a pressure solve, then burns fuel and dissipates.",
+  "needs": "3D compute shaders (or a CPU triple loop), float arrays with separate read and write copies, an atomic max or reduction, and trilinear interpolation written by hand. No library is required. The upstream emitter, noise-generation and collider code is not described here. This guide proposes replacements where they are needed.",
+  "mechanism": "**Layout (observed).** All fields sit at the same cell index i = x + nx(y + ny·z), with y up. A flag named \"mac\" enables a MacCormack-style correction. It does not make the grid staggered. Velocity is in m/s. Advection converts it to cells with the factor k = dt/h, where dt is the substep.\n\n**Advection.** For each cell, b = i − v_old(i)·k. Each axis is clamped to [0, n−1], and a non-finite coordinate becomes 0. Sampling is trilinear.\n- With the correction on: a = q_old(b), r = b + v_old(b)·k, c = q_old(r). The result is a + ½(q_old(i) − c), clamped to the min and max of the eight corners around b.\n- With it off, the result is a.\n\nThe second sample reads the **old** field, not the advected one. So the correction only measures how far the round trip misses cell i. In a uniform velocity field r = i (away from clamps), the correction is zero, and the result is ordinary semi-Lagrangian. This follows from the formulas. Do not expect textbook MacCormack sharpening.\n\nDensity, temperature, fuel and velocity are corrected. Age is not: it is 0 where density ≤ 1e-4, else max(sample(b), 0) + dt. All passes use the old velocity, because new velocity is committed last.\n\n**Forces.** With ΔT = T − T_amb:\n- v += (gravity + wind)·dt, applied in every cell.\n- vy += B·dt·(ΔT + 0.18(r − 0.5)·min(max(ΔT, 0), 4)).\n\nHere r in [0,1] is a seeded hash of each 2×2×2 block.\n\n**Swirl.** ω = curl v, using central differences over 2h, or one-sided over h at walls. N = ∇|ω|/|∇|ω||. The cell is skipped if |∇|ω|| < 1e-6 or is non-finite. Then v += ε·h·dt·(N×ω). Two strengths, \"vorticity\" and \"confinement\", add this same term, so ε is effectively their sum.\n\n**Projection.** Divergence is d = k·Σ_axes w(v⁺ − v⁻). The weight w is ½ inside and 1 at a wall, where the missing neighbour is the cell itself. d is clamped to ±1e4, and non-finite values become 0. The Jacobi stencil in the main pass file is p' = (Σ six neighbours − d)/6. A missing neighbour equals the cell (closed wall), except above the top, where p = 0 (open). It supports under-relaxation and clamps p to ±1e6. The velocity update is v' = v − Gp/k, with G using the same weights and the same zero above the top.\n\nThe pipeline smooths through a separate multigrid shader. It has the same stencil, closed walls, open top, relaxation and clamp, on every level.\n\n**Multigrid schedule.** Each level halves every axis, rounding up, until all axes are ≤4. By default fine pressure is zeroed every substep. A V-cycle smooths, restricts, zeroes the coarse pressure, recurses, prolongs and smooths again. If every axis is ≥256 and more than one level exists, it instead restricts first, V-cycles from level 1, prolongs, and runs two fine sweeps. An opt-in warm start, off by default, skips every one of these clears, so all levels start from the pressure the last solve left.\n\n**Level transfers.** With Lp = (Σ six neighbours) − 6p, restriction averages d + Lp over up to eight child cells and stores it as the coarse right-hand side. Prolongation adds a trilinear sample at coarse coordinate i/2 − ¼ per axis. Two points follow from the formulas (derived). The Jacobi stencil solves Lp = d, so its residual is d − Lp; the stored value agrees with it only where Lp = 0, and tends to 2d instead of 0 as the solve converges. A coarse cell is also twice as wide, so the unscaled stencil would need 4 times the averaged residual. The CPU solver in the same repository does restrict avg(d − Lp), but only when a residual tolerance is set. For a consistent V-cycle, restrict 4·avg(d − Lp).\n\n**Sweeps per level.** The pair (iterations, relaxation) picks the count s: (6, 1.0) gives 1, (20, 1.0) gives 2, (64, 0.9) gives 4, and any other pair gives ceil(iterations/10) clamped to 2–8. Sweeps alternate between two pressure buffers starting from the first, and every later stage reads the first. An odd s therefore leaves its last sweep in the second buffer, unread. With s = 1 no V-cycle sweep reaches the gradient at all (derived).\n\n**Turbulence.** Two optional sources exist.\n- Sub-grid: a sum of 1 to 4 octaves o. Octave o has amplitude A = strength·dt/2^(o−1) and f = 2π/max(max(scale, 1)/2^(o−1), 1). Six phases φ1…φ6 in [0, 2π] come from an integer hash of the seed, octave and phase number. With p = cell + 0.5, X4 = p_x f + φ4, X5 = p_x f + φ5, Y1 = p_y f + φ1, Y6 = p_y f + φ6, Z2 = p_z f + φ2 and Z3 = p_z f + φ3, the octave adds A·(sin X5 cos Y6 − cos Z3 sin X4, sin Y1 cos Z2 − cos X5 sin Y6, cos X4 sin Z3 − sin Y1 cos Z2). The summed push is capped at length 1.5 m/s.\n- External noise n: H = (y+0.5)/ny, θ = 1.65H·sin(0.55t + 4.2H + 0.04x + 0.04z), χ = 0.72H·sin(0.34t + 0.11y). Then v += gain·dt·(n_x cosθ − n_z sinθ + χn_y, n_y + 0.25H sinθ n_x, n_x sinθ + n_z cosθ − χn_y). Here t is solver time in seconds. The plain step entry points add the whole frame_dt to it once per step, so all substeps share one t. The entry point that takes localized forces never adds it, and graph scenes step through that one, so there the terms in θ and χ stay frozen. Advance t on every step path.\n\n**Sub-grid divergence (derived).** The X and Z3 terms cancel in the divergence, but the φ1/φ2 pair does not: it leaves A·f·cos(Y1 − Z2) per octave. A curl of a potential would have −cos Y1 sin Z2 as the last term of the z component. Use that form if you want the push divergence-free before projection.\n\n**Localized forces (separate pass).** One dispatch per force runs at the start of each substep, before advection. Positions are in metres from the grid centre: (cell + 0.5 − N/2)·h. The pass multiplies box and region weights and caps each velocity gain at 1.5 m/s. The \"vorticle\" type uses up to 32 seeded axes. For each, it takes the radial offset from the axis line and adds normalize(axis×radial)·falloff(|radial|/size)·spin. The sum is scaled by strength·weight/√count. These vortices have no axial extent limit beyond the box. Falloff with u = clamp(1−t, 0, 1) is:\n- mode 0: u\n- mode 2: u²/(u² + t²/4 + 1e-6)\n- otherwise: u²\n\nThe same pass offers implicit drag, v /= 1 + max(s,0)·dt·w. It also blends density and temperature toward a sample of the field texture at cell − (v+a)·dt/h, with weight min(length, 1). For masked channels v already includes a, so a is counted twice there.",
   "differs": "The listed implementations are particle methods or a 2D shallow-water height field. This one is a 3D Eulerian gas solver on a collocated grid, with temperature buoyancy, fuel combustion, curl-based swirl forces and a multigrid-scheduled pressure projection. Pick it for smoke and fire in a bounded box with an open top. It does not track a liquid surface. Its trade-offs are numerical diffusion, inexact projection from the collocated stencils, and memory that grows with volume.",
-  "contract": "**Fields.** vx, vy, vz (m/s), density, temperature and fuel (solver units), and age (s) are one f32 per cell, owned by the solver on the device. Advection writes scratch copies, which are then copied back so that bindings stay stable. Pressure and divergence are in grid units and last one substep. Curl (3 components) and curl magnitude are scratch.\n\n**Outputs.** Density, temperature, fuel and age are copied to 3D R32 float textures after all substeps. Velocity and pressure stay in buffers.\n\n**Velocity boundaries (normal component only).**\n- x = 0 and x = nx−1: vx = 0.\n- z = 0 and z = nz−1: vz = 0.\n- y = 0: vy = 0.\n- y = ny−1: vy = 0 only if it is negative.\n\n**Lifetime of bad values.** NaN and infinity are zeroed before the first substep if the state was externally modified, and again after the last substep.\n\n**Large grids.** Upstream splits buffers into z slabs with two-plane halos. A minimal build can omit this.",
+  "contract": "**Fields.** vx, vy, vz (m/s), density, temperature and fuel (solver units), and age (s) are one f32 per cell, owned by the solver on the device. Advection writes four shared scratch fields, which are copied back after each pass so that bindings stay stable. Pressure and divergence are in grid units and last one substep, unless the warm start keeps pressure. Curl (3 components) and curl magnitude reuse the same four scratch fields, which is safe because confinement consumes them before the next advection writes.\n\n**Outputs.** Density, temperature, fuel and age are copied to 3D R32 float textures after all substeps. Velocity and pressure stay in buffers.\n\n**Velocity boundaries (normal component only).**\n- x = 0 and x = nx−1: vx = 0.\n- z = 0 and z = nz−1: vz = 0.\n- y = 0: vy = 0.\n- y = ny−1: vy = 0 only if it is negative.\n\n**Lifetime of bad values.** NaN and infinity in density, temperature, fuel and velocity are zeroed before the first substep if the state was externally modified, and again after the last substep. Age is not swept. Sweep it as well in your own build (proposed).\n\n**Large grids.** Upstream splits buffers into z slabs with two-plane halos. A minimal build can omit this.",
   "steps": [
-    "Allocate the seven state fields, their seven advection targets, divergence, two pressure buffers and four curl buffers. Write the flat index, clamped trilinear sampler and eight-corner min/max. Unit-test them on the CPU.",
-    "Implement advection of density, temperature and fuel, then age, then velocity, all reading the old velocity. Commit velocity last. Add the face rule to the velocity output.",
+    "Allocate the seven state fields, four scratch fields shared by advection and curl, divergence, and two pressure buffers. Write the flat index, clamped trilinear sampler and eight-corner min/max. Unit-test them on the CPU.",
+    "Implement advection as three passes that all read the old velocity: density with temperature, then age, then velocity with fuel. Copy each pass back before the next one reuses the scratch. Commit velocity last. Add the face rule to the velocity output.",
     "Add body forces and the hash, then the curl pass, then the confinement pass as a separate dispatch so all curl magnitudes are complete before neighbours read them.",
-    "Implement divergence, pressure iteration and gradient subtraction with the exact boundary weights. Start with plain Jacobi; add multigrid only after the tests pass.",
+    "Implement divergence, pressure iteration and gradient subtraction with the exact boundary weights. Start with plain Jacobi; add multigrid only after the tests pass, restrict 4·avg(d − Lp), and copy or swap so the last sweep always ends in the buffer the next stage reads.",
     "In the gradient dispatch, or one after it, apply the face rule, top outflow, combustion, cooling, dissipation and damping, in that order.",
     "Add an emitter, the CFL reduction, the sanitize pass, texture copies, and optionally the sub-grid, noise and vorticle forces."
   ],
-  "integration": "**Frame (observed).**\n1. Choose the substep count n.\n2. Sanitize if needed.\n3. Run n substeps.\n4. Sanitize again.\n5. Copy the textures.\n\n**Substep count (observed, adaptive mode).** Take vmax as the largest velocity magnitude. If vmax is non-finite or ≤ 1e-6, n = 1. Otherwise n = clamp(ceil(frame_dt/(0.5h/vmax)), 1, max_substeps). Without adaptivity, n = max_substeps. The estimate ignores speed added during the frame, and the cap can break the half-cell target.\n\n**Substep order (observed).**\n1. Advect.\n2. Sub-grid push plus face rule, if enabled.\n3. Body forces.\n4. Curl and confinement, if either strength is nonzero.\n5. Noise turbulence with the face rule, or else the face rule alone.\n6. Divergence.\n7. Pressure.\n8. Gradient, face rule and scalar step.\n\n**Scalar step (observed).**\n- In the top plane only, o = clamp(vy·k, 0, 1). Multiply density, temperature and fuel by 1−o. Temperature scales toward 0, not toward ambient.\n- If fuel > 0 and T ≥ ignition: burned = fuel·min(3dt, 1). Then fuel −= burned, T += 4·burned, density += 0.5·burned.\n- T = T_amb + (T − T_amb)·clamp(1 − cooling·dt, 0, 1).\n- density is multiplied by clamp(1 − dissipation·dt, 0, 1).\n- v is multiplied by clamp(1 − damping·dt, 0, 1).\n\n**Proposed, not observed.**\n- Use k = dt/h, with dt the substep.\n- Start with frame_dt = 1/60 s, max_substeps = 4 and h = 0.1 m.\n- Use B = 1, T_amb = 0, ignition = 0.5, cooling = 0.5/s, dissipation = 0.1/s, damping = 0, and both swirl strengths 0 (then try 2 to 5).\n- Use 40 to 80 Jacobi iterations from zero.\n- Emit before the step: in a small sphere near the floor, set fuel = 1, temperature = 1 and density = 0.5.\n- Call localized forces after body forces and before projection, so that projection removes their divergence.\n- If adaptive readback is too slow, use a fixed n.",
-  "cost": "**Memory (derived for a single-buffer build that mirrors the observed layout).** The fine level holds 7 state, 7 scratch, 4 curl, 3 noise, and 3 pressure/right-hand-side floats. That is 24 floats, or 96 B per cell. Four float textures add 16 B. Coarse multigrid levels at one eighth the size each add about 12 B/7 ≈ 1.7 B. The total is about 114 B per cell, or about 239 MB at 128³. Without noise and multigrid it is about 100 B per cell. Upstream's real total may differ.\n\n**Work.** Each pass is O(cells). Corrected velocity and fuel advection needs roughly 64 scattered reads per cell for the two 8-corner samples of four fields, plus the initial velocity. A V-cycle with s pre- and s post-sweeps costs about 2s·8/7 cell updates per fine cell, plus transfers. Upstream's s was not supplied.\n\n**Profiling plan.** Time each pass with GPU timestamps at 64³ and 128³. Vary the pressure iterations, and log the RMS of the divergence before and after projection. Measure the CFL readback stall separately. No performance has been measured here.",
-  "risks": "**Smoke looks diffuse even with correction on.** The correction vanishes in uniform flow, by design of the formula above. Test against plain semi-Lagrangian, or implement true forward-then-backward MacCormack as a separate, deliberate change.\n\n**Residual divergence or checkerboard pressure.** The divergence and gradient stencils span 2h, but the Jacobi Laplacian is compact. Even a converged solve is therefore not exactly divergence-free (derived). Plot divergence parity patterns. If this is unacceptable, move to a staggered grid and change all three stencils together.\n\n**Weak projection on big grids.** Too few Jacobi sweeps leave long-wavelength error. Raise the count or add multigrid.\n\n**Explosions.** Check k, the substep cap and the confinement strength. Log vmax each frame. The sanitizer can hide a NaN source, so disable it while debugging.\n\n**Uniform drift.** Gravity and wind apply to all cells, including empty air. Leave gravity at zero unless you want that.\n\n**Cooling at the open top.** Outflow scales absolute temperature, so a nonzero ambient leaves cold cells there.\n\n**Workgroup races.** Confinement must not share a dispatch with curl.",
+  "integration": "**Frame (observed).**\n1. Choose the substep count n.\n2. Sanitize if needed.\n3. Run n substeps.\n4. Sanitize again.\n5. Copy the textures.\n\n**Substep count (observed, adaptive mode).** Take vmax as the largest velocity magnitude. If vmax is non-finite or ≤ 1e-6, n = 1. Otherwise n = clamp(ceil(frame_dt/(0.5h/vmax)), 1, max_substeps). Without adaptivity, n = max_substeps. The estimate ignores speed added during the frame, and the cap can break the half-cell target.\n\n**Substep order (observed).** Localized forces, when the caller passes any, run before item 1.\n1. Advect.\n2. Sub-grid push plus face rule, if enabled.\n3. Body forces.\n4. Curl and confinement, if either strength is nonzero.\n5. Noise turbulence with the face rule, or else the face rule alone.\n6. Divergence.\n7. Pressure.\n8. Gradient, face rule and scalar step.\n\n**Scalar step (observed).**\n- In the top plane only, o = clamp(vy·k, 0, 1). Multiply density, temperature and fuel by 1−o. Temperature scales toward 0, not toward ambient.\n- If fuel > 0 and T ≥ ignition: burned = fuel·min(3dt, 1). Then fuel −= burned, T += 4·burned, density += 0.5·burned.\n- T = T_amb + (T − T_amb)·clamp(1 − cooling·dt, 0, 1).\n- density is multiplied by clamp(1 − dissipation·dt, 0, 1).\n- v is multiplied by clamp(1 − damping·dt, 0, 1).\n\n**Upstream defaults (observed).** frame_dt = 1/60 s, max_substeps = 8 with adaptivity on, correction off, B = 1, gravity = −9.81 on y, T_amb = 0, ignition = 1, cooling = 1/s, dissipation = 0, damping = 0, vorticity 0.2, confinement 0, noise 0, sub-grid strength 0 with scale 4 and 1 octave, 20 iterations and relaxation 1.\n\n**Proposed, not observed.**\n- Start with frame_dt = 1/60 s, max_substeps = 4 and h = 0.1 m.\n- Use B = 1, T_amb = 0, ignition = 0.5, cooling = 0.5/s, dissipation = 0.1/s, damping = 0, and both swirl strengths 0 (then try 2 to 5).\n- Use 40 to 80 Jacobi iterations from zero.\n- Emit before the step: in a small sphere near the floor, set fuel = 1, temperature = 1 and density = 0.5.\n- Call localized forces after body forces and before projection, so that projection removes their divergence before advection uses them. Upstream advects with that divergence still in the field.\n- If adaptive readback is too slow, use a fixed n.",
+  "cost": "**Memory (derived for a single-buffer build that mirrors the observed layout).** The fine level holds 7 state, 4 scratch (also used for curl), 3 noise, and 3 pressure/right-hand-side floats. That is 17 floats, or 68 B per cell. Four float textures add 16 B. Coarse multigrid levels at one eighth the size each add about 12 B/7 ≈ 1.7 B. The total is about 86 B per cell, or about 180 MB at 128³. Without noise and multigrid it is 72 B per cell. Slab halos, emitter, force and collider buffers are extra.\n\n**Work.** Each pass is O(cells). Corrected velocity and fuel advection needs roughly 64 scattered reads per cell for the two 8-corner samples of four fields, plus the initial velocity. A V-cycle with s pre- and s post-sweeps costs about 2s·8/7 cell updates per fine cell, plus transfers. With the default s = 2 that is about 4.6.\n\n**Profiling plan.** Time each pass with GPU timestamps at 64³ and 128³. Vary the pressure iterations, and log the RMS of the divergence before and after projection. Measure the CFL readback stall separately. No performance has been measured here.",
+  "risks": "**Smoke looks diffuse even with correction on.** The correction vanishes in uniform flow, by design of the formula above. Test against plain semi-Lagrangian, or implement true forward-then-backward MacCormack as a separate, deliberate change.\n\n**Residual divergence or checkerboard pressure.** The divergence and gradient stencils span 2h, but the Jacobi Laplacian is compact. Even a converged solve is therefore not exactly divergence-free (derived). Plot divergence parity patterns. If this is unacceptable, move to a staggered grid and change all three stencils together.\n\n**Weak projection on big grids.** Too few Jacobi sweeps leave long-wavelength error. Raise the count or add multigrid.\n\n**Multigrid stalls or overshoots.** Feed it a converged fine pressure. The coarse right-hand side must be near zero. The observed restriction gives about 2d, so check the residual sign and the spacing factor first.\n\n**Projection seems to do nothing.** Check which pressure buffer the last sweep wrote. With the observed ping-pong, one sweep per level and no coarse-first path, the gradient reads a buffer no sweep has written. Use an even sweep count or track the live buffer.\n\n**Smoke shimmer from the sub-grid push.** The observed octave field has a divergent residue. Compare divergence RMS before projection with the push on and off, and use the corrected z term if it matters.\n\n**Explosions.** Check k, the substep cap and the confinement strength. Log vmax each frame. The sanitizer can hide a NaN source, so disable it while debugging.\n\n**Uniform drift.** Gravity and wind apply to all cells, including empty air. Leave gravity at zero unless you want that.\n\n**Cooling at the open top.** Outflow scales absolute temperature, so a nonzero ambient leaves cold cells there.\n\n**Workgroup races.** Confinement must not share a dispatch with curl.",
   "fixture": "**Advection.** A row has nx = 5, k = 1, vx = [2,2,2,1,1], vy = vz = 0, and density q = [0,0,4,6,3]. The field is uniform in y and z. Take cell i = 3.\n- b = 3 − 1 = 2.\n- a = q[2] = 4.\n- The velocity at b is 2, so r = 4 and c = q[4] = 3.\n- Corrected value: 4 + 0.5(6 − 3) = 5.5.\n- The bounds from cells 2 and 3 are [4, 6]. The zero-weight upper corner counts.\n\nExpected: **5.5** with correction and 4 without. With vx = 1 everywhere, r = 3 and c = 6, so both give **4**.\n\n**Scalar step.** Top cell with dt = 0.1, h = 0.5, k = 0.2, corrected vy = 1, density = 1, T = 10, fuel = 2, T_amb = 0, ignition = 5, cooling = 0.5, dissipation = 1, damping = 2.\n- o = 0.2, giving density 0.8, T 8, fuel 1.6.\n- burned = 1.6·0.3 = 0.48, giving fuel 1.12, T 9.92, density 1.04.\n- Cooling ×0.95, dissipation ×0.9, damping ×0.8.\n\nExpected: **fuel 1.12, T 9.424, density 0.936, vy 0.8**.",
-  "test": "These checks are proposed; none has been run.\n\n**Normal**\n- Both fixtures match within 1e-5.\n- A zero-velocity, zero-force state with all dissipation at 0 and no fuel is unchanged after 100 substeps.\n- One Jacobi sweep from p = 0 with d = 0.6 at one cell gives p = −0.1 there and 0 elsewhere.\n\n**Boundary**\n- After a step, wall-normal velocities are exactly 0.\n- Upward top velocity survives the face rule, and downward top velocity becomes 0.\n- Backtraces far outside the grid return edge values.\n- A NaN injected into density is 0 after the step.\n- With vmax = 3, h = 0.1, frame_dt = 0.1 and cap 8, n = 6. With cap 4, n = 4.\n\n**Regression**\n- Corrected advection never leaves the eight-corner bounds on random fields.\n- A uniform velocity field gives identical results with correction on and off, away from clamped edges.\n- On a seeded random velocity field, divergence RMS falls after projection and the trend is recorded against iteration count. Accept a lower value at 80 iterations than before projection; do not require zero.\n- A fixed-seed 100-frame plume on the same device stays finite and matches a stored baseline within 1e-4.",
+  "test": "These checks are proposed; none has been run.\n\n**Normal**\n- Both fixtures match within 1e-5.\n- A zero-velocity, zero-force state with all dissipation at 0 and no fuel is unchanged after 100 substeps.\n- One Jacobi sweep from p = 0 with d = 0.6 at one cell gives p = −0.1 there and 0 elsewhere.\n- Restricting an exact solution of Lp = d gives a coarse right-hand side of 0 within rounding. The observed formula fails this; the proposed one passes by construction.\n- For sweep counts 1 to 4 on a single level, the gradient pass reads the output of the last sweep.\n\n**Boundary**\n- After a step, wall-normal velocities are exactly 0.\n- Upward top velocity survives the face rule, and downward top velocity becomes 0.\n- Backtraces far outside the grid return edge values.\n- A NaN injected into density is 0 after the step.\n- With vmax = 3, h = 0.1, frame_dt = 0.1 and cap 8, n = 6. With cap 4, n = 4.\n\n**Regression**\n- Corrected advection never leaves the eight-corner bounds on random fields.\n- A uniform velocity field gives identical results with correction on and off, away from clamped edges.\n- On a seeded random velocity field, divergence RMS falls after projection and the trend is recorded against iteration count. Accept a lower value at 80 iterations than before projection; do not require zero.\n- A fixed-seed 100-frame plume on the same device stays finite and matches a stored baseline within 1e-4.",
   "evidence": [
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
@@ -60,97 +60,97 @@
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
       "start": 712,
-      "end": 734,
-      "symbol": "subgrid"
-    },
-    {
-      "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 768,
-      "end": 792,
-      "symbol": "hash01"
+      "end": 760,
+      "symbol": "subgrid_phase"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
       "start": 794,
-      "end": 824,
+      "end": 818,
+      "symbol": "hash01"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/passes.wgsl",
+      "start": 820,
+      "end": 850,
       "symbol": "curl"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 880,
-      "end": 931,
+      "start": 906,
+      "end": 957,
       "symbol": "vorticity_confinement"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 933,
-      "end": 957,
+      "start": 959,
+      "end": 983,
       "symbol": "turbulence"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 989,
-      "end": 1013,
+      "start": 1015,
+      "end": 1039,
       "symbol": "divergence_pass"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 1015,
-      "end": 1047,
+      "start": 1041,
+      "end": 1073,
       "symbol": "jacobi"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 1096,
-      "end": 1137,
+      "start": 1122,
+      "end": 1163,
       "symbol": "gradient_clamped"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 1143,
-      "end": 1202,
+      "start": 1169,
+      "end": 1228,
       "symbol": "gradient_scalars_impl"
     },
     {
       "path": "crates/openember-gpu/src/solver/passes.wgsl",
-      "start": 1270,
-      "end": 1294,
+      "start": 1296,
+      "end": 1320,
       "symbol": "sanitize"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 1244,
-      "end": 1271,
+      "start": 1246,
+      "end": 1274,
       "symbol": "step_device"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 1275,
-      "end": 1313,
+      "start": 1278,
+      "end": 1316,
       "symbol": "device_substeps"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 1822,
-      "end": 1871,
+      "start": 1841,
+      "end": 1890,
       "symbol": "encode_advect"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 2589,
-      "end": 2631,
+      "start": 2608,
+      "end": 2661,
       "symbol": "encode_substep"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 2644,
-      "end": 2673,
+      "start": 2685,
+      "end": 2721,
       "symbol": "coarse_first"
     },
     {
       "path": "crates/openember-gpu/src/solver/mod.rs",
-      "start": 2692,
-      "end": 2707,
+      "start": 2742,
+      "end": 2759,
       "symbol": "encode_vcycle"
     },
     {
@@ -176,6 +176,120 @@
       "start": 79,
       "end": 89,
       "symbol": "max_speed_pass"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 2661,
+      "end": 2672,
+      "symbol": "encode_gradient_scalars"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 2190,
+      "end": 2217,
+      "symbol": "encode_gradient_scalars"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 2864,
+      "end": 2891,
+      "symbol": "encode_smooth"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 2410,
+      "end": 2421,
+      "symbol": "sub_dt"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 399,
+      "end": 414,
+      "symbol": "level_dims"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 512,
+      "end": 516,
+      "symbol": "curl_magnitude"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 1598,
+      "end": 1622,
+      "symbol": "device_bytes"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 96,
+      "end": 135,
+      "symbol": "smooth_all"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 181,
+      "end": 219,
+      "symbol": "restrict_residual"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/multigrid.wgsl",
+      "start": 221,
+      "end": 256,
+      "symbol": "prolong_add"
+    },
+    {
+      "path": "crates/openember-core/src/projection.rs",
+      "start": 57,
+      "end": 73,
+      "symbol": "iterations"
+    },
+    {
+      "path": "crates/openember-core/src/projection.rs",
+      "start": 126,
+      "end": 133,
+      "symbol": "level_sweeps"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/force_step.rs",
+      "start": 16,
+      "end": 49,
+      "symbol": "encode_forces"
+    },
+    {
+      "path": "crates/openember-core/src/params.rs",
+      "start": 61,
+      "end": 90,
+      "symbol": "subgrid_octaves"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 1496,
+      "end": 1501,
+      "symbol": "step_retained"
+    },
+    {
+      "path": "crates/openember-gpu/src/solver/mod.rs",
+      "start": 2991,
+      "end": 2996,
+      "symbol": "self.time"
+    },
+    {
+      "path": "crates/openember-app/src/graph_scene.rs",
+      "start": 212,
+      "end": 215,
+      "symbol": "step_with_forces"
+    },
+    {
+      "path": "crates/openember-core/src/cpu/pressure.rs",
+      "start": 146,
+      "end": 172,
+      "symbol": "measure"
+    },
+    {
+      "path": "crates/openember-core/src/cpu/pressure.rs",
+      "start": 645,
+      "end": 661,
+      "symbol": "corrected"
     }
   ],
   "files": [
@@ -184,45 +298,70 @@
     "crates/openember-gpu/src/solver/passes.wgsl#L613-L644",
     "crates/openember-gpu/src/solver/passes.wgsl#L646-L669",
     "crates/openember-gpu/src/solver/passes.wgsl#L693-L706",
-    "crates/openember-gpu/src/solver/passes.wgsl#L712-L734",
-    "crates/openember-gpu/src/solver/passes.wgsl#L768-L792",
-    "crates/openember-gpu/src/solver/passes.wgsl#L794-L824",
-    "crates/openember-gpu/src/solver/passes.wgsl#L880-L931",
-    "crates/openember-gpu/src/solver/passes.wgsl#L933-L957",
-    "crates/openember-gpu/src/solver/passes.wgsl#L989-L1013",
-    "crates/openember-gpu/src/solver/passes.wgsl#L1015-L1047",
-    "crates/openember-gpu/src/solver/passes.wgsl#L1096-L1137",
-    "crates/openember-gpu/src/solver/passes.wgsl#L1143-L1202",
-    "crates/openember-gpu/src/solver/passes.wgsl#L1270-L1294",
-    "crates/openember-gpu/src/solver/mod.rs#L1244-L1271",
-    "crates/openember-gpu/src/solver/mod.rs#L1275-L1313",
-    "crates/openember-gpu/src/solver/mod.rs#L1822-L1871",
-    "crates/openember-gpu/src/solver/mod.rs#L2589-L2631",
-    "crates/openember-gpu/src/solver/mod.rs#L2644-L2673",
-    "crates/openember-gpu/src/solver/mod.rs#L2692-L2707",
+    "crates/openember-gpu/src/solver/passes.wgsl#L712-L760",
+    "crates/openember-gpu/src/solver/passes.wgsl#L794-L818",
+    "crates/openember-gpu/src/solver/passes.wgsl#L820-L850",
+    "crates/openember-gpu/src/solver/passes.wgsl#L906-L957",
+    "crates/openember-gpu/src/solver/passes.wgsl#L959-L983",
+    "crates/openember-gpu/src/solver/passes.wgsl#L1015-L1039",
+    "crates/openember-gpu/src/solver/passes.wgsl#L1041-L1073",
+    "crates/openember-gpu/src/solver/passes.wgsl#L1122-L1163",
+    "crates/openember-gpu/src/solver/passes.wgsl#L1169-L1228",
+    "crates/openember-gpu/src/solver/passes.wgsl#L1296-L1320",
+    "crates/openember-gpu/src/solver/mod.rs#L1246-L1274",
+    "crates/openember-gpu/src/solver/mod.rs#L1278-L1316",
+    "crates/openember-gpu/src/solver/mod.rs#L1841-L1890",
+    "crates/openember-gpu/src/solver/mod.rs#L2608-L2661",
+    "crates/openember-gpu/src/solver/mod.rs#L2685-L2721",
+    "crates/openember-gpu/src/solver/mod.rs#L2742-L2759",
     "crates/openember-gpu/src/solver/force.wgsl#L101-L114",
     "crates/openember-gpu/src/solver/force.wgsl#L266-L282",
     "crates/openember-gpu/src/solver/force.wgsl#L318-L377",
-    "crates/openember-gpu/src/solver/cfl.wgsl#L79-L89"
+    "crates/openember-gpu/src/solver/cfl.wgsl#L79-L89",
+    "crates/openember-gpu/src/solver/mod.rs#L2661-L2672",
+    "crates/openember-gpu/src/solver/mod.rs#L2190-L2217",
+    "crates/openember-gpu/src/solver/mod.rs#L2864-L2891",
+    "crates/openember-gpu/src/solver/mod.rs#L2410-L2421",
+    "crates/openember-gpu/src/solver/mod.rs#L399-L414",
+    "crates/openember-gpu/src/solver/mod.rs#L512-L516",
+    "crates/openember-gpu/src/solver/mod.rs#L1598-L1622",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L96-L135",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L181-L219",
+    "crates/openember-gpu/src/solver/multigrid.wgsl#L221-L256",
+    "crates/openember-core/src/projection.rs#L57-L73",
+    "crates/openember-core/src/projection.rs#L126-L133",
+    "crates/openember-gpu/src/solver/force_step.rs#L16-L49",
+    "crates/openember-core/src/params.rs#L61-L90",
+    "crates/openember-gpu/src/solver/mod.rs#L1496-L1501",
+    "crates/openember-gpu/src/solver/mod.rs#L2991-L2996",
+    "crates/openember-app/src/graph_scene.rs#L212-L215",
+    "crates/openember-core/src/cpu/pressure.rs#L146-L172",
+    "crates/openember-core/src/cpu/pressure.rs#L645-L661"
   ],
   "excerpted": [
     "crates/openember-gpu/src/solver/mod.rs"
   ],
   "blobs": {
-    "crates/openember-gpu/src/solver/passes.wgsl": "6e0154fa4c5cce0e2ab7aed04c6836b82b633c83",
-    "crates/openember-gpu/src/solver/mod.rs": "c83dcf9e3050b4b948387dffb6b32dddf4b29ab0",
+    "crates/openember-gpu/src/solver/passes.wgsl": "856aa6c21cd1452df83366ecde2975323cea8a1f",
+    "crates/openember-gpu/src/solver/mod.rs": "b803e53a079e1a212a2177a2082d6ac51666287a",
     "crates/openember-gpu/src/solver/force.wgsl": "f8263d1bddb79e5606704119ef43779d799d884b",
-    "crates/openember-gpu/src/solver/cfl.wgsl": "b99e4c984073215f403d891ef305cd0b8921000d"
+    "crates/openember-gpu/src/solver/cfl.wgsl": "b99e4c984073215f403d891ef305cd0b8921000d",
+    "crates/openember-gpu/src/solver/multigrid.wgsl": "6d15a15805c0d533afe2362dd95c66ec553cbc1d",
+    "crates/openember-core/src/projection.rs": "8f06fdfb344643744a003ca9f411ffc2cf32e06f",
+    "crates/openember-gpu/src/solver/force_step.rs": "25e4c72a65b0ba2ca136d45e2f5b0e167d9c1363",
+    "crates/openember-core/src/params.rs": "0d55fcfbcf3e4437622136b1afe6f9cf6277b348",
+    "crates/openember-app/src/graph_scene.rs": "f8ccabeb66eb55067f74496f1fc4f9981e17c882",
+    "crates/openember-core/src/cpu/pressure.rs": "f8f31208f6de49071b448e551fe8ea9bcee3a2e7"
   },
   "verify": {
     "score": 1,
-    "supported": 26,
+    "supported": 35,
     "unsupported": 0,
     "contradicted": 0,
     "flagged": [],
     "overlap": 0,
-    "auditor": "claude:claude-sonnet-5-6",
-    "at": "2026-12-25T06:13:49.703Z"
+    "auditor": "claude",
+    "at": "2026-12-28T06:42:52.395Z"
   },
   "brief": "In-engine view of one campfire, its bright flame and billowing smoke rising against a plain, dark stone wall. A thin cyan overlay slices vertically through the plume: a coarse square grid with short velocity arrows at cell centres, swirling near the smoke's edges. One highlighted cell high in the plume sends a single straight dashed line back upstream to a ringed point, joined to its four surrounding cell centres, showing where that cell's smoke came from."
 }
