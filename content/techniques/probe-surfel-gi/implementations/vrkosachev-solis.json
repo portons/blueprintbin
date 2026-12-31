@@ -1,0 +1,210 @@
+{
+  "id": "probe-surfel-gi--vrkosachev-solis",
+  "technique": "probe-surfel-gi",
+  "variant": "Camera-centered probe cascades",
+  "repo": "VrKosachev/Solis",
+  "sha": "aa7ec2eb0f080bcd0f2379962de63007cc9139ce",
+  "tech": "C++ / HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-31",
+  "summary": "Four nested probe grids share a hardware-ray budget and cache directional irradiance and distance moments for visibility-weighted diffuse lighting.",
+  "needs": "A world-space triangle acceleration structure with face orientation, material and light access, optional sky sampling, compute dispatch, persistent textures with bilinear filtering, and explicit resource barriers.",
+  "mechanism": "Observed: all four cascades share an integer resolution N and center O. Cascade c has componentwise spacing s = baseSpacing·2^c and minimum O − (N−1)·s/2. The renderer takes O from settings; camera assignment, snapping, scrolling, and history remapping are not shown. Each selected probe traces the same 400 directions: decode the centers of a 20×20 octahedral map into unit vectors, folding the lower hemisphere and normalizing. The opaque triangle query spans 0–10,000 world units in every cascade. A miss records mip-zero sky RGB times sky intensity, or black, with depth 10^27. A backface records black and −0.2t; a front face records shaded RGB and +t. Front-face shading combines textured emission, Lambertian direct light, and cached diffuse bounce. The direct-light loop tests every light with positive cosine times attenuation; its shadow origin is shifted 0.01 along the normal, with minimum ray distance 0.0001 and maximum 10,000 for directional lights or the light distance otherwise. The caller adds light when the underlying visibility helper returns true; that helper’s implementation is not supplied.",
+  "differs": "Unlike the two voxel-cone implementations, Solis filters traced rays into per-probe directional tiles rather than rasterizing geometry into a mipmapped radiance volume. Compared with O3DE’s host-side phased grid dispatch, Solis explicitly uploads a round-robin list split equally across four cascades. Unlike WickedEngine’s adaptive counts and temporal depth blending, it uses fixed octahedral rays and overwrites depth with 2×2 block moments. Unlike re-flora, relocation uses ray hits rather than voxel clearance, and this gather has no exact segment test. Pick it when predictable primary-ray counts and nested coverage matter more than adaptive sampling or exact visibility.",
+  "contract": "The renderer schedules uint32 IDs: cascade c occupies IDs cP through (c+1)P−1, where P = NxNyNz and local order is x, then z, then y. Ray records are transient float4 values indexed by update-list slot, then ray index. Persistent textures use cascade array layers and tile coordinates (x+Nx·y,z). Irradiance tiles are 8×8 RGBA16F and distance tiles are 12×12 RG16F, both including a one-texel border. Distance channels contain mean depth in world units and mean squared depth in squared world units. Two RGBA16F metadata rows per probe hold current offset/state and candidate offset/lighting scale; offset components are stored in units of their respective grid spacing. Enabled is 0 and disabled is 1. Mean radiance and its validity channel occupy an RGBA32F 3D texture with cascades stacked along Y. The diffuse gather returns RGB irradiance, not albedo-modulated outgoing radiance.",
+  "steps": [
+    "1. Allocate the atlases and one round-robin cursor per cascade. Each frame select b = min(P, floor(requestedProbes/4)) consecutive wrapped IDs per cascade and advance each cursor by b modulo P. The observed host asserts that a nonempty combined list has power-of-two length.",
+    "2. Upload the list and trace from each nominal probe position plus its candidate offset when relocation is enabled. For recursive bounce, select the fine or next cascade using the cascade blend weight as a probability and a hash of ray index and probe ID. Bias the bounce query back along the ray by min(0.1·min(selected spacing), t/2); multiply gathered irradiance by componentwise min(diffuseColor,0.9)/π and the outer-volume weight.",
+    "3. Rebuild tiles without temporal blending. For each irradiance direction, skip negative depths and weight RGB by max(0,dot(ray,texelDirection)). Divide the RGB sum by 2·max(sum of weights,10⁻⁹)·L, where L is summed non-backface luminance divided by 400, floored at 10⁻⁶. Store L separately. More than 100 backfaces leaves irradiance and scale unchanged and writes zero mean radiance; otherwise mean radiance averages nonnegative-depth RGB with weights (|dx|+|dy|+|dz|)³ and writes alpha 1. Each depth interior texel averages (d,d²) over its corresponding 2×2 ray block, with d = min(|stored depth|,1.45·length(s)). After interior writes, fill borders from the adjacent interior edge in reverse order and corners from the diagonally opposite interior corner.",
+    "4. Promote the traced candidate offset to current before computing the next candidate. Let m = 0.25·min(s) and safe = 1.25m. With over 25% backfaces, step along the nearest backface ray by its decoded distance plus m. Otherwise, if the nearest front hit is closer than m, try stepping opposite its ray by the clearance deficit, requiring the opposite ray’s stored depth to exceed safe plus the deficit. Failing that, try the farthest finite front ray if it points into the opposite hemisphere, stepping by max(0,farthest depth−safe). These outward moves require a nonnegative dot product with the existing offset. If the nearest front distance exceeds safe, move toward zero by at most that distance minus m. Accept only when length(newOffset/s) < 0.45; otherwise retain the traced offset."
+  ],
+  "integration": "Observed order: prepare and request metadata resets on option changes even for an empty list; otherwise trace against the existing cache, update both atlases, then register optional relocation and classification. Reset and classification shader bodies are absent. Barrier the trace reads before atlas writes and publish completed atlases and metadata together. For shading, choose the smallest strictly containing cascade, defaulting to the last; blend toward the next by the complement of clamp(nearest face distance/(0.5·sx),0,1). The last cascade has blend weight 1. The bounce alone uses the additional product of three clamped outer-face distances divided by outer spacing. Bias the receiver by s·[0.075n + 0.15·unit(toCamera)·min(1,cameraDistance)], componentwise, then clamp to the grid. Gather eight nominal-cell neighbors, skipping disabled probes; use current relocated positions for directions. Bilinearly sample irradiance along n and moments along probe-to-receiver. Decode RGB with L. For receiver distance r > μ, visibility is [v/(v+(r−μ)²)]⁶, with v = |μ²−secondMoment|; otherwise it is 1. Multiply visibility by squared wrap, ((1+dot(n,receiverToProbe))/2)²; floor at 10⁻⁶, cube weights below 0.2 and divide those by 0.2², then multiply by trilinear factors floored individually at 0.001. Return 2π times the normalized sum, or black for zero total weight. Feed it into the receiver’s diffuse BRDF. Proposed startup: N=(8,8,8), base spacing (2,2,2) world units, budget 64, zero cursors and offsets, black invalid history, camera position as O, relocation on, classification off. If classification is needed, a minimal substitute disables probes for >100 backfaces and re-enables them otherwise; continue tracing disabled probes.",
+  "cost": "With M=4b selected probes, budget 400M primary queries plus at most one shadow query per qualifying light per front hit. The two filters perform up to 25,600M cosine evaluations and 576M depth contributions, including border lanes. Raw persistent texels cost 1,120 bytes per probe; transient rays and IDs cost 6,404 bytes per selected probe, excluding alignment and staging. Timestamp each pass while varying M and light count, and record front-hit, shadow-query, and probe-refresh counts.",
+  "risks": "Lighting that swims after camera motion can be old data at new positions; inspect slot age and invalidate history on cuts as a target-engine policy. Bright seams suggest incorrect border reversal or cascade selection. Invalid moments at coarse spacing can come from half-float overflow; check whether the depth cap squared exceeds 65,504 and use wider storage if needed. Guard zero-length directions and missing farthest-hit indices in the port. Keep excessive-backface rejection uniform across a probe group so no surviving lane waits at a barrier.",
+  "fixture": "Set N=(2,2,2), base spacing (2,4,4), center (10,20,30), requested budget 8, and all cursors to 7. Cascade zero starts at (9,18,28). The update list is [7,0,15,8,23,16,31,24]; all cursors become 1. In cascade zero, use stored depths 3, 4, −2, 7 for rays 0, 1, 20, 21. The cap is 1.45·6=8.7, so the first interior depth texel stores exactly (4,19.5). At receiver distance 5, its variance is 3.5 and its visibility factor is exactly (7/9)⁶ before rounding.",
+  "test": "Run the fixture and compare IDs, cursors, and stored moments exactly. With constant unit RGB sky, no geometry, and valid noncoincident query directions, a refreshed field should gather π per channel within 0.5%. Budget 3 must schedule no trace; at the exact fine-cascade face the next cascade must be selected. Inject 100 versus 101 negative depths: the first case must refresh irradiance, the second preserve its previous value and zero mean radiance. With isotropic spacing 4, zero offset, and 101 backfaces whose nearest decoded hit is 0.5 units away, verify current remains zero while the next candidate has normalized length 0.375 along that ray.",
+  "evidence": [
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 9,
+      "end": 58,
+      "symbol": "DDGIRenderer::update"
+    },
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 61,
+      "end": 99,
+      "symbol": "addPasses"
+    },
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 134,
+      "end": 167,
+      "symbol": "update_probes"
+    },
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 172,
+      "end": 216,
+      "symbol": "createPersistentTexture"
+    },
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 281,
+      "end": 335,
+      "symbol": "DDGIRenderer::addUpdatePass"
+    },
+    {
+      "path": "Engine/src/Renderers/DDGIRenderer.cpp",
+      "start": 338,
+      "end": 385,
+      "symbol": "DDGIRenderer::addClassificationPass"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_trace_rays.hlsl",
+      "start": 16,
+      "end": 70,
+      "symbol": "CS_TraceRays"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_trace_rays.hlsl",
+      "start": 72,
+      "end": 121,
+      "symbol": "MISS_DISTANCE"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_trace_rays.hlsl",
+      "start": 123,
+      "end": 164,
+      "symbol": "TraceShadowRay"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_update_probe.hlsl",
+      "start": 34,
+      "end": 82,
+      "symbol": "writeMeanRadiance"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_update_probe.hlsl",
+      "start": 93,
+      "end": 146,
+      "symbol": "WriteOctahedronBorder"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_update_probe.hlsl",
+      "start": 147,
+      "end": 206,
+      "symbol": "ray_data_cache"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 9,
+      "end": 66,
+      "symbol": "GetProbeGridCoords"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 68,
+      "end": 122,
+      "symbol": "GetProbeWorldPosition"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 124,
+      "end": 181,
+      "symbol": "GetProbeTracePosition"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 184,
+      "end": 242,
+      "symbol": "GetProbeRayDirection"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 244,
+      "end": 287,
+      "symbol": "GetSurfaceBias"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 289,
+      "end": 336,
+      "symbol": "SampleIrradiance"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 338,
+      "end": 393,
+      "symbol": "chebyshev_weight"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_common.hlsl",
+      "start": 395,
+      "end": 437,
+      "symbol": "SampleCascadesIrradiance"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_relocation.hlsl",
+      "start": 28,
+      "end": 85,
+      "symbol": "CS_Relocate"
+    },
+    {
+      "path": "Engine/shaders/ddgi/ddgi_relocation.hlsl",
+      "start": 87,
+      "end": 142,
+      "symbol": "minimum_front_face_distance"
+    }
+  ],
+  "files": [
+    "Engine/src/Renderers/DDGIRenderer.cpp#L9-L58",
+    "Engine/src/Renderers/DDGIRenderer.cpp#L61-L99",
+    "Engine/src/Renderers/DDGIRenderer.cpp#L134-L167",
+    "Engine/src/Renderers/DDGIRenderer.cpp#L172-L216",
+    "Engine/src/Renderers/DDGIRenderer.cpp#L281-L335",
+    "Engine/src/Renderers/DDGIRenderer.cpp#L338-L385",
+    "Engine/shaders/ddgi/ddgi_trace_rays.hlsl#L16-L70",
+    "Engine/shaders/ddgi/ddgi_trace_rays.hlsl#L72-L121",
+    "Engine/shaders/ddgi/ddgi_trace_rays.hlsl#L123-L164",
+    "Engine/shaders/ddgi/ddgi_update_probe.hlsl#L34-L82",
+    "Engine/shaders/ddgi/ddgi_update_probe.hlsl#L93-L146",
+    "Engine/shaders/ddgi/ddgi_update_probe.hlsl#L147-L206",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L9-L66",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L68-L122",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L124-L181",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L184-L242",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L244-L287",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L289-L336",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L338-L393",
+    "Engine/shaders/ddgi/ddgi_common.hlsl#L395-L437",
+    "Engine/shaders/ddgi/ddgi_relocation.hlsl#L28-L85",
+    "Engine/shaders/ddgi/ddgi_relocation.hlsl#L87-L142"
+  ],
+  "blobs": {
+    "Engine/src/Renderers/DDGIRenderer.cpp": "bcd97cd2d4c83e0fd9398722acdba226f751d658",
+    "Engine/shaders/ddgi/ddgi_trace_rays.hlsl": "fc2dfb30cadf3e4a5065dbf1f6f8071df82083fa",
+    "Engine/shaders/ddgi/ddgi_update_probe.hlsl": "6c59a6205b52191a7fd1cdf07f42e118041101ff",
+    "Engine/shaders/ddgi/ddgi_common.hlsl": "b970f4a4bab931709e420205ec9e861ba7479e23",
+    "Engine/shaders/ddgi/ddgi_relocation.hlsl": "593ebdfe90a7070bc9aabee994dbbf91c906c2ed"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The comparison implementations rasterize geometry into mipmapped radiance volumes for voxel cone tracing, use host-side phased dispatch in O3DE, use adaptive counts and temporal depth blending in WickedEngine, and use voxel clearance for re",
+        "verdict": "unsupported",
+        "note": "The supplied lines contain no implementation of any of the comparison systems."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-31T00:12:25.553Z"
+  },
+  "brief": "Show an in-engine view of a concrete alcove where a vivid orange emissive panel casts a soft color bleed around the corner. Overlay four faint probe lattices with the same point count and shared center, doubling the spacing at each scale. Highlight one probe and draw a few hairline rays from it: several end on surfaces, while one escapes through the opening. No text, numbers, logos, or interface."
+}
