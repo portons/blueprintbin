@@ -3,150 +3,176 @@
   "technique": "terrain-lod",
   "variant": "CDLOD quadtree with morphing",
   "repo": "corporateshark/lightweightvk_ai",
-  "sha": "2b26222b888826d355df19b61199a7478401cb4b",
+  "sha": "5de80e3969457157986046df101fbb4b5b3d8807",
   "tech": "C++ / Vulkan / GLSL",
   "license": "MIT",
   "origin": "pipeline",
-  "verified_at": "2026-12-28",
-  "needs": "Heightfield readable by CPU and vertex shader; instanced indexed drawing with per-instance storage data; frustum-box test; vertex-stage texture fetch; per-frame buffer upload. The inspected file only calls the quadtree and terrain shaders. Their implementation is in an included header that was not supplied, so selection, morph math and node layout below are original proposals.",
-  "mechanism": "**Observed in the caller**\n- A 16×16 km heightfield at 4 m/texel is surrounded by a 64×64 km one at 32 m/texel. Heights are generated on the GPU and read back. A quadtree with min/max bounds is built once from them.\n- One 16-bit index buffer describes a square grid of `kPatchQuads` quads per side (value not shown). Each quad's diagonal runs from (x,z) to (x+1,z+1), so that morphed fine triangles collapse onto the coarse ones.\n- Each frame the quadtree is queried twice with the same camera position and `terrainLodBase`: once with the camera frustum and once with the near light frustum. The results go to separate node buffers. Each list is drawn as one instanced indexed draw.\n- `terrainLodBase` is the finest level's range in metres (1 m vertex spacing). It defaults to 160 and the UI allows 80–400.\n- The shadow pass constants are a copy of the camera's. Projection, view and a few other fields are replaced, but the camera position stays, so a shader can morph identically in both views.\n- Rendering is camera-relative: the view holds rotation only, with reversed-Z and an infinite far plane. A depth prepass draws the terrain with a greater test, and the main pass redraws it with an equal test and no depth write.\n\n**Why it works (proposed design)**\nNode size and LOD range both double per level, so screen density stays roughly bounded. Near its outer range, each fine vertex with an odd grid index slides toward the lower even neighbour. At full morph the grid is exactly the parent's grid. With the observed diagonal direction, the odd-odd vertex travels along the diagonal, so the triangles match too.",
-  "differs": "The listed SomniumEngine entry caches ground material data in pages at several texel densities. This one controls terrain geometry: which mesh patches are drawn and how their vertices blend between levels. Its ranges are metres of camera distance, not texels per metre. Choose it to limit triangle count over large heightfields; a material cache addresses shading cost and could be layered on top.",
-  "contract": "**Proposed representation**\n- World is Y-up, in metres. The root square has side 65536 m, centred on the origin.\n- Patch has Q=32 quads (Q must be even): 1089 vertices, 6144 indices.\n- Level l (0..11) has node side s_l = 32·2^l, vertex spacing 2^l, and range R_l = R0·2^l with R0=160. Define R_-1 = 0.\n- A node instance is 16 bytes: origin x, origin z, side (floats), level (uint).\n- h(x,z) is one deterministic height function, using the same bilinear data on CPU and GPU. Coordinates outside the data clamp to the edge. Where the near and far maps meet, blend them over a border band using a weight from max(|x|,|z|).\n- Min/max per node must enclose every height the shader can produce inside it.\n\n**Ownership and lifetime**\nThe quadtree and index buffer live as long as the terrain. The two CPU node lists are rebuilt every frame by the renderer, then uploaded before any pass reads them. Camera-frustum and light-frustum lists are independent.\n\n**Output**\nCamera-relative positions: (x, h, z) minus the camera position, then view and projection.\n\n**Crack-free condition**\nFor each l≥1: R_{l-1} + D_l ≤ S_l. Here D_l = sqrt(2·s_l² + Δh²) is the worst level-l box diagonal, Δh is the box height, and S_l is the morph start defined below.",
+  "verified_at": "2026-12-31",
+  "summary": "Select terrain patches on the CPU for the camera and near shadow map, then instance one indexed grid and morph its vertices toward the next coarser grid.",
+  "needs": "A heightfield in metres, CPU quadtree traversal, camera and light matrices, and indexed instancing with vertex-stage access to heights and instance records. A synthetic heightfield is enough; the sample’s terrain generator and materials are not required.",
+  "mechanism": "Observed: the sample generates near and far R32F height textures, downloads both, and builds a quadtree exposing per-level min/max elevations. The file describes 16 km and 64 km square maps at 4 and 32 m per texel, respectively; generation receives an origin of minus the map half-extent and a spacing of width divided by texture size. Each frame, two selection calls use the same world-space camera position and LOD base but different camera-relative frustums. Nonempty lists are uploaded separately. One indexed draw per nonempty list uses one instance per node. The shared grid uses two triangles per cell with a diagonal rising in both grid coordinates. With the proposed odd-to-even collapse below, each aligned 2×2 block leaves exactly two nondegenerate triangles with the coarse diagonal. Limits: the supplied file calls the tree and compiles the terrain vertex shader but does not expose their bodies, so exact bounds construction, selection thresholds, node layout, height blending and morph rules are unverified. The reconstruction below is proposed, not a claim about those bodies.",
+  "differs": "Unlike large_cbt’s projected-area triangle splits and twin propagation, this sample submits square patches from CPU quadtree selections using one reusable mesh. Compared with hello-terrain’s explicit leaf balancing and seam table, the supplied sample shows height bounds and per-view draw lists but does not expose neighbor handling. Terrain3D instead organizes geometry into snapped rings with dedicated trim and fill meshes and a documented morph. SomniumEngine’s page stacks cache material detail rather than select geometry. Pick this approach when camera and near-shadow views need separate patch coverage while sharing the same mesh and camera-based LOD inputs.",
+  "contract": "Proposed: use one square, Y-up domain, with world XZ and elevations in metres. Level 0 is finest; level l has patch width N·s₀·2ˡ for even grid size N and finest spacing s₀. Store a closed height interval per node. A frame instance packs a world-space lower XZ corner, patch width and level/edge flags into 16 bytes. The CPU owns persistent bounds and transient lists; the GPU owns the immutable index buffer and frame-local instance storage, reusable only after its last draw completes. Clamp height lookup at the outer boundary; emit no patches outside it. Output world positions for height evaluation and camera-relative positions for projection.",
   "steps": [
-    "Build the patch. Vertex (i,j) has index j·(Q+1)+i. For each quad with corners a=(i,j), b=(i+1,j), c=(i,j+1), d=(i+1,j+1), emit triangles (a,d,b) and (a,c,d).",
-    "Build the min/max pyramid. Each 32 m leaf takes the extrema of h over every data texel affecting it, including its borders. Each parent takes the extrema of its four children.",
-    "Write selection as a recursion from the root. Reject a box outside the frustum. If l>0 and the nearest point of the 3D box is closer to the camera than R_{l-1}, visit all four children. Otherwise emit the node at level l. Translate boxes by minus the camera position if the frustum planes are camera-relative.",
-    "Write the vertex shader. Read the grid index (i,j), compute the unmorphed world xz and its height, compute the morph factor from the 3D camera distance, move odd indices, resample h at the new xz, and project.",
-    "Run selection for the camera and the near-shadow frustum with the same camera position and R0. Upload both lists and issue one instanced draw per pass.",
-    "Add debug views that colour by level and by morph factor, plus a wireframe mode, before adding materials."
+    "1. Start with N=16, s₀=1 m, and root level 6 over [0,1024]². Supply a 257×257 height array at 4 m nodal spacing and use the same bilinear evaluator in all passes.",
+    "2. Bound each finest patch using every sample that can contribute to its bilinear lookup anywhere on the closed footprint. Reduce child minima and maxima into parent intervals. Build a row-major (N+1)² shared grid with the same diagonal in every cell; recover integer grid coordinates from the indexed vertex ID.",
+    "3. Select a disjoint cut before frustum culling. Split leaves more than one level coarser than any leaf sharing a positive-length edge, and repeat until no such pair remains. Mark edge relationships on this full cut, then filter it separately for camera and shadow.",
+    "4. Upload both lists and use one position evaluator in shadow, camera depth and camera color. If storage is insufficient, grow it or use the root alone for both lists that frame; never truncate a cut."
   ],
-  "integration": "**Update order (observed)**\n1. Move the camera and keep it at least 0.5 m above ground (an observed toggle).\n2. Build the matrices.\n3. Select the camera and shadow lists.\n4. Upload constants and any non-empty node list.\n5. Draw the near shadow (less test, clear 1).\n6. Draw the depth prepass (greater test, clear 0).\n7. Draw the main colour pass (equal test).\n\nThe observed far shadow cascade does not draw terrain meshes.\n\n**Morph (proposed)**\n- S_l = R_{l-1} + f·(R_l − R_{l-1}), with E_l = R_l and f = 0.7.\n- k = clamp((d − S_l)/(E_l − S_l), 0, 1), where d is the distance from the main camera to the unmorphed surface vertex.\n- i' = i − k·(i mod 2) and j' = j − k·(j mod 2).\n- world xz = origin + (i', j')·s_l/Q.\n\nWith these values, S_0 = 112 and, for l≥1, S_l = 136·2^l.\n\n**Why the selection rule joins levels**\nA child lying entirely beyond R_{l-1} is still drawn as level l−1, but every vertex has k=1, so it has its parent's shape. This costs extra triangles and avoids partial-patch index ranges.\n\n**Equal-depth pass**\nUse the same vertex program, inputs and node order in prepass and main pass. Mark the position invariant if your shading language needs that.\n\n**Tuning and fallback**\n- Check the crack-free condition at load using the largest Δh per level. With f=0.7 and R0=160, Δh must be at most about 32.9·2^l m for l≥1.\n- If the check fails, raise R0 and recompute.\n- If a list reaches capacity, do not silently drop nodes, which leaves holes. Log it and reselect with a smaller R0 that still passes the check, or size the buffer for the measured worst case.",
-  "cost": "These are derived estimates, not measurements. They assume flat terrain, the proposed Q=32, R0=160 and the selection rule above.\n\n**Node count**\nIn the plane, a disc of radius 2.5 parent sides overlaps about π·2.5² + 4·2.5 + 1 ≈ 30.6 parents, giving about 122 children. Level 0 therefore emits about 122 nodes and each higher level about 92. This is roughly 1100 nodes before frustum culling and world-edge clipping. Capacity 2048 is proposed.\n\n**Geometry**\nEach node has 2048 triangles. For example, 350 visible nodes give 0.72 M triangles per camera pass. The camera list is drawn twice, and the shadow list once.\n\n**Memory**\n- Indices: 12 KiB.\n- Node buffers: 32 KiB per list at capacity.\n- Min/max pyramid with two floats per node: 2048² leaves give about 32 MiB, or about 43 MiB with all levels. A coarser leaf or 16-bit bounds (rounded outward) reduces this.\n\n**Profiling plan**\nTime CPU selection separately from GPU shadow, prepass and main passes. Record node counts per level. Sweep Q over 16, 32 and 64, and R0 over its range, along a fixed camera path.",
-  "risks": "- **Pinholes at level borders:** check the crack-free inequality, stale or non-conservative min/max, and a different camera position or R0 between CPU and shader.\n- **Slivers or T-junctions after full morph:** the diagonal is reversed, Q is odd, or odd vertices move the wrong way.\n- **Surface flickering or disappearing in the main pass:** the equal test is receiving positions that are not identical to the prepass.\n- **Shadow acne or detached shadows at distance:** the shadow view morphs from the light position instead of the main camera.\n- **Missing patches at screen edges:** boxes and frustum planes are in different coordinate spaces.\n- **Seam at the near/far map boundary:** CPU and GPU blend differently.\n- **Upload failure:** some APIs cap inline buffer updates at 64 KiB (the file notes this for other buffers). Check node size times capacity, and chunk if needed.\n- **Swimming detail:** heights are point-sampled or mip selection differs per node. Use one continuous sampling rule. Coarse levels sampling full-resolution data may shimmer; prefiltering would need a level-blended height and matching bounds.",
-  "fixture": "**Input:** flat terrain h=0, camera (0,10,0), R0=160, f=0.7, Q=32, no frustum rejection.\n\n**Selection**\n- The level-1 node at origin (128,0), side 64, has nearest distance sqrt(128²+10²) = 128.39 < 160. It splits.\n- The level-1 node at origin (192,0) has distance 192.26 ≥ 160. It is emitted, since its level-2 parent at (128,0) splits (128.39 < 320).\n\n**Morph**\nTake the level-0 node at (128,0), vertex (5,3).\n- Unmorphed position: (133,0,3).\n- d = sqrt(17689+100+9) = 133.409.\n- k = (133.409−112)/48 = 0.4460.\n- Result: x = 132.554, z = 2.554.\n\n**Border**\nThe level-0 node at (160,0), vertex (32,5), is at (192,0,5), so d = 192.33 and k=1. It moves to (192,0,4). The level-1 neighbour has S_1 = 272, so k=0, and it has a vertex at exactly (192,0,4).",
-  "test": "These tests are proposed and have not been run.\n\n- **Index order:** for Q=2 the first six indices must be 0,4,1,0,3,4.\n- **Fixture:** reproduce the values above to within 0.001.\n- **Full morph:** force k=1. The set of non-degenerate triangles of a child must match the corresponding quadrant of its parent drawn with k=0.\n- **Borders:** along a scripted path, including high altitude and steep ridges, evaluate both sides of every shared edge on the CPU. Every point must lie on the neighbour's edge within 1 mm, and adjacent levels may differ by at most one.\n- **Coverage:** with frustum culling off, selected areas must sum to the root area with no overlap.\n- **Culling:** compare against brute-force vertex visibility. No node with a visible triangle may be rejected.\n- **Boundaries:** put the camera at the world edge, at the map seam and straight down.\n- **Regression:** with a fixed camera, images of the shadow and main passes show no background-coloured pixels inside terrain, and the capacity counter never overflows.",
+  "integration": "Observed: the LOD base starts at 160 m (the finest grid is described as 1 m) and the UI allows 80–400 m. Camera projection is infinite reversed-Z. The near shadow box starts at 60 m half-width, spans ±8000 m in light-view depth, and shifts the ground target forward by 0.4 times its half-width before flooring light-space X/Y to shadow texels. The light pass preserves camera XYZ and the LOD base. It draws terrain before the camera depth prepass; color reuses the camera list with an equal-depth test.\nProposed: after camera and light transforms are final, let B be the LOD base, R_l=B·2ˡ, and d_box be horizontal Euclidean distance from eye to the closest point on a patch rectangle. Split l>0 only when d_box<R_(l−1). For each pass, transform all eight AABB corners after subtracting camera XYZ; reject only if all are strictly outside one common clip plane. For a vertex, let d be its unmorphed horizontal eye distance. Use w=clamp((d−0.75R_l)/(0.25R_l),0,1); use zero at the root. On a mixed-level edge override w to 1 on the fine side and 0 on the coarse side. Subtract w times the local spacing from each odd grid coordinate’s world component, then sample height at the moved XZ. Even edge endpoints stay fixed; surviving fine edge vertices land on the coarse lattice and read identical heights. Make uploads visible to vertex reads; skip zero-instance draws.",
+  "cost": "Derived for the proposed defaults: 5,461 nodes with two float bounds each use 43,688 bytes; the shared 16-bit index grid uses 3,072 bytes. Both lists at the 4,096-leaf maximum use 128 KiB per in-flight slot. A 64×64 finest-tile owner map permits each balancing round to check 8,064 cell boundaries after filling 4,096 slots. With C camera and S shadow patches, the three passes submit 512·(2C+S) triangles before degeneracy or clipping. Time traversal, balancing, upload and each terrain draw separately; log visits, rounds and instance counts along a fixed ground-to-flight path at bases 80, 160 and 400 m.",
+  "risks": "Cracks suggest misaligned lattices, mismatched height lookup, or edge flags derived after culling; dump both sides’ displaced edge polylines. Missing ridges suggest nonconservative height bounds or mixed coordinate spaces; disable culling and inspect box corners in clip space. Depth-equal holes call for comparing camera position outputs across both passes. Edge overrides close seams but can pop when the cut changes; inspect frame pairs at split thresholds before claiming temporal continuity.",
+  "fixture": "Proposed rules with N=4, s₀=1 m, root [0,16]² at level 2, B=4 m, eye XZ=(1.5,2), and H(x,z)=x+2z. The root splits; only its southwest child has d_box<4 m (the east and north children start 6.5 and 6 m away). Expect seven camera instances with no culling and two shadow instances with a box covering everything except x<9. At interior vertex (5,2), d=3.5 and w=0.5, giving world XYZ=(4.5,8.5,2). At the fine edge vertex (8,7), forced w=1 gives XYZ=(8,20,6), exactly the fixed coarse edge vertex.",
+  "test": "Reproduce the fixture and check counts and positions exactly. At d_box equal to the split radius, expect no split; a box touching a frustum plane must remain. Fully collapse an isolated 2×2 fine cell block and require exactly two nondegenerate triangles with the coarse diagonal. Sweep the eye across a mixed-level join on nonlinear height data: require edge polylines to agree within 0.1 mm, camera depth and color positions to agree bitwise, and culling one pass not to change surviving vertices in the other. Force insufficient capacity and verify root fallback rather than a partial list. These are acceptance checks, not executed results.",
   "evidence": [
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 20,
+      "start": 19,
       "end": 22,
       "symbol": "CDLOD"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 876,
-      "end": 879,
+      "start": 773,
+      "end": 799,
+      "symbol": "texHeight"
+    },
+    {
+      "path": "samples/001_GrassField.cpp",
+      "start": 856,
+      "end": 890,
       "symbol": "heightfield"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 940,
-      "end": 942,
+      "start": 942,
+      "end": 961,
       "symbol": "quadtree"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 2014,
-      "end": 2014,
+      "start": 2166,
+      "end": 2178,
       "symbol": "terrainLodBase"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 2286,
-      "end": 2302,
-      "symbol": "patchIndices"
+      "start": 2450,
+      "end": 2473,
+      "symbol": "kPatchQuads"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 2303,
-      "end": 2309,
-      "symbol": "bufTerrainNodesShadow"
-    },
-    {
-      "path": "samples/001_GrassField.cpp",
-      "start": 3115,
-      "end": 3119,
+      "start": 3279,
+      "end": 3284,
       "symbol": "terrainLodBase"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3534,
-      "end": 3543,
-      "symbol": "cameraClampToGround"
+      "start": 3754,
+      "end": 3803,
+      "symbol": "shadowBoxCenter"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3589,
-      "end": 3596,
-      "symbol": "viewProjRel"
+      "start": 3851,
+      "end": 3853,
+      "symbol": "Frustum"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3670,
-      "end": 3672,
-      "symbol": "terrainNodesShadow"
+      "start": 3887,
+      "end": 3918,
+      "symbol": "PerFrame"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3772,
-      "end": 3782,
+      "start": 3989,
+      "end": 4005,
       "symbol": "perFrameFromLight"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 3823,
-      "end": 3849,
+      "start": 4037,
+      "end": 4071,
       "symbol": "drawTerrain"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 4339,
-      "end": 4340,
+      "start": 4629,
+      "end": 4653,
       "symbol": "pipelineShadowTerrain"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 4395,
-      "end": 4408,
+      "start": 4707,
+      "end": 4735,
       "symbol": "pipelineDepthTerrain"
     },
     {
       "path": "samples/001_GrassField.cpp",
-      "start": 4615,
-      "end": 4623,
-      "symbol": "CompareOp_Equal"
+      "start": 4932,
+      "end": 4953,
+      "symbol": "pipelineTerrain"
     }
   ],
   "files": [
-    "samples/001_GrassField.cpp#L20-L22",
-    "samples/001_GrassField.cpp#L876-L879",
-    "samples/001_GrassField.cpp#L940-L942",
-    "samples/001_GrassField.cpp#L2014-L2014",
-    "samples/001_GrassField.cpp#L2286-L2302",
-    "samples/001_GrassField.cpp#L2303-L2309",
-    "samples/001_GrassField.cpp#L3115-L3119",
-    "samples/001_GrassField.cpp#L3534-L3543",
-    "samples/001_GrassField.cpp#L3589-L3596",
-    "samples/001_GrassField.cpp#L3670-L3672",
-    "samples/001_GrassField.cpp#L3772-L3782",
-    "samples/001_GrassField.cpp#L3823-L3849",
-    "samples/001_GrassField.cpp#L4339-L4340",
-    "samples/001_GrassField.cpp#L4395-L4408",
-    "samples/001_GrassField.cpp#L4615-L4623"
+    "samples/001_GrassField.cpp#L19-L22",
+    "samples/001_GrassField.cpp#L773-L799",
+    "samples/001_GrassField.cpp#L856-L890",
+    "samples/001_GrassField.cpp#L942-L961",
+    "samples/001_GrassField.cpp#L2166-L2178",
+    "samples/001_GrassField.cpp#L2450-L2473",
+    "samples/001_GrassField.cpp#L3279-L3284",
+    "samples/001_GrassField.cpp#L3754-L3803",
+    "samples/001_GrassField.cpp#L3851-L3853",
+    "samples/001_GrassField.cpp#L3887-L3918",
+    "samples/001_GrassField.cpp#L3989-L4005",
+    "samples/001_GrassField.cpp#L4037-L4071",
+    "samples/001_GrassField.cpp#L4629-L4653",
+    "samples/001_GrassField.cpp#L4707-L4735",
+    "samples/001_GrassField.cpp#L4932-L4953"
+  ],
+  "excerpted": [
+    "samples/001_GrassField.cpp"
   ],
   "blobs": {
-    "samples/001_GrassField.cpp": "fe44e18b01b8b98c48c13c92a0afb39553cdddb8"
+    "samples/001_GrassField.cpp": "b350c27a6da8efdb514c69e658e68bb54825c6e0"
   },
   "verify": {
-    "score": 1,
-    "supported": 21,
-    "unsupported": 0,
+    "score": 0.857,
+    "supported": 24,
+    "unsupported": 4,
     "contradicted": 0,
-    "flagged": [],
-    "overlap": 16,
-    "auditor": "claude:claude-sonnet-5-6",
-    "at": "2026-12-25T05:51:50.128Z"
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "large_cbt uses projected-area triangle splits and twin propagation.",
+        "verdict": "unsupported",
+        "note": "No large_cbt source is supplied to verify either behavior."
+      },
+      {
+        "section": "differs",
+        "claim": "hello-terrain explicitly balances leaves and uses a seam table.",
+        "verdict": "unsupported",
+        "note": "No hello-terrain source is supplied to verify its balancing or seam handling."
+      },
+      {
+        "section": "differs",
+        "claim": "Terrain3D organizes geometry into snapped rings with dedicated trim and fill meshes and has a documented morph.",
+        "verdict": "unsupported",
+        "note": "No Terrain3D source or documentation is supplied to verify those details."
+      },
+      {
+        "section": "differs",
+        "claim": "SomniumEngine page stacks cache material detail rather than select geometry.",
+        "verdict": "unsupported",
+        "note": "No SomniumEngine source is supplied to establish the role of its page stacks."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-31T13:36:17.716Z"
   },
-  "brief": "High oblique view of a vast mountain landscape with a wireframe overlay of square terrain patches: small dense patches near the camera, each ring of patches twice as large toward the horizon. Thin pale mint concentric range rings mark where patch size doubles; along one ring, a close-up inset area shows grid vertices sliding sideways to merge with the coarser grid.",
-  "summary": "The CPU selects quadtree nodes for the camera and near-shadow frustums, and one shared indexed patch is instanced per node, with a proposed per-vertex morph that joins adjacent levels."
+  "brief": "High oblique view of a vast mountain landscape with a wireframe overlay of square terrain patches: small dense patches near the camera, each ring of patches twice as large toward the horizon. Thin pale mint concentric range rings mark where patch size doubles; along one ring, a close-up inset area shows grid vertices sliding sideways to merge with the coarser grid."
 }
