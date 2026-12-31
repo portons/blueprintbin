@@ -1,0 +1,145 @@
+{
+  "id": "asset-streaming--vrkosachev-solis",
+  "technique": "asset-streaming",
+  "variant": "GPU feedback page streaming",
+  "repo": "VrKosachev/Solis",
+  "sha": "aa7ec2eb0f080bcd0f2379962de63007cc9139ce",
+  "tech": "C++ / C / HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-31",
+  "summary": "GPU traversal requests missing meshlet pages, while the CPU uses delayed usage stamps to refill a bounded slot pool and keeps coarse roots outside that pool.",
+  "needs": "A traversable meshlet LOD hierarchy, page payloads accessible to the CPU, GPU storage buffers with 32-bit atomics, staging uploads, and fence-protected readback. An offline prototype can use synthetic geometry with uncompressed pages.",
+  "mechanism": "Observed: A valid BVH child that passes the refinement threshold descends if internal; a leaf requests its LOD group's pages and is enqueued only if all are resident. For each page in the group's contiguous range, traversal loads its last-touched frame and, if different from the current frame, uses atomic max to stamp it and recover the previous value. A missing page appends its flat ID only if that value differs from the current frame. The counter can exceed capacity, but excess entries are not written. This combines usage tracking and same-frame deduplication. During meshlet selection, a visible coarse meshlet remains eligible if no finer group exists or any finer page is missing. When the finer group is resident, its refinement test determines whether the coarse meshlet remains selected. The CPU sorts missing IDs ascending, then pairs them with eligible slots ranked by oldest stamp and, on ties, highest occupant ID. Page 0 of each mesh is separately allocated, so slot replacement cannot evict it.",
+  "differs": "Like vk_lod_clusters, Solis preserves coarse geometry and streams finer detail from GPU demand. It reads absolute usage stamps and ranks fixed-size slots on the CPU instead of consuming GPU-generated unload lists and managing variable-sized group allocations. Spark also uses fixed pages, but schedules from a priority list rather than traversal feedback. Unlike Sokol's worker lanes or miniaudio's two-page refill, this mechanism protects a shared GPU residency budget. Choose it when fixed-size geometry pages fit the asset format and delayed readback is acceptable because coarse geometry remains drawable.",
+  "contract": "The CPU owns a flat u32 page table (geometry-buffer byte offset or nonresident sentinel), a flat-ID-to-mesh map, and a slot-to-page map. A mesh owns a consecutive ID range; flat ID equals mesh base plus local page ID. The GPU owns u32 frame stamps and a feedback buffer containing one u32 count followed by R u32 IDs. Each of F in-flight indices has a readback pair. Frame stamps are frame numbers, not elapsed time. LOD spheres are transformed into world space before comparison with the view origin. The traversal outputs instance IDs and meshlet byte addresses; the CPU publishes geometry and table updates. Registration retains the mesh and a file view; backing bytes must remain readable for subsequent uploads. Unregistration frees streamed slots and root storage, clears ownership, and returns the ID range. The numeric page size, request limit R, in-flight count F, address packing, and backend synchronization are not established by these files.",
+  "steps": [
+    "1. Build page metadata and a coarse-to-fine hierarchy. For a minimal equivalent, give groups explicit first-page IDs, page counts, and descriptor locations. Validate page spans and payload sizes, and seed traversal with resident coarse coverage.",
+    "2. Allocate the flat tables and readback ring. Observed: registration uses the first fitting free range or appends, initializes pages as missing, and separately uploads root page 0 with its allocation size rounded to four bytes. The streamed pool is allocated lazily.",
+    "3. Implement traversal feedback with one shared stamp per flat page and a bounded atomic append. Test every page in a requested group's span, even after discovering a miss. Keep the coarse draw eligible until the finer group is fully available.",
+    "4. Read completed feedback, filter and sort requests, rank eligible slots, and stage replacements. Observed payload preparation copies the meshlet/vertex prefix unchanged, then decodes triangle blocks using meshoptimizer: each block has a u8 triangle count, a u16 encoded size, and encoded bytes; output is three index bytes per triangle. An unrelated engine can use predecoded payloads instead.",
+    "5. Publish the resulting table and connect it to traversal and drawing. Copy feedback and stamp buffers after their GPU writers complete. On removal, stop traversal references and retire outstanding users before recycling IDs or storage in the port."
+  ],
+  "integration": "Observed: the table starts at 65,536 entries, the pool has 8,192 slots, and service uploads at most 64 pages per frame. For frame t, service reads the current ring index as frame s = t − F when the readback gate allows it. Clamp count to R, retain IDs with an owner that are still missing, and sort ascending. A slot is eligible only when its stamp is strictly less than s; empty slots use stamp zero and the maximum u32 occupant ID. Replace at most min(64, eligible slots, filtered requests). Invalidate the old entry and assign the new entry byte offset poolBase + slot × pageBytes. Publish a full table on registration or growth and per-entry changes otherwise; reset only the feedback count each frame. Growth doubles capacity until sufficient, clears GPU stamps, and delays readback by F frames. LOD refinement triggers at scaledError × lodScale ≥ 1 in orthographic views; in perspective divide that product by max(distance(worldCenter, viewOrigin) − worldRadius, nearClamp). Proposed port order: service fenced snapshots, order geometry copies and table publication before traversal, draw from that mapping, then copy feedback. Prevent writes to slots still read by older submissions. Initialize stamps to zero and start frame IDs at one. Leave unscheduled pages missing for later requests.",
+  "cost": "For table capacity C, pool page size B bytes, R requests and F readback pairs, GPU allocations total 8192B + 8C + 4(R+1) bytes, excluding roots, staging and hierarchy data. Readback allocates F × 4(C+R+1) bytes and copies one such pair per capture; stamps alone are 256 KiB per capture at initial capacity. Service scans all slots, sorts M filtered requests and selects up to K = 64 victims; a heap-based partial sort costs O(8192 log(K+1)) comparisons. Payload uploads are bounded by 64B if every page fits. Profile copy bytes, raw versus retained request counts, CPU sort/decode time, and GPU traversal and copy timestamps separately.",
+  "risks": "Holes suggest missing coarse coverage, premature publication, or unsafe slot reuse; trace page-table entries and the fences protecting their bytes. Persistent blur can result from feedback overflow or no eligible slots; log raw counts, eligible counts and stamp ages. The shown CPU filter has no explicit ID bounds check or generation check, and does not deduplicate accepted IDs again. For a robust port, validate IDs and payload bounds, deduplicate, and defer range reuse until old snapshots retire. Unregistration does not explicitly invalidate the root table entry here. Initial readback gating and backend barriers are not shown; verify them independently and define a reset before frame-number wrap.",
+  "fixture": "Use four test slots, B=256 bytes, poolBase=4096, F=2, and service frame 10 consuming frame 8. Root 100 is resident at byte 2048. Missing group pages 101 and 102 produce feedback [102,101]; the visible coarse meshlet stays eligible. Slots 0–3 hold 103@7, 104@7, 105@8, and empty@0. Eligible order is [3,1,0]; slot 2 is protected by equality. Upload sorted IDs [101,102] into [3,1], publishing 4864 and 4352 respectively and invalidating 104. Root 100 and pages 103 and 105 remain unchanged. With both finer pages published and the refinement test passing, the coarse meshlet is no longer selected.",
+  "test": "Replay the fixture and compare every affected table entry and selection result. With only page 101 resident, require that only 102 be requested and that the coarse draw remain eligible. Run concurrent checks of the same missing page in one frame and require one append attempt. With R=2 and three distinct misses, require a count of three, exactly two in-bounds stores and at most two CPU candidates; do not assume append order. With 65 valid misses and ample eligible slots, require exactly 64 installs. Grow beyond 65,536 entries and verify full publication and no readback consumption during the F-frame delay. Under delayed GPU completion, verify that neither slot bytes nor recycled IDs are reused prematurely.",
+  "evidence": [
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 13,
+      "end": 23,
+      "symbol": "POOL_PAGE_COUNT"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 38,
+      "end": 66,
+      "symbol": "fill_page"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 69,
+      "end": 117,
+      "symbol": "set_slot_page"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 120,
+      "end": 157,
+      "symbol": "allocate_page_table_range"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 159,
+      "end": 208,
+      "symbol": "root_page_offset"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 210,
+      "end": 240,
+      "symbol": "update"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 242,
+      "end": 263,
+      "symbol": "addReadbackPass"
+    },
+    {
+      "path": "Engine/src/Rendering/GeometryStreaming.cpp",
+      "start": 265,
+      "end": 323,
+      "symbol": "process_gpu_requests"
+    },
+    {
+      "path": "Engine/shaders/gpu_driven/streaming.h",
+      "start": 13,
+      "end": 42,
+      "symbol": "isCoarserThanNeeded"
+    },
+    {
+      "path": "Engine/shaders/gpu_driven/meshlet_traverse.hlsl",
+      "start": 46,
+      "end": 73,
+      "symbol": "requestGroupPages"
+    },
+    {
+      "path": "Engine/shaders/gpu_driven/meshlet_traverse.hlsl",
+      "start": 80,
+      "end": 108,
+      "symbol": "processSubTask"
+    },
+    {
+      "path": "Engine/shaders/gpu_driven/meshlet_traverse.hlsl",
+      "start": 148,
+      "end": 187,
+      "symbol": "need_this_level"
+    }
+  ],
+  "files": [
+    "Engine/src/Rendering/GeometryStreaming.cpp#L13-L23",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L38-L66",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L69-L117",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L120-L157",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L159-L208",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L210-L240",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L242-L263",
+    "Engine/src/Rendering/GeometryStreaming.cpp#L265-L323",
+    "Engine/shaders/gpu_driven/streaming.h#L13-L42",
+    "Engine/shaders/gpu_driven/meshlet_traverse.hlsl#L46-L73",
+    "Engine/shaders/gpu_driven/meshlet_traverse.hlsl#L80-L108",
+    "Engine/shaders/gpu_driven/meshlet_traverse.hlsl#L148-L187"
+  ],
+  "blobs": {
+    "Engine/src/Rendering/GeometryStreaming.cpp": "1ea873e533d034d8dad8d98f6374e4735986bb4d",
+    "Engine/shaders/gpu_driven/streaming.h": "736f746cd030106c984b0d96cbc2bfbf38214b60",
+    "Engine/shaders/gpu_driven/meshlet_traverse.hlsl": "f289f434f138035d50319d2a5e4e2d83c6b04475"
+  },
+  "verify": {
+    "score": 0.933,
+    "supported": 28,
+    "unsupported": 2,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "differs",
+        "claim": "The comparison attributes coarse fallback, GPU-generated unload lists, and variable-sized group allocations to vk_lod_clusters; fixed pages and priority-list scheduling to Spark; worker lanes to Sokol; and two-page refill to miniaudio.",
+        "verdict": "unsupported",
+        "note": "The supplied lines mention vk_lod_clusters as a reference but do not show any of the compared implementations."
+      },
+      {
+        "section": "fixture",
+        "claim": "The two fixture misses produce feedback in the exact order 102, then 101.",
+        "verdict": "unsupported",
+        "note": "That order is usable as fixture input, but the supplied lines do not establish an execution order for concurrent appends that would produce it."
+      }
+    ],
+    "overlap": 0,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-31T00:22:17.436Z"
+  },
+  "brief": "Show one stone dragon in an in-engine courtyard, its head sharply carved but one wing still rendered as a chunky silhouette. Trace a thin branching overlay to both regions: the head ends in a complete row of glowing page tiles, while the wing ends in a row with a hollow tile. Two fine request lines converge on that same hollow tile, making the single request and coarse fallback visible at a glance. No text, numbers, logos, or interface."
+}
