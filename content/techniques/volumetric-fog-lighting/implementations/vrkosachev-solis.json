@@ -1,0 +1,174 @@
+{
+  "id": "volumetric-fog-lighting--vrkosachev-solis",
+  "technique": "volumetric-fog-lighting",
+  "variant": "Half-resolution lit fog",
+  "repo": "VrKosachev/Solis",
+  "sha": "aa7ec2eb0f080bcd0f2379962de63007cc9139ce",
+  "tech": "C++ / HLSL",
+  "license": "MIT",
+  "origin": "pipeline",
+  "verified_at": "2026-12-31",
+  "summary": "March one fog ray per gather cell, reconstruct a denser fog image with spatial and temporal samples, then composite scattering and transmittance at render resolution.",
+  "needs": "Scene depth, camera position and projection data, previous and current unjittered view-projection matrices, frame index and time, compute-readable textures, and a writable color target. Lighting inputs are a directional sun with optional cascade maps, optional sky irradiance and probe data, and optional 3D density noise. Ordinary bound resources can replace bindless descriptors.",
+  "mechanism": "For render size W×H, half mode uses reconstruction size R=ceil((W,H)/2) and gather size G=ceil(R/2), componentwise. Half gather reads a selector and ray length, decodes a reconstruction pixel, and uses its center UV; full gather derives length from scene depth at each render pixel. The host passes the same maximum-distance setting to length preparation, gather, and apply, but the supplied callers do not establish how either depth-conversion path enforces it or whether the selector always names a valid pixel on odd edges. Jitter is the fractional part of sampling noise plus the frame-cycle offset [0, 0.5, 0.25, 0.75], indexed by gather cell in half mode.\nHeight density is base density times exp(−falloff×max(y−baseHeight,0)), modulated by noise. Each enabled local volume inverse-transforms the world sample into a box with half-extent 0.5. Multiply three saturated face fades, each using denominator max(0.5×falloff,0.0001), then multiply by noise. Density contributes extinction and density×albedo contributes scattering; local emission uses the fade/noise weight but not density. Average anisotropy by maximum RGB scattering per medium, falling back to the height value. A missing noise texture gives 1. Otherwise sample wrapping 3D noise at (position−speed×time)/size; add 0.5×(detail−0.5) using 2.3× coordinate scale and 1.5× advection speed for detail. Smoothstep over the configured noise thresholds and fade to smoothstep(center−0.45,center+0.45,0.5) between 4 and 12 noise sizes from the camera; center is the thresholds’ midpoint.\nSun radiance uses a Henyey–Greenstein phase call and average cascade visibility. Round the tap count obtained by interpolating from 2–8 based on the remapped view–sun cosine, toward one tap as sample distance rises from 16 to 30. Space taps across the segment with the same fractional offset; reuse a shadow-coordinate increment when the endpoint cascades agree. A missing cascade at the first tap returns full visibility. Sky ambient sums the ±Y irradiance samples and scales by sky intensity/(2π), or is zero without a sky binding. If probes are enabled and both volume weight and sampled alpha are positive, interpolate ambient toward probe RGB divided by alpha using volume weight. Apply ambient intensity, multiply total illumination by scattering, then add emission. The imported phase, projection, depth, and probe helpers are not supplied.",
+  "contract": "Distances, heights, noise size, and segment lengths use scene-world units; extinction has inverse-length units, transmittance is dimensionless, and advection speed uses world units per engine time unit. Gather writes two RGBA16F images: (scattering RGB, contribution-weighted distance) and (transmittance RGB, ray length). Half-mode intermediates are an R16F length image at R and an RG32F selector/length image at G. The frame-graph builder creates both reconstruction ping-pong pairs at R, declares reads from their old sides and storage writes to their new sides. New history packs (scattering RGB, current ray length) and (transmittance RGB, history count). Apply reads those new sides or, in full mode, the gather pair directly. It writes FinalNoPostTexture; the supplied files do not establish its format, encoding, or scheduling relative to opaque lighting or post-processing.",
+  "steps": [
+    "1. Prepare resources and rays. Filter out disabled volume transforms, upload the remaining inverse transforms and material/noise parameters, and choose custom, global, or no noise per volume. In half mode generate lengths at R, then selector/length records at G. Full mode skips both preparation passes.",
+    "2. March front to back from camera distance d=0 with S=0 and T=1. Take up to 128 steps while d<L and any T channel exceeds 0.001. Use h=min(L−d, clamp(0.1d,0.1,125)); step 128 takes all remaining distance. Evaluate the medium at d+jitter×h. Per channel set E=exp(−extinction×h), add ΔS=T×source×(1−E)/max(extinction,10⁻⁶), multiply T by E, and advance d by h. Store the luminance-weighted mean distance of ΔS, or L if its weight is zero. Remap outgoing T with saturate((T−0.001)/0.999).",
+    "3. Reconstruct at R. For each 8×8 output group cache an 8×8 gather tile including its radius-two halo, clamping gather indices and synchronizing before the output bounds check. Average a 5×5 gather neighborhood with weight max(saturate(1−relativeLengthError/0.1),0.0001)/(1+r⁴), where r is distance between reconstruction pixels and relative error divides by the current length. For errors ≤0.5 accumulate RGB moments with weight 1/(1+2r²). If the center ray actually traced this pixel, replace the spatial average with that result.",
+    "4. Reproject using camera position plus the current ray direction times the estimated scattering distance. Offset current UV by old minus current unjittered projection of that point. Bilinear history taps must be in bounds and pass depth similarity at 0.1 or have every T channel below 0.05; normalize surviving weights, treating sums below 0.01 as invalid. Start count at 1. With moments and positive history count, clamp old RGB to two standard deviations. Let rejection be saturate(abs(luminance(oldS−clampedS))/window−1), where window is max(2×luminance(scattering deviation), 0.01×luminance(mean scattering)+10⁻⁶). Set n=min(ceil(old count)+traced,4) and blend toward clamped history with weight interpolated from traced ? 1−1/n : 1 toward 0.2 by rejection.",
+    "5. Apply. Full mode loads the gather RGB values directly. Half mode tests four clamped bilinear taps with depth tolerance 0.25 and renormalizes. With zero accepted weight, equally average matching taps in a clamped 3×3 neighborhood centered at floor(UV×R); if none match, take the smallest absolute length difference, retaining the first tap on ties. The shader exports S and T as dual sources; the host binds source factor one and destination factor source-one color."
+  ],
+  "integration": "Order depth and lighting-data production before their consumers: length → selector → gather → reconstruction → apply in half mode; gather → apply in full mode. Dispatch compute with ceil(extent/8) groups per axis. For additive color blending use Cnew=S+T⊙Cold, or explicitly read a separate input color image if dual-source blending is unavailable. Proposed offline choices, not upstream defaults: start with max distance 100 scene units, density 0.02, isotropic phase, albedo 0.8, zero height falloff, and noise off. Unproject each non-clear depth and cap its camera distance at 100; map clear depth to 100. For each reconstruction texel use the shortest length among its in-bounds 2×2 render samples. Cycle through only valid reconstruction pixels per gather tile in row-major order using frame modulo valid count. Use relative similarity |a−b|/max(a,10⁻⁶)≤tolerance, weighted population moments, and zero old counts on first use, resize, mode changes, or camera cuts. Promote new history after completion. If probes are unavailable, retain sky ambient. Guard padded threads and reject out-of-bounds history taps before loading them.",
+  "cost": "Ignoring allocation padding and aliasing, half mode budgets 34×area(R)+24×area(G) bytes including both physical sides of both histories, or 10WH for sizes divisible by four. It launches WH/16 logical rays at those sizes versus WH in full mode, each with at most 128 medium evaluations scanning all uploaded volumes. Reconstruction stages 2,560 bytes per group assuming 32-bit shared components, then inspects 25 spatial entries per output. Profile passes separately with GPU timestamps; record march steps, shadow comparisons, accepted history, and 3×3 fallback frequency across clear, dense, and moving-camera scenes.",
+  "risks": "Depth halos suggest incompatible length conventions: visualize full depth-derived and stored reconstruction lengths side by side. Edge corruption suggests invalid selectors, padded threads, or history loads before bounds checks: capture the last tile of odd-sized targets and enable API validation. Trails after motion suggest stale history or incorrect projection delta: inspect reprojected UVs and counts. Noise disappearing at a predictable distance can be the configured fade; inspect distance/size before debugging texture residency. Emission with exactly zero extinction contributes zero in the observed formula, not the analytic zero-extinction limit.",
+  "fixture": "Use a 5×3 render image: R=3×2, G=2×1. Feed every ray length 1/16, fixed jitter 0.5, uniform extinction 16 ln 2, RGB albedo 1/4, unit ambient, and no sun or emission. The single segment evaluates at 1/32; E=1/2 and S=1/8 per channel. Outgoing T=499/999, stored as 1023/2048 in binary16 with round-to-nearest. With invalid old history, reconstructed length is 1/16 and count is 1 everywhere. Compositing onto 1/4 yields 2047/8192 per channel before target quantization.",
+  "test": "Run the fixture with a float32 target and require each RGB channel within 10⁻⁶ of 2047/8192, with exact stored lengths and counts. On its odd right tile, the proposed selector must alternate (2,0) and (2,1) over four frames. In a static reprojection test starting at old count 2 with matching uniform history and valid moments, require count 3 on traced pixels and 2 elsewhere. For the apply fallback, make every tap depth-incompatible and give one 3×3 texel a uniquely smallest length difference; require its exact S and T before blending. With zero ray length, the march alone must return S=0, T=1, and scattering distance 0.",
+  "evidence": [
+    {
+      "path": "Engine/src/Renderers/VolumetricRenderer.cpp",
+      "start": 108,
+      "end": 155,
+      "symbol": "CSRayCoords"
+    },
+    {
+      "path": "Engine/src/Renderers/VolumetricRenderer.cpp",
+      "start": 158,
+      "end": 210,
+      "symbol": "CSGatherHalf"
+    },
+    {
+      "path": "Engine/src/Renderers/VolumetricRenderer.cpp",
+      "start": 212,
+      "end": 255,
+      "symbol": "createPingPongTexture"
+    },
+    {
+      "path": "Engine/src/Renderers/VolumetricRenderer.cpp",
+      "start": 259,
+      "end": 294,
+      "symbol": "FinalNoPostTexture"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 7,
+      "end": 59,
+      "symbol": "getSunCascade"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 63,
+      "end": 98,
+      "symbol": "getSunVisibility"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 128,
+      "end": 167,
+      "symbol": "getNoise"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 169,
+      "end": 215,
+      "symbol": "getMedium"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 218,
+      "end": 263,
+      "symbol": "getRadiance"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 272,
+      "end": 323,
+      "symbol": "marchRay"
+    },
+    {
+      "path": "Engine/shaders/volumetric/gather.hlsl",
+      "start": 325,
+      "end": 359,
+      "symbol": "getInterleavedPixel2x2"
+    },
+    {
+      "path": "Engine/shaders/volumetric/reconstruct.hlsl",
+      "start": 13,
+      "end": 72,
+      "symbol": "sampleHistoryBilinear"
+    },
+    {
+      "path": "Engine/shaders/volumetric/reconstruct.hlsl",
+      "start": 105,
+      "end": 130,
+      "symbol": "GroupMemoryBarrierWithGroupSync"
+    },
+    {
+      "path": "Engine/shaders/volumetric/reconstruct.hlsl",
+      "start": 132,
+      "end": 175,
+      "symbol": "scattering_moments"
+    },
+    {
+      "path": "Engine/shaders/volumetric/reconstruct.hlsl",
+      "start": 177,
+      "end": 212,
+      "symbol": "history_weight"
+    },
+    {
+      "path": "Engine/shaders/volumetric/apply.hlsl",
+      "start": 12,
+      "end": 56,
+      "symbol": "PSMainUpsample"
+    },
+    {
+      "path": "Engine/shaders/volumetric/apply.hlsl",
+      "start": 58,
+      "end": 101,
+      "symbol": "nearest_difference"
+    }
+  ],
+  "files": [
+    "Engine/src/Renderers/VolumetricRenderer.cpp#L108-L155",
+    "Engine/src/Renderers/VolumetricRenderer.cpp#L158-L210",
+    "Engine/src/Renderers/VolumetricRenderer.cpp#L212-L255",
+    "Engine/src/Renderers/VolumetricRenderer.cpp#L259-L294",
+    "Engine/shaders/volumetric/gather.hlsl#L7-L59",
+    "Engine/shaders/volumetric/gather.hlsl#L63-L98",
+    "Engine/shaders/volumetric/gather.hlsl#L128-L167",
+    "Engine/shaders/volumetric/gather.hlsl#L169-L215",
+    "Engine/shaders/volumetric/gather.hlsl#L218-L263",
+    "Engine/shaders/volumetric/gather.hlsl#L272-L323",
+    "Engine/shaders/volumetric/gather.hlsl#L325-L359",
+    "Engine/shaders/volumetric/reconstruct.hlsl#L13-L72",
+    "Engine/shaders/volumetric/reconstruct.hlsl#L105-L130",
+    "Engine/shaders/volumetric/reconstruct.hlsl#L132-L175",
+    "Engine/shaders/volumetric/reconstruct.hlsl#L177-L212",
+    "Engine/shaders/volumetric/apply.hlsl#L12-L56",
+    "Engine/shaders/volumetric/apply.hlsl#L58-L101"
+  ],
+  "blobs": {
+    "Engine/src/Renderers/VolumetricRenderer.cpp": "8286fb6546e8c511196d005e48a2275d84306e33",
+    "Engine/shaders/volumetric/gather.hlsl": "3c10855a96e1ccf73f2e4e4b88748c41a139f37a",
+    "Engine/shaders/volumetric/reconstruct.hlsl": "526e06b0b81514acab5b85118bf74e6ec0b1a1a0",
+    "Engine/shaders/volumetric/apply.hlsl": "31b6d623c99325469830e4429334233819a6db11"
+  },
+  "verify": {
+    "score": 0.967,
+    "supported": 29,
+    "unsupported": 1,
+    "contradicted": 0,
+    "flagged": [
+      {
+        "section": "fixture",
+        "claim": "The upstream apply pass composites the fixture over 1/4 to yield 2047/8192 per channel before target quantization.",
+        "verdict": "unsupported",
+        "note": "The arithmetic is correct for additive blending, but the supplied host code sets only the blend factors and does not show the default color blend operation."
+      }
+    ],
+    "overlap": 8,
+    "auditor": "openai:gpt-6.2-sol@high",
+    "at": "2026-12-31T00:44:16.600Z"
+  },
+  "brief": "Show a single golden sunbeam cutting through a dark stone archway, its shaft visible in low, swirling fog. Overlay a faint hairline box around the local fog and one thin camera ray crossing the beam and ending on the stone floor. Place a short row of sample dots along the ray: bright in direct light, dim in shadow. Let the mist soften toward the box faces. No text, numbers, logos, or interface elements."
+}
